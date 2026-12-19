@@ -2390,38 +2390,9 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 ((int ast.Kind.[lastPat]) = (int NodeKind.PatWild) || ((int ast.Kind.[lastPat]) = (int NodeKind.PatVar) && ast.F4.[lastPat].Idx = 0))
             let mutable exhaustive = hasWildTail
             if not exhaustive && scrutTy >= (int TypeRange.DuBase) && scrutTy < (int TypeRange.TupBase) then
-                let duIdx = scrutTy - (int TypeRange.DuBase)
-                let duCases = _sDu.CaseCnt.[duIdx]
-                if duCases > 0 && duCases <= 64 then
-                    let mutable covMask = 0
-                    let mutable di = 0
-                    while di < aCnt do
-                        let armN = ex.[aStart + di]
-                        if ast.F2.[armN].Idx < 0 then
-                            let p = ast.F1.[armN].Idx
-                            let pk = (int ast.Kind.[p])
-                            if pk = (int NodeKind.PatVar) && toPatVarKind ast.F4.[p].Idx = PatVarKind.NullaryDuOrEmpty then
-                                let tg = ast.F5.[p]
-                                if tg >= 0 && tg < duCases then covMask <- covMask ||| (1 <<< tg)
-                            elif pk = (int NodeKind.PatCtor) && toPatCtorKind ast.F4.[p].Idx = PatCtorKind.DuCase then
-                                let tg = ast.F5.[p]
-                                if tg >= 0 && tg < duCases then covMask <- covMask ||| (1 <<< tg)
-                            elif pk = (int NodeKind.PatOr) then
-                                let vals : CcIndexNodes array = Array.create 1 { Items = Array.zeroCreate 4 }
-                                let vcnt : int array = Array.zeroCreate 1
-                                if ccFlattenConstPat p src tok ast vals vcnt 0 then
-                                    let mutable lj = 0
-                                    while lj >= 0 && lj < vals.[0].Items.Length && lj < vcnt.[0] do
-                                        let tg = vals.[0].Items.[lj]
-                                        if tg >= 0 && tg < duCases then covMask <- covMask ||| (1 <<< tg)
-                                        lj <- lj + 1
-                        di <- di + 1
-                    let mutable allCov = true
-                    let mutable ci = 0
-                    while ci < duCases && allCov do
-                        if ((covMask >>> ci) &&& 1) = 0 then allCov <- false
-                        ci <- ci + 1
-                    exhaustive <- allCov
+                // The typed coverage result includes guards, conjunctions and payloads.
+                // @spec-rule: rule.match.required@0043, rule.saturation.dependencies@0239
+                exhaustive <- ast.DuCoverage.[nid] = scrutTy
             elif not exhaustive && isContiguousTy scrutTy then
                 exhaustive <- ccIsContiguousMatchExhaustive aStart aCnt ast ex
             if exhaustive then

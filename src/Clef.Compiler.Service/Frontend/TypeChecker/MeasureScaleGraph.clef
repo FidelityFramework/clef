@@ -17,7 +17,7 @@ module Clef.Compiler.Service.Frontend.TypeChecker.MeasureScaleGraph
 // `g = (GenScaleNum/GenScaleDen) * GenScaleTgt[g]` with the target expressed
 // over ROOT (unscaled) generators only. Reduction to roots is therefore one
 // linear pass with no traversal, and coherence of any new relation is decided
-// by comparing root normal forms (§3.3.3: CCS8052 / CCS8053).
+// by comparing root normal forms (§3.3.3: CLEF3059 / CCS8053).
 //
 // Fail-closed: rational envelope overflow (`MS_SAFE_LIM = 10^12`), exponent overflow
 // (`MS_EXP_LIM`) and physical store exhaustion return explicit error codes;
@@ -47,6 +47,7 @@ let literal MG_META_MEAS_CNT = 2
 let literal MG_META_GEN_CNT = 3
 let literal MG_META_TERM_CNT = 4
 let literal MG_META_POISON = 5
+let literal MG_META_ABBREV_PENDING = 6
 let literal MG_META_LEN = 8
 
 // ---- Dimension entry states ---------------------------------------------
@@ -57,8 +58,8 @@ let literal MG_DIM_ST_RESOLVED = 3
 
 // ---- Result codes (diagnostic mapping in comments) ----------------------
 let literal MG_OK = 0
-let literal MG_ERR_DIM_MISMATCH = 1      // CCS8051 at `measure` registration, CCS8040 at conversion
-let literal MG_ERR_SCALE_CYCLE = 2       // CCS8052 InconsistentScaleCycle
+let literal MG_ERR_DIM_MISMATCH = 1      // CLEF3054 at `measure` registration, CCS8040 at conversion
+let literal MG_ERR_SCALE_CYCLE = 2       // CLEF3059 InconsistentScaleCycle
 let literal MG_ERR_DISCONNECTED = 3      // CCS8053 DisconnectedMeasureScale
 let literal MG_ERR_NON_INTEGER = 4       // CCS8054 NonIntegerMeasureConversion
 let literal MG_ERR_NON_RATIONAL = 5      // CCS8055 NonRationalMeasureScale
@@ -297,6 +298,8 @@ type MeasureGraphStore : struct = {
     MeasVec      : int array
     GenMeas      : int array
     GenDimVec    : int array
+    GenDimKnown  : int array
+    GenRhs       : int array
     GenScaled    : int array
     GenScaleNum  : int array
     GenScaleDen  : int array
@@ -309,7 +312,7 @@ type MeasureGraphStore : struct = {
 }
 
 require let mgStoreShape (g: MeasureGraphStore) : bool =
-    g.Meta.Length >= MG_META_LEN && g.DimNameOff.Length >= MG_DIM_CAP && g.DimNameLen.Length >= MG_DIM_CAP && g.DimState.Length >= MG_DIM_CAP && g.DimImplicit.Length >= MG_DIM_CAP && g.DimBaseSlot.Length >= MG_DIM_CAP && g.DimTermStart.Length >= MG_DIM_CAP && g.DimTermCnt.Length >= MG_DIM_CAP && g.DimVec.Length >= (MG_DIM_CAP * MS_VEC_STRIDE) && g.TermDim.Length >= MG_TERM_CAP && g.TermExp.Length >= MG_TERM_CAP && g.MeasNameOff.Length >= MG_MEAS_CAP && g.MeasNameLen.Length >= MG_MEAS_CAP && g.MeasGen.Length >= MG_MEAS_CAP && g.MeasDimId.Length >= MG_MEAS_CAP && g.MeasVec.Length >= (MG_MEAS_CAP * MS_VEC_STRIDE) && g.GenMeas.Length >= MS_VEC_STRIDE && g.GenDimVec.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) && g.GenScaled.Length >= MS_VEC_STRIDE && g.GenScaleNum.Length >= MS_VEC_STRIDE && g.GenScaleDen.Length >= MS_VEC_STRIDE && g.GenScaleTgt.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) && g.ScrA.Length >= MS_VEC_STRIDE && g.ScrB.Length >= MS_VEC_STRIDE && g.ScrD1.Length >= MS_VEC_STRIDE && g.ScrD2.Length >= MS_VEC_STRIDE && g.ScrRat.Length >= 4
+    g.Meta.Length >= MG_META_LEN && g.DimNameOff.Length >= MG_DIM_CAP && g.DimNameLen.Length >= MG_DIM_CAP && g.DimState.Length >= MG_DIM_CAP && g.DimImplicit.Length >= MG_DIM_CAP && g.DimBaseSlot.Length >= MG_DIM_CAP && g.DimTermStart.Length >= MG_DIM_CAP && g.DimTermCnt.Length >= MG_DIM_CAP && g.DimVec.Length >= (MG_DIM_CAP * MS_VEC_STRIDE) && g.TermDim.Length >= MG_TERM_CAP && g.TermExp.Length >= MG_TERM_CAP && g.MeasNameOff.Length >= MG_MEAS_CAP && g.MeasNameLen.Length >= MG_MEAS_CAP && g.MeasGen.Length >= MG_MEAS_CAP && g.MeasDimId.Length >= MG_MEAS_CAP && g.MeasVec.Length >= (MG_MEAS_CAP * MS_VEC_STRIDE) && g.GenMeas.Length >= MS_VEC_STRIDE && g.GenDimVec.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) && g.GenDimKnown.Length >= MS_VEC_STRIDE && g.GenRhs.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) && g.GenScaled.Length >= MS_VEC_STRIDE && g.GenScaleNum.Length >= MS_VEC_STRIDE && g.GenScaleDen.Length >= MS_VEC_STRIDE && g.GenScaleTgt.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) && g.ScrA.Length >= MS_VEC_STRIDE && g.ScrB.Length >= MS_VEC_STRIDE && g.ScrD1.Length >= MS_VEC_STRIDE && g.ScrD2.Length >= MS_VEC_STRIDE && g.ScrRat.Length >= 4
 
 /// Allocates an empty store once per compile (all scratch vectors pooled inside).
 let mgCreate () : MeasureGraphStore =
@@ -333,6 +336,8 @@ let mgCreate () : MeasureGraphStore =
         MeasVec = Array.zeroCreate (MG_MEAS_CAP * MS_VEC_STRIDE)
         GenMeas = Array.zeroCreate MS_VEC_STRIDE
         GenDimVec = Array.zeroCreate (MS_VEC_STRIDE * MS_VEC_STRIDE)
+        GenDimKnown = Array.zeroCreate MS_VEC_STRIDE
+        GenRhs = Array.zeroCreate (MS_VEC_STRIDE * MS_VEC_STRIDE)
         GenScaled = Array.zeroCreate MS_VEC_STRIDE
         GenScaleNum = Array.zeroCreate MS_VEC_STRIDE
         GenScaleDen = Array.zeroCreate MS_VEC_STRIDE
@@ -675,6 +680,38 @@ let mgEvalDimOfMeasVec (g: MeasureGraphStore) (u: int array) (uOff: int) (outD: 
         k <- k + 1
     ok
 
+/// Propagate dimensions only when every contributing generator has a known dimension.
+/// A zero vector may mean a genuine dimensionless measure, so readiness is separate.
+/// @spec-rule: rule.measure-definition.circle-inherits-dimension@0194, rule.measure-definition.scaled-is-new@0129
+let mgResolveGeneratorDims (g: MeasureGraphStore) : unit =
+    require (mgStoreShape g)
+    let n = mgClampCount g.Meta.[MG_META_GEN_CNT] MS_VEC_STRIDE
+    let mutable changed = true
+    let mutable pass = 0
+    while changed && pass < n do
+        invariant (0 <= pass && pass <= n && n <= MS_VEC_STRIDE)
+        decreases (n - pass)
+        changed <- false
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n && n <= MS_VEC_STRIDE)
+            decreases (n - i)
+            if g.GenDimKnown.[i] = 0 then
+                let row = i * MS_VEC_STRIDE
+                let mutable ready = true
+                let mutable j = 0
+                while ready && j < n do
+                    invariant (0 <= j && j <= n && n <= MS_VEC_STRIDE)
+                    decreases (n - j)
+                    if g.GenRhs.[row + j] <> 0 && g.GenDimKnown.[j] = 0 then ready <- false
+                    j <- j + 1
+                if ready && mgEvalDimOfMeasVec g g.GenRhs row g.ScrD2 0 then
+                    mgVecCopy g.ScrD2 0 g.GenDimVec row
+                    g.GenDimKnown.[i] <- 1
+                    changed <- true
+            i <- i + 1
+        pass <- pass + 1
+
 /// Accumulates `out.[oOff ..] += exp * MeasVec(measId)` (building a `measure-expr`; scale-1 abbreviations arrive pre-expanded).
 let mgAccumMeasure (g: MeasureGraphStore) (measId: int) (exp: int) (out: int array) (oOff: int) : bool =
     require (mgStoreShape g && 0 <= oOff && oOff + MS_VEC_STRIDE <= out.Length)
@@ -720,7 +757,7 @@ let mgReduceToRoots (g: MeasureGraphStore) (q: int array) (qOff: int) (outRat: i
         res
 
 /// Asserts the relation `lhs = (num/den) * rhs` in G_S. Coherent restatements are accepted, an inconsistent cycle product
-/// returns `MG_ERR_SCALE_CYCLE` (CCS8052), and a new connection eliminates the newest root with a unit coefficient
+/// returns `MG_ERR_SCALE_CYCLE` (CLEF3059), and a new connection eliminates the newest root with a unit coefficient
 /// (re-compressing every edge that mentioned it). A relation needing root extraction fails closed with `MG_ERR_NON_RATIONAL`.
 /// @spec-rule: rule.measure-definition.scaled-dimension-agrees@0129, rule.measure-definition.circle-agrees@0131, rule.measure-definition.scale-not-zero@0131, rule.measure-definition.scale-value@0131
 /// @spec-diag: CLEF3054@0129, CLEF3059@0131, CLEF3060@0131
@@ -810,6 +847,7 @@ let mgNewGenerator (g: MeasureGraphStore) (measId: int) (dimVec: int array) (dOf
         g.Meta.[MG_META_GEN_CNT] <- k + 1
         g.GenMeas.[k] <- measId
         mgVecCopy dimVec dOff g.GenDimVec (k * MS_VEC_STRIDE)
+        g.GenDimKnown.[k] <- 1
         g.GenScaled.[k] <- 0
         g.GenScaleNum.[k] <- 1
         g.GenScaleDen.[k] <- 1
@@ -822,8 +860,8 @@ let mgNewGenerator (g: MeasureGraphStore) (measId: int) (dimVec: int array) (dOf
 ///   * `measure u : D = e`            (`num = den`): scale-1 abbreviation, `MeasVec(u) = e` (not a generator).
 ///   * `measure u : D = r * e`        (`num/den <> 1`): fresh generator plus scale edge `u = r * e`.
 /// `dimVec` is the D-vector of the `: D` annotation; `rhs` is the M-vector of `e` (built with `mgAccumMeasure`).
-/// A repeated name is treated as a relation on the existing measure (coherent restatement or CCS8052 cycle).
-/// Returns `MG_OK`, `MG_ERR_DIM_MISMATCH` (CCS8051), `MG_ERR_SCALE_CYCLE` (CCS8052), `MG_ERR_NON_RATIONAL` (CCS8055),
+/// A repeated name is treated as a relation on the existing measure (coherent restatement or CLEF3059 cycle).
+/// Returns `MG_OK`, `MG_ERR_DIM_MISMATCH` (CLEF3054), `MG_ERR_SCALE_CYCLE` (CLEF3059), `MG_ERR_NON_RATIONAL` (CCS8055),
 /// `MG_ERR_OVERFLOW`, or `MG_ERR_CAPACITY`.
 /// @spec-rule: rule.measure-definition.base-is-new@0127, rule.measure-definition.abbreviation-is-same@0127, rule.measure-definition.dimension-agrees@0128, rule.measure-definition.scaled-is-new@0129, rule.measure-definition.scaled-dimension-agrees@0129, rule.measure-definition.abbreviation-first@0131, rule.measure-definition.scale-not-zero@0131, rule.measure-definition.circle-inherits-dimension@0194
 /// @spec-diag: CLEF3054@0129, CLEF3059@0131, CLEF3060@0131

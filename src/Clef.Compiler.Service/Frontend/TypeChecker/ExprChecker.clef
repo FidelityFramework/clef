@@ -7645,32 +7645,28 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 let mDuId = scrutTy - (int TypeRange.DuBase)
                 if mDuId >= 0 && mDuId < _sDu.CaseCnt.Length then
                     let mCaseCnt = _sDu.CaseCnt.[mDuId]
-                    if mCaseCnt > 0 && mCaseCnt <= 64 then
-                        let cov : int array = Array.zeroCreate mCaseCnt
-                        let mutable hasCatchAll = false
-                        let mutable ciCov = 0
-                        while ciCov < armCnt && not hasCatchAll do
-                            let cArm = ex.[armStart + ciCov]
-                            if cArm >= 0 && ast.F2.[cArm].Idx < 0 then
-                                if tcPatCoversDuCase ast.F1.[cArm].Idx mDuId cov ast ex sym 0 then
-                                    hasCatchAll <- true
-                            ciCov <- ciCov + 1
-                        if not hasCatchAll then
-                            let mutable missingCase = false
-                            let mutable miCov = 0
-                            while miCov < mCaseCnt && not missingCase do
-                                if cov.[miCov] = 0 then missingCase <- true
-                                miCov <- miCov + 1
-                            if missingCase then
-                                let mKwTok = ast.F4.[o].Idx
-                                let errOffM = if mKwTok >= 0 then tokStart tok mKwTok else 0
-                                let errLenM = if mKwTok >= 0 then tokLen tok mKwTok else 1
-                                recordTypeDiag errOffM errLenM (int DiagKind.NonExhaustiveMatch) sym st
+                    if mCaseCnt > 0 && mCaseCnt <= _sDuCase.NameOff.Length then
+                        let pats : int array = Array.create armCnt (-1)
+                        let mutable i = 0
+                        while i < armCnt do
+                            let arm = ex.[armStart + i]
+                            if arm >= 0 && ast.F2.[arm].Idx < 0 then
+                                pats.[i] <- ast.F1.[arm].Idx
+                            i <- i + 1
+                        // @spec-rule: rule.match.required@0043
+                        let missing = tcMissingTag scrutTy pats ast ex sym
+                        ast.DuCoverage.[o] <- if missing < 0 then scrutTy else 0
+                        if missing >= 0 then
+                            let mKwTok = ast.F4.[o].Idx
+                            let errOffM = if mKwTok >= 0 then tokStart tok mKwTok else 0
+                            let errLenM = if mKwTok >= 0 then tokLen tok mKwTok else 1
+                            let missingId = _sDu.CaseStart.[mDuId] + missing
+                            recordTypeDiagAux errOffM errLenM (int DiagKind.UncoveredUnionCase) missingId sym st
             elif isEnumTy scrutTy && armCnt > 0 then
                 let mEnumId = scrutTy - (int TypeRange.EnumBase)
                 if mEnumId >= 0 && mEnumId < SYM_ENUM_CAP then
                     let mECaseCnt = _sEnum.CaseCnt.[mEnumId]
-                    if mECaseCnt > 0 && mECaseCnt <= 256 then
+                    if mECaseCnt > 0 && mECaseCnt <= _sEnumCase.NameOff.Length then
                         let covE : int array = Array.zeroCreate mECaseCnt
                         let mutable hasCatchAllE = false
                         let mutable ciCovE = 0
@@ -7691,7 +7687,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 let errOffME = if mKwTokE >= 0 then tokStart tok mKwTokE else 0
                                 let errLenME = if mKwTokE >= 0 then tokLen tok mKwTokE else 1
                                 // @spec-rule: rule.match.required@0043, rule.enumeration.open@0057
-                                reportOblDiagAtAux "CCS8483 [MatchCoverageUnsettled]: an enumeration case is uncovered" errOffME errLenME (int DiagKind.ProofUnsettled) PROOF_MATCH_UNSETTLED sym st
+                                let missingId = _sEnum.CaseStart.[mEnumId] + miCovE - 1
+                                recordTypeDiagAux errOffME errLenME (int DiagKind.UncoveredEnumCase) missingId sym st
             elif (scrutTy = (int PrimType.ParseError) || scrutTy = (int PrimType.Comparison)) && armCnt > 0 then
                 let mutable peMask = 0
                 let mutable hasCatchPE = false
@@ -7707,7 +7704,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                     let mKwTokP = ast.F4.[o].Idx
                     let errOffMP = if mKwTokP >= 0 then tokStart tok mKwTokP else 0
                     let errLenMP = if mKwTokP >= 0 then tokLen tok mKwTokP else 1
-                    recordTypeDiag errOffMP errLenMP (int DiagKind.NonExhaustiveMatch) sym st
+                    recordTypeDiagAux errOffMP errLenMP (int DiagKind.ProofUnsettled) PROOF_MATCH_UNSETTLED sym st
             ty <- if resTy = (int PrimType.Unknown) then (int PrimType.Unit) else resTy
         | NodeKind.While ->
             if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then

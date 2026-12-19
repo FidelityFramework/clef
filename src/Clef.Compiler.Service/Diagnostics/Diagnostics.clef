@@ -192,6 +192,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.CsPolyRec -> "CCS8513"
     | DiagKind.CsResourceBudget -> "CCS8514"
     | DiagKind.DeprecatedArrayPipe -> "CCS8520"
+    | DiagKind.UncoveredUnionCase | DiagKind.UncoveredEnumCase -> "CCS8483"
     | DiagKind.NonExhaustiveMatch -> "CCS8521"
     | DiagKind.AmbiguousConsPat -> "CCS8522"
     | DiagKind.TypeInvInvalid -> "CCS8489"
@@ -205,8 +206,8 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.RemovedAttr -> "CCS0040"
     | DiagKind.UnknownTrait -> "CCS0041"
     | DiagKind.MeasureSortMismatch -> "CCS8045"
-    | DiagKind.MeasureScaleDimMismatch -> "CCS8051"
-    | DiagKind.InconsistentScaleCycle -> "CCS8052"
+    | DiagKind.MeasureScaleDimMismatch -> "CLEF3054"
+    | DiagKind.InconsistentScaleCycle -> "CLEF3059"
     | DiagKind.DisconnectedMeasureScale -> "CCS8053"
     | DiagKind.NonIntegerMeasureConvert -> "CCS8054"
     | DiagKind.NonRationalMeasureScale -> "CCS8055"
@@ -302,6 +303,9 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.EnumConstantValue -> "CLEF4020"
     | DiagKind.EnumConstantUndefined -> "CLEF4021"
     | DiagKind.InvalidEntryPoint -> "CLEF6010"
+    | DiagKind.CyclicMeasureAbbreviation -> "CLEF3052"
+    | DiagKind.MeasureNotInScope -> "CLEF3053"
+    | DiagKind.ScaleCycleNeedsDimension -> "CLEF3061"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -480,6 +484,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.CsPolyRec -> "UnboundedPolymorphicRecursion"
     | DiagKind.CsResourceBudget -> "ClosedSetResourceBudgetExceeded"
     | DiagKind.DeprecatedArrayPipe -> "DeprecatedArrayPipeSyntax"
+    | DiagKind.UncoveredUnionCase | DiagKind.UncoveredEnumCase -> "MatchCoverageUnsettled"
     | DiagKind.NonExhaustiveMatch -> "NonExhaustiveContiguousMatch"
     | DiagKind.AmbiguousConsPat -> "AmbiguousConsPattern"
     | DiagKind.TypeInvInvalid -> "TypeInvariantInvalidTarget"
@@ -514,6 +519,9 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.EnumConstantValue -> "EnumConstantValue"
     | DiagKind.EnumConstantUndefined -> "EnumConstantUndefined"
     | DiagKind.InvalidEntryPoint -> "InvalidEntryPoint"
+    | DiagKind.CyclicMeasureAbbreviation -> "CyclicMeasureAbbreviation"
+    | DiagKind.MeasureNotInScope -> "MeasureNotInScope"
+    | DiagKind.ScaleCycleNeedsDimension -> "ScaleCycleNeedsDimension"
     | _ -> "TypeMismatch"
 
 let diagMessageStr (diagId: int) (aux: int) : string =
@@ -624,6 +632,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.CsPolyRec -> "Unbounded type-growing polymorphic recursion across closed-set specializations is forbidden"
     | DiagKind.CsResourceBudget -> "Closed-set instantiation space, specialization table, or solver resource budget exceeded"
     | DiagKind.DeprecatedArrayPipe -> "Legacy `[| ... |]` array syntax is deprecated; use `[ ... ]` or `mutable [ ... ]`"
+    | DiagKind.UncoveredUnionCase | DiagKind.UncoveredEnumCase -> "The match does not cover every declared case"
     | DiagKind.NonExhaustiveMatch -> "Contiguous array/view pattern match is not provably exhaustive"
     | DiagKind.AmbiguousConsPat -> "Ambiguous `::` pattern on unannotated scrutinee (could match array<'T>, View<'T>, or list<'T>)"
     | DiagKind.TypeInvInvalid -> "Invalid type invariant target, mutable/heap-dependent type, or untrusted foreign boundary crossing"
@@ -759,6 +768,9 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.EnumConstantValue -> "Use either character literals throughout or integer constant expressions throughout the enumeration"
     | DiagKind.EnumConstantUndefined -> "The expression for this enumeration constant has no value"
     | DiagKind.InvalidEntryPoint -> "An explicit entry point must be a single module-level function with a valid argument and an integer result"
+    | DiagKind.CyclicMeasureAbbreviation -> "A measure abbreviation leads back to itself"
+    | DiagKind.MeasureNotInScope -> "No measure definition is in scope for this name"
+    | DiagKind.ScaleCycleNeedsDimension -> "Declare a dimension on at least one measure in this scale cycle"
     | DiagKind.TypeMismatch ->
         if aux = -1 then "Turn fuel can be neither elided nor charged at run time (a turn must make direct calls only, with no operation of unknown cost)"
         elif aux = -2 then "Reactor levelization requires compile-time literal level >= 0 and width >= 1"
@@ -836,6 +848,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.CsPolyRec -> "Bound recursion over finite closed-set members instead of growing an unconstrained outer type parameter"
     | DiagKind.CsResourceBudget -> "Factor independent parameters or reduce coupled relational set cardinality within the compiler budget"
     | DiagKind.DeprecatedArrayPipe -> "Replace `[| ... |]` with `[ ... ]` for read-only arrays or `mutable [ ... ]` for writable arrays"
+    | DiagKind.UncoveredUnionCase | DiagKind.UncoveredEnumCase -> "Add an unguarded arm for the missing case or a catch-all arm"
     | DiagKind.NonExhaustiveMatch -> "Cover all remaining lengths (e.g. `| [] ->`, `| [ a ] ->`, `| a :: b :: rest ->`) or add a `_` catch-all arm"
     | DiagKind.AmbiguousConsPat -> "Add an explicit type annotation (e.g. `xs: array<int>`, `xs: ReadOnlyView<int>`, or `xs: list<int>`)"
     | DiagKind.TypeInvInvalid -> "Attach invariants only to deeply immutable nominal records/DUs, avoid heap/mutable reads, and validate foreign values via `check`"
@@ -1329,8 +1342,36 @@ let diagFormatRichMessage (src: int array) (off: int) (len: int) (diagId: int) (
         else
             baseMsg
 
+/// @spec-rule: rule.match.required@0043
+let diagMissingCase (src: int array) (typeOff: int) (typeLen: int) (caseOff: int) (caseLen: int) : string =
+    if typeOff < 0 || typeLen <= 0 || typeOff > src.Length - typeLen || caseOff < 0 || caseLen <= 0 || caseOff > src.Length - caseLen then
+        "The match does not cover every declared case"
+    else
+        let mbuf : int array = Array.zeroCreate (typeLen + caseLen + 64)
+        let mpos : int array = Array.zeroCreate 1
+        bufEmitStr mbuf mpos "The match does not cover '"
+        bufEmitSlice mbuf mpos src typeOff typeLen
+        bufEmitStr mbuf mpos "."
+        bufEmitSlice mbuf mpos src caseOff caseLen
+        bufEmitStr mbuf mpos "'"
+        bufToString mbuf mpos.[0]
+
 let diagFormatRichMessageEx (src: int array) (sym: SymStore) (off: int) (len: int) (diagId: int) (aux: int) : string =
-    if diagId = (int DiagKind.TypeMismatch) && aux > 0 then
+    if diagId = (int DiagKind.UncoveredUnionCase) && aux >= 0 && aux < sym.Core.DuCase.NameOff.Length then
+        let cases = sym.Core.DuCase
+        let types = sym.Core.Du
+        let owner = cases.DuId.[aux]
+        if owner >= 0 && owner < types.NameOff.Length then
+            diagMissingCase src types.NameOff.[owner] types.NameLen.[owner] cases.NameOff.[aux] cases.NameLen.[aux]
+        else diagMessageStr diagId aux
+    elif diagId = (int DiagKind.UncoveredEnumCase) && aux >= 0 && aux < sym.Ext.EnumCase.NameOff.Length then
+        let cases = sym.Ext.EnumCase
+        let types = sym.Ext.Enum
+        let owner = cases.EnumId.[aux]
+        if owner >= 0 && owner < types.NameOff.Length then
+            diagMissingCase src types.NameOff.[owner] types.NameLen.[owner] cases.NameOff.[aux] cases.NameLen.[aux]
+        else diagMessageStr diagId aux
+    elif diagId = (int DiagKind.TypeMismatch) && aux > 0 then
         let expTy = aux >>> 16
         let actTy = aux &&& 65535
         if expTy > 0 && actTy > 0 then

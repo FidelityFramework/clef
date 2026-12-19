@@ -95,6 +95,7 @@ let literal MSP_FLAG_DIMNAME = 4
 let literal MSP_FLAG_UNKNOWN = 8
 let literal MSP_FLAG_OVERFLOW = 16
 let literal MSP_FLAG_ZERO_DEN = 32
+let literal MSP_FLAG_DEFERRED = 64
 
 // Packed rational measure exponent encoding (`Sets 0125, 0126`):
 //   bit 60 = 0 -> plain signed integer exponent `e / 1` (100% compatible with existing integer dimensions)
@@ -404,7 +405,8 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
                 let mi = findMeasure src sym st ns nl
                 if mi >= 0 then
                     let mDim = sym.Raw.[(symSlot SymRegion.MeasBase) + mi * 4 + 2]
-                    if mDim > 0 then
+                    if mDim < 0 then markBad MSP_FLAG_DEFERRED ti
+                    elif mDim > 0 then
                         let dOff = (symSlot SymRegion.DimBase) + mDim * SYM_DIM_STRIDE
                         let mutable j = 0
                         while j < SYM_DIM_STRIDE do
@@ -588,6 +590,8 @@ let mcRegistryVecToGraph (vec: int array) (out: int array) : unit =
         out.[j] <- if j < SYM_DIM_STRIDE then vec.[j] else 0
         j <- j + 1
 
+/// @spec-rule: rule.measure-definition.not-cyclic@0127, rule.measure.name-defined@0127, rule.measure-definition.circle-writes-dimension@0194
+/// @spec-diag: CLEF3052@0127, CLEF3053@0127, CLEF3061@0194
 /// @spec-rule: rule.measure-definition.base-is-new@0127, rule.measure-definition.abbreviation-is-same@0127, rule.measure-definition.dimension-agrees@0128, rule.measure-definition.scaled-is-new@0129, rule.measure-definition.scaled-dimension-agrees@0129, rule.measure-definition.abbreviation-first@0131, rule.measure-definition.circle-agrees@0131, rule.measure-definition.scale-not-zero@0131, rule.dimension-definition.not-cyclic@0165
 /// @spec-diag: CLEF3001@0132, CLEF3050@0132, CLEF3054@0129, CLEF3059@0131, CLEF3060@0131, CLEF3063@0165
 let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
@@ -615,10 +619,20 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
                 if not (addRegistryEntry sym st ns nl (internDimVec unit sym st) MEAS_KIND_GEN) then
                     reportOblDiagAt "CCS8040 [UnitMismatch]: measure registry capacity exceeded" ns nl (int DiagKind.UnitMismatch) sym st
             else reportOblDiagAt "CCS8040 [UnitMismatch]: measure generator capacity exceeded" ns nl (int DiagKind.UnitMismatch) sym st
+        elif findMeasure src sym st ns nl < 0 then
+            // Reserve the name only. A forward reference must not turn into measure 1.
+            if addRegistryEntry sym st ns nl (-1) MEAS_KIND_ABBREV then
+                g.Meta.[MG_META_ABBREV_PENDING] <- g.Meta.[MG_META_ABBREV_PENDING] + 1
+            else reportOblDiagAt "CCS8040 [UnitMismatch]: measure registry capacity exceeded" ns nl (int DiagKind.UnitMismatch) sym st
     elif phase = MC_PH_REG_ABBREV then
-        if not isDim && findMeasure src sym st ns nl < 0 && not (mcMeasureIsGenerator dn src tok ast sym st vec info) then
-            if not (addRegistryEntry sym st ns nl (internDimVec vec sym st) MEAS_KIND_ABBREV) then
-                reportOblDiagAt "CCS8040 [UnitMismatch]: measure registry capacity exceeded" ns nl (int DiagKind.UnitMismatch) sym st
+        let mi = findMeasure src sym st ns nl
+        if not isDim && mi >= 0 then
+            let mo = (symSlot SymRegion.MeasBase) + mi * 4
+            if sym.Raw.[mo + 2] < 0 && sym.Raw.[mo] = ns then
+                mcParseMeasureSpan rStart rCnt src tok sym st vec info
+                if (info.[MSP_FLAGS] &&& (MSP_FLAG_DEFERRED ||| MSP_FLAG_UNKNOWN)) = 0 then
+                    sym.Raw.[mo + 2] <- internDimVec vec sym st
+                    g.Meta.[MG_META_ABBREV_PENDING] <- g.Meta.[MG_META_ABBREV_PENDING] - 1
     elif not (0 <= ns && 0 <= nl && ns + nl <= src.Length) then ()
     elif phase = MC_PH_G_DIM then
         if isDim then
@@ -657,9 +671,15 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
         if phase = MC_PH_G_GEN then
             if isGen && mgFindMeasure g src ns nl < 0 then
                 let hasDim = dCnt > 0 && mcEvalDimSpan g dStart dCnt false src tok sym st
-                let gHasRhs = not hasDim && rCnt > 0 && (info.[MSP_FLAGS] &&& (MSP_FLAG_NONRAT ||| MSP_FLAG_OVERFLOW)) = 0
-                let _ = mgRegisterMeasure g src ns nl hasDim g.ScrD1 0 gHasRhs info.[MSP_NUM] info.[MSP_DEN] rhsG 0
-                ()
+                // Allocate every generator in registry order before resolving any scale edge.
+                if not hasDim then mgVecClear g.ScrD1 0
+                let slot = g.Meta.[MG_META_GEN_CNT]
+                let reg = mgRegisterMeasure g src ns nl (hasDim || rCnt > 0) g.ScrD1 0 false 1 1 rhsG 0
+                if reg <> MG_OK then
+                    if report then reportOblDiagAt "CCS8040 [UnitMismatch]: cannot register measure generator" ns nl (int DiagKind.UnitMismatch) sym st
+                elif rCnt > 0 && not hasDim && slot >= 0 && slot < MS_VEC_STRIDE then
+                    g.GenDimKnown.[slot] <- 0
+                    mgVecCopy rhsG 0 g.GenRhs (slot * MS_VEC_STRIDE)
         elif phase = MC_PH_G_REL then
             let flags = info.[MSP_FLAGS]
             let hasDim = dCnt > 0 && mcEvalDimSpan g dStart dCnt report src tok sym st
@@ -670,22 +690,31 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
                 if report then reportOblDiagAt "CCS8055 [NonRationalMeasureScale]: the scale exceeds the exact rational envelope" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.NonRationalMeasureScale) sym st
             elif rCnt > 0 && (flags &&& MSP_FLAG_DIMNAME) <> 0 then
                 reportOblDiagAt "CCS8045 [MeasureSortMismatch]: a dimension is used where a measure is expected" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.MeasureSortMismatch) sym st
-            elif rCnt > 0 && (flags &&& MSP_FLAG_UNKNOWN) = 0 then
+            elif rCnt > 0 && (flags &&& MSP_FLAG_UNKNOWN) <> 0 then
+                if report then reportOblDiagAt "CLEF3053 [MeasureNotInScope]: no measure definition is in scope for this name" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.MeasureNotInScope) sym st
+            elif rCnt > 0 && (flags &&& MSP_FLAG_DEFERRED) <> 0 then
+                if report && not isGen then reportOblDiagAt "CLEF3052 [CyclicMeasureAbbreviation]: a measure abbreviation leads back to itself" ns nl (int DiagKind.CyclicMeasureAbbreviation) sym st
+            elif rCnt > 0 then
                 let mId = mgFindMeasure g src ns nl
-                if isGen && mId >= 0 && mId < MG_MEAS_CAP && hasDim then
+                if isGen && mId >= 0 && mId < MG_MEAS_CAP then
                     let r = mgRelate g g.MeasVec (mId * MS_VEC_STRIDE) info.[MSP_NUM] info.[MSP_DEN] rhsG 0
+                    let gen = g.MeasGen.[mId]
                     if not report then ()
                     elif r = MG_ERR_DIM_MISMATCH then
-                        reportOblDiagAt "CCS8051 [MeasureScaleDimensionMismatch]: scale expression has a different dimension from the declared measure" ns nl (int DiagKind.MeasureScaleDimMismatch) sym st
+                        reportOblDiagAt "CLEF3054 [MeasureScaleDimensionMismatch]: scale expression has a different dimension from the declared measure" ns nl (int DiagKind.MeasureScaleDimMismatch) sym st
+                    elif r = MG_ERR_SCALE_CYCLE && gen >= 0 && gen < MS_VEC_STRIDE && g.GenDimKnown.[gen] = 0 then
+                        g.GenDimKnown.[gen] <- -1
                     elif r = MG_ERR_SCALE_CYCLE then
-                        reportOblDiagAt "CCS8052 [InconsistentScaleCycle]: scale factors around the cycle do not multiply to one" ns nl (int DiagKind.InconsistentScaleCycle) sym st
+                        reportOblDiagAt "CLEF3059 [InconsistentScaleCycle]: scale factors around the cycle do not multiply to one" ns nl (int DiagKind.InconsistentScaleCycle) sym st
                     elif r = MG_ERR_NON_RATIONAL then
                         reportOblDiagAt "CCS8055 [NonRationalMeasureScale]: the scale relation requires root extraction" ns nl (int DiagKind.NonRationalMeasureScale) sym st
+                    elif r <> MG_OK then
+                        reportOblDiagAt "CCS8055 [NonRationalMeasureScale]: scale relation exceeds the exact rational envelope" ns nl (int DiagKind.NonRationalMeasureScale) sym st
                 elif report && not isGen && hasDim then
                     // Scale-1 abbreviation: its RHS dimension must equal the annotation.
                     mgVecCopy g.ScrD1 0 g.ScrA 0
                     if mgEvalDimOfMeasVec g rhsG 0 g.ScrD2 0 && not (mgVecEq g.ScrA 0 g.ScrD2 0) then
-                        reportOblDiagAt "CCS8051 [MeasureScaleDimensionMismatch]: measure expression has a different dimension from the declared measure" ns nl (int DiagKind.MeasureScaleDimMismatch) sym st
+                        reportOblDiagAt "CLEF3054 [MeasureScaleDimensionMismatch]: measure expression has a different dimension from the declared measure" ns nl (int DiagKind.MeasureScaleDimMismatch) sym st
 
 /// Walks top-level declarations, nested module bodies, and `signature ... end` element lists in source order.
 let rec mcWalkDecls (phase: int) (dStart: int) (dCnt: int) (g: MeasureGraphStore) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
@@ -718,6 +747,55 @@ let rec mcHasDimensionalDecls (dStart: int) (dCnt: int) (ast: AstSoA) (ex: int a
             i <- i + 1
         found
 
+/// Only report members of an ungrounded cycle. A dependent outside it
+/// cannot supply its dimension. A conflicting product takes precedence.
+/// @spec-rule: rule.measure-definition.circle-agrees@0131, rule.measure-definition.circle-writes-dimension@0194
+/// @spec-diag: CLEF3059@0131, CLEF3061@0194
+let mcReportScaleCycles (g: MeasureGraphStore) (sym: SymStore) (st: int array) : unit =
+    require (mgStoreShape g)
+    let n = mgClampCount g.Meta.[MG_META_GEN_CNT] MS_VEC_STRIDE
+    let mutable i = 0
+    let mutable pending = false
+    while i < n do
+        if g.GenDimKnown.[i] <= 0 then pending <- true
+        i <- i + 1
+    if pending then
+        let reach : bool array = Array.zeroCreate (n * n)
+        i <- 0
+        while i < n do
+            let mutable j = 0
+            while j < n do
+                reach.[i*n+j] <- g.GenRhs.[i*MS_VEC_STRIDE+j] <> 0
+                j <- j + 1
+            i <- i + 1
+        let mutable k = 0
+        while k < n do
+            i <- 0
+            while i < n do
+                if reach.[i*n+k] then
+                    let mutable j = 0
+                    while j < n do
+                        if reach.[k*n+j] then reach.[i*n+j] <- true
+                        j <- j + 1
+                i <- i + 1
+            k <- k + 1
+        i <- 0
+        while i < n do
+            let m = g.GenMeas.[i]
+            if (reach.[i*n+i] || g.GenDimKnown.[i] < 0) && g.GenDimKnown.[i] <= 0 && m >= 0 && m < MG_MEAS_CAP then
+                let mutable inconsistent = g.GenDimKnown.[i] < 0
+                let mutable j = 0
+                while j < n do
+                    if reach.[i*n+j] && reach.[j*n+i] && g.GenDimKnown.[j] < 0 then inconsistent <- true
+                    j <- j + 1
+                let ns = g.MeasNameOff.[m]
+                let nl = g.MeasNameLen.[m]
+                if inconsistent then
+                    reportOblDiagAt "CLEF3059 [InconsistentScaleCycle]: scale factors around the cycle do not multiply to one" ns nl (int DiagKind.InconsistentScaleCycle) sym st
+                else
+                    reportOblDiagAt "CLEF3061 [ScaleCycleNeedsDimension]: write a dimension on a measure in this scale cycle" ns nl (int DiagKind.ScaleCycleNeedsDimension) sym st
+            i <- i + 1
+
 /// Replays every dimensional declaration into a fresh scale graph (generator `j` = registry slot `j`).
 /// @spec-rule: rule.dimension.name-defined@0128, rule.dimension-definition.not-cyclic@0165
 /// @spec-diag: CLEF3050@0132, CLEF3055@0128
@@ -729,14 +807,22 @@ let mcBuildScaleGraph (dStart: int) (dCnt: int) (report: bool) (src: int array) 
     if report && sealRes <> MG_OK then
         reportOblDiagAt "CCS8040 [UnitMismatch]: a derived dimension refers to an undefined or cyclic dimension" 0 1 (int DiagKind.UnitMismatch) sym st
     mcWalkDecls MC_PH_G_GEN dStart dCnt g report src tok ast ex sym st 0
+    mgResolveGeneratorDims g
     mcWalkDecls MC_PH_G_REL dStart dCnt g report src tok ast ex sym st 0
+    if report then mcReportScaleCycles g sym st
     g
 
 let registerMeasureDecls (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if mcHasDimensionalDecls dStart dCnt ast ex 0 then
         let g0 = mgCreate ()
         mcWalkDecls MC_PH_REG_GEN dStart dCnt g0 false src tok ast ex sym st 0
-        mcWalkDecls MC_PH_REG_ABBREV dStart dCnt g0 false src tok ast ex sym st 0
+        let mutable remaining = g0.Meta.[MG_META_ABBREV_PENDING]
+        let mutable progress = true
+        while progress && remaining > 0 do
+            mcWalkDecls MC_PH_REG_ABBREV dStart dCnt g0 false src tok ast ex sym st 0
+            let next = g0.Meta.[MG_META_ABBREV_PENDING]
+            progress <- next < remaining
+            remaining <- next
         let _ = mcBuildScaleGraph dStart dCnt true src tok ast ex sym st
         ()
 

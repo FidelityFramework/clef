@@ -2004,7 +2004,9 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                             elif scrIsNullary && pvk = PatVarKind.OptionNone && toVarKind ast.F4.[scr].Idx = VarKind.OptionNone then
                                 matched <- true
                                 outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
-                        elif scrIsNullary && pk = (int NodeKind.PatOr) && toVarKind ast.F4.[scr].Idx = VarKind.NullaryDu then
+                        elif pk = (int NodeKind.PatOr) && sDuTag >= 0 then
+                            // Only a fully flattened constant disjunction can exclude the known constructor.
+                            // @spec-rule: rule.pattern.or.matches@0042, rule.match.required@0043
                             let orVals : CcIndexNodes array = Array.create 1 { Items = Array.zeroCreate 4 }
                             let orCnt : int array = Array.zeroCreate 1
                             if ccFlattenConstPat patN src tok ast orVals orCnt 0 then

@@ -339,7 +339,8 @@ let rec accExprRecFldSlot (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
 let rec accScanRecFldWrites (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (effects: PhgParamEffects) (fldAlias: AccEnvSoA) (aliasCnt: int array) (recFldWritten: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && aliasCnt.Length >= 1)
     decreases (ast.Kind.Length - depth)
-    if nid < 0 || depth >= ast.Kind.Length || aliasCnt.[0] < 0 || aliasCnt.[0] > fldAlias.Hash.Length then ()
+    let entryCount = aliasCnt.[0]
+    if nid < 0 || depth >= ast.Kind.Length || entryCount < 0 || entryCount > fldAlias.Hash.Length then ()
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -364,7 +365,7 @@ let rec accScanRecFldWrites (nid: int) (src: int array) (tok: TokenSoA) (ast: As
             accScanRecFldWrites ast.F3.[o].Idx src tok ast ex sym effects fldAlias aliasCnt recFldWritten (depth + 1)
         | NodeKind.AssignIdx ->
             let arrN = ast.F1.[o].Idx
-            let slot = accExprRecFldSlot arrN src tok ast ex sym fldAlias aliasCnt.[0] 0
+            let slot = accExprRecFldSlot arrN src tok ast ex sym fldAlias entryCount 0
             if slot >= 0 && slot < recFldWritten.Length then
                 recFldWritten.[slot] <- 1
             accScanRecFldWrites ast.F2.[o].Idx src tok ast ex sym effects fldAlias aliasCnt recFldWritten (depth + 1)
@@ -415,7 +416,7 @@ let rec accScanRecFldWrites (nid: int) (src: int array) (tok: TokenSoA) (ast: As
             let aS = ast.F2.[o].Idx
             let aC = ast.F3.[o].Idx
             if ck = (int CallKind.ArrBlit) && aC >= 5 then
-                let slot = accExprRecFldSlot ex.[aS + 2] src tok ast ex sym fldAlias aliasCnt.[0] 0
+                let slot = accExprRecFldSlot ex.[aS + 2] src tok ast ex sym fldAlias entryCount 0
                 if slot >= 0 && slot < recFldWritten.Length then recFldWritten.[slot] <- 1
             elif ck = (int CallKind.User) || ck = (int CallKind.FnLambda) then
                 let cfi = ast.F5.[o]

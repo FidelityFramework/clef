@@ -338,35 +338,150 @@ let isBuiltinModName (src: int array) (ns: int) (nl: int) : bool =
     || bytesEqLit src ns nl "Atomic"
     || bytesEqLit src ns nl "FnPtr"
 
-/// @spec-rule: rule.match.partial-unless-exhaustive@0043
-let rec tcPatCoversDuCase (patN: int) (duId: int) (covered: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
-    if patN < 0 || depth > 16 then false
+/// Test one alternative without mutating coverage of its siblings. A negative
+/// tag asks whether the pattern covers the entire input, including its payload.
+/// @spec-rule: rule.pattern.or.matches@0042, rule.pattern.and.matches@0042, rule.pattern.tuple.matches@0042, rule.pattern.constant.matches@0042
+let rec tcPatCoversTag (p: int) (ty: int) (tag: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    if p < 0 || p >= ast.Kind.Length then false
     else
-        let _sDuCase = sym.Core.DuCase
-        match ast.Kind.[patN] with
+        match ast.Kind.[p] with
         | NodeKind.PatWild -> true
         | NodeKind.PatVar ->
-            match toPatVarKind ast.F4.[patN].Idx with
-            | PatVarKind.Bind -> true
-            | PatVarKind.NullaryDuOrEmpty ->
-                let tag = ast.F5.[patN]
-                if tag >= 0 && tag < covered.Length then covered.[tag] <- 1
-                false
-            | _ -> false
-        | NodeKind.PatCtor ->
-            if toPatCtorKind ast.F4.[patN].Idx = PatCtorKind.DuCase then
-                let tag = ast.F5.[patN]
-                if tag >= 0 && tag < covered.Length then covered.[tag] <- 1
-            false
+            let kind = toPatVarKind ast.F4.[p].Idx
+            kind = PatVarKind.Bind ||
+            (tag >= 0 && kind = PatVarKind.NullaryDuOrEmpty && ast.Ty.[p].Idx = ty && ast.F5.[p] = tag)
+        | NodeKind.PatBool -> ty = int PrimType.Bool && tag >= 0 && ast.F1.[p].Idx = tag
         | NodeKind.PatOr ->
-            let a = tcPatCoversDuCase ast.F1.[patN].Idx duId covered ast ex sym (depth + 1)
-            let b = tcPatCoversDuCase ast.F2.[patN].Idx duId covered ast ex sym (depth + 1)
-            a || b
+            tcPatCoversTag ast.F1.[p].Idx ty tag ast ex sym || tcPatCoversTag ast.F2.[p].Idx ty tag ast ex sym
         | NodeKind.PatAnd ->
-            let a = tcPatCoversDuCase ast.F1.[patN].Idx duId covered ast ex sym (depth + 1)
-            let b = tcPatCoversDuCase ast.F2.[patN].Idx duId covered ast ex sym (depth + 1)
-            a || b
+            tcPatCoversTag ast.F1.[p].Idx ty tag ast ex sym && tcPatCoversTag ast.F2.[p].Idx ty tag ast ex sym
+        | NodeKind.PatTup | NodeKind.PatRec ->
+            let recordPat = ast.Kind.[p] = NodeKind.PatRec
+            let mutable i = 0
+            let mutable ok = true
+            while i < ast.F2.[p].Idx && ok do
+                let child = ex.[ast.F1.[p].Idx + (if recordPat then i * 2 + 1 else i)]
+                ok <- tcPatCoversTag child 0 (-1) ast ex sym
+                i <- i + 1
+            ok
+        | NodeKind.PatCtor ->
+            let mutable ok = tag >= 0 && ast.Ty.[p].Idx = ty && toPatCtorKind ast.F4.[p].Idx = PatCtorKind.DuCase && ast.F5.[p] = tag
+            let mutable i = 0
+            while ok && i < ast.F3.[p].Idx do
+                ok <- tcPatCoversTag ex.[ast.F2.[p].Idx + i] 0 (-1) ast ex sym
+                i <- i + 1
+            ok
         | _ -> false
+
+/// Retain the same arm across all payload fields. Splitting a field by its
+/// tags restricts which rows can cover the suffix. An open field needs a
+/// pattern that accepts every value.
+/// @spec-rule: rule.match.required@0043, rule.pattern.tuple.matches@0042
+let rec tcCoverProduct (ci: int) (field: int) (rows: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    let fields = sym.Core.DuCase.PayCnt.[ci]
+    if field >= fields then true
+    else
+        let ft = phgDuCasePayloadTy sym ci field
+        let di = ft - int TypeRange.DuBase
+        let n = if ft = int PrimType.Bool then 2 elif di >= 0 && ft < int TypeRange.TupBase && di < sym.Core.Du.CaseCnt.Length then sym.Core.Du.CaseCnt.[di] else 0
+        let mutable tag = if n > 0 then 0 else -1
+        let mutable complete = true
+        let next : int array = Array.create rows.Length (-1)
+        while tag < n && complete do
+            let mutable any = false
+            let mutable i = 0
+            while i < rows.Length do
+                let p = rows.[i]
+                next.[i] <- -1
+                if p >= 0 && tcPatCoversTag ex.[ast.F2.[p].Idx + field] ft tag ast ex sym then
+                    next.[i] <- p
+                    any <- true
+                i <- i + 1
+            complete <- any && tcCoverProduct ci (field + 1) next ast ex sym
+            tag <- tag + 1
+        complete
+
+/// Normalize disjunctions before specializing a constructor. A single
+/// arm may supply distinct rows for the same outer tag.
+/// @spec-rule: rule.pattern.or.matches@0042
+let rec tcPatternRows (rows: int array) (ast: AstSoA) : int array =
+    let mutable split = false
+    let mutable i = 0
+    while i < rows.Length && not split do
+        let p = rows.[i]
+        split <- p >= 0 && ast.Kind.[p] = NodeKind.PatOr
+        i <- i + 1
+    if not split then rows
+    else
+        let slot = i - 1
+        let next : int array = Array.create (rows.Length + 1) (-1)
+        i <- 0
+        while i < rows.Length do
+            next.[i] <- rows.[i]
+            i <- i + 1
+        if slot >= 0 && slot < rows.Length then
+            let p = rows.[slot]
+            next.[slot] <- ast.F1.[p].Idx
+            next.[rows.Length] <- ast.F2.[p].Idx
+        tcPatternRows next ast
+
+/// Split a constructor by a finite payload only if every other field
+/// is unrestricted in each contributing arm. Independent projections
+/// cannot prove coverage of a product, e.g. (true,true) | (false,false).
+/// @spec-rule: rule.match.partial-unless-exhaustive@0043, rule.match.required@0043
+let rec tcMissingTag (ty: int) (rowsIn: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
+    let pats = tcPatternRows rowsIn ast
+    let count = pats.Length
+    let di = ty - int TypeRange.DuBase
+    let isDu = di >= 0 && ty < int TypeRange.TupBase && di < sym.Core.Du.CaseCnt.Length
+    let cases = if isDu then sym.Core.Du.CaseCnt.[di] elif ty = int PrimType.Bool then 2 else 0
+    let mutable missing = if cases > 0 then -1 else 0
+    let mutable tag = 0
+    while tag < cases && missing < 0 do
+        let mutable covered = false
+        let mutable i = 0
+        while i < count && not covered do
+            covered <- tcPatCoversTag pats.[i] ty tag ast ex sym
+            i <- i + 1
+        if not covered && isDu then
+            let ci = sym.Core.Du.CaseStart.[di] + tag
+            let fields = sym.Core.DuCase.PayCnt.[ci]
+            if fields > 1 then
+                let rows : int array = Array.create count (-1)
+                i <- 0
+                while i < count do
+                    let p = pats.[i]
+                    if p >= 0 && ast.Kind.[p] = NodeKind.PatCtor && ast.Ty.[p].Idx = ty && ast.F5.[p] = tag &&
+                       toPatCtorKind ast.F4.[p].Idx = PatCtorKind.DuCase && ast.F3.[p].Idx = fields then
+                        rows.[i] <- p
+                    i <- i + 1
+                covered <- tcCoverProduct ci 0 rows ast ex sym
+            let mutable field = 0
+            while field < fields && not covered do
+                let ft = phgDuCasePayloadTy sym ci field
+                if ft = int PrimType.Bool || (ft >= int TypeRange.DuBase && ft < int TypeRange.TupBase) then
+                    let children : int array = Array.create count (-1)
+                    let mutable hasChild = false
+                    i <- 0
+                    while i < count do
+                        let p = pats.[i]
+                        if p >= 0 && ast.Kind.[p] = NodeKind.PatCtor && ast.Ty.[p].Idx = ty && ast.F5.[p] = tag &&
+                           toPatCtorKind ast.F4.[p].Idx = PatCtorKind.DuCase && ast.F3.[p].Idx = fields then
+                            let start = ast.F2.[p].Idx
+                            let mutable ok = true
+                            let mutable j = 0
+                            while j < fields && ok do
+                                if j <> field then ok <- tcPatCoversTag ex.[start + j] 0 (-1) ast ex sym
+                                j <- j + 1
+                            if ok then
+                                children.[i] <- ex.[start + field]
+                                hasChild <- true
+                        i <- i + 1
+                    if hasChild then covered <- tcMissingTag ft children ast ex sym < 0
+                field <- field + 1
+        if not covered then missing <- tag
+        tag <- tag + 1
+    missing
 
 /// @spec-rule: rule.match.partial-unless-exhaustive@0043
 let rec tcPatCoversEnumCase (patN: int) (enumId: int) (covered: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
@@ -394,9 +509,15 @@ let rec tcPatCoversEnumCase (patN: int) (enumId: int) (covered: int array) (ast:
             let b = tcPatCoversEnumCase ast.F2.[patN].Idx enumId covered ast ex sym (depth + 1)
             a || b
         | NodeKind.PatAnd ->
-            let a = tcPatCoversEnumCase ast.F1.[patN].Idx enumId covered ast ex sym (depth + 1)
-            let b = tcPatCoversEnumCase ast.F2.[patN].Idx enumId covered ast ex sym (depth + 1)
-            a || b
+            let left : int array = Array.zeroCreate covered.Length
+            let right : int array = Array.zeroCreate covered.Length
+            let a = tcPatCoversEnumCase ast.F1.[patN].Idx enumId left ast ex sym (depth + 1)
+            let b = tcPatCoversEnumCase ast.F2.[patN].Idx enumId right ast ex sym (depth + 1)
+            let mutable i = 0
+            while i < covered.Length do
+                if (a || left.[i] <> 0) && (b || right.[i] <> 0) then covered.[i] <- 1
+                i <- i + 1
+            a && b
         | _ -> false
 
 let noteEmptyGlobalNeed (sym: SymStore) (ty: int) : unit =
