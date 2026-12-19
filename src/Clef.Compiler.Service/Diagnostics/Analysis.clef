@@ -3657,8 +3657,9 @@ let rec anFlattenConstPat (pid: int) (src: int array) (tok: TokenSoA) (ast: AstS
         | _ -> false
 
 /// Evaluate a pure compile-time integer constant expression (for `DP_LUT_O1`), setting `okOut.[0] <- 1` on success.
-let anTryPureConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (okOut: int array) : int =
-    let _sConst = sym.Core.Const
+/// @spec-rule: rule.scope.innermost@0046, rule.saturation.projection@0239
+let anTryPureConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (okOut: int array) : int =
+    require (okOut.Length > 0)
     okOut.[0] <- 0
     if nid < 0 then 0
     else
@@ -3678,13 +3679,9 @@ let anTryPureConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                 -(parseIntVal src tok ast.F1.[ast.F2.[o].Idx].Idx)
             else 0
         | NodeKind.Var ->
-            let ti = ast.F1.[o].Idx
-            if ti >= 0 then
-                let ci = findConst src sym st (tokStart tok ti) (tokLen tok ti)
-                if ci >= 0 && _sConst.Ty.[ci] = (int PrimType.Int) then
-                    okOut.[0] <- 1
-                    _sConst.Val.[ci]
-                else 0
+            if toVarKind ast.F4.[o].Idx = VarKind.ConstLit && ast.Ty.[o].Idx = int PrimType.Int then
+                okOut.[0] <- 1
+                ast.Aux.[o]
             else 0
         | _ -> 0
 
@@ -3908,7 +3905,7 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     let mutable ci = 0
                     while ci < armCnt && allConstRes do
                         let bodyN = ast.F3.[ex.[armStart + ci]].Idx
-                        let cv = anTryPureConstInt bodyN src tok ast sym st okB
+                        let cv = anTryPureConstInt bodyN src tok ast okB
                         if okB.[0] = 0 then allConstRes <- false
                         else armVals.[ci] <- cv
                         ci <- ci + 1

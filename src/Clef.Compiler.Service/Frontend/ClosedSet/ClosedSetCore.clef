@@ -215,6 +215,7 @@ let rec csAstHasTypeMatch (nid: int) (ast: AstSoA) (ex: int array) (depth: int) 
                 csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
                 csAstHasTypeMatch ast.F5.[o] ast ex (depth + 1)
             | NodeKind.Forall ->
+                csAstHasTypeMatch (ast.F5.[o] - 1) ast ex (depth + 1) ||
                 csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1) ||
                 csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
                 csAstHasTypeMatch ast.F4.[o].Idx ast ex (depth + 1)
@@ -383,6 +384,7 @@ let rec csAstHasGuardedTypeMatch (nid: int) (ast: AstSoA) (ex: int array) (depth
                 csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
                 csAstHasGuardedTypeMatch ast.F5.[o] ast ex (depth + 1)
             | NodeKind.Forall ->
+                csAstHasGuardedTypeMatch (ast.F5.[o] - 1) ast ex (depth + 1) ||
                 csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1) ||
                 csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
                 csAstHasGuardedTypeMatch ast.F4.[o].Idx ast ex (depth + 1)

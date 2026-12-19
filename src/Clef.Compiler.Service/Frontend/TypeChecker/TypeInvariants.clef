@@ -231,6 +231,7 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                         depend predN
                 else
                     depend domLo &&
+                    (ast.F5.[o] = 0 || depend (ast.F5.[o] - 1)) &&
                     depend domHi &&
                     depend predN
             | NodeKind.ArrLength ->

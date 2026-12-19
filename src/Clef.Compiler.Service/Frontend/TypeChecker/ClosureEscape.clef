@@ -642,6 +642,7 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
                 ast.F2.[no] <- nodeIndex (newS)
             ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
         | NodeKind.Forall ->
+            if ast.F5.[o] > 0 then ast.F5.[no] <- tcCloneAstSubtree (ast.F5.[o] - 1) ast ex st (depth + 1) + 1
             ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
             ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
             ast.F4.[no] <- nodeIndex (tcCloneAstSubtree ast.F4.[o].Idx ast ex st (depth + 1))

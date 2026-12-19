@@ -267,6 +267,19 @@ let rec ccGroundTriggerTerm (nid: int) (src: int array) (tok: TokenSoA) (ast: As
                     n
                 else -1
 
+/// The endpoints bound the progression. Its residue is measured from
+/// the first value in iteration order, including for descending ranges.
+/// @spec-rule: rule.range.step-required@0183, rule.premise.only-what-holds@0033
+let ccOnProgression (step: int) (lo: int array) (hi: int array) (arg: int array) : bool =
+    if step = 0 || step = 1 then true
+    else
+        let origin = if step < 0 then hi else lo
+        let a = origin.[abSlot ArithBoundSlot.Lo]
+        let b = arg.[abSlot ArithBoundSlot.Lo]
+        origin.[abSlot ArithBoundSlot.HasLo] <> 0 && origin.[abSlot ArithBoundSlot.HasHi] <> 0 && a = origin.[abSlot ArithBoundSlot.Hi] &&
+        arg.[abSlot ArithBoundSlot.HasLo] <> 0 && arg.[abSlot ArithBoundSlot.HasHi] <> 0 && b = arg.[abSlot ArithBoundSlot.Hi] &&
+        pkMagnitudeWithin a PK_SAFE_SUM && pkMagnitudeWithin b PK_SAFE_SUM && (b - a) % step = 0
+
 let ccQFactInBounds (qi: int) (qKind: int) (argN: int) (tArrH: int) (qLoN: int) (qHiN: int) (qSubP: int array) (qSubA: int array) (qSc: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subP: int array) (subA: int array) (sc: int) : bool =
     require (qi >= 0 && sc >= 0 && qSc >= 0 && fMeta.Length >= FMETA_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN)
     if qi >= feTblCap fEnv.QBndTbl then false
@@ -334,7 +347,7 @@ let ccQFactInBounds (qi: int) (qKind: int) (argN: int) (tArrH: int) (qLoN: int) 
             (kB.[abSlot ArithBoundSlot.BaseH] <> 0 && kB.[abSlot ArithBoundSlot.BaseH] = hiB.[abSlot ArithBoundSlot.BaseH] && kB.[abSlot ArithBoundSlot.BaseOff] <= hiB.[abSlot ArithBoundSlot.BaseOff]) ||
             (kB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && kB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo]) ||
             (kB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && feCheckRelLe relEnv fMeta kB.[abSlot ArithBoundSlot.BaseH] hiB.[abSlot ArithBoundSlot.BaseH] (hiB.[abSlot ArithBoundSlot.BaseOff] - kB.[abSlot ArithBoundSlot.BaseOff]))
-        if geLo && leHi then inBounds <- true
+        if geLo && leHi && ccOnProgression fQb.Flags.[qi] loB hiB kB then inBounds <- true
     inBounds
 
 let ccGrowMatchBuffer (buffer: int array) (needed: int) : int array =
@@ -377,6 +390,7 @@ let ccProjectRangeElement (qi: int) (arrH: int) (element: int) (src: int array) 
     let pred = q.[qo + qfSlot QFactSlot.PredN]
     if element = 0 || arrH = 0 || q.[qo] = 0 || q.[qo + qfSlot QFactSlot.ArrH] <> arrH ||
        q.[qo + qfSlot QFactSlot.Kind] <> int QFactKind.Range || q.[qo + qfSlot QFactSlot.SubCnt] <> 0 ||
+       (bounds.Flags.[qi] <> 0 && bounds.Flags.[qi] <> 1) ||
        bounds.LoKind.[qi] <> 1 || pred < 0 || ast.Kind.[pred] <> NodeKind.Binop then false
     else
         let left = ast.F2.[pred].Idx
@@ -746,7 +760,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 let inner = ccEvalPredCore inN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                 if inner = (int ProofOutcome.Proved) then (int ProofOutcome.Refuted)
                 elif inner = (int ProofOutcome.Refuted) then (int ProofOutcome.Proved)
-                elif inN >= 0 && (int ast.Kind.[inN]) = (int NodeKind.Forall) && ast.F3.[inN].Idx >= 0 then
+                elif inN >= 0 && (int ast.Kind.[inN]) = (int NodeKind.Forall) && ast.F3.[inN].Idx >= 0 && ast.F5.[inN] = 0 then
                     // Wave 2 (T1-B): Existential witness discharge for `not (for i in lo .. hi -> P)`!
                     let vTok = ast.F1.[inN].Idx
                     let loN = ast.F2.[inN].Idx
@@ -1692,10 +1706,12 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
         | NodeKind.Forall ->
             // T3 Universal comprehension `for v in lo .. hi -> pred` or `for x in xs -> pred`
             let vTok = ast.F1.[o].Idx
-            let loN = ast.F2.[o].Idx
-            let hiN = ast.F3.[o].Idx
+            let stride = ccQuantifiedStep o src tok ast fEnv fMeta subParamH subArgNode subCnt
+            let loN = if stride < 0 then ast.F3.[o].Idx else ast.F2.[o].Idx
+            let hiN = if stride < 0 then ast.F2.[o].Idx else ast.F3.[o].Idx
             let predN = ast.F4.[o].Idx
-            if hiN >= 0 then
+            if stride = 0 then int ProofOutcome.Unsettled
+            elif hiN >= 0 then
                 let vh = if vTok >= 0 then pkTokenKey src tok vTok else 0
                 let loB : int array = Array.zeroCreate 8
                 let hiB : int array = Array.zeroCreate 8
@@ -1731,7 +1747,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         let mutable symRes = ccEvalPredCore predN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                         ccPoolRestore ccPool spF fEnv relEnv fMeta
                         // 1-step upper-boundary partition `[lo .. hi - 1] U {hi}` for loop-preserved quantifier induction!
-                        if symRes = (int ProofOutcome.Unsettled) && vh <> 0 && validDelta && loOff > minInt && hiOff > minInt && (hiB.[abSlot ArithBoundSlot.HasHi] = 0 || hiB.[abSlot ArithBoundSlot.Hi] > minInt) && (hiB.[abSlot ArithBoundSlot.HasHi] <> 0 || hiB.[abSlot ArithBoundSlot.BaseH] <> 0) then
+                        if (stride = 1 || stride = -1) && symRes = (int ProofOutcome.Unsettled) && vh <> 0 && validDelta && loOff > minInt && hiOff > minInt && (hiB.[abSlot ArithBoundSlot.HasHi] = 0 || hiB.[abSlot ArithBoundSlot.Hi] > minInt) && (hiB.[abSlot ArithBoundSlot.HasHi] <> 0 || hiB.[abSlot ArithBoundSlot.BaseH] <> 0) then
                             // Case 1: `lo <= vh <= hi - 1`
                             feDropVar fEnv relEnv fMeta vh
                             if loB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh loB.[abSlot ArithBoundSlot.Lo]
@@ -1772,12 +1788,12 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         if symRes <> (int ProofOutcome.Unsettled) then
                             symRes
                         elif vh <> 0 && loB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.HasHi] <> 0 && loB.[abSlot ArithBoundSlot.Lo] = loB.[abSlot ArithBoundSlot.Hi] && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && hiB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.Lo] = hiB.[abSlot ArithBoundSlot.Hi] then
-                            let bRes = pkVerifyForAllBounded vh loB.[abSlot ArithBoundSlot.Lo] hiB.[abSlot ArithBoundSlot.Lo] predN src tok ast sym st
+                            let bRes = if stride <> 1 then int ProofOutcome.Unsettled else pkVerifyForAllBounded vh loB.[abSlot ArithBoundSlot.Lo] hiB.[abSlot ArithBoundSlot.Lo] predN src tok ast sym st
                             if bRes <> (int ProofOutcome.Unsettled) then
                                 bRes
-                            elif loB.[abSlot ArithBoundSlot.Lo] <= hiB.[abSlot ArithBoundSlot.Lo] then
+                            elif loB.[abSlot ArithBoundSlot.Lo] <= hiB.[abSlot ArithBoundSlot.Lo] && pkMagnitudeWithin loB.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM && pkMagnitudeWithin hiB.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM then
                                 // Concrete bounded unrolling against live `fEnv` (handles array/nested universals like `for i in 0..1 -> for j in 0..1 -> a.[i] + b.[j] >= 0`)
-                                let mutable curV = loB.[abSlot ArithBoundSlot.Lo]
+                                let mutable curV = if stride < 0 then hiB.[abSlot ArithBoundSlot.Lo] else loB.[abSlot ArithBoundSlot.Lo]
                                 let mutable allRes = (int ProofOutcome.Proved)
                                 let mutable more = true
                                 while more && allRes = (int ProofOutcome.Proved) do
@@ -1791,8 +1807,8 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                                         ccPoolPop ccPool spU fEnv relEnv fMeta
                                         if cv = (int ProofOutcome.Refuted) then allRes <- (int ProofOutcome.Refuted)
                                         elif cv <> (int ProofOutcome.Proved) then allRes <- (int ProofOutcome.Unsettled)
-                                    if curV = hiB.[abSlot ArithBoundSlot.Lo] then more <- false
-                                    else curV <- curV + 1
+                                    curV <- curV + stride
+                                    more <- if stride < 0 then curV >= loB.[abSlot ArithBoundSlot.Lo] else curV <= hiB.[abSlot ArithBoundSlot.Lo]
                                 allRes
                             else
                                 (int ProofOutcome.Unsettled)
@@ -2929,7 +2945,7 @@ let ccEvalPred (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
                             ccThmInsertProvedCore ccPool tk0 tk5 tk2 ProofOutcome.Proved tk3 deltaT4
                     | ProofOutcome.Refuted ->
                         if tk1 <> 0 then ccThmInsert ccPool tk0 tk1 tk2 ProofOutcome.Refuted tk3 deltaT4
-                    | ProofOutcome.Unsettled -> ()
+                    | _ -> ()
                     v
             else
                 ccEvalPredTactics nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt 0

@@ -29,6 +29,77 @@ open Clef.Compiler.Service.Verification.Contracts.PolyRingAndGroebner
 open Clef.Compiler.Service.Verification.Contracts.EMatchAndAuto
 open Clef.Compiler.Service.Verification.Contracts.TypeInvariants
 
+/// A bucket can hold unrelated sites. A missing edge on a demanded match
+/// invalidates closure even if some other match in this bucket was proved.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.closure@0239
+let ccCoverageRow (site: int) (ast: AstSoA) (sym: SymStore) (obs: PhgObsSoA) : int =
+    let flow = sym.Matches.Current
+    let row = flow.Slot.[site]
+    if row < 0 || row >= flow.Arm.Length || flow.MatchSite.[row] <> site then
+        sym.Journal.State.[7] <- 1
+        -1
+    elif not flow.NeedsCoverage.[row] then -1
+    else
+        let mutable link = phgFirstObligation obs (site + 1)
+        let mutable found = -1
+        while link >= 0 && link < obs.Site.Length && found < 0 do
+            if obs.Site.[link].Idx = site + 1 && obs.Kind.[link] = ObligationKind.MatchExhaustive &&
+               obs.Lo.[link] = row && obs.Hi.[link] = ast.F3.[site].Idx && obs.Aux.[link].Idx = ast.F1.[site].Idx then
+                found <- link
+            link <- obs.Prev.[link].Idx - 1
+        if found < 0 then sym.Journal.State.[7] <- 1
+        found
+
+/// Prove coverage on the entry value. Guards can write that value before
+/// a later arm runs, so post-guard bounds cannot justify this obligation.
+/// @spec-rule: rule.match.required@0043, rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+let ccMatchCovered (site: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (fEnv: FEnvStore) (fMeta: int array) (obs: PhgObsSoA) (subP: int array) (subA: int array) (sc: int) : bool =
+    require (sc >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    let oi = ccCoverageRow site ast sym obs
+    if oi < 0 then false
+    else
+        let scrut = obs.Aux.[oi].Idx
+        let flow = sym.Matches.Current
+        let first = obs.Lo.[oi]
+        let count = obs.Hi.[oi]
+        let bounds : int array = Array.zeroCreate 8
+        ccEvalArith scrut src tok ast fEnv fMeta subP subA sc bounds 0
+        let boolean = ast.Ty.[scrut].Idx = int PrimType.Bool
+        let lo = if boolean then 0 else bounds.[abSlot ArithBoundSlot.Lo]
+        let hi = if boolean then 1 else bounds.[abSlot ArithBoundSlot.Hi]
+        if not boolean && (bounds.[abSlot ArithBoundSlot.HasLo] = 0 || bounds.[abSlot ArithBoundSlot.HasHi] = 0) then false
+        elif lo > hi || first < 0 || count < 0 || first > flow.Arm.Length - count then false
+        else
+            let vals : CcIndexNodes array = Array.create 1 { Items = Array.zeroCreate count }
+            let size : int array = Array.zeroCreate 1
+            let mutable i = 0
+            while i < count do
+                invariant (0 <= i)
+                decreases (count - i)
+                let row = first + i
+                if flow.MatchSite.[row] = site && flow.Guard.[row] < 0 then
+                    let before = size.[0]
+                    if not (ccFlattenConstPat flow.Pattern.[row] src tok ast vals size 0) then size.[0] <- before
+                i <- i + 1
+            let mutable current = lo
+            let mutable remaining = size.[0]
+            let mutable covered = false
+            while remaining > 0 && not covered do
+                decreases remaining
+                if Simd.findEq4 vals.[0].Items 0 size.[0] current < 0 then remaining <- 0
+                else
+                    covered <- current = hi
+                    if current < hi then current <- current + 1
+                    remaining <- remaining - 1
+            covered
+
+/// @spec-rule: rule.match.required@0043, rule.enforcement.static.unknown.rejected@0013
+let ccSettleCoverage (site: int) (covered: bool) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (hdr: int array) (obs: PhgObsSoA) : unit =
+    let oi = ccCoverageRow site ast sym obs
+    if oi >= 0 then
+        if covered then ccDischargeOblAtSite (site + 1) (int ObligationKind.MatchExhaustive) (int ObligationStatus.Static) hdr obs
+        else ccReportDiagAtAux "CCS8483 [MatchCoverageUnsettled]: the match may select no arm" tok ast site (int DiagKind.ProofUnsettled) PROOF_MATCH_UNSETTLED sym st
+
 /// Left-to-right guarded definedness checker for erased contract expressions (`erasable-contracts.md` §3.2, `CCS8481`).
 /// Verifies every `/`, `%`, and `arr.[i]` is statically guarded by preceding conjuncts/conditions or in-scope facts.
 /// @spec-rule: rule.contract.partial-proved@0032, rule.contract.total@0032, rule.partial.obligation@0032, rule.shortcut.and@0030, rule.shortcut.or@0030
@@ -160,10 +231,17 @@ let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
             ccPoolPop ccPool sp fEnv relEnv fMeta
         | NodeKind.Forall ->
             let vTok = ast.F1.[o].Idx
-            let domN = ast.F2.[o].Idx
-            let hiN = ast.F3.[o].Idx
+            let stride = ccQuantifiedStep o src tok ast fEnv fMeta subParamH subArgNode subCnt
+            let domN = if stride < 0 then ast.F3.[o].Idx else ast.F2.[o].Idx
+            let hiN = if stride < 0 then ast.F2.[o].Idx else ast.F3.[o].Idx
             let predN = ast.F4.[o].Idx
             ccCheckDefinedness domN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs subParamH subArgNode subCnt (depth + 1)
+            if ast.F5.[o] <> 0 then
+                ccCheckDefinedness (ast.F5.[o] - 1) src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs subParamH subArgNode subCnt (depth + 1)
+                if stride <> 0 then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.DivNonZero) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    ccReportDiagAtAux "CCS8483 [ProofUnsettled]: nonzero range step required" tok ast nid (int DiagKind.ProofUnsettled) PROOF_DIVISOR_UNSETTLED sym st
             if hiN >= 0 then
                 ccCheckDefinedness hiN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs subParamH subArgNode subCnt (depth + 1)
             let sp = ccPoolPush ccPool fEnv relEnv fMeta
@@ -338,6 +416,8 @@ let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                 ccPoolPop ccPool spL fEnv relEnv fMeta
         | NodeKind.Match ->
             ccCheckDefinedness ast.F1.[o].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs subParamH subArgNode subCnt (depth + 1)
+            let covered = ccMatchCovered o src tok ast sym fEnv fMeta phgObs subParamH subArgNode subCnt
+            ccSettleCoverage o covered tok ast sym st phgHdr phgObs
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
             let mutable i = 0
@@ -919,7 +999,7 @@ let ccMaterializeQFactsForExpr (exprN: int) (src: int array) (tok: TokenSoA) (as
                                             (kB.[abSlot ArithBoundSlot.BaseH] <> 0 && kB.[abSlot ArithBoundSlot.BaseH] = hiB.[abSlot ArithBoundSlot.BaseH] && kB.[abSlot ArithBoundSlot.BaseOff] <= hiB.[abSlot ArithBoundSlot.BaseOff]) ||
                                             (kB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && kB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo]) ||
                                             (kB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && feCheckRelLe relEnv fMeta kB.[abSlot ArithBoundSlot.BaseH] hiB.[abSlot ArithBoundSlot.BaseH] (hiB.[abSlot ArithBoundSlot.BaseOff] - kB.[abSlot ArithBoundSlot.BaseOff]))
-                                        if geLo && leHi then inB <- true
+                                        if geLo && leHi && (qKind <> int QFactKind.Range || ccOnProgression fQb.Flags.[qi] loB hiB kB) then inB <- true
                                     if inB then
                                         if qKind = 3 then
                                             let idxKey = ccKeyHash idxN src tok ast emptyP emptyP 0 0
@@ -1336,6 +1416,7 @@ let rec ccExprRefsVarHash (nid: int) (targetH: int) (src: int array) (tok: Token
         | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
             ccExprRefsVarHash ast.F5.[o] targetH src tok ast ex fEnv fMeta (depth + 1)
         | NodeKind.Forall ->
+            ccExprRefsVarHash (ast.F5.[o] - 1) targetH src tok ast ex fEnv fMeta (depth + 1) ||
             ccExprRefsVarHash ast.F2.[o].Idx targetH src tok ast ex fEnv fMeta (depth + 1) ||
             ccExprRefsVarHash ast.F3.[o].Idx targetH src tok ast ex fEnv fMeta (depth + 1) ||
             ccExprRefsVarHash ast.F4.[o].Idx targetH src tok ast ex fEnv fMeta (depth + 1)

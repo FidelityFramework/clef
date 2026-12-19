@@ -2765,6 +2765,9 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                         let ut = tcAstTok ast ast.F2.[o].Idx 0
                         reportOblDiagAt "CCS0001 [TypeMismatch]: logical `not` requires a bool operand" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) (int DiagKind.TypeMismatch) sym st
                     ty <- (int PrimType.Bool)
+                // @spec-rule: rule.enumeration.bitwise@0076
+                elif op = int TokenKind.Bnot && isEnumTy subTy && not (enumMetaIsChar _sEnum.MetaWord.[subTy - int TypeRange.EnumBase]) then
+                    ty <- subTy
                 else
                     // Set 0151: unary operator static member `(~-)`, `(~+)`, `(~~~)` on user types
                     let mutable uOpMemFi = -1
@@ -3240,6 +3243,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
             elif op = (int TokenKind.Plus) && lt = (int PrimType.Str) && rt = (int PrimType.Str) then
                 st.[(stSlotIdx StateSlot.UseStrCat)] <- 1
                 ty <- (int PrimType.Str)
+            // @spec-rule: rule.enumeration.bitwise@0076, rule.enumeration.open@0057
+            elif lt = rt && isEnumTy lt && (op = int TokenKind.Band || op = int TokenKind.Bor || op = int TokenKind.Bxor) &&
+                 not (enumMetaIsChar _sEnum.MetaWord.[lt - int TypeRange.EnumBase]) then
+                ty <- lt
             elif (((lt >= (int TypeRange.RecBase) && lt < (int TypeRange.TupBase)) || isEnumTy lt)
                   || ((rt >= (int TypeRange.RecBase) && rt < (int TypeRange.TupBase)) || isEnumTy rt))
                  && (op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star) || op = (int TokenKind.Slash) || op = (int TokenKind.Mod)
@@ -7868,9 +7875,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 elif (int ast.Kind.[o]) = (int NodeKind.Invariant) then
                     reportOblDiagAt "CCS8484 [ContractPlacementInvalid]: invariant clause is forbidden inside check/require predicate tier" kwOffC kwLenC (int DiagKind.ContractPure) sym st
             st.[(stSlotIdx StateSlot.InContract)] <- if prevInC = (int ContractTier.Check) then (int ContractTier.Check) else (int ContractTier.Proof)
-            let cTyC = checkExpr ast.F2.[o].Idx (int PrimType.Bool) src tok ast ex sym strBuf st
+            // @spec-rule: rule.prove.boolean-or-unit@0039, rule.lemma.is-function@0039
+            let proving = ast.Kind.[o] = NodeKind.Prove
+            let cTyC = checkExpr ast.F2.[o].Idx (if proving then int PrimType.Unknown else int PrimType.Bool) src tok ast ex sym strBuf st
             let ctokC = tcAstTok ast ast.F2.[o].Idx 0
-            checkAccessCompat (int PrimType.Bool) cTyC (if ctokC >= 0 then tokStart tok ctokC else 0) (if ctokC >= 0 then tokLen tok ctokC else 1) sym st
+            if not (proving && cTyC = int PrimType.Unit) then
+                checkAccessCompat (int PrimType.Bool) cTyC (if ctokC >= 0 then tokStart tok ctokC else 0) (if ctokC >= 0 then tokLen tok ctokC else 1) sym st
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
             ty <- (int PrimType.Unit)
         | NodeKind.Decreases ->
@@ -7977,6 +7987,13 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
             let dtokF = tcAstTok ast domN 0
             if hiN >= 0 then
                 checkAccessCompat (int PrimType.Int) domTy (if dtokF >= 0 then tokStart tok dtokF else 0) (if dtokF >= 0 then tokLen tok dtokF else 1) sym st
+                // @spec-rule: rule.range.step-type@0183, rule.saturation.identity@0239
+                // @spec-diag: CLEF3049@0183
+                if ast.F5.[o] > 0 then
+                    let step = ast.F5.[o] - 1
+                    let stepTy = checkExpr step domTy src tok ast ex sym strBuf st
+                    let stepTok = tcAstTok ast step 0
+                    checkAccessCompat domTy stepTy (if stepTok >= 0 then tokStart tok stepTok else 0) (if stepTok >= 0 then tokLen tok stepTok else 1) sym st
                 let hiTyF = checkExpr hiN (int PrimType.Int) src tok ast ex sym strBuf st
                 let htokF = tcAstTok ast hiN 0
                 checkAccessCompat (int PrimType.Int) hiTyF (if htokF >= 0 then tokStart tok htokF else 0) (if htokF >= 0 then tokLen tok htokF else 1) sym st

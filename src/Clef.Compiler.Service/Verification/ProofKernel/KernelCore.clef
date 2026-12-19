@@ -968,7 +968,7 @@ let pkRecordKernelCert (ownerNid: int) (siteNid: int) (exprNid: int) (clauseKind
         match toProofOutcome verdict with
         | ProofOutcome.Proved -> (int ContractDischarge.Kernel)
         | ProofOutcome.Refuted -> (int ContractDischarge.Refuted)
-        | ProofOutcome.Unsettled -> (int ContractDischarge.Unsettled)
+        | _ -> (int ContractDischarge.Unsettled)
     let _ = phgAddContract phgHdr phgCts ownerNid siteNid exprNid (-1) clauseKind ds 0 (-1)
     if toProofOutcome verdict = ProofOutcome.Proved then
         phgHdr.[(phgHdrSlot PhgHdrSlot.T3KernelCnt)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.T3KernelCnt)] + 1
@@ -1220,12 +1220,13 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
                 let vt = ast.F1.[o].Idx
                 let loV = pkEvalClosedIntEnv ast.F2.[o].Idx envH envV envCnt src tok ast sym st okOut (depth + 1)
                 let hiV = pkEvalClosedIntEnv ast.F3.[o].Idx envH envV envCnt src tok ast sym st okOut (depth + 1)
-                if okOut.[0] = 0 || vt < 0 then
+                let step = if ast.F5.[o] = 0 then 1 else pkEvalClosedIntEnv (ast.F5.[o] - 1) envH envV envCnt src tok ast sym st okOut (depth + 1)
+                if okOut.[0] = 0 || vt < 0 || step = 0 then
                     okOut.[0] <- 0
                     false
-                elif loV > hiV then
+                elif (step > 0 && loV > hiV) || (step < 0 && loV < hiV) then
                     true
-                elif loV < -PK_SAFE_LIM || hiV > PK_SAFE_LIM then
+                elif not (pkMagnitudeWithin loV PK_SAFE_LIM && pkMagnitudeWithin hiV PK_SAFE_LIM && pkMagnitudeWithin step PK_SAFE_LIM) then
                     okOut.[0] <- 0
                     false
                 else
@@ -1241,10 +1242,10 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
                     keys.[envCnt] <- vh
                     let mutable cur = loV
                     let mutable allOk = true
-                    while cur <= hiV && allOk && okOut.[0] <> 0 do
+                    while ((step > 0 && cur <= hiV) || (step < 0 && cur >= hiV)) && allOk && okOut.[0] <> 0 do
                         values.[envCnt] <- cur
                         allOk <- pkEvalClosedBoolEnv ast.F4.[o].Idx keys values (envCnt + 1) src tok ast sym st okOut (depth + 1)
-                        cur <- cur + 1
+                        cur <- cur + step
                     allOk
             else
                 okOut.[0] <- 0

@@ -470,6 +470,9 @@ let rec ccIncWalk (rows: PhgProofInput array) (fi: int) (nid: int) (useCalleeDig
             ccIncWalk rows fi ast.F1.[o].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
         | NodeKind.Forall ->
             let vt = ast.F1.[o].Idx
+            phgInputWord rows fi (if ast.F5.[o] > 0 then 1 else 0)
+            if ast.F5.[o] > 0 then
+                ccIncWalk rows fi (ast.F5.[o] - 1) useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
             let vh = if vt >= 0 then ccIncInputToken rows fi src tok vt else 37
             acc.[0] <- (acc.[0] ^^^ vh) * 1099511628211
             ccIncWalk rows fi ast.F2.[o].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)

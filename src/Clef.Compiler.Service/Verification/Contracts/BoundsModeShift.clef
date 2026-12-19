@@ -2092,6 +2092,8 @@ let ccRejectExtentConflicts (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: i
         if site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.ArrBounds &&
            phgObs.Status.[i] = ObligationStatus.Pending && ast.BoundsConflict.[site] then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: a required array index has an unresolved out-of-bounds input" tok ast site (int DiagKind.ProofUnsettled) PROOF_INDEX_UNSETTLED sym st
+        elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.MatchExhaustive && phgObs.Status.[i] = ObligationStatus.Pending then
+            ccReportDiagAtAux "CCS8483 [MatchCoverageUnsettled]: the match may select no arm" tok ast site (int DiagKind.ProofUnsettled) PROOF_MATCH_UNSETTLED sym st
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.DivNonZero &&
              phgObs.Status.[i] <> ObligationStatus.Static && phgObs.Status.[i] <> ObligationStatus.Solver then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: nonzero divisor or range step required" tok ast site (int DiagKind.ProofUnsettled) PROOF_DIVISOR_UNSETTLED sym st

@@ -701,6 +701,7 @@ let ccCheckInvStratification (root: int) (targetTy: int) (typeDeclPos: int) (tok
                 phgVisitAdd work ast.F1.[o].Idx
                 phgVisitAdd work ast.F2.[o].Idx
             | NodeKind.Forall ->
+                if ast.F5.[o] > 0 then phgVisitAdd work (ast.F5.[o] - 1)
                 phgVisitAdd work ast.F2.[o].Idx
                 phgVisitAdd work ast.F3.[o].Idx
                 phgVisitAdd work ast.F4.[o].Idx

@@ -340,7 +340,7 @@ let rec tcPatCoversDuCase (patN: int) (duId: int) (covered: int array) (ast: Ast
     if patN < 0 || depth > 16 then false
     else
         let _sDuCase = sym.Core.DuCase
-        match toNodeKind ast.Kind.[patN] with
+        match ast.Kind.[patN] with
         | NodeKind.PatWild -> true
         | NodeKind.PatVar ->
             match toPatVarKind ast.F4.[patN].Idx with
@@ -371,7 +371,7 @@ let rec tcPatCoversEnumCase (patN: int) (enumId: int) (covered: int array) (ast:
     else
         let _sEnum = sym.Ext.Enum
         let _sEnumCase = sym.Ext.EnumCase
-        match toNodeKind ast.Kind.[patN] with
+        match ast.Kind.[patN] with
         | NodeKind.PatWild -> true
         | NodeKind.PatVar ->
             toPatVarKind ast.F4.[patN].Idx = PatVarKind.Bind
@@ -2652,6 +2652,8 @@ let rec tcTyContainsAbsAbbrev (ty: int) (sym: SymStore) (depth: int) : bool =
 /// Recursive tuple, array & opaque abstract-abbrev compatibility check across direct tuples and `Option` / `Result` / `Array` / `Fn` wrappers.
 /// Once inside a tuple/array (`inTuple = true`), ALL element types must match strictly (preventing `(int * int)` vs `(int * string)` or `int array` vs `M.Secret array` unsoundness!).
 /// @spec-rule: rule.numeric.same-type@0024, rule.type.tuple.same-type@0026, rule.type.function.same-type@0026
+/// @spec-rule: rule.application.function-type@0036, rule.type.named.same-type@0132
+/// @spec-diag: CLEF3049@0183
 let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)
@@ -2742,7 +2744,8 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
         elif t1 = (int PrimType.Str) || t2 = (int PrimType.Str) then false
         elif (t1 >= (int TypeRange.FloatDimBase) && t1 <= (int TypeRangeMax.FloatDimMax)) || (t2 >= (int TypeRange.FloatDimBase) && t2 <= (int TypeRangeMax.FloatDimMax)) then
             (t1 >= (int TypeRange.FloatDimBase) && t1 <= (int TypeRangeMax.FloatDimMax)) && (t2 >= (int TypeRange.FloatDimBase) && t2 <= (int TypeRangeMax.FloatDimMax)) && not inTuple
-        elif (t1 >= (int TypeRange.EnumBase) && t1 <= (int TypeRangeMax.EnumMax)) && (t2 >= (int TypeRange.EnumBase) && t2 <= (int TypeRangeMax.EnumMax)) then false
+        elif isEnumTy t1 || isEnumTy t2 then false
+        elif t1 = int PrimType.Bool || t2 = int PrimType.Bool || t1 = int PrimType.Char || t2 = int PrimType.Char then false
         else not inTuple
 
 /// @spec-rule: rule.access-kind.narrowing-only@0145, rule.signature.abstract-type.opaque@0162, rule.ffi.handle-opaque@0172, rule.js-boundary.no-subsumption-or-ops@0180, rule.js-boundary.no-widening@0180, rule.tensor-symmetry.requirement-established@0204, rule.tensor-symmetry.per-slot-dimension@0204
@@ -2788,7 +2791,7 @@ let checkForeignCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: Sym
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible record or discriminated union type (generic types are invariant)" off len (int DiagKind.TypeMismatch) tmAux sym st
             elif not (tcTypesTupleCompat expTy actTy false sym 0) then
                 let tmAux = ((expTy &&& 65535) <<< 16) ||| (actTy &&& 65535)
-                reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible tuple, container, or view type" off len (int DiagKind.TypeMismatch) tmAux sym st
+                reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible types" off len (int DiagKind.TypeMismatch) tmAux sym st
 
 // Live Clef proof guard: Foreign pair tags are strictly disjoint from native scalar/array/aggregate ranges (`Phase4Substrates.v §2`).
 prove tc_foreign_types_disjoint_from_native =

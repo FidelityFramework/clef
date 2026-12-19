@@ -1714,7 +1714,7 @@ let rec ceClonePat (patN: int) (ast: AstSoA) (ex: int array) (st: int array) (de
             let r = ceClonePat ast.F2.[po].Idx ast ex st (depth + 1)
             allocAst ast st (int NodeKind.PatAnd) l r 0 0 0
         | k ->
-            allocAst ast st k ast.F1.[po].Idx ast.F2.[po].Idx ast.F3.[po].Idx ast.F4.[po].Idx ast.F5.[po]
+            allocAst ast st (int k) ast.F1.[po].Idx ast.F2.[po].Idx ast.F3.[po].Idx ast.F4.[po].Idx ast.F5.[po]
 
 /// Allocate a clean copy of AST `nid` substituting `subToks.[k] -> subVals.[k]` and replacing direct calls
 /// `contTok arg0 [arg1 arg2]` with `let pat0 = arg0; ...; contBodyN` (zero closures, zero heap allocation!).

@@ -3788,6 +3788,19 @@ let ccRangeIndexBinder (idx: int) (vh: int) (src: int array) (tok: TokenSoA) (as
     if variable >= 0 && ast.Kind.[variable] = NodeKind.Var && ast.F4.[variable].Idx = int VarKind.Local &&
        vh <> 0 && pkTokenKey src tok ast.F1.[variable].Idx = vh then variable else -1
 
+/// A missing step denotes the unit progression. Zero denotes an unresolved
+/// or invalid progression and must never authorize interval instantiation.
+/// @spec-rule: rule.range.step-required@0183, rule.premise.only-what-holds@0033
+let ccQuantifiedStep (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) (subP: int array) (subA: int array) (sc: int) : int =
+    require (sc >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    if ast.F5.[node] = 0 then 1
+    else
+        let b : int array = Array.zeroCreate 8
+        ccEvalArith (ast.F5.[node] - 1) src tok ast fEnv fMeta subP subA sc b 0
+        let step = b.[abSlot ArithBoundSlot.Lo]
+        if b.[abSlot ArithBoundSlot.HasLo] <> 0 && b.[abSlot ArithBoundSlot.HasHi] <> 0 && step = b.[abSlot ArithBoundSlot.Hi] && pkMagnitudeWithin step PK_SAFE_SUM then step
+        else 0
+
 /// Each universally quantified conjunct contributes its own trigger and invalidation dependencies.
 let rec ccRegisterRange (predN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (vh: int) (domN: int) (hiN: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (loK: int) (loV: int) (loO: int) (hiK: int) (hiV: int) (hiO: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && subCnt >= 0)
@@ -4076,6 +4089,30 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
     let fDef = fEnv.Def
     let fv = fEnv.Var
     if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || subCnt > subParamH.Length || subCnt > subArgNode.Length then ()
+    // A writing predicate has already run. Do not reintroduce an earlier
+    // read into any fact store (including the e-graph) at a later version.
+    // Only AND-success and OR-failure guarantee evaluation of both operands.
+    // @spec-rule: rule.shortcut.and@0030, rule.shortcut.or@0030, rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
+    elif phgMayWrite ast nid then
+        if ast.Kind.[nid] = NodeKind.Binop then
+            let op = ast.F1.[nid].Idx
+            if (truth && op = int TokenKind.And) || (not truth && op = int TokenKind.Or) then
+                let mutable suffix = 0
+                let mutable site = nid
+                let edges = sym.Matches.Current.Shortcuts
+                while site >= 0 && site < ast.Kind.Length && ast.Kind.[site] = NodeKind.Binop && ast.F1.[site].Idx = op do
+                    let row = phgShortcutRow ast sym site
+                    if row < 0 then site <- -1
+                    else
+                        let right = edges.Right.[row]
+                        if phgStableRead ast nid right suffix then
+                            ccAssumePred right truth src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                        suffix <- suffix ||| edges.Writes.[row]
+                        site <- edges.Left.[row]
+                if phgStableRead ast nid site suffix then
+                    ccAssumePred site truth src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+        elif ast.Kind.[nid] = NodeKind.Unary && ast.F1.[nid].Idx = int TokenKind.Not then
+            ccAssumePred ast.F2.[nid].Idx (not truth) src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
     else
         // Stage 3b: Also mirror assumption into the SoA e-graph ONLY when function needs E-graph (contracts/proofs)!
         if depth = 0 && fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 then
@@ -4115,11 +4152,13 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
             if ast.F1.[o].Idx = (int TokenKind.Not) then
                 ccAssumePred ast.F2.[o].Idx (not truth) src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
         | NodeKind.Forall ->
-            if truth then
+            let stride = ccQuantifiedStep o src tok ast fEnv fMeta subParamH subArgNode subCnt
+            let domN = if stride < 0 then ast.F3.[o].Idx else ast.F2.[o].Idx
+            let hiN = if stride < 0 then ast.F2.[o].Idx else ast.F3.[o].Idx
+            if stride = 0 then ()
+            elif truth then
                 // Record range (`for i in lo..hi -> P`), collection (`for x in xs -> P`), or 2D nested (`for i in lo1..hi1 -> for j in lo2..hi2 -> P`) quantifier in `qFacts`!
                 let vTok = ast.F1.[o].Idx
-                let domN = ast.F2.[o].Idx
-                let hiN = ast.F3.[o].Idx
                 let predN = ast.F4.[o].Idx
                 if vTok >= 0 && predN >= 0 then
                     let vh = pkTokenKey src tok vTok
@@ -4154,15 +4193,21 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                                     if arr1H = 0 then arr1H <- ah
                                     elif arr2H = 0 && ah <> arr1H then arr2H <- ah
                                 ii <- ii + 1
-                            if arr1H <> 0 then
+                            if arr1H <> 0 && (stride = 1 || stride = -1) && ast.F5.[predN] = 0 then
                                 feAddQFactBnd fEnv relEnv fMeta QFactKind.Nested2D vh arr1H domN hiN predN subParamH subArgNode subCnt loK loV loO hiK hiV hiO arr2H
                         else
+                            let first = fMeta.[fmSlot FMetaSlot.QFactCnt]
                             ccRegisterRange predN src tok ast ex fEnv relEnv fMeta vh domN hiN subParamH subArgNode subCnt loK loV loO hiK hiV hiO
+                            // Range and call triggers use 0/1 for direct/shifted unit
+                            // ranges. A larger magnitude denotes a signed progression.
+                            if stride > 1 || stride < -1 then
+                                let mutable qi = first
+                                while qi >= 0 && qi < fMeta.[fmSlot FMetaSlot.QFactCnt] do
+                                    if relEnv.QFact.[qi * QF_STRIDE] <> 0 then fEnv.QBnd.Flags.[qi] <- stride
+                                    qi <- qi + 1
             else
                 // Wave 2 (T1-B): Skolem bounded existential elimination for `not (for i in lo..hi -> P)` and `not (for x in xs -> P)`!
                 let vTok = ast.F1.[o].Idx
-                let domN = ast.F2.[o].Idx
-                let hiN = ast.F3.[o].Idx
                 let predN = ast.F4.[o].Idx
                 if vTok >= 0 && predN >= 0 then
                     let vh = pkTokenKey src tok vTok
