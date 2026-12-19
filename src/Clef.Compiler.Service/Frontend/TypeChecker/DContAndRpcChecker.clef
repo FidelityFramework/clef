@@ -8633,6 +8633,20 @@ let acCheckParamTokens (pStart: int) (pCntRaw: int) (scope: int) (rootB: int) (f
                 elif acParamCarriesReplyToken pn src tok ast sym st then acCheckCompositeTokenParam pn scope rootB pt fnBody src tok ast ex sym st
         pi <- pi + 1
 
+/// True iff function `fi` is a consuming primitive of module `ReplyToken`: `reply`, or callee fault resolution
+/// `resolveFault`. Its body is the consumption itself (`term.reply-token`, Set 0228), not a handler path, so its own
+/// reply-token parameter carries no linearity obligation; every call to it is still checked.
+/// @spec-rule: rule.rpc.reply-token-consumed@0228
+let acFnIsReplyConsumer (fi: int) (src: int array) (sym: SymStore) : bool =
+    let _sFn = sym.Core.Fn
+    let _sMod = sym.Core.Mod
+    if fi < 0 || fi >= _sFn.Flags.Length || fi >= _sFn.NameOff.Length || fi >= _sFn.NameLen.Length then false
+    else
+        let mi = ((_sFn.Flags.[fi] >>> 16) &&& 4095) - 1
+        mi >= 0 && mi < _sMod.NameOff.Length && mi < _sMod.NameLen.Length
+        && bytesEqLit src _sMod.NameOff.[mi] _sMod.NameLen.[mi] "ReplyToken"
+        && (bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] "reply" || bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] "resolveFault")
+
 /// `acCheckParamTokens` for the parameters of declaration `dn` (no-op for `DeclDo`).
 let acCheckReplyParams (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if dn >= 0 && dn < ast.Kind.Length && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
@@ -10760,7 +10774,7 @@ let acCheckActorPhaseA (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
             if not skip && dn >= 0 && dn < ast.Kind.Length && ((int ast.Kind.[dn]) = (int NodeKind.DeclFn) || (int ast.Kind.[dn]) = (int NodeKind.DeclDo)) then
                 let body = ast.F5.[dn]
                 if body >= 0 && body < ast.Kind.Length && acSeenInsert seen dn then
-                    acCheckReplyParams dn body src tok ast ex sym st
+                    if not (acFnIsReplyConsumer fi src sym) then acCheckReplyParams dn body src tok ast ex sym st
                     acCheckReplyBindersAt body ast.Kind.Length body src tok ast ex sym st
                     acCheckFrameOrigins body body src tok ast ex sym st
                     acCheckStepOriginsAt body ast.Kind.Length body src tok ast ex sym st
