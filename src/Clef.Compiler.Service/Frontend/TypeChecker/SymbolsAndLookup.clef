@@ -911,6 +911,8 @@ let tcFnAccessLevel (flags: int) (ownerMod: int) (sym: SymStore) : int =
 /// Emit `CLEF6002` when function/member `fi` is not accessible at byte offset `useOff`.
 /// @spec-rule: rule.accessibility.enforced@0161, rule.accessibility.private-file-or-block@0161
 /// @spec-diag: CLEF6002@0161
+/// @spec-rule: rule.module.strict-file-order@0160, rule.scope.name-used-in-scope@0046
+/// @spec-diag: CLEF4050@0046
 let tcCheckFnAccess (fi: int) (useOff: int) (useLen: int) (sym: SymStore) (st: int array) : unit =
     if fi >= 0 && fi < SYM_FN_CAP then
         let _sFn = sym.Core.Fn
@@ -920,6 +922,12 @@ let tcCheckFnAccess (fi: int) (useOff: int) (useLen: int) (sym: SymStore) (st: i
         let acc = tcFnAccessLevel flags ownerMod sym
         if acc > 0 && not (tcCanAccess acc ownerMod _sFn.NameOff.[fi] useOff sym st) then
             reportOblDiagAt "CLEF6002 [SymbolNotAccessible]: declaration is not accessible from this scope" useOff useLen (int DiagKind.AccessNotAccessible) sym st
+        elif _sFn.ParamCnt.[fi] = 0 && not (hasFnFlag flags FnFlag.Erased) && not (hasAnyForeignFnFlag flags) then
+            let current = st.[stSlotIdx StateSlot.CurFn]
+            if current >= 0 && current < _sFn.Flags.Length && _sFn.ParamCnt.[current] = 0 &&
+               not (hasFnFlag _sFn.Flags.[current] FnFlag.Lambda) && not (hasFnFlag _sFn.Flags.[current] FnFlag.Erased) &&
+               _sFn.NameLen.[current] > 0 && (_sFn.NameOff.[fi] > useOff || current = fi) then
+                reportOblDiagAtAux "CLEF4050 [ValueNotInScope]: invalid module value dependency" useOff useLen (int DiagKind.ValueNotInScope) current sym st
 
 /// Effective accessibility level (`0 = public`, `1 = internal`, `2 = private`) of record `ri`.
 let tcRecAccessLevel (ri: int) (sym: SymStore) : int =

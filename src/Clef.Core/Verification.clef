@@ -43,7 +43,7 @@ module Trace =
     /// @param expr: Expression whose execution trace is captured.
     /// @returns: Erased execution trace handle.
     [<ClefIntrinsic("Trace.of")>]
-    val of<'T> (expr: 'T) : 'T
+    val ``of``<'T> (expr: 'T) : 'T
 
     /// Asserts that traces `t1` and `t2` take identical control-flow branches (secret-independent branching).
     /// @param t1: First execution trace.
@@ -78,7 +78,7 @@ module Distribution =
     /// @param expr: Randomized computation.
     /// @returns: Erased output distribution.
     [<ClefIntrinsic("Distribution.of")>]
-    val of<'T> (expr: 'T) : 'T
+    val ``of``<'T> (expr: 'T) : 'T
 
     /// Asserts `(epsilon, delta)`-differential privacy divergence bound between neighboring output distributions `d1` and `d2`.
     /// @param d1: Distribution on first dataset.

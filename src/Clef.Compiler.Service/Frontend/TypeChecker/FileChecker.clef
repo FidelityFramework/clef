@@ -555,11 +555,54 @@ let tcDeclOpenBadTok (dn: int) (userOff: int) (src: int array) (tok: TokenSoA) (
                 t <- t + 1
             hit
 
-/// Rejects user `open` declarations targeting prelude internal runtime modules across top-level and nested modules.
+/// Match the complete path against a file header or a chain of nested modules.
+/// @spec-rule: rule.module.open-modules-only@0202, rule.module.open.imports@0160
+let rec tcOpenPathExists (first: int) (last: int) (start: int) (count: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    require (rem >= 0)
+    decreases rem
+    let mutable found = false
+    if rem > 0 && first >= 0 && first <= last && last < tok.Kind.Length && start >= 0 && count > 0 && start <= ex.Length - count then
+        let mutable i = 0
+        while i < count && not found do
+            invariant (0 <= i && i <= count)
+            decreases (count - i)
+            let node = ex.[start + i]
+            if node >= 0 && node < ast.Kind.Length then
+                if ast.Kind.[node] = NodeKind.DeclModHdr then
+                    let tail = ast.F2.[node].Idx
+                    let mutable head = tail
+                    while head >= 2 && head < first && head - 2 > ast.F1.[node].Idx && tok.Kind.[head - 1] = TokenKind.Dot do
+                        decreases head
+                        head <- head - 2
+                    if head > ast.F1.[node].Idx && tail < first && head >= 0 && tail - head <= last - first then
+                        let mutable a = head
+                        let mutable equal = true
+                        while a <= tail && equal do
+                            let b = first + (a - head)
+                            equal <- bytesEq src (tokStart tok a) (tokLen tok a) src (tokStart tok b) (tokLen tok b)
+                            a <- a + 2
+                        if equal then
+                            let next = first + (tail - head) + 2
+                            if next > last then found <- true
+                            else
+                                let mutable stop = i + 1
+                                while stop < count && ast.Kind.[ex.[start + stop]] <> NodeKind.DeclModHdr do
+                                    decreases (count - stop)
+                                    stop <- stop + 1
+                                found <- tcOpenPathExists next last (start + i + 1) (stop - i - 1) (rem - 1) src tok ast ex
+                elif ast.Kind.[node] = NodeKind.DeclMod then
+                    let name = ast.F1.[node].Idx
+                    if name >= 0 && name < first && bytesEq src (tokStart tok name) (tokLen tok name) src (tokStart tok first) (tokLen tok first) then
+                        found <- first = last || tcOpenPathExists (first + 2) last ast.F2.[node].Idx ast.F3.[node].Idx (rem - 1) src tok ast ex
+            i <- i + 1
+    found
+
+/// @spec-rule: rule.module.strict-file-order@0160, rule.scope.name-used-in-scope@0046
+/// @spec-diag: CLEF4050@0046
 let rec tcFenceOpenDecls (dStart: int) (dCnt: int) (userOff: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0)
     decreases rem
-    if userOff > 0 && dStart >= 0 && dCnt > 0 && dStart + dCnt <= ex.Length then
+    if dStart >= 0 && dCnt > 0 && dStart + dCnt <= ex.Length then
         let mutable i = 0
         while i < dCnt do
             invariant (0 <= i && i <= dCnt)
@@ -571,6 +614,16 @@ let rec tcFenceOpenDecls (dStart: int) (dCnt: int) (userOff: int) (rem: int) (sr
                     let bt = tcDeclOpenBadTok dn userOff src tok ast sym st
                     if bt >= 0 && bt < tok.Kind.Length then
                         reportOblDiagAtAux "CCS0039 [InaccessibleModule]: module is internal to the Clef.Core runtime and is not accessible from user code" (tokStart tok bt) (tokLen tok bt) (int DiagKind.UndefIdent) DIAG_AUX_INTERNAL_MODULE sym st
+                    elif ast.Aux.[dn] = 0 then
+                        let first = ast.F2.[dn].Idx
+                        let last = ast.F1.[dn].Idx
+                        if first >= 0 && first <= last && last < tok.Kind.Length && tokStart tok first >= userOff then
+                            let ns = tokStart tok first
+                            let nl = tokLen tok first
+                            let local = if first = last then findMod src sym st ns nl else -1
+                            let known = first = last && (isBuiltinModName src ns nl || (local >= 0 && sym.Core.Mod.NameOff.[local] < ns))
+                            if not known && not (tcOpenPathExists first last st.[stSlotIdx StateSlot.DeclStart] st.[stSlotIdx StateSlot.DeclCnt] tok.Kind.Length src tok ast ex) then
+                                reportOblDiagAt "CLEF4050 [ModuleNotInScope]: no module is in scope for this import" ns (tokStart tok last + tokLen tok last - ns) (int DiagKind.ModuleNotInScope) sym st
                 elif dk = (int NodeKind.DeclMod) && rem > 0 then
                     tcFenceOpenDecls ast.F2.[dn].Idx ast.F3.[dn].Idx userOff (rem - 1) src tok ast ex sym st
             i <- i + 1
@@ -578,8 +631,7 @@ let rec tcFenceOpenDecls (dStart: int) (dCnt: int) (userOff: int) (rem: int) (sr
 /// Rejects user `open` directives referencing the prelude's internal runtime modules. Expression-level accesses
 /// (including parenthesized forms) are enforced semantically during type checking (`ExprChecker`).
 let tcFenceRuntimeModules (dStart: int) (dCnt: int) (userOff: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    if userOff > 0 then
-        tcFenceOpenDecls dStart dCnt userOff 8 src tok ast ex sym st
+    tcFenceOpenDecls dStart dCnt userOff ast.Kind.Length src tok ast ex sym st
 
 /// @spec-rule: rule.contracts.position-permitted@0012, rule.module.strict-file-order@0160, rule.signature.conformance@0162, rule.signature.hides-unlisted@0162, rule.module.do.unit-type@0163
 /// @spec-diag: CLEF3049@0183, CLEF3050@0132, CLEF4002@0150, CLEF4018@0163, CLEF5002@0159, CLEF5006@0159, CLEF6012@0162

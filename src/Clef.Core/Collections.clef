@@ -122,7 +122,7 @@ module List =
     /// @param source: Source array or view.
     /// @returns: Immutable list with identical elements in order.
     [<ClefIntrinsic("List.of")>]
-    val of<'T> (source: 'T array) : list<'T>
+    val ``of``<'T> (source: 'T array) : list<'T>
 
     /// Returns the number of elements in `xs`.
     /// @param xs: Input immutable list.

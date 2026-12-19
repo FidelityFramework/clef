@@ -514,46 +514,45 @@ let isRecordBraceLookahead (tok: TokenSoA) (st: int array) : bool =
             steps <- steps + 1
         isRec
 
-// Type expression parser returning a Type AST node:
-// mode = 0 : function arrow type `T1 -> T2 -> R`
-/// Consume one closing `>` in nested generic type syntax, splitting `>>>` (`TK_SHR`) and `>>` (`TK_COMPOSE_R`) in-place when closing `Option<Option<int>>`.
-let expectTypeGtAst (tok: TokenSoA) (ast: AstSoA) (st: int array) : unit =
-    let k = curKind tok st
-    if k = (int TokenKind.Gt) then
-        let _ = advance tok st
-        ()
-    elif k = (int TokenKind.Shr) || k = (int TokenKind.ComposeR) then
-        let pos = curTok st
-        let remLen = tok.Len.[pos].Pos
-        if remLen > 1 then
-            tok.Start.[pos] <- sourceOffset (tok.Start.[pos].Pos + 1)
-            tok.Len.[pos] <- sourceOffset (remLen - 1)
-            if remLen - 1 = 1 then tok.Kind.[pos] <- TokenKind.Gt
-            elif remLen - 1 = 2 then tok.Kind.[pos] <- TokenKind.ComposeR
+/// Keep maximal operator tokens intact outside a type argument list.
+/// @spec-rule: rule.lexical.longest-match@0018, rule.type.named.argument-count@0026
+let isTypeClose (src: int array) (tok: TokenSoA) (p: int) : bool =
+    let k = tokKind tok p
+    if k = int TokenKind.CustomOp then
+        let s = tokStart tok p
+        let l = tokLen tok p
+        let mutable i = 0
+        if s >= 0 && l > 0 && s <= src.Length - l then
+            while i < l && src.[s + i] = 62 do
+                invariant (0 <= i && i <= l)
+                decreases (l - i)
+                i <- i + 1
+        l > 0 && i = l
+    else k = int TokenKind.Gt || k = int TokenKind.Shr || k = int TokenKind.ComposeR
+
+let consumeTypeClose (src: int array) (tok: TokenSoA) (st: int array) : bool =
+    let p = curTok st
+    if p < 0 || p >= tok.Kind.Length || not (isTypeClose src tok p) then false
+    else
+        let remaining = tokLen tok p - 1
+        if remaining > 0 then
+            tok.Start.[p] <- sourceOffset (tokStart tok p + 1)
+            tok.Len.[p] <- sourceOffset remaining
+            if remaining = 1 then tok.Kind.[p] <- TokenKind.Gt
+            elif remaining = 2 then tok.Kind.[p] <- TokenKind.ComposeR
+            elif remaining = 3 then tok.Kind.[p] <- TokenKind.Shr
         else
             let _ = advance tok st
             ()
-    else
+        true
+
+let expectTypeGtAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) : unit =
+    if not (consumeTypeClose src tok st) then
         let _ = expectAst tok ast st (int TokenKind.Gt)
         ()
 
-let expectTypeGt (tok: TokenSoA) (st: int array) : unit =
-    let k = curKind tok st
-    if k = (int TokenKind.Gt) then
-        let _ = advance tok st
-        ()
-    elif k = (int TokenKind.Shr) || k = (int TokenKind.ComposeR) then
-        let pos = curTok st
-        let remLen = tok.Len.[pos].Pos
-        if remLen > 1 then
-            tok.Start.[pos] <- sourceOffset (tok.Start.[pos].Pos + 1)
-            tok.Len.[pos] <- sourceOffset (remLen - 1)
-            if remLen - 1 = 1 then tok.Kind.[pos] <- TokenKind.Gt
-            elif remLen - 1 = 2 then tok.Kind.[pos] <- TokenKind.ComposeR
-        else
-            let _ = advance tok st
-            ()
-    else
+let expectTypeGt (src: int array) (tok: TokenSoA) (st: int array) : unit =
+    if not (consumeTypeClose src tok st) then
         let _ = expect tok st (int TokenKind.Gt)
         ()
 
@@ -816,16 +815,16 @@ let rec parseTypeRec (mode: TypeParseMode) (src: int array) (tok: TokenSoA) (ast
                 if tokEqLit src tok nameT "float" || tokEqLit src tok nameT "int" then
                     let _ = advance tok st
                     argStart <- curTok st
-                    while curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && curKind tok st <> (int TokenKind.Eof) do
+                    while not (isTypeClose src tok (curTok st)) && curKind tok st <> (int TokenKind.Eof) do
                         let _ = advance tok st
                     argCnt <- curTok st - argStart
                     isMeasSpan <- 1
-                    expectTypeGt tok st
+                    expectTypeGt src tok st
                 else
                     let _ = advance tok st
                     let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
                     let mutable moreArgs = true
-                    while moreArgs && curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && curKind tok st <> (int TokenKind.Eof) do
+                    while moreArgs && not (isTypeClose src tok (curTok st)) && curKind tok st <> (int TokenKind.Eof) do
                         let argTok = curTok st
                         let argIndex = st.[stSlotIdx StateSlot.StkTop] - baseTop
                         let signalMeasure = (argIndex = 1 || argIndex = 2) && tokEqLit src tok nameT "Signal"
@@ -856,7 +855,7 @@ let rec parseTypeRec (mode: TypeParseMode) (src: int array) (tok: TokenSoA) (ast
                             let _ = advance tok st
                         else
                             moreArgs <- false
-                    expectTypeGt tok st
+                    expectTypeGt src tok st
                     argCnt <- st.[(stSlotIdx StateSlot.StkTop)] - baseTop
                     argStart <- flushStkToEx stk ex st baseTop
             node <- allocAst ast st (int NodeKind.TyNamed) nameT argStart argCnt isMeasSpan 0
@@ -941,7 +940,7 @@ let parseGenericHeader (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let tpBase = st.[(stSlotIdx StateSlot.StkTop)]
     let mutable moreTp = true
     let mutable tpIter = 0
-    while moreTp && curKind tok st <> (int TokenKind.When) && curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && not (isCol0DeclStart tok st) && tpIter < 256 do
+    while moreTp && curKind tok st <> (int TokenKind.When) && not (isTypeClose src tok (curTok st)) && not (isCol0DeclStart tok st) && tpIter < 256 do
         invariant (0 <= tpIter && tpIter <= 256)
         decreases (256 - tpIter)
         let prefix = curTok st
@@ -992,7 +991,7 @@ let parseGenericHeader (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
         let _ = advance tok st
         let mutable moreCs = true
         let mutable csIter = 0
-        while moreCs && curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && not (isCol0DeclStart tok st) && csIter < 256 do
+        while moreCs && not (isTypeClose src tok (curTok st)) && not (isCol0DeclStart tok st) && csIter < 256 do
             invariant (0 <= csIter && csIter <= 256)
             decreases (256 - csIter)
             let mutable tpTok = -1
@@ -1063,7 +1062,7 @@ let parseGenericHeader (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                         let _ = advance tok st
                         let mutable moreLaw = true
                         let mutable lawIter = 0
-                        while moreLaw && curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && not (isCol0DeclStart tok st) &&
+                        while moreLaw && not (isTypeClose src tok (curTok st)) && not (isCol0DeclStart tok st) &&
                               not (curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "and") && lawIter < 256 do
                             invariant (0 <= lawIter && lawIter <= 256)
                             decreases (256 - lawIter)
@@ -1092,7 +1091,6 @@ let parseGenericHeader (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     ast.Aux.[cn] <- lawCnt
                     pushStk stk st cn
             else
-                // Non-closed-set constraint (e.g., `'T : equality`, `'T : comparison`, `'T : struct`)
                 if curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "equality" then
                     let eqTok = advance tok st
                     let mcn = allocAst ast st (int NodeKind.TyMemConstr) tpTok (-1) eqTok (-1) 2
@@ -1102,7 +1100,9 @@ let parseGenericHeader (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     let mcn = allocAst ast st (int NodeKind.TyMemConstr) tpTok (-1) cmpTok (-1) 3
                     pushStk stk st mcn
                 else
-                    while curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && not (isCol0DeclStart tok st) &&
+                    let bad = curTok st
+                    let _ = recordParseErrAst ast (tokStart tok bad) (tokLen tok bad) (int DiagKind.SyntaxExpr) st
+                    while not (isTypeClose src tok (curTok st)) && not (isCol0DeclStart tok st) &&
                           not (curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "and") do
                         let _ = advance tok st
                         ()
@@ -1114,7 +1114,7 @@ let parseGenericHeader (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
             csIter <- csIter + 1
     let csCnt = st.[(stSlotIdx StateSlot.StkTop)] - csBase
     let csStart = if csCnt > 0 then flushStkToEx stk ex st csBase else 0
-    expectTypeGtAst tok ast st
+    expectTypeGtAst src tok ast st
     outHdr.[0] <- tpStart
     outHdr.[1] <- tpCnt
     outHdr.[2] <- csStart
@@ -1492,6 +1492,39 @@ let rec parsePatRec (mode: PatParseMode) (src: int array) (tok: TokenSoA) (ast: 
             let _ = advance tok st
             allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
 
+let isQuotedName (src: int array) (tok: TokenSoA) (p: int) : bool =
+    let s = tokStart tok p
+    s >= 2 && s < src.Length && src.[s - 2] = 96 && src.[s - 1] = 96
+
+/// @spec-rule: rule.keyword.word-is-not-identifier@0016, rule.keyword.signature-word@0190, rule.keyword.reserved-not-used@0016
+/// @spec-diag: CLEF2005@0016
+let parseBindingName (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r < tok.Kind.Length)
+    let p = advance tok st
+    if p < 0 || p >= tok.Kind.Length then -1
+    else
+        let k = tok.Kind.[p]
+        let invalid =
+            if k <> TokenKind.Ident then k <> TokenKind.To && k <> TokenKind.Downto && k <> TokenKind.Begin && k <> TokenKind.Not
+            elif isQuotedName src tok p then false
+            else
+                match tokLen tok p with
+                | 2 -> tokEqLit src tok p "as" || tokEqLit src tok p "or"
+                | 3 -> tokEqLit src tok p "and"
+                | 6 -> tokEqLit src tok p "inline" || tokEqLit src tok p "member" || tokEqLit src tok p "public" || tokEqLit src tok p "static" || tokEqLit src tok p "struct"
+                | 7 -> tokEqLit src tok p "private"
+                | 8 -> tokEqLit src tok p "function" || tokEqLit src tok p "internal"
+                | 9 -> tokEqLit src tok p "signature"
+                | _ -> false
+        let reserved = k = TokenKind.Try || (k = TokenKind.Ident && not (isQuotedName src tok p) && (tokEqLit src tok p "break" || tokEqLit src tok p "finally" || tokEqLit src tok p "continue" || tokEqLit src tok p "tailcall"))
+        if reserved then
+            let _ = recordParseErrAst ast (tokStart tok p) (tokLen tok p) (int DiagKind.ReservedKeyword) st
+            ()
+        elif invalid then
+            let _ = recordParseErrAst ast (tokStart tok p) (tokLen tok p) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Ident) <<< 8)) st
+            ()
+        p
+
 /// @spec-rule: rule.inline-callback.arrow-chain-binding@0238
 let parseParam (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : int =
     if curKind tok st = (int TokenKind.Lparen) then
@@ -1576,7 +1609,7 @@ let parseParam (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (s
                 let _ = recordParseErrAst ast (tokStart tok cp) (tokLen tok cp) (int DiagKind.SyntaxExpr) st
                 allocAst ast st (int NodeKind.Param) (-1) (-1) attrFlags 0 0
             else
-                let nameTok = advance tok st
+                let nameTok = parseBindingName src tok ast st
                 let finalName = if tokEqLit src tok nameTok "_" then -1 else nameTok
                 let mutable ptyNode = -1
                 if curKind tok st = (int TokenKind.Colon) then
@@ -1594,7 +1627,7 @@ let parseParam (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (s
                 let _ = expectAst tok ast st (int TokenKind.Rparen)
                 allocAst ast st (int NodeKind.Param) finalName ptyNode attrFlags 0 0
     else
-        let nameTok = advance tok st
+        let nameTok = parseBindingName src tok ast st
         let finalName = if tokEqLit src tok nameTok "_" then -1 else nameTok
         allocAst ast st (int NodeKind.Param) finalName (-1) 0 0 0
 
@@ -1768,7 +1801,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                 let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
                 let mutable moreNames = true
                 while moreNames && curKind tok st <> (int TokenKind.Rparen) && not (isCol0DeclStart tok st) do
-                    let nt = advance tok st
+                    let nt = parseBindingName src tok ast st
                     let fn = if tokEqLit src tok nt "_" then -1 else nt
                     pushStk stk st fn
                     if curKind tok st = (int TokenKind.Comma) then
@@ -1837,7 +1870,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                         let _ = validateOpDefName nameTok src tok ast st
                         ()
                     else
-                        nameTok <- advance tok st
+                        nameTok <- parseBindingName src tok ast st
                     let finalName = if tokEqLit src tok nameTok "_" then -1 else nameTok
                     let pBase = st.[(stSlotIdx StateSlot.StkTop)]
                     while (curKind tok st = (int TokenKind.Lparen) || curKind tok st = (int TokenKind.Ident)) && not (isCol0DeclStart tok st) do
@@ -1950,7 +1983,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
                     let mutable moreNames = true
                     while moreNames && curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) do
-                        let nt = advance tok st
+                        let nt = parseBindingName src tok ast st
                         let fn = if tokEqLit src tok nt "_" then -1 else nt
                         pushStk stk st fn
                         if curKind tok st = (int TokenKind.Comma) then
@@ -1980,7 +2013,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     elif curKind tok st = (int TokenKind.Rec) then
                         isRec <- 1
                         let _ = advance tok st
-                    let nameTok = advance tok st
+                    let nameTok = parseBindingName src tok ast st
                     let finalName = if tokEqLit src tok nameTok "_" then -1 else nameTok
                     let pBase = st.[(stSlotIdx StateSlot.StkTop)]
                     while (curKind tok st = (int TokenKind.Lparen) || curKind tok st = (int TokenKind.Ident)) && not (curIsLineStart tok st) do
@@ -2099,7 +2132,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
             if isCol0DeclStart tok st then
                 recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SyntaxExpr) st
             else
-                let vTok = advance tok st
+                let vTok = parseBindingName src tok ast st
                 let finalVar = if tokEqLit src tok vTok "_" then -1 else vTok
                 if curKind tok st = (int TokenKind.In) then
                     // Comprehension-style universal `for <v> in <lo> .. <hi> -> <pred>` OR imperative/CE `for <v> in <lo> .. <hi> do <body>` / `for <v> in <xs> do <body>`
@@ -2365,7 +2398,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     let tBase = st.[(stSlotIdx StateSlot.StkTop)]
                     let mutable moreNames = true
                     while moreNames && curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) do
-                        let nt = advance tok st
+                        let nt = parseBindingName src tok ast st
                         let fn = if tokEqLit src tok nt "_" then -1 else nt
                         pushStk stk st fn
                         if curKind tok st = (int TokenKind.Comma) then
@@ -2394,7 +2427,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                         let tBase = st.[(stSlotIdx StateSlot.StkTop)]
                         let mutable moreNames = true
                         while moreNames && curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) do
-                            let nt = advance tok st
+                            let nt = parseBindingName src tok ast st
                             let fn = if tokEqLit src tok nt "_" then -1 else nt
                             pushStk stk st fn
                             if curKind tok st = (int TokenKind.Comma) then
@@ -2426,7 +2459,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
             let cCol = curCol tok st
             let kwTok = advance tok st
             let isBang = if k = (int TokenKind.UseBang) then 1 else 0
-            let nt = advance tok st
+            let nt = parseBindingName src tok ast st
             let fn = if tokEqLit src tok nt "_" then -1 else nt
             let _ = expect tok st (int TokenKind.Eq)
             let rhs = parseRec ParserMode.Block (cCol + 1) 0 src tok ast ex stk st
@@ -2955,7 +2988,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                         let _ = advance tok st
                         let taBase = st.[(stSlotIdx StateSlot.StkTop)]
                         let mutable moreTa = true
-                        while moreTa && curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && curKind tok st <> (int TokenKind.Eof) do
+                        while moreTa && not (isTypeClose src tok (curTok st)) && curKind tok st <> (int TokenKind.Eof) do
                             let aTy = parseType src tok ast ex stk st
                             pushStk stk st aTy
                             if curKind tok st = (int TokenKind.Comma) then
@@ -2963,7 +2996,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                                 ()
                             else
                                 moreTa <- false
-                        expectTypeGt tok st
+                        expectTypeGt src tok st
                         tArgCnt <- st.[(stSlotIdx StateSlot.StkTop)] - taBase
                         tArgStart <- flushStkToEx stk ex st taBase
             if tokEqLit src tok t "enum" && tArgCnt = 1 && curKind tok st = (int TokenKind.Lparen) then
@@ -3310,7 +3343,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                                 let _ = advance tok st
                                 let taBase = st.[(stSlotIdx StateSlot.StkTop)]
                                 let mutable moreTa = true
-                                while moreTa && curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && curKind tok st <> (int TokenKind.Eof) do
+                                while moreTa && not (isTypeClose src tok (curTok st)) && curKind tok st <> (int TokenKind.Eof) do
                                     let aTy = parseType src tok ast ex stk st
                                     pushStk stk st aTy
                                     if curKind tok st = (int TokenKind.Comma) then
@@ -3318,7 +3351,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                                         ()
                                     else
                                         moreTa <- false
-                                expectTypeGt tok st
+                                expectTypeGt src tok st
                                 fTaCnt <- st.[(stSlotIdx StateSlot.StkTop)] - taBase
                                 fTaStart <- flushStkToEx stk ex st taBase
                     node <- allocAst ast st (int NodeKind.Field) node fTok fTaStart 0 0
@@ -3351,7 +3384,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                 let saveErr = st.[(stSlotIdx StateSlot.ErrCnt)]
                 let fCol = curCol tok st
                 let _ = advance tok st
-                let vTok = advance tok st
+                let vTok = parseBindingName src tok ast st
                 let finalVar = if tokEqLit src tok vTok "_" then -1 else vTok
                 if curKind tok st = (int TokenKind.In) then
                     let _ = advance tok st
@@ -3789,7 +3822,7 @@ let parseModuleHeaderTraits (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
                     let _ = advance tok st
                     let _ = parseType src tok ast ex stk st
                     ta <- ta + 1
-                expectTypeGtAst tok ast st
+                expectTypeGtAst src tok ast st
         else
             let t = advance tok st
             if tokEqLit src tok t "ceBuilder" then
@@ -3842,7 +3875,7 @@ let parseModuleHeaderTraits (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
 /// @spec-rule: rule.accessibility.default-public@0161
 let accessModKindAt (src: int array) (tok: TokenSoA) (p: int) : int =
     ensure fun r -> 0 <= r && r <= 3
-    if tokKind tok p <> (int TokenKind.Ident) then 0
+    if tokKind tok p <> (int TokenKind.Ident) || isQuotedName src tok p then 0
     elif tokEqLit src tok p "private" then 1
     elif tokEqLit src tok p "internal" then 2
     elif tokEqLit src tok p "public" then 3
@@ -4103,12 +4136,12 @@ let parseContextualDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int 
         let bodyCol = curCol tok st
         let baseTop = st.[stSlotIdx StateSlot.StkTop]
         while bodyCol > headCol && curCol tok st >= bodyCol && curKind tok st <> (int TokenKind.Eof) && curKind tok st <> (int TokenKind.End) do
-            let member = curTok st
-            let memberOffset = contextualDeclNameOffset src tok member
-            if memberOffset > 0 && tokEqLit src tok member "basis" then
+            let memberTok = curTok st
+            let memberOffset = contextualDeclNameOffset src tok memberTok
+            if memberOffset > 0 && tokEqLit src tok memberTok "basis" then
                 parseBasisDecl src tok ast stk st memberOffset
             else
-                let _ = recordParseErrAst ast (tokStart tok member) (tokLen tok member) (int DiagKind.SyntaxExpr) st
+                let _ = recordParseErrAst ast (tokStart tok memberTok) (tokLen tok memberTok) (int DiagKind.SyntaxExpr) st
                 let _ = advance tok st
                 st.[stSlotIdx StateSlot.Pos] <- measureSpanEnd tok (curTok st) false false
         let count = st.[stSlotIdx StateSlot.StkTop] - baseTop
@@ -4165,7 +4198,7 @@ let parseSigBlock (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
             if isCtxModifierBeforeIdent src tok st "gradeZero" then
                 let _ = advance tok st
                 ()
-            let vTok = advance tok st
+            let vTok = parseBindingName src tok ast st
             let hdrOut = Array.zeroCreate 4
             if curKind tok st = (int TokenKind.Lt) then
                 parseGenericHeader src tok ast ex stk st hdrOut
@@ -4380,7 +4413,7 @@ let applyTopModuleTraits (ast: AstSoA) (mh: int) (outM: int array) : unit =
 /// Parse `NAME [: type] = expr` of a compile-time literal (`let literal NAME = ...` or bootstrap `let literal NAME = ...`)
 /// into a `DeclLit` node.
 let parseLitDeclTail (letCol: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : int =
-    let nameTok = advance tok st
+    let nameTok = parseBindingName src tok ast st
     let mutable tyNode = -1
     if curKind tok st = (int TokenKind.Colon) then
         let _ = advance tok st
@@ -5599,7 +5632,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                     if isCtxModifierBeforeIdent src tok st "gradeZero" then
                         let _ = advance tok st
                         isGradeZero <- 1
-                    let nameTok = advance tok st
+                    let nameTok = parseBindingName src tok ast st
                     if isExtern = 1 then
                         let finalSymTok = if cSymTok >= 0 then cSymTok else nameTok
                         let badSym = isReservedRuntimeSym src tok finalSymTok (cSymTok >= 0)
@@ -5680,7 +5713,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                     if curKind tok st = (int TokenKind.Rec) then
                         isRec <- 1
                         let _ = advance tok st
-                    let nameTok = advance tok st
+                    let nameTok = parseBindingName src tok ast st
                     let hdrOut = Array.zeroCreate 4
                     if curKind tok st = (int TokenKind.Lt) then
                         parseGenericHeader src tok ast ex stk st hdrOut
@@ -5871,7 +5904,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                             let _ = advance tok st
                             opDefFlags <- validateOpDefName nameTok src tok ast st
                         else
-                            nameTok <- advance tok st
+                            nameTok <- parseBindingName src tok ast st
                         let hdrOut = Array.zeroCreate 4
                         if curKind tok st = (int TokenKind.Lt) then
                             parseGenericHeader src tok ast ex stk st hdrOut

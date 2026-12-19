@@ -1,0 +1,25 @@
+module ModuleScope
+
+/// @spec-test: rule.accessibility.enforced@0161, rule.accessibility.private-file-or-block@0161
+let private secret = 41
+let internal offset = 1
+let public answer = secret + offset
+
+module Helpers =
+    let private bias = 2
+    let add (x: int) : int = x + bias
+
+open Helpers
+
+/// @spec-test: rule.generic-parameter.list.constraints-given@0120
+let less<'T when 'T : comparison> (x: 'T) (y: 'T) : bool = x < y
+let same<'T when 'T : equality> (x: 'T) (y: 'T) : bool = x = y
+
+/// @spec-test: rule.keyword.word-is-not-identifier@0016, rule.module.open.imports@0160, rule.module.strict-file-order@0160
+let evaluate (whenReady: int) : int =
+    let matchCount = add whenReady
+    if less 41 answer && same answer 42 then matchCount else -1
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    if evaluate 40 = 42 then 0 else 1

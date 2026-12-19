@@ -133,7 +133,7 @@ try {
         @{ Name = 'Array.zeroCreate'; Line = 7; Token = 'zeroCreate'; ExpectFile = 'Collections.clef'; ExpectLineText = 'val zeroCreate' },
         @{ Name = 'Bits.shrUnsigned'; Line = 8; Token = 'shrUnsigned'; ExpectFile = 'BitsAndSimd.clef'; ExpectLineText = 'val shrUnsigned' },
         @{ Name = 'Format.char'; Line = 9; Token = 'char'; ExpectFile = 'TextAndIO.clef'; ExpectLineText = 'val char' },
-        @{ Name = 'List.of'; Line = 10; Token = 'of'; ExpectFile = 'Collections.clef'; ExpectLineText = 'val of' },
+        @{ Name = 'List.of'; Line = 10; Token = 'of'; ExpectFile = 'Collections.clef'; ExpectLineText = 'val ``of``<''T> (source: ''T array) : list<''T>' },
         @{ Name = 'abs'; Line = 11; Token = 'abs'; ExpectFile = 'Primitives.clef'; ExpectLineText = 'val abs' },
         @{ Name = 'Platform.wordSize'; Line = 12; Token = 'wordSize'; ExpectFile = 'Verification.clef'; ExpectLineText = 'val wordSize' },
         @{ Name = 'StructOfArrays.fillColumn'; Line = 14; Token = 'fillColumn'; ExpectFile = 'StructOfArrays.clef'; ExpectLineText = 'let inline fillColumn' },
@@ -165,7 +165,7 @@ try {
         }
         $targetLines = [System.IO.File]::ReadAllLines($fsPath)
         $actualLine = if ($lineNum -ge 0 -and $lineNum -lt $targetLines.Length) { $targetLines[$lineNum] } else { '' }
-        if ($actualLine -notlike "*$($chk.ExpectLineText)*") {
+        if (-not $actualLine.Contains($chk.ExpectLineText)) {
             Write-Host "FAIL def $($chk.Name): line $lineNum was '$actualLine', expected '*$($chk.ExpectLineText)*'" -ForegroundColor Red
             $failed++
         } else {

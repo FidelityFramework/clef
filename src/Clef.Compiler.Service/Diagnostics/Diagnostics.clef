@@ -123,6 +123,8 @@ let diagSeverityStr (diagId: int) (aux: int) : string =
 
 /// @spec-rule: rule.party.violation-is-diagnosed@0002, rule.phase.diagnosed-at-compile-time@0008, rule.power.measure-needs-constant@0126, rule.module.require-qualified-access.no-open@0160, rule.struct.not-cyclic-by-value@0139, rule.struct.records-and-unions-only@0139, rule.inline-callback.parameter-only@0238, rule.use.no-escape@0144, rule.use.requires-disposable@0144, rule.use.no-manual-dispose@0224, rule.no-copy.requires-struct@0142, rule.no-copy.no-implicit-copy@0142, rule.require-qualified-access.case-alone-in-pattern@0074, rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075, rule.incremental.equality-required@0149, rule.comparison.incremental-refused@0149, rule.comparison.observable-refused@0179, rule.rpc.deadlock-refused@0173, rule.rpc.unresolved-supervised@0173, rule.durability.capability-required@0215, rule.prospero.gen-wrap-bounded@0227, rule.prospero.foreign-handle-confinement@0227, rule.prospero.turn-fuel-opaque-ffi@0227, rule.prospero.platform-async-quiescence@0227, rule.prospero.stale-incarnation-refused@0227, rule.prospero.no-data-plane-contention@0227, rule.dcont.vc-state@0228, rule.dcont.vc-one@0228, rule.dcont.vc-multi@0228, rule.dcont.vc-abort-drop@0228, rule.rpc.reply-token-consumed@0228, rule.rpc.reply-token-no-double-use@0228, rule.pat-protocol.star-free@0229, rule.pat-protocol.multiset-conformance@0229, rule.pat-protocol.selective-receive-table@0229, rule.reactor.associative-join@0230
 /// @spec-diag: CLEF1001@0231, CLEF4032@0126, CLEF6008@0160, CLEF3013@0139, CLEF3014@0139, CLEF6014@0238, CLEF4016@0224, CLEF4017@0144, CLEF4061@0224, CLEF3015@0142, CLEF4049@0142, CLEF4059@0184, CLEF4008@0179, CLEF3051@0125, CLEF4035@0134, CLEF4036@0185, CLEF3066@0171, CLEF3067@0171, CLEF3068@0226, CLEF3064@0233, CLEF7009@0173, CLEF7010@0173, CLEF7011@0215, CLEF7029@0227, CLEF7030@0227, CLEF7031@0227, CLEF7032@0227, CLEF7033@0227, CLEF7034@0227, CLEF7035@0228, CLEF7036@0228, CLEF7037@0228, CLEF7038@0228, CLEF7039@0228, CLEF7040@0228, CLEF7041@0229, CLEF7042@0229, CLEF7043@0229, CLEF4062@0230
+/// @spec-rule: rule.scope.name-used-in-scope@0046
+/// @spec-diag: CLEF4050@0046
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
     | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
@@ -236,6 +238,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.BareWireAxisStrideMismatch -> "CCS8567"
     | DiagKind.ReservedRuntimeExtern -> "CCS8428"
     | DiagKind.LexTabChar -> "CLEF2009"
+    | DiagKind.ReservedKeyword -> "CLEF2005"
     | DiagKind.BorrowAliasingWrite -> "CLEF7002"
     | DiagKind.DirectiveNotAlone -> "CLEF2001"
     | DiagKind.CompSymbolUndeclared -> "CLEF2010"
@@ -308,6 +311,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.InvalidEntryPoint -> "CLEF6010"
     | DiagKind.CyclicMeasureAbbreviation -> "CLEF3052"
     | DiagKind.MeasureNotInScope -> "CLEF3053"
+    | DiagKind.ModuleNotInScope | DiagKind.ValueNotInScope -> "CLEF4050"
     | DiagKind.ScaleCycleNeedsDimension -> "CLEF3061"
     | _ -> "CCS0001"
 
@@ -321,6 +325,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.CoreRestrictedAttr -> "CoreRestrictedAttribute"
     | DiagKind.ReservedRuntimeExtern -> "ReservedRuntimeExtern"
     | DiagKind.LexTabChar -> "LexTabCharacter"
+    | DiagKind.ReservedKeyword -> "ReservedKeyword"
     | DiagKind.BorrowAliasingWrite -> "OverlappingMutableBorrow"
     | DiagKind.DirectiveNotAlone -> "DirectiveNotAlone"
     | DiagKind.CompSymbolUndeclared -> "UndeclaredCompilationSymbol"
@@ -527,6 +532,8 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.InvalidEntryPoint -> "InvalidEntryPoint"
     | DiagKind.CyclicMeasureAbbreviation -> "CyclicMeasureAbbreviation"
     | DiagKind.MeasureNotInScope -> "MeasureNotInScope"
+    | DiagKind.ModuleNotInScope -> "ModuleNotInScope"
+    | DiagKind.ValueNotInScope -> "ValueNotInScope"
     | DiagKind.ScaleCycleNeedsDimension -> "ScaleCycleNeedsDimension"
     | _ -> "TypeMismatch"
 
@@ -695,6 +702,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.SyntaxOffside -> "Syntax error: unexpected indentation (offside rule)"
     | DiagKind.LexInvalidEscape -> "Invalid escape sequence in string literal"
     | DiagKind.LexTabChar -> "Tab character (U+0009) is forbidden as whitespace in Clef source"
+    | DiagKind.ReservedKeyword -> "A reserved keyword cannot be used as a binding name"
     | DiagKind.BorrowAliasingWrite -> "Overlapping borrows with at least one mutable access are forbidden at a single call site"
     | DiagKind.DirectiveNotAlone -> "Conditional compilation directive must appear alone on its line (only leading/trailing spaces and an optional line comment are permitted)"
     | DiagKind.CompSymbolUndeclared -> "Compilation symbol tested in `#if` is neither a built-in (`FIDELITY`, `COMPILED`), listed in `[compilation] known_defines`, nor defined via `[compilation] defines` / `--define`"
@@ -779,6 +787,8 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.InvalidEntryPoint -> "An explicit entry point must be a single module-level function with a valid argument and an integer result"
     | DiagKind.CyclicMeasureAbbreviation -> "A measure abbreviation leads back to itself"
     | DiagKind.MeasureNotInScope -> "No measure definition is in scope for this name"
+    | DiagKind.ModuleNotInScope -> "No module is in scope for this import"
+    | DiagKind.ValueNotInScope -> "A module value cannot depend on itself or on a later value"
     | DiagKind.ScaleCycleNeedsDimension -> "Declare a dimension on at least one measure in this scale cycle"
     | DiagKind.TypeMismatch ->
         if aux = -1 then "Turn fuel can be neither elided nor charged at run time (a turn must make direct calls only, with no operation of unknown cost)"
@@ -1339,10 +1349,12 @@ let diagFormatRichMessage (src: int array) (off: int) (len: int) (diagId: int) (
         let baseMsg = diagMessageStr diagId aux
         let wantsName =
             match toDiagKind diagId with
+            | DiagKind.ModuleNotInScope | DiagKind.ValueNotInScope -> true
             | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefType | DiagKind.UndefField | DiagKind.UndefBuiltin | DiagKind.GradeZero | DiagKind.WidthNamedType | DiagKind.SigConform | DiagKind.OpaqueType | DiagKind.AccessImmut | DiagKind.AccessWiden | DiagKind.AccessWriteOnly | DiagKind.UnknownAttr | DiagKind.DuplicateDecl | DiagKind.ImmutBinding -> true
             | _ -> false
-        if wantsName && diagIsCleanIdent src off len then
-            let mbuf : int array = Array.zeroCreate 512
+        let path = diagId = int DiagKind.ModuleNotInScope && off >= 0 && len > 0 && len <= src.Length - off
+        if path || (wantsName && diagIsCleanIdent src off len) then
+            let mbuf : int array = Array.zeroCreate (max 512 (len + baseMsg.Length + 8))
             let mpos : int array = Array.zeroCreate 1
             bufEmitStr mbuf mpos baseMsg
             bufEmitStr mbuf mpos " ('"
@@ -1367,7 +1379,20 @@ let diagMissingCase (src: int array) (typeOff: int) (typeLen: int) (caseOff: int
         bufToString mbuf mpos.[0]
 
 let diagFormatRichMessageEx (src: int array) (sym: SymStore) (off: int) (len: int) (diagId: int) (aux: int) : string =
-    if diagId = (int DiagKind.UncoveredUnionCase) && aux >= 0 && aux < sym.Core.DuCase.NameOff.Length then
+    if diagId = int DiagKind.ValueNotInScope && aux >= 0 && aux < sym.Core.Fn.NameOff.Length then
+        let owner = sym.Core.Fn.NameOff.[aux]
+        let size = sym.Core.Fn.NameLen.[aux]
+        if owner >= 0 && size > 0 && owner <= src.Length - size && off >= 0 && len > 0 && off <= src.Length - len then
+            let buf : int array = Array.zeroCreate (max 0 (size + len + 128))
+            let pos : int array = Array.zeroCreate 1
+            bufEmitStr buf pos "Module value '"
+            bufEmitSlice buf pos src owner size
+            bufEmitStr buf pos "' depends on '"
+            bufEmitSlice buf pos src off len
+            bufEmitStr buf pos "' before it is in scope"
+            bufToString buf pos.[0]
+        else diagMessageStr diagId aux
+    elif diagId = (int DiagKind.UncoveredUnionCase) && aux >= 0 && aux < sym.Core.DuCase.NameOff.Length then
         let cases = sym.Core.DuCase
         let types = sym.Core.Du
         let owner = cases.DuId.[aux]

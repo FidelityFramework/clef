@@ -226,6 +226,17 @@ let validateStrEscape (src: int array) (n: int) (escPos: int) (tok: TokenSoA) (s
     else
         2
 
+/// @spec-rule: rule.lexical.longest-match@0018, rule.keyword.word-is-not-identifier@0016
+let quotedNameEnd (src: int array) (start: int) (n: int) : int =
+    require (0 <= start && start <= n && n <= src.Length)
+    ensure fun r -> start <= r && r <= n
+    let mutable i = start
+    while i < n && src.[i] <> 9 && src.[i] <> 10 && src.[i] <> 13 && not (src.[i] = 96 && i + 1 < n && src.[i + 1] = 96) do
+        invariant (start <= i && i <= n)
+        decreases (n - i)
+        i <- i + 1
+    i
+
 /// @spec-rule: rule.lexical.longest-match@0018, rule.lexical.trivia-is-discarded@0014, rule.whitespace.no-tab@0018, rule.literal.numeric.integer-before-range@0017, rule.comment.block-nests@0018, rule.comment.no-literal-inside@0018, rule.comment.order-of-preference@0018, rule.operator.keyword-wins@0020, rule.interpolated-string.brace@0079, rule.interpolated-string.balanced-holes@0182, rule.type.not-inspected-at-run-time@0023
 /// @spec-diag: CLEF2009@0018
 let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st: int array) : unit =
@@ -315,6 +326,21 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 i <- i + 2
                 while i < n && src.[i] <> 10 do
                     i <- i + 1
+        elif c = 96 && i + 1 < n && src.[i + 1] = 96 then
+            let s = i
+            let content = s + 2
+            if content >= 0 && content <= n && n <= src.Length then
+                i <- quotedNameEnd src content n
+            else
+                i <- n
+            if i + 1 < n && src.[i] = 96 && src.[i + 1] = 96 then
+                if i > s + 2 then pushTok tok st (int TokenKind.Ident) (s + 2) (i - s - 2) col atLineStart
+                else emitLexErr tok s 4 (int DiagKind.SyntaxChar) st
+                i <- i + 2
+            else
+                emitLexErr tok s (i - s) (int DiagKind.SyntaxChar) st
+            col <- col + (i - s)
+            atLineStart <- 0
         elif isIdentStart c then
             let s = i
             let scol = col
