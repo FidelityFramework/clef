@@ -174,7 +174,7 @@ let isReservedRuntimeLib (src: int array) (tok: TokenSoA) (t: int) : bool =
     else
         let off = rtTokInnerStart src tok t true
         let len = rtTokInnerLen src tok t true
-        rtSliceEqLower src off len "clef_rt"
+        rtSliceEqLower src off len "clef_rt" || rtSliceEqLower src off len "composer_host"
 
 let isReservedRuntimeSym (src: int array) (tok: TokenSoA) (t: int) (isStr: bool) : bool =
     if t < 0 then false
@@ -185,10 +185,12 @@ let isReservedRuntimeSym (src: int array) (tok: TokenSoA) (t: int) (isStr: bool)
         rtSlicePrefixLower src off len "__clef_"
         || rtSlicePrefixLower src off len "_clef_"
         || rtSlicePrefixLower src off len "__phg_"
+        || rtSlicePrefixLower src off len "__composer_win_"
+        || rtSlicePrefixLower src off len "__composer_posix_"
 
 /// Allowlist of compiler-internal runtime hooks:
 ///   trust = 1 (`Clef.Arena/VmSoaArena.clef`): virtual-memory SoA reservation hooks only
-///   trust = 2 (`Composer.Hosting/HostPlatform.clef`): LLVM-C object emission hook only
+///   trust = 2 (`Composer.Hosting/HostPlatform.clef`): LLVM-C emission and portable host imports
 let isAllowlistedRuntimeSym (src: int array) (tok: TokenSoA) (t: int) (trust: int) : bool =
     if t < 0 || tokKind tok t <> (int TokenKind.Str) then false
     else
@@ -201,6 +203,35 @@ let isAllowlistedRuntimeSym (src: int array) (tok: TokenSoA) (t: int) (trust: in
             || rtSliceEqExact src off len "__clef_vm_release_i64"
         elif trust = 2 then
             rtSliceEqExact src off len "__clef_llvm_emit_obj"
+            || rtSliceEqExact src off len "__composer_posix_symlink"
+            || rtSliceEqExact src off len "__composer_posix_fork"
+            || rtSliceEqExact src off len "__composer_posix_waitpid"
+            || rtSliceEqExact src off len "__composer_posix_execvp"
+            || rtSliceEqExact src off len "__composer_posix_poll"
+            || rtSliceEqExact src off len "__composer_posix_clock_gettime"
+            || rtSliceEqExact src off len "__composer_posix_readlink"
+            || rtSliceEqExact src off len "__composer_posix_mkdir"
+            || rtSliceEqExact src off len "__composer_posix_rmdir"
+            || rtSliceEqExact src off len "__composer_win_CopyFileA"
+            || rtSliceEqExact src off len "__composer_win_MoveFileExA"
+            || rtSliceEqExact src off len "__composer_win_CreateProcessA"
+            || rtSliceEqExact src off len "__composer_win_WaitForSingleObject"
+            || rtSliceEqExact src off len "__composer_win_GetExitCodeProcess"
+            || rtSliceEqExact src off len "__composer_win_CloseHandle"
+            || rtSliceEqExact src off len "__composer_win_CreateFileA"
+            || rtSliceEqExact src off len "__composer_win_GetStdHandle"
+            || rtSliceEqExact src off len "__composer_win_GetModuleFileNameA"
+            || rtSliceEqExact src off len "__composer_win_GetEnvironmentVariableA"
+            || rtSliceEqExact src off len "__composer_win_GetTempPathA"
+            || rtSliceEqExact src off len "__composer_win_GetCurrentProcessId"
+            || rtSliceEqExact src off len "__composer_win_GetFileAttributesA"
+            || rtSliceEqExact src off len "__composer_win_CreateDirectoryA"
+            || rtSliceEqExact src off len "__composer_win_FindFirstFileA"
+            || rtSliceEqExact src off len "__composer_win_FindNextFileA"
+            || rtSliceEqExact src off len "__composer_win_FindClose"
+            || rtSliceEqExact src off len "__composer_win_PeekNamedPipe"
+            || rtSliceEqExact src off len "__composer_win_GetTickCount64"
+            || rtSliceEqExact src off len "__composer_win_Sleep"
         else false
 
 let getOffsetRuntimeTrust (off: int) (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) : int =

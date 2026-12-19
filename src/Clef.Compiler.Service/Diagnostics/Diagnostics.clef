@@ -668,7 +668,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.UnknownAttr -> "Unknown attribute"
     | DiagKind.ForbiddenAttr -> "[<AutoOpen>] is forbidden in Clef"
     | DiagKind.CoreRestrictedAttr -> "Compiler-reserved Clef.Core attribute is forbidden in user code"
-    | DiagKind.ReservedRuntimeExtern -> "Reserved compiler runtime library or symbol ('clef_rt', '__clef_*', '_clef_*', '__phg_*') is forbidden in user [<FidelityExtern>] declarations"
+    | DiagKind.ReservedRuntimeExtern -> "Reserved compiler runtime library or symbol ('clef_rt', 'composer_host', '__composer_win_*', '__composer_posix_*', '__clef_*', '_clef_*', '__phg_*') is forbidden in user [<FidelityExtern>] declarations"
     | DiagKind.RemovedAttr -> "This attribute has been removed"
     | DiagKind.UnknownTrait -> "Unknown type or module trait"
     | DiagKind.MeasureSortMismatch -> "Expected a different generic parameter sort"

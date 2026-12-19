@@ -256,13 +256,10 @@ let replFinishJsir (out: int array) (outLen: int) (emitIr: bool) (tmpName: strin
         if writeFileBytes jsPath out outLen <> 0 then 1
         else
             let nArgs : string array = Array.zeroCreate 2
-            let nodeExe = if isWindowsHost () then findWinTool "node.exe" "" else "node"
+            let nodeExe = findNodeTool ()
             nArgs.[0] <- nodeExe
             nArgs.[1] <- "--input-type=module"
-            let mutable rc = runExec nodeExe nArgs jsPath "" false
-            if rc = 127 && not (isWindowsHost ()) then
-                nArgs.[0] <- "node.exe"
-                rc <- runExec "node.exe" nArgs jsPath "" false
+            let rc = runExec nodeExe nArgs jsPath "" false
             let _ = c_unlink jsPath
             if rc = 0 then 0 else 1
 
