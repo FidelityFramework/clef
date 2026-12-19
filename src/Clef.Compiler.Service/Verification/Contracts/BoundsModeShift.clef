@@ -1678,24 +1678,6 @@ let ccExtentInteger (w: ExtentWork) (value: int) : bool =
 let ccExtentScalar (w: ExtentWork) (value: int) : int =
     if value >= 0 then value else w.Signed.[-3 - value]
 
-/// Compare against headroom before the operation, including MinValue / -1.
-/// @spec-rule: rule.width-inference.no-silent-overflow@0234, rule.saturation.equivalence@0239
-/// @spec-diag: CLEF3064@0233
-let ccIntegerOverflows (op: int) (unary: bool) (x: int) (y: int) : bool =
-    let hi = 9223372036854775807
-    let lo = 0 - hi - 1
-    if unary then x = lo
-    elif op = int TokenKind.Plus then
-        (y > 0 && x > hi - y) || (y < 0 && x < lo - y)
-    elif op = int TokenKind.Minus then
-        (y > 0 && x < lo + y) || (y < 0 && x > hi + y)
-    elif op = int TokenKind.Star then
-        if x > 0 then y > hi / x || y < lo / x
-        elif x < 0 && y > 0 then x < lo / y
-        elif x < 0 && y < 0 then x < hi / y
-        else false
-    else x = lo && y = -1
-
 /// For a binary64 carrier maintain 2^-e <= abs(x) <= 2^e. Multiplication
 /// and division add the two exponents. Keep one bit of rounding headroom
 /// and stop before the lower bound can leave the normal range.
@@ -1937,6 +1919,7 @@ type ArenaBalance =
       Marked: bool array
       mutable Used: int
       mutable Position: int
+      mutable Branches: int
       mutable Padding: int }
 
 let ccArenaClear (q: ArenaBalance) : unit =
@@ -2038,12 +2021,14 @@ let ccArenaSpend (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array)
             q.Padding <- (0 - value * stride) &&& mask
             true
 
-/// Group all uses of the same storage by enclosing statement. Nested
-/// alternatives are charged cumulatively. Only an unconditional reset
-/// in the creation block can restore the floor.
+/// Group all uses of the same storage by enclosing statement. Aliases
+/// doubles as a sparse list of touched bodies after indexing. Only a reset
+/// directly in the creation block can restore the floor.
 type ArenaUses : struct =
     { Done: bool array
       Aliases: int array
+      Cost: int array
+      Peak: int array
       Head: int array
       Next: int array }
 
@@ -2075,6 +2060,35 @@ let ccArenaIndex (u: ArenaUses) (ast: AstSoA) (ex: int array) (root: int) (decl:
                         u.Head.[stmt] <- refN + 1
             refN <- ast.NextUse.[refN]
         read <- read + 1
+
+/// Add a fixed-size request to each enclosing choice. Only growth of
+/// the largest arm propagates to the outer choice. Guards and scrutinees
+/// do not carry a choice edge, so their effects remain cumulative.
+/// @spec-rule: rule.arena.alloc-capacity-required@0223, rule.match.other-arms-not-evaluated@0030
+let ccArenaJoin (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA) (flow: PhgMatchFlow) (site: int) (stmt: int) (bytes: int) : bool =
+    let mutable child = site
+    let mutable added = bytes
+    let mutable valid = true
+    while child >= 0 && child <> stmt && added > 0 && valid do
+        let join = flow.Choice.[child] - 1
+        if join >= 0 then
+            let old = u.Cost.[child]
+            if old > 9223372036854775807 - added then valid <- false
+            else
+                if old = 0 then
+                    u.Aliases.[q.Branches] <- child
+                    q.Branches <- q.Branches + 1
+                let peak = u.Peak.[join]
+                let total = old + added
+                u.Cost.[child] <- total
+                added <- max 0 (total - peak)
+                u.Peak.[join] <- max peak total
+        child <- ast.Control.[child]
+    let credit = bytes - added
+    if not valid || credit > q.Position || not (ccArenaTerm q w.Size.Length credit true) then false
+    else
+        q.Position <- q.Position - credit
+        true
 
 let ccArenaFits (q: ArenaBalance) : bool =
     let mutable i = 0
@@ -2127,12 +2141,23 @@ let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA)
                     if oi < 0 || li < 0 || obs.Status.[li] = ObligationStatus.Pending || obs.Status.[li] = ObligationStatus.Violated ||
                        (ast.LoopOwner.[site] <> ast.LoopOwner.[root] && not (ccArenaLoopReset ast ex root site stmt)) then valid <- false
                     elif valid then
+                        let before = q.Position
+                        let padding = q.Padding
                         valid <- ccArenaSpend q w ast ex sym root site
+                        if valid && q.Position > before then
+                            let payload = q.Position - before - padding
+                            valid <- payload <= 9223372036854775807 - q.Padding &&
+                                     ccArenaJoin q u w ast sym.Matches.Current site stmt (payload + q.Padding)
                         leastPadding <- min leastPadding q.Padding
                         u.Next.[site] <- pending
                         pending <- oi + 1
                 elif ck <> int CallKind.ArenaRemaining && ck <> int CallKind.ArenaFloor then valid <- false
                 item <- u.Next.[refN]
+            while q.Branches > 0 do
+                q.Branches <- q.Branches - 1
+                let body = u.Aliases.[q.Branches]
+                u.Cost.[body] <- 0
+                u.Peak.[sym.Matches.Current.Choice.[body] - 1] <- 0
             // Sibling uses have no evaluation order in the reverse index.
             // Exclude only the smallest possible final padding from the sum.
             if valid && pending > 0 && q.Padding > leastPadding then
@@ -2154,9 +2179,10 @@ let ccCloseArenaCapacity (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: Sym
     let count = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
     let q : ArenaBalance =
         { Delta = Array.zeroCreate (n + 1); Touched = Array.zeroCreate (n + 1); Known = Array.zeroCreate (n + 1)
-          Marked = Array.zeroCreate (n + 1); Used = 0; Position = 0; Padding = 0 }
+          Marked = Array.zeroCreate (n + 1); Used = 0; Position = 0; Branches = 0; Padding = 0 }
     let u : ArenaUses =
-        { Done = Array.zeroCreate n; Aliases = Array.zeroCreate n; Head = Array.zeroCreate n; Next = Array.zeroCreate n }
+        { Done = Array.zeroCreate n; Aliases = Array.zeroCreate n; Head = Array.zeroCreate n; Next = Array.zeroCreate n
+          Cost = Array.zeroCreate n; Peak = Array.zeroCreate n }
     let mutable i = 0
     while i < count do
         if obs.Kind.[i] = ObligationKind.ArenaCapacity then

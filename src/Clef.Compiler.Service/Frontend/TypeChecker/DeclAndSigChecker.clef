@@ -303,14 +303,12 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 ast.Ty.[o] <- nodeIndex ((int TypeRange.EnumBase) + ei)
         i <- i + 1
 
-/// @spec-rule: rule.union.case-scope@0074, rule.enumeration.computed-when-read@0077, rule.enumeration.constants-may-share-integer@0077
+/// @spec-rule: rule.union.case-scope@0074
 let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     let _sDu = sym.Core.Du
     let _sDuCase = sym.Core.DuCase
-    let _sEnum = sym.Ext.Enum
-    let _sEnumCase = sym.Ext.EnumCase
     let mutable i = 0
     while i < dCnt do
         let dn = ex.[dStart + i]
@@ -444,54 +442,6 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
             _sDu.DeclNode.[di] <- maxPay
             if not anyPayload && cCnt > 0 && di >= 0 && di < SYM_DU_FLAGS_CAP then
                 sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] <- sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] ||| (int DuFlag.TagOnly)
-        elif dk = (int NodeKind.DeclEnum) && ast.F4.[o].Idx >= 0 && ast.F4.[o].Idx < SYM_ENUM_CAP then
-            let ei = ast.F4.[o].Idx
-            let eo = ei
-            let cExStart = ast.F2.[o].Idx
-            let cCnt = ast.F3.[o].Idx
-            let caseStart = _sEnum.CaseStart.[eo]
-            let omTag = (_sEnum.MetaWord.[eo] >>> 17) &&& 4095
-            let prevFlagsBit = _sEnum.MetaWord.[eo] &&& (ENUM_META_FLAGS_BIT ||| ENUM_META_PRIV_BIT ||| ENUM_META_INT_BIT)
-            let mutable minV = 0
-            let mutable maxV = 0
-            let mutable hasV = false
-            let mutable isChar = 0
-            let mutable ci = 0
-            while ci < cCnt do
-                invariant (0 <= isChar && isChar <= 1)
-                let cn = ex.[cExStart + ci]
-                let cTok = ast.F1.[cn].Idx
-                let vExpr = ast.F2.[cn].Idx
-                let mutable cv = 0
-                if vExpr >= 0 && (int ast.Kind.[vExpr]) = (int NodeKind.Int) && tokKind tok ast.F1.[vExpr].Idx = (int TokenKind.Char) then
-                    isChar <- 1
-                    cv <- parseIntVal src tok ast.F1.[vExpr].Idx
-                else
-                    cv <- evalConstIntScoped vExpr src tok ast ex sym st
-                if not hasV then
-                    minV <- cv
-                    maxV <- cv
-                    hasV <- true
-                else
-                    if cv < minV then minV <- cv
-                    if cv > maxV then maxV <- cv
-                if caseStart + ci < SYM_ENUM_CASE_CAP then
-                    let co = caseStart + ci
-                    _sEnumCase.NameOff.[co] <- tokStart tok cTok
-                    _sEnumCase.NameLen.[co] <- tokLen tok cTok
-                    _sEnumCase.EnumId.[co] <- ei
-                    _sEnumCase.ConstVal.[co] <- cv
-                ci <- ci + 1
-            let loV = minV
-            let hiV = if maxV < loV then loV else maxV
-            let mutable eb = 1
-            if loV <= hiV then
-                eb <- phgExactBitsRange loV hiV
-            let cb = phgNativeCarrierBits eb
-            let isU = if loV >= 0 then 1 else 0
-            _sEnum.MinVal.[eo] <- loV
-            _sEnum.MaxVal.[eo] <- hiV
-            _sEnum.MetaWord.[eo] <- (packEnumMeta cb isU eb isChar omTag) ||| prevFlagsBit
         i <- i + 1
     // Set 0139 (`rule.struct.not-cyclic-by-value`): reject any `struct` record/DU containing itself by value
     // directly, mutually, or through tuples or other `struct` types (`CLEF3013`).
@@ -596,6 +546,193 @@ let sigHasElem (sigIdx: int) (wantKind: SigElemKind) (src: int array) (sym: SymS
         i <- i + 1
     found
 
+/// A well-typed expression can lack a value on a selected path. Keep
+/// that case separate from both malformed expressions and integer zero.
+type EnumOperand : struct =
+    { Kind: PrimType
+      Number: int
+      Defined: bool }
+
+let enumOperand (kind: PrimType) (n: int) : EnumOperand =
+    { Kind = kind; Number = n; Defined = true }
+
+let enumMissing (kind: PrimType) : EnumOperand =
+    { Kind = kind; Number = 0; Defined = false }
+
+let enumComparison (result: bool) : EnumOperand =
+    enumOperand PrimType.Bool (if result then 1 else 0)
+
+let enumDivide (op: int) (x: int) (y: int) : EnumOperand =
+    if y = 0 || ccIntegerOverflows op false x y then enumMissing PrimType.Int
+    elif op = int TokenKind.Slash then enumOperand PrimType.Int (x / y)
+    else enumOperand PrimType.Int (x % y)
+
+let enumBinary (op: int) (a: EnumOperand) (b: EnumOperand) : EnumOperand =
+    let x = a.Number
+    let y = b.Number
+    let rel = op = int TokenKind.Eq || op = int TokenKind.Neq
+    let ord = op = int TokenKind.Lt || op = int TokenKind.Le || op = int TokenKind.Gt || op = int TokenKind.Ge
+    if a.Kind = PrimType.Unknown || a.Kind <> b.Kind || (not rel && a.Kind <> PrimType.Int) then enumMissing PrimType.Unknown
+    elif not a.Defined || not b.Defined then enumMissing (if rel || ord then PrimType.Bool else PrimType.Int)
+    elif op = int TokenKind.Eq then enumComparison (x = y)
+    elif op = int TokenKind.Neq then enumComparison (x <> y)
+    elif op = int TokenKind.Lt then enumComparison (x < y)
+    elif op = int TokenKind.Le then enumComparison (x <= y)
+    elif op = int TokenKind.Gt then enumComparison (x > y)
+    elif op = int TokenKind.Ge then enumComparison (x >= y)
+    elif op = int TokenKind.Band then enumOperand PrimType.Int (x &&& y)
+    elif op = int TokenKind.Bor then enumOperand PrimType.Int (x ||| y)
+    elif op = int TokenKind.Bxor then enumOperand PrimType.Int (x ^^^ y)
+    elif op = int TokenKind.Shl || op = int TokenKind.Shr then
+        if y < 0 || y >= 64 then enumMissing PrimType.Int
+        elif op = int TokenKind.Shr then enumOperand PrimType.Int (x >>> y)
+        elif ((x <<< y) >>> y) <> x then enumMissing PrimType.Int
+        else enumOperand PrimType.Int (x <<< y)
+    elif op = int TokenKind.Slash || op = int TokenKind.Mod then enumDivide op x y
+    elif ccIntegerOverflows op false x y then enumMissing PrimType.Int
+    elif op = int TokenKind.Plus then enumOperand PrimType.Int (x + y)
+    elif op = int TokenKind.Minus then enumOperand PrimType.Int (x - y)
+    elif op = int TokenKind.Star then enumOperand PrimType.Int (x * y)
+    else enumMissing PrimType.Unknown
+
+let enumEarlier (src: int array) (tok: TokenSoA) (sym: SymStore) (first: int) (count: int) (name: int) : int =
+    let cases = sym.Ext.EnumCase
+    let mutable i = 0
+    let mutable found = -1
+    while i < count && first + i < cases.NameOff.Length && found < 0 do
+        if bytesEq src cases.NameOff.[first + i] cases.NameLen.[first + i] src (tokStart tok name) (tokLen tok name) then found <- first + i
+        i <- i + 1
+    found
+
+/// @spec-rule: rule.enumeration.earlier-constant-is-integer@0077, rule.constant-expression.names-literal-definition@0088
+let rec enumExpression (o: int) (cn: int) (first: int) (count: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : EnumOperand =
+    let invalid = enumMissing PrimType.Unknown
+    if o < 0 then invalid
+    else
+        match ast.Kind.[o] with
+        | NodeKind.Int ->
+            let t = ast.F1.[o].Idx
+            if tokKind tok t = int TokenKind.Char then invalid else enumOperand PrimType.Int (parseIntVal src tok t)
+        | NodeKind.Bool -> enumOperand PrimType.Bool ast.F1.[o].Idx
+        | NodeKind.Var ->
+            let t = ast.F1.[o].Idx
+            let prior = enumEarlier src tok sym first count t
+            if prior >= 0 then enumOperand PrimType.Int sym.Ext.EnumCase.ConstVal.[prior]
+            else
+                let ci = csFindScopedConst src tok ast ex sym st (tokStart tok t) (tokLen tok t)
+                if ci < 0 then invalid
+                elif sym.Core.Const.Ty.[ci] = int PrimType.Bool then enumOperand PrimType.Bool sym.Core.Const.Val.[ci]
+                elif sym.Core.Const.Ty.[ci] = int PrimType.Int then enumOperand PrimType.Int sym.Core.Const.Val.[ci]
+                else invalid
+        | NodeKind.Unary ->
+            let a = enumExpression ast.F2.[o].Idx cn first count src tok ast ex sym st
+            let op = ast.F1.[o].Idx
+            if op = int TokenKind.Not then
+                if a.Kind <> PrimType.Bool then invalid elif not a.Defined then a else enumComparison (a.Number = 0)
+            elif a.Kind <> PrimType.Int then invalid
+            elif not a.Defined || op = int TokenKind.Plus then a
+            elif op = int TokenKind.Bnot then enumOperand PrimType.Int (~~~a.Number)
+            elif op <> int TokenKind.Minus then invalid
+            elif ccIntegerOverflows op true a.Number 0 then enumMissing PrimType.Int
+            else enumOperand PrimType.Int (0 - a.Number)
+        | NodeKind.Binop ->
+            let a = enumExpression ast.F2.[o].Idx cn first count src tok ast ex sym st
+            let b = enumExpression ast.F3.[o].Idx cn first count src tok ast ex sym st
+            let value = enumBinary ast.F1.[o].Idx a b
+            // A missing value can belong to a valid constant only if its
+            // branch was not demanded. The case link is sealed below.
+            ast.EnumProof.[o] <- if value.Defined then cn + 1 else 0 - (cn + 1)
+            value
+        | NodeKind.Block ->
+            if ast.F2.[o].Idx = 1 then enumExpression ex.[ast.F1.[o].Idx] cn first count src tok ast ex sym st else invalid
+        | NodeKind.If ->
+            let c = enumExpression ast.F1.[o].Idx cn first count src tok ast ex sym st
+            let a = enumExpression ast.F2.[o].Idx cn first count src tok ast ex sym st
+            let b = enumExpression ast.F3.[o].Idx cn first count src tok ast ex sym st
+            if c.Kind <> PrimType.Bool || a.Kind <> b.Kind then invalid
+            elif not c.Defined then enumMissing a.Kind
+            elif c.Number <> 0 then a else b
+        | NodeKind.Match ->
+            let key = enumExpression ast.F1.[o].Idx cn first count src tok ast ex sym st
+            let mutable valid = key.Kind <> PrimType.Unknown
+            let mutable picked = false
+            let mutable result = invalid
+            let mutable i = 0
+            while valid && i < ast.F3.[o].Idx do
+                let arm = ex.[ast.F2.[o].Idx + i]
+                let pat = ast.F1.[arm].Idx
+                let v = enumExpression ast.F3.[arm].Idx cn first count src tok ast ex sym st
+                valid <- pat >= 0 && ast.F2.[arm].Idx < 0 && v.Kind <> PrimType.Unknown && (i = 0 || v.Kind = result.Kind)
+                if i = 0 then result <- enumMissing v.Kind
+                if valid then
+                    let mutable hit = ast.Kind.[pat] = NodeKind.PatWild
+                    if ast.Kind.[pat] = NodeKind.PatInt && key.Kind = PrimType.Int then
+                        let k = parseIntVal src tok ast.F1.[pat].Idx
+                        hit <- key.Number = (if ast.F2.[pat].Idx <> 0 then 0 - k else k)
+                    elif ast.Kind.[pat] = NodeKind.PatBool && key.Kind = PrimType.Bool then hit <- key.Number = ast.F1.[pat].Idx
+                    elif not hit then valid <- false
+                    if key.Defined && hit && not picked then
+                        picked <- true
+                        result <- v
+                i <- i + 1
+            if valid then result else invalid
+        | _ -> invalid
+
+/// @spec-rule: rule.enumeration.constant-names-differ@0057, rule.enumeration.constant-value@0057, rule.enumeration.constant-computable@0077
+/// @spec-rule: rule.enumeration.computed-when-read@0077, rule.enumeration.constants-may-share-integer@0077
+/// @spec-diag: CLEF4019@0057, CLEF4020@0057, CLEF4021@0077
+let registerEnumValues (o: int) (ei: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let enums = sym.Ext.Enum
+    let cases = sym.Ext.EnumCase
+    let first = enums.CaseStart.[ei]
+    let mutable chars = false
+    let mutable lo = 0
+    let mutable hi = 0
+    let mutable i = 0
+    let count = ast.F3.[o].Idx
+    while i < count do
+        invariant (i >= 0)
+        decreases (count - i)
+        let cn = ex.[ast.F2.[o].Idx + i]
+        ast.EnumProof.[cn] <- 0
+        let name = ast.F1.[cn].Idx
+        let expr = ast.F2.[cn].Idx
+        let ns = tokStart tok name
+        let nl = tokLen tok name
+        let isChar = expr >= 0 && ast.Kind.[expr] = NodeKind.Int && tokKind tok ast.F1.[expr].Idx = int TokenKind.Char
+        if i = 0 then chars <- isChar
+        let value =
+            if isChar then enumOperand PrimType.Int (parseIntVal src tok ast.F1.[expr].Idx)
+            else enumExpression expr cn first i src tok ast ex sym st
+        if enumEarlier src tok sym first i name >= 0 then
+            reportOblDiagAt "CLEF4019 [EnumConstantTwice]: duplicate enumeration constant" ns nl (int DiagKind.EnumConstantTwice) sym st
+        elif isChar <> chars || value.Kind <> PrimType.Int then
+            reportOblDiagAt "CLEF4020 [EnumConstantValue]: expected consistent integer or character values" ns nl (int DiagKind.EnumConstantValue) sym st
+        elif not value.Defined then
+            reportOblDiagAt "CLEF4021 [EnumConstantUndefined]: enumeration constant has no value" ns nl (int DiagKind.EnumConstantUndefined) sym st
+        elif first + i < cases.NameOff.Length then
+            ast.EnumProof.[cn] <- o + 1
+        if i = 0 || value.Number < lo then lo <- value.Number
+        if i = 0 || value.Number > hi then hi <- value.Number
+        let slot = first + i
+        if slot < cases.NameOff.Length then
+            cases.NameOff.[slot] <- ns
+            cases.NameLen.[slot] <- nl
+            cases.EnumId.[slot] <- ei
+            cases.ConstVal.[slot] <- value.Number
+        i <- i + 1
+    let meta = enums.MetaWord.[ei]
+    let flags = meta &&& (ENUM_META_ABSTRACT_BIT ||| ENUM_META_FLAGS_BIT ||| ENUM_META_PRIV_BIT ||| ENUM_META_INT_BIT)
+    let mutable bits = 1
+    if lo <= hi then bits <- phgExactBitsRange lo hi
+    let carrier = phgNativeCarrierBits bits
+    let unsigned = if lo >= 0 then 1 else 0
+    let character = if chars then 1 else 0
+    let owner = (meta >>> 17) &&& ENUM_OWNER_MOD_MAX
+    enums.MinVal.[ei] <- lo
+    enums.MaxVal.[ei] <- hi
+    enums.MetaWord.[ei] <- (packEnumMeta carrier unsigned bits character owner) ||| flags
+
 /// @spec-rule: rule.contracts.position-permitted@0012, rule.contract.pure@0031, rule.module.no-duplicate-declaration@0160
 /// @spec-rule: rule.require.at-module-level@0012, rule.and.same-category@0037, rule.rec.names-in-bodies@0037, rule.rec.where-written@0037, rule.literal-definition.computed-when-read@0087, rule.generalization.function-definition@0111, rule.definition.result-annotation@0118, rule.type-variable.named.one-variable@0120, rule.accessibility.default-public@0161, rule.accessibility.no-leak@0161, rule.module.let.generalization@0163
 /// @spec-rule: rule.type-extension.no-abbreviation@0169, rule.type-extension.intrinsic.part-of-type@0169, rule.type-extension.intrinsic.no-clash@0169, rule.type-extension.optional.open-required@0169
@@ -667,7 +804,8 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                     giS <- giS + 1
                 curExtIsOptional <- false
         | NodeKind.DeclEnum ->
-            if ast.F4.[o].Idx >= 0 then
+            if ast.F4.[o].Idx >= 0 && ast.F4.[o].Idx < SYM_ENUM_CAP then
+                registerEnumValues o ast.F4.[o].Idx src tok ast ex sym st
                 curExtOwnerTy <- (int TypeRange.EnumBase) + ast.F4.[o].Idx
                 curExtGTypeId <- -1
                 curExtIsOptional <- false
@@ -729,8 +867,8 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 if fi >= 0 && fi < SYM_MUTUAL_GRP_CAP then
                     sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi] <- 0
                 sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] <- 0
-                if ownerModId < 0 && ((doFlags >>> 1) &&& 1) = 1 then
-                    st.[(stSlotIdx StateSlot.EntryFn)] <- fi
+                if hasFnFlag doFlags FnFlag.Entry then
+                    reportOblDiagAt "CLEF6010 [InvalidEntryPoint]: a startup expression cannot be the explicit entry point" off len (int DiagKind.InvalidEntryPoint) sym st
         | NodeKind.DeclLit ->
             let nt = ast.F1.[o].Idx
             let valNode = ast.F2.[o].Idx
@@ -867,6 +1005,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                     let pty =
                         if pTyNode = -2 then (int PrimType.Unit)
                         elif pTyNode >= 0 then resolveTypeNode pTyNode src tok ast ex sym st
+                        elif dk = int NodeKind.DeclFn && hasFnFlag baseFlags FnFlag.Entry && pCnt = 1 then int PrimType.StrArr
                         else (int PrimType.Int)
                     setAccessParamType pn pty ast tok sym st
                     pi <- pi + 1
@@ -1124,11 +1263,20 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                             _sFn.RetTy.[fo] <- if isOptR1 then internOptType sym st (int PrimType.OctetRoView) else (int PrimType.OctetRoView)
                         elif isViewTy innerR1 && contiguousElemTy sym innerR1 = (int PrimType.Int) && extRetAbi1 <> (int AbiRetKind.NullTerminated) then
                             _sFn.RetTy.[fo] <- if isOptR1 then internOptType sym st (int PrimType.OctetView) else (int PrimType.OctetView)
-                if ownerModId < 0 && (isEntry = 1 || tokEqLit src tok nt "main") then
-                    st.[(stSlotIdx StateSlot.EntryFn)] <- fi
-                    if pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.StrArr) then
-                        st.[(stSlotIdx StateSlot.UseArgv)] <- 1
-                        st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
+                // @spec-rule: rule.entry-point.placement-and-type@0206
+                // @spec-diag: CLEF6010@0206
+                let prior = st.[stSlotIdx StateSlot.EntryFn]
+                let explicitEntry = prior >= 0 && prior < fi && hasFnFlag _sFn.Flags.[prior] FnFlag.Entry
+                let arg = if pCnt = 1 then ast.Ty.[ex.[pStart]].Idx else int PrimType.Unknown
+                if dk = int NodeKind.DeclFn && isEntry = 1 &&
+                   (explicitEntry || ownerModId >= 0 || isTypeMemberFn || isExt <> 0 || gTpCnt > 0 ||
+                    pCnt <> 1 || (arg <> int PrimType.StrArr && arg <> int PrimType.Unit) ||
+                    (retTy <> int PrimType.Int && retTy <> int PrimType.Unknown)) then
+                    reportOblDiagAt "CLEF6010 [InvalidEntryPoint]: duplicate or incompatible entry point" fNs fNl (int DiagKind.InvalidEntryPoint) sym st
+                elif ownerModId < 0 && dk = int NodeKind.DeclFn && (isEntry = 1 || (not explicitEntry && tokEqLit src tok nt "main")) then
+                    st.[stSlotIdx StateSlot.EntryFn] <- fi
+                    st.[stSlotIdx StateSlot.UseArgv] <- if arg = int PrimType.StrArr then 1 else 0
+                    if arg = int PrimType.StrArr then st.[stSlotIdx StateSlot.UseBoxRef] <- 1
         | _ -> ()
         i <- i + 1
     // Post-Pass-1 Set 0152 validation: verify `customEquality` and `customComparison` required static members (`CLEF4010`)

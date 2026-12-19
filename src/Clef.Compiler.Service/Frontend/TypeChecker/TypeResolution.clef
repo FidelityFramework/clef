@@ -1616,6 +1616,24 @@ let findGenericRecTemplateByAllFields (src: int array) (tok: TokenSoA) (ast: Ast
         findGenericRecTemplateByField src tok ast ex sym (tokStart tok firstFTok) (tokLen tok firstFTok)
     else -1
 
+/// Compare against headroom before the operation, including MinValue / -1.
+/// @spec-rule: rule.width-inference.no-silent-overflow@0234, rule.saturation.equivalence@0239
+/// @spec-diag: CLEF3064@0233
+let ccIntegerOverflows (op: int) (unary: bool) (x: int) (y: int) : bool =
+    let hi = 9223372036854775807
+    let lo = 0 - hi - 1
+    if unary then x = lo
+    elif op = int TokenKind.Plus then
+        (y > 0 && x > hi - y) || (y < 0 && x < lo - y)
+    elif op = int TokenKind.Minus then
+        (y > 0 && x < lo + y) || (y < 0 && x > hi + y)
+    elif op = int TokenKind.Star then
+        if x > 0 then y > hi / x || y < lo / x
+        elif x < 0 && y > 0 then x < lo / y
+        elif x < 0 && y < 0 then x < hi / y
+        else false
+    else x = lo && y = -1
+
 /// @spec-rule: rule.constant-expression.names-literal-definition@0088, rule.literal-definition.computed-when-read@0087
 let rec evalConstIntScoped (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let _sConst = sym.Core.Const

@@ -2675,6 +2675,47 @@ let rec ccPredHasUserCall (nid: int) (ast: AstSoA) (ex: int array) (depth: int) 
             ccPredHasUserCall ast.F1.[o].Idx ast ex (depth + 1)
         else false
 
+/// Index order proofs by a directed path between the two goal operands.
+/// A bound hanging off that path need not change its index. A path
+/// fingerprint only nominates a candidate. The caller must replay the
+/// current goal, including definedness and the required difference.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+let ccThmOrderPath (work: ThmFrontier) (relEnv: RelEnvStore) (count: int) (op: int) : int =
+    let forward = op = int TokenKind.Le || op = int TokenKind.Lt
+    let reverse = op = int TokenKind.Ge || op = int TokenKind.Gt
+    if count < 2 || count > work.Keys.Length || count > work.Queue.Length || count > work.Route.Length ||
+       work.First.Length = 0 || not (forward || reverse) then 0
+    else
+        let edges = relEnv.Edge
+        let mask = work.First.Length - 1
+        let start = if forward then 0 else 1
+        let goal = 1 - start
+        let mutable read = 0
+        while read < count do
+            work.Route.[read] <- 0
+            read <- read + 1
+        read <- 0
+        let mutable used = 1
+        work.Queue.[0] <- start
+        work.Route.[start] <- 79194321
+        while read < used && work.Route.[goal] = 0 do
+            let slot = work.Queue.[read]
+            let key = work.Keys.[slot]
+            let mutable edge = work.First.[key &&& mask]
+            while edge >= 0 && edge < work.Next.Length && work.Route.[goal] = 0 do
+                let row = edge >>> 1
+                if (edge &&& 1) = 0 && edges.Lhs.[row] = key && edges.Tag.[row] <> 0 then
+                    let dest = Simd.findEq4 work.Keys 0 count edges.Rhs.[row]
+                    if dest >= 0 && dest < count && work.Route.[dest] = 0 && used < count then
+                        let h = (work.Route.[slot] ^^^ edges.Tag.[row]) * 1099511628211
+                        let path = (h ^^^ edges.Delta.[row]) * 1099511628211
+                        work.Route.[dest] <- if path = 0 then 2 else path
+                        work.Queue.[used] <- dest
+                        used <- used + 1
+                edge <- work.Next.[edge]
+            read <- read + 1
+        work.Route.[goal]
+
 /// Compute sound, alpha-normalized `(thmId, premiseFp, bodyFp)` into `outKey.[0..2]` + `outKey.[3] = termCnt`
 /// + `Proved`-only core fingerprints `outKey.[4] = relCoreFp`, `outKey.[5] = ivCoreFp`, `outKey.[6] = hasRelOnly`, `outKey.[7] = hasIvOnly`.
 /// Returns `false` if predicate should bypass cache.
@@ -2863,7 +2904,11 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                             ni <- ni + 1
                         pfp <- (pfp ^^^ neqXor) * 1099511628211
                     let relCoreRaw = if relXor <> 0 then ((relXor ^^^ (cCnt * 17 + nKeys)) * 1099511628211 ^^^ 79194321) else 0
-                    let relCore = if relXor = 0 then 0 elif relCoreRaw = 0 then 2 else relCoreRaw
+                    let route =
+                        if nKeys = 2 && rCnt > 0 && nid >= 0 && ast.Kind.[nid] = NodeKind.Binop then
+                            ccThmOrderPath keys.[0] relEnv cCnt ast.F1.[nid].Idx
+                        else 0
+                    let relCore = if route <> 0 then route elif relXor = 0 then 0 elif relCoreRaw = 0 then 2 else relCoreRaw
                     let ivCore = if not anyIvBound then 0 elif ivCoreFp = 0 then 3 else ivCoreFp
                     outKey.[0] <- if hAcc.[0] = 0 then 1 else hAcc.[0]
                     outKey.[1] <- if relationalOnly then 0 elif pfp = 0 then 1 else pfp

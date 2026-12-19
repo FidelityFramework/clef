@@ -4476,14 +4476,20 @@ let parseTypeDeclBody (tCol: int) (nameTok: int) (tpStart: int) (tpCnt: int) (sr
                     let _ = advance tok st
                     let cTok = advance tok st
                     let _ = expectAst tok ast st (int TokenKind.Eq)
-                    let vExpr = parseRec ParserMode.Infix (tCol + 1) 1 src tok ast ex stk st
+                    let vExpr =
+                        if curKind tok st = int TokenKind.If || curKind tok st = int TokenKind.Match then
+                            parseRec ParserMode.Stmt (tCol + 1) 0 src tok ast ex stk st
+                        else parseRec ParserMode.Infix (tCol + 1) 1 src tok ast ex stk st
                     let cn = allocAst ast st (int NodeKind.DuCaseDecl) cTok vExpr 0 1 0
                     pushStk stk st cn
                     firstCase <- false
                 elif firstCase && ck = (int TokenKind.Ident) then
                     let cTok = advance tok st
                     let _ = expectAst tok ast st (int TokenKind.Eq)
-                    let vExpr = parseRec ParserMode.Infix (tCol + 1) 1 src tok ast ex stk st
+                    let vExpr =
+                        if curKind tok st = int TokenKind.If || curKind tok st = int TokenKind.Match then
+                            parseRec ParserMode.Stmt (tCol + 1) 0 src tok ast ex stk st
+                        else parseRec ParserMode.Infix (tCol + 1) 1 src tok ast ex stk st
                     let cn = allocAst ast st (int NodeKind.DuCaseDecl) cTok vExpr 0 1 0
                     pushStk stk st cn
                     firstCase <- false

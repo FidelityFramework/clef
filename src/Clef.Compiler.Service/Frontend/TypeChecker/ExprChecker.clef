@@ -7690,7 +7690,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 let mKwTokE = ast.F4.[o].Idx
                                 let errOffME = if mKwTokE >= 0 then tokStart tok mKwTokE else 0
                                 let errLenME = if mKwTokE >= 0 then tokLen tok mKwTokE else 1
-                                recordTypeDiag errOffME errLenME (int DiagKind.NonExhaustiveMatch) sym st
+                                // @spec-rule: rule.match.required@0043, rule.enumeration.open@0057
+                                reportOblDiagAtAux "CCS8483 [MatchCoverageUnsettled]: an enumeration case is uncovered" errOffME errLenME (int DiagKind.ProofUnsettled) PROOF_MATCH_UNSETTLED sym st
             elif (scrutTy = (int PrimType.ParseError) || scrutTy = (int PrimType.Comparison)) && armCnt > 0 then
                 let mutable peMask = 0
                 let mutable hasCatchPE = false

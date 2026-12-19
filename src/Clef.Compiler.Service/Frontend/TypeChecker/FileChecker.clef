@@ -1010,7 +1010,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 decreases (enLim - eiA)
                 let eoA = eiA
                 if tcEnumOwnerMod sym eiA = m0 && sigHasElem sigIdx SigElemKind.AbstractType src sym st _sEnum.NameOff.[eoA] _sEnum.NameLen.[eoA] then
-                    _sEnum.MetaWord.[eoA] <- _sEnum.MetaWord.[eoA] ||| 536870912
+                    _sEnum.MetaWord.[eoA] <- _sEnum.MetaWord.[eoA] ||| ENUM_META_ABSTRACT_BIT
                 eiA <- eiA + 1
         openModReset sym
         m0 <- m0 + 1
@@ -1399,6 +1399,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 if retTy = (int PrimType.Unknown) then
                     let infRet = if bodyTy <> (int PrimType.Unknown) then bodyTy else (int PrimType.Int)
                     _sFn.RetTy.[fo] <- infRet
+                    if hasFnFlag flags FnFlag.Entry && infRet <> int PrimType.Int then
+                        reportOblDiagAt "CLEF6010 [InvalidEntryPoint]: entry point must return int" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.InvalidEntryPoint) sym st
                     let infOwnerMod = if ownerTag > 0 then ownerTag - 1 else -1
                     let infAcc = tcFnAccessLevel flags infOwnerMod sym
                     tcCheckTypeNoLeak infAcc infRet _sFn.NameOff.[fo] _sFn.NameLen.[fo] sym st

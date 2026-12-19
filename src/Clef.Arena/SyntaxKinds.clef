@@ -201,6 +201,7 @@ let allocAst (ast: AstSoA) (st: int array) (kind: int) (a: int) (b: int) (c: int
         ast.F5.[o] <- e
         ast.Ty.[o] <- nodeIndex ((int PrimType.Unknown))
         ast.Aux.[o] <- 0
+        ast.EnumProof.[o] <- 0
         ast.Definition.[o] <- nodeIndex 0
         id
     else

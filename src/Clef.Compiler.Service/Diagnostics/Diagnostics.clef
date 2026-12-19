@@ -298,6 +298,10 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.PatDuplicateTag -> "CCS8378"
     | DiagKind.ReactorCombineNotAssoc -> "CCS8379"
     | DiagKind.DurationNotPositive -> "CLEF7045"
+    | DiagKind.EnumConstantTwice -> "CLEF4019"
+    | DiagKind.EnumConstantValue -> "CLEF4020"
+    | DiagKind.EnumConstantUndefined -> "CLEF4021"
+    | DiagKind.InvalidEntryPoint -> "CLEF6010"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -506,6 +510,10 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.PatDuplicateTag -> "PatSelectiveReceiveDuplicateTag"
     | DiagKind.ReactorCombineNotAssoc -> "ReactorCombineNotAssociative"
     | DiagKind.DurationNotPositive -> "DurationNotPositive"
+    | DiagKind.EnumConstantTwice -> "EnumConstantTwice"
+    | DiagKind.EnumConstantValue -> "EnumConstantValue"
+    | DiagKind.EnumConstantUndefined -> "EnumConstantUndefined"
+    | DiagKind.InvalidEntryPoint -> "InvalidEntryPoint"
     | _ -> "TypeMismatch"
 
 let diagMessageStr (diagId: int) (aux: int) : string =
@@ -747,6 +755,10 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.PatDuplicateTag -> "Pat selective-receive O(1) tag dispatch table contains a duplicate, overlapping, or out-of-range tag discriminant (CLEF7043)"
     | DiagKind.ReactorCombineNotAssoc -> "Parallel reactor join combine lacks a discharged signature associativity proof or balanced pi = 1 port rejoin (CLEF4062)"
     | DiagKind.DurationNotPositive -> "Supervised synchronous call timeout or timer delay is not provably greater than 0<ms> (CLEF7045)"
+    | DiagKind.EnumConstantTwice -> "Two constants of this enumeration have the same name"
+    | DiagKind.EnumConstantValue -> "Use either character literals throughout or integer constant expressions throughout the enumeration"
+    | DiagKind.EnumConstantUndefined -> "The expression for this enumeration constant has no value"
+    | DiagKind.InvalidEntryPoint -> "An explicit entry point must be a single module-level function with a valid argument and an integer result"
     | DiagKind.TypeMismatch ->
         if aux = -1 then "Turn fuel can be neither elided nor charged at run time (a turn must make direct calls only, with no operation of unknown cost)"
         elif aux = -2 then "Reactor levelization requires compile-time literal level >= 0 and width >= 1"

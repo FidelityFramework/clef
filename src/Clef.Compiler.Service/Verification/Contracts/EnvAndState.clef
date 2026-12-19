@@ -773,11 +773,14 @@ let ccCondReserve (index: CondIndex) (fi: int) (count: int) : CondPremSoA =
 type ThmFrontier : struct =
     { Keys: int array
       First: int array
-      Next: int array }
+      Next: int array
+      Queue: int array
+      Route: int array }
 
 let ccCreateThmFrontier (slots: int) : ThmFrontier =
     require (slots > 0)
-    { Keys = Array.zeroCreate slots; First = Array.zeroCreate slots; Next = Array.zeroCreate slots }
+    { Keys = Array.zeroCreate slots; First = Array.zeroCreate slots; Next = Array.zeroCreate slots
+      Queue = Array.zeroCreate slots; Route = Array.zeroCreate slots }
 
 /// Each page keeps the same SIMD probe layout. Appending a page preserves
 /// the slot of every candidate that is currently being replayed.

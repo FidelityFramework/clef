@@ -3745,8 +3745,20 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.BitsDomain) (int ObligationStatus.Pending) 1 0 operand
             ()
 
+        // A successfully evaluated enum expression has its own proof
+        // scope. An undefined subterm can occur only on a skipped path.
+        // Preserve the case as evidence, including that distinction.
+        // @spec-rule: rule.enumeration.computed-when-read@0077, rule.enumeration.constant-computable@0077
+        let proof = ast.EnumProof.[ao]
+        let cn = (if proof < 0 then 0 - proof else proof) - 1
+        let decl = if cn >= 0 && cn < astCnt && ast.Kind.[cn] = NodeKind.DuCaseDecl then ast.EnumProof.[cn] - 1 else -1
+        let constant = k = int NodeKind.Binop && decl >= 0 && decl < astCnt && ast.Kind.[decl] = NodeKind.DeclEnum
+        if constant then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.EnumConstant) (int ObligationStatus.Static) decl cn proof
+            ()
+
         // Division / modulo obligation (`DivisorNonZero`)
-        if k = (int NodeKind.Binop) && (ast.F1.[ao].Idx = (int TokenKind.Slash) || ast.F1.[ao].Idx = (int TokenKind.Mod)) then
+        if not constant && k = (int NodeKind.Binop) && (ast.F1.[ao].Idx = (int TokenKind.Slash) || ast.F1.[ao].Idx = (int TokenKind.Mod)) then
             let rhsN = ast.F3.[ao].Idx
             let mutable obSt = (int ObligationStatus.Pending)
             let mutable lo = 1
@@ -3761,7 +3773,7 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
             ()
 
         // Bitwise shift obligation (`BitwiseShiftBounds`: 0 <= shift < 64)
-        if k = (int NodeKind.Binop) && (ast.F1.[ao].Idx = (int TokenKind.Shl) || ast.F1.[ao].Idx = (int TokenKind.Shr)) then
+        if not constant && k = (int NodeKind.Binop) && (ast.F1.[ao].Idx = (int TokenKind.Shl) || ast.F1.[ao].Idx = (int TokenKind.Shr)) then
             let rhsN = ast.F3.[ao].Idx
             let mutable obSt = (int ObligationStatus.Pending)
             let mutable lo = 1
@@ -3948,7 +3960,15 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
         // Count resolved PHG calls. Transparent bindings retain the target,
         // while partial applications and other value uses open the set.
         let kind = ast.Kind.[site]
-        if phgIsShortcut ast site then
+        // Only selected bodies exclude one another. Never group the
+        // condition, the scrutinee or guards that may run in sequence.
+        // @spec-rule: rule.match.other-arms-not-evaluated@0030, rule.saturation.dependencies@0239
+        if kind = NodeKind.If then
+            let yes = ast.F2.[site].Idx
+            let no = ast.F3.[site].Idx
+            if yes >= 0 && ast.Control.[yes] = site then flow.Choice.[yes] <- id
+            if no >= 0 && ast.Control.[no] = site then flow.Choice.[no] <- id
+        elif phgIsShortcut ast site then
             flow.Slot.[site] <- logical
             shortcuts.Route.[logical] <- if ast.F1.[site].Idx = int TokenKind.And then id else -id
             shortcuts.Left.[logical] <- ast.F2.[site].Idx
@@ -3978,6 +3998,8 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
                    (ast.Kind.[pat] = NodeKind.PatWild || (ast.Kind.[pat] = NodeKind.PatVar && ast.F4.[pat].Idx = int PatVarKind.Bind)) then
                     catchAll <- true
                 flow.Selected.[row] <- ast.F3.[arm].Idx
+                let body = flow.Selected.[row]
+                if body >= 0 && ast.Control.[body] = arm && ast.Control.[arm] = site then flow.Choice.[body] <- id
                 flow.Rejected.[row] <- if pos + 1 < count then ex.[first + pos + 1] else -1
                 flow.NextGuard.[row] <- nextGuard
                 if flow.Guard.[row] >= 0 then nextGuard <- flow.Guard.[row]

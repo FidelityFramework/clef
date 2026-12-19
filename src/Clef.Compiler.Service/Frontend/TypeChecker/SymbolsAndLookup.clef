@@ -2406,7 +2406,7 @@ let tcAnyArrElemTy (ty: int) (sym: SymStore) : int =
 
 let tcEnumIsAbstract (sym: SymStore) (ei: int) : bool =
     let _sEnum = sym.Ext.Enum
-    ei >= 0 && ei < SYM_ENUM_CAP && (_sEnum.MetaWord.[ei] &&& 536870912) <> 0
+    ei >= 0 && ei < SYM_ENUM_CAP && enumMetaIsAbstract _sEnum.MetaWord.[ei]
 
 let tcEnumOwnerMod (sym: SymStore) (ei: int) : int =
     let _sEnum = sym.Ext.Enum
