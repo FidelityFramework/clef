@@ -3613,6 +3613,72 @@ let anStampDispatchPlan (phgNodes: PhgNodesSoA) (aid: int) (dp: int) (rsn: int) 
                 Meta = meta &&& SELW_META_MAX
                 PlanIdx1 = planIdx1 &&& SELW_PLAN_IDX_MAX }
 
+/// Back-edge operands must be values with no storage tied to the old frame.
+/// @spec-rule: rule.region.lifetime-containment@0167, rule.application.is-match@0036
+let rec anTailScalar (nid: int) (ast: AstSoA) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
+    else
+        let ty = ast.Ty.[nid].Idx
+        if ty <> int PrimType.Int && ty <> int PrimType.Bool && ty <> int PrimType.Float then false
+        else
+            match ast.Kind.[nid] with
+            | NodeKind.Int | NodeKind.Float | NodeKind.Bool -> true
+            | NodeKind.Var ->
+                let vk = toVarKind ast.F4.[nid].Idx
+                vk = VarKind.Local || vk = VarKind.ConstLit
+            | NodeKind.Unary -> anTailScalar ast.F2.[nid].Idx ast (depth + 1)
+            | NodeKind.Binop ->
+                anTailScalar ast.F2.[nid].Idx ast (depth + 1) &&
+                anTailScalar ast.F3.[nid].Idx ast (depth + 1)
+            | _ -> false
+
+/// Mark only paths whose result is returned unchanged. An executable prefix
+/// may have owner cleanup after the call, so only erased preambles are transparent.
+/// @spec-rule: rule.rec.names-in-bodies@0037, rule.conditional.is-match@0030, rule.saturation.projection@0239
+let rec anPlanSelfTail (nid: int) (fi: int) (pStart: int) (pCnt: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNodesSoA) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length || nid + 1 >= phgNodes.Core.Selw.Length then false
+    else
+        let mutable planned = false
+        match ast.Kind.[nid] with
+        | NodeKind.Call ->
+            if ast.F4.[nid].Idx = int CallKind.User && ast.F5.[nid] = fi && ast.F3.[nid].Idx = pCnt && pCnt > 0 then
+                let args = ast.F2.[nid].Idx
+                let mutable pos = 0
+                planned <- true
+                while pos < pCnt && planned do
+                    invariant (0 <= pos && pos <= pCnt)
+                    decreases (pCnt - pos)
+                    let param = ex.[pStart + pos]
+                    let arg = ex.[args + pos]
+                    planned <- ast.F1.[param].Idx >= 0 && anTailScalar arg ast 0 && ast.Ty.[arg].Idx = ast.Ty.[param].Idx
+                    pos <- pos + 1
+        | NodeKind.If ->
+            let cond = ast.F1.[nid].Idx
+            if ast.F3.[nid].Idx >= 0 && anTailScalar cond ast 0 && ast.Kind.[cond] <> NodeKind.Bool then
+                let left = anPlanSelfTail ast.F2.[nid].Idx fi pStart pCnt ast ex phgNodes (depth + 1)
+                let right = anPlanSelfTail ast.F3.[nid].Idx fi pStart pCnt ast ex phgNodes (depth + 1)
+                planned <- left || right
+        | NodeKind.Block ->
+            let start = ast.F1.[nid].Idx
+            let count = ast.F2.[nid].Idx
+            let mutable pos = 0
+            let mutable erased = count > 0
+            while pos + 1 < count && erased do
+                match ast.Kind.[ex.[start + pos]] with
+                | NodeKind.Require | NodeKind.Ensure | NodeKind.Decreases | NodeKind.Prove -> ()
+                | _ -> erased <- false
+                pos <- pos + 1
+            if erased then planned <- anPlanSelfTail ex.[start + pos] fi pStart pCnt ast ex phgNodes (depth + 1)
+        | _ -> ()
+        if planned then anStampDispatchPlan phgNodes nid (int DispatchPlanKind.SelfTail) (int DispatchFallbackReason.None) 0 0
+        elif phgGetDispatchPlan phgNodes (nid + 1) = int DispatchPlanKind.SelfTail then
+            anStampDispatchPlan phgNodes nid (int DispatchPlanKind.None) (int DispatchFallbackReason.None) 0 0
+        planned
+
 let anIsUnconditionalPat (pid: int) (ast: AstSoA) : bool =
     if pid < 0 then false
     else
@@ -4544,6 +4610,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
                     if pm <> (int AccessPerm.ReadWrite) then accPush accEnv accCnt ph pm
                 pi <- pi + 1
             let bodyN = ast.F5.[dn]
+            let _ = anPlanSelfTail bodyN fi pStart pCnt ast ex phgNodes 0
             checkAccessAndLinearExpr bodyN false src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt 0
             wave4dCheckFn bodyN src tok ast ex sym st
             // Check uncancelled Neg<T> or unbalanced Frac<T> leaks on scope exit

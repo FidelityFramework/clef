@@ -1,0 +1,45 @@
+module SelfTail
+
+/// @spec-test: rule.rec.names-in-bodies@0037, rule.application.is-match@0036
+let rec sumTo (n: int) (acc: int) : int =
+    if n = 0 then acc else sumTo (n - 1) (acc + n)
+
+/// @spec-test: rule.match.other-arms-not-evaluated@0030
+let rec swap (n: int) (a: int) (b: int) : int =
+    if n > 0 then swap (n - 1) b a else a
+
+let rec alternate (n: int) (acc: int) : int =
+    if n <= 0 then acc
+    elif n % 2 = 0 then alternate (n - 1) (acc + 2)
+    else alternate (n - 1) (acc + 1)
+
+let rec withProof (n: int) (acc: int) : int =
+    require (n >= 0)
+    decreases n
+    if n = 0 then acc else withProof (n - 1) (acc + 1)
+
+let rec nonTail (n: int) : int =
+    if n <= 0 then 0 else 1 + nonTail (n - 1)
+
+/// @spec-test: rule.ensure.obligation@0038
+let rec countdown (n: int) : int =
+    require (n >= 0)
+    decreases n
+    ensure fun r -> r = 0
+    if n = 0 then 0 else countdown (n - 1)
+
+let rec mixed (n: int) (a: bool) (b: float) : float =
+    if n = 0 then (if a then b else 0.0)
+    else mixed (n - 1) (not a) (b + 0.5)
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    if sumTo 100000 0 <> 5000050000 then 1
+    elif sumTo 10000000 0 <> 50000005000000 then 2
+    elif swap 10000001 7 9 <> 9 || swap 0 7 9 <> 7 then 3
+    elif alternate 10000000 0 <> 15000000 then 4
+    elif withProof 10000000 0 <> 10000000 then 5
+    elif nonTail 32 <> 32 then 6
+    elif countdown 10000000 <> 0 then 7
+    elif mixed 10000001 false 1.0 <> 5000001.5 then 8
+    else 0
