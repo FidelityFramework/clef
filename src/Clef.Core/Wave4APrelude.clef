@@ -704,22 +704,23 @@ module Array =
                 j <- j + 1
             out
 
+    /// @spec-rule: rule.index.required@0062
     let concat<'T> (arrays: ('T array) array) : 'T array =
         let m = arrays.Length
         let mutable tot = 0
-        let mutable firstNonEmpty = -1
+        let mutable firstNonEmpty : 'T array = []
         let mutable k = 0
         while k < m do
             invariant (0 <= k && k <= m)
             decreases (m - k)
             let ak = arrays.[k]
             if ak.Length > 0 then
-                if firstNonEmpty < 0 then firstNonEmpty <- k
+                if firstNonEmpty.Length = 0 then firstNonEmpty <- ak
                 tot <- tot + ak.Length
             k <- k + 1
-        if tot <= 0 || firstNonEmpty < 0 then []
+        if tot <= 0 || firstNonEmpty.Length <= 0 then []
         else
-            let seed = arrays.[firstNonEmpty].[0]
+            let seed = firstNonEmpty.[0]
             let out = Array.create tot seed
             let mutable pos = 0
             let mutable i = 0

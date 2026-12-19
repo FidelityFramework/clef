@@ -2267,6 +2267,24 @@ let ccVerifyRenyiGaussianPair (alphaN: int) (epsN: int) (rawPairN: int) (src: in
                                     else (int ProofOutcome.Unsettled)
                                 else (int ProofOutcome.Unsettled)
 
+/// A nonnegative constant bounds a bitwise conjunction regardless of writes
+/// earlier in the block. Do not reuse a read from before those writes.
+/// @spec-rule: rule.bitwise.and-value@0050, rule.bitwise.demand@0050
+let ccBlockLiteralMask (tail: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
+    let mutable mask = -1
+    if tail >= 0 && tail < ast.Kind.Length && ast.Kind.[tail] = NodeKind.Binop && ast.F1.[tail].Idx = int TokenKind.Band then
+        let mutable side = 0
+        while side < 2 do
+            let operand = if side = 0 then ast.F2.[tail].Idx else ast.F3.[tail].Idx
+            if operand >= 0 && operand < ast.Kind.Length then
+                let value =
+                    if ast.Kind.[operand] = NodeKind.Int then parseIntVal src tok ast.F1.[operand].Idx
+                    elif ast.Kind.[operand] = NodeKind.Var && ast.F4.[operand].Idx = int VarKind.ConstLit && ast.Ty.[operand].Idx = int PrimType.Int then ast.Aux.[operand]
+                    else -1
+                if value >= 0 then mask <- if mask < 0 then value else mask &&& value
+            side <- side + 1
+    mask
+
 /// Evaluate arithmetic interval bounds across arbitrarily deep `if / elif / else` chains with branch narrowing.
 /// Depth is bounded by the finite AST size (`ast.Kind.Length`). Fails closed to `⊤` on malformed ids, pool exhaustion (`spJ < 0`), or 1-armed `if`.
 let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (outB: int array) (depth: int) : unit =
@@ -2469,7 +2487,17 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
         elif tail >= 0 && ast.Kind.[tail] = NodeKind.Var && ast.F4.[tail].Idx = int VarKind.Local && ast.StorageEffects.[tail] = 0 then
             // Use the resolved immutable binder in the completed block's state.
             ccEvalArith tail src tok ast fEnv fMeta emptyP emptyA 0 outB 0
-        else ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
+        else
+            let mask = ccBlockLiteralMask tail src tok ast
+            if mask >= 0 then
+                let mutable i = 0
+                while i < 8 do
+                    outB.[i] <- 0
+                    i <- i + 1
+                outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                outB.[abSlot ArithBoundSlot.HasHi] <- 1
+                outB.[abSlot ArithBoundSlot.Hi] <- mask
+            else ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
     elif (int ast.Kind.[nid]) = (int NodeKind.Call) && (ast.F4.[nid].Idx = (int CallKind.User) || ast.F4.[nid].Idx = (int CallKind.FnLambda)) then
         ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
         if outB.[abSlot ArithBoundSlot.HasLo] = 0 || outB.[abSlot ArithBoundSlot.HasHi] = 0 then

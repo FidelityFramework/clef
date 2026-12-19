@@ -2199,6 +2199,25 @@ let rec octEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
             else -1
         | _ -> -1
 
+/// Inspect even deferred operands before committing the storage width. These
+/// uses count for representation, regardless of when they will be evaluated.
+/// @spec-rule: rule.width-inference.no-silent-overflow@0234, rule.saturation.dependencies@0239
+let octOperandCount (ast: AstSoA) (node: int) : int =
+    match ast.Kind.[node] with
+    | NodeKind.CeSeqFor -> 4
+    | NodeKind.CeUse -> 1
+    | _ -> phgValueOperandCount ast node
+
+let octOperand (ast: AstSoA) (ex: int array) (node: int) (slot: int) : int =
+    match ast.Kind.[node] with
+    | NodeKind.CeSeqFor ->
+        if slot = 0 then ast.F3.[node].Idx
+        elif slot = 1 then ast.F4.[node].Idx
+        elif slot = 2 then ast.F5.[node]
+        else ast.Aux.[node]
+    | NodeKind.CeUse -> ast.F2.[node].Idx
+    | _ -> phgValueOperand ast ex node slot
+
 /// `ctxMode`: 0 = unsafe position, 1 = safe non-tail position, >= 2 = tail position returning `retId = ctxMode - 2`.
 let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnParamArr: int array) (fnRetArr: int array) (recFldArr: int array) (eligible: int array) (octE: OctEdgeSoA array) (octRw: OctRwSoA array) (meta: int array) (octSc: OctScopeSoA) (scTopArr: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn
@@ -2608,9 +2627,13 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 octScanExpr ast.F3.[arm].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 scTopArr.[0] <- st1
                 ai <- ai + 1
-        | NodeKind.Unary ->
+        | NodeKind.Unary | NodeKind.EnumCast | NodeKind.TyAnnot | NodeKind.CeYield | NodeKind.CeUse | NodeKind.CeSeqFor ->
             if tailRet > 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            let count = octOperandCount ast o
+            let mutable i = 0
+            while i < count do
+                octScanExpr (octOperand ast ex o i) 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                i <- i + 1
         | NodeKind.Binop ->
             if tailRet > 0 then eligible.[tailRet] <- 0
             octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
@@ -2738,11 +2761,12 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 octScanExpr ex.[s + ei] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 ei <- ei + 1
             scTopArr.[0] <- st1
-        | NodeKind.CeYield ->
+        | NodeKind.Int | NodeKind.Bool | NodeKind.Str | NodeKind.Unit | NodeKind.Float | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.Forall ->
             if tailRet > 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | _ ->
-            if tailRet > 0 then eligible.[tailRet] <- 0
+            // An unclassified expression may hide reads or writes. Keep the original
+            // representations until the scan and the verifier cover this node.
+            meta.[3] <- 1
 
 
 let rec octHasViewWidthMismatch (sym: SymStore) (expT: int) (actT: int) (depth: int) : bool =
@@ -2997,8 +3021,12 @@ let rec octVerifyViewCarriers (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                     if varTy <> (int PrimType.Unknown) then
                         octCheckViewPair varTy ast.Ty.[valN].Idx valN tok ast sym st
                 octVerifyViewCarriers valN src tok ast ex sym st vScH vScT vScTop (depth + 1)
-            | NodeKind.Unary ->
-                octVerifyViewCarriers ast.F2.[o].Idx src tok ast ex sym st vScH vScT vScTop (depth + 1)
+            | NodeKind.Unary | NodeKind.EnumCast | NodeKind.TyAnnot | NodeKind.CeYield | NodeKind.CeUse | NodeKind.CeSeqFor | NodeKind.ArrLength ->
+                let count = octOperandCount ast o
+                let mutable i = 0
+                while i < count do
+                    octVerifyViewCarriers (octOperand ast ex o i) src tok ast ex sym st vScH vScT vScTop (depth + 1)
+                    i <- i + 1
             | NodeKind.AssignIdx ->
                 let arrN = ast.F1.[o].Idx
                 let valN = ast.F3.[o].Idx
@@ -3123,8 +3151,6 @@ let rec octVerifyViewCarriers (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                 while ei < eC do
                     octVerifyViewCarriers ex.[eS + ei] src tok ast ex sym st vScH vScT vScTop (depth + 1)
                     ei <- ei + 1
-            | NodeKind.CeYield ->
-                octVerifyViewCarriers ast.F1.[o].Idx src tok ast ex sym st vScH vScT vScTop (depth + 1)
             | NodeKind.Slice ->
                 octVerifyViewCarriers ast.F1.[o].Idx src tok ast ex sym st vScH vScT vScTop (depth + 1)
                 octVerifyViewCarriers ast.F2.[o].Idx src tok ast ex sym st vScH vScT vScTop (depth + 1)
@@ -3690,6 +3716,7 @@ let anTryPureConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
         | _ -> 0
 
 /// Check whether an expression is pure, total, and branchless-safe for `DP_BRANCHLESS_SELECT`.
+/// @spec-rule: rule.match.other-arms-not-evaluated@0030
 let rec anIsPureSelectExpr (nid: int) (ast: AstSoA) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
@@ -3697,7 +3724,13 @@ let rec anIsPureSelectExpr (nid: int) (ast: AstSoA) (depth: int) : bool =
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
-        | NodeKind.Int | NodeKind.Bool | NodeKind.Var -> true
+        | NodeKind.Int | NodeKind.Bool -> true
+        | NodeKind.Var ->
+            // A zero-argument function includes a demand for a module value.
+            // Even a pure initializer may diverge if evaluated speculatively.
+            match toVarKind ast.F4.[o].Idx with
+            | VarKind.Local | VarKind.ConstLit | VarKind.NullaryDu | VarKind.BuiltinPi -> ast.Pure.[o]
+            | _ -> false
         | NodeKind.Field -> toFieldKind ast.F4.[o].Idx = FieldKind.EnumMember
         | NodeKind.Unary -> anIsPureSelectExpr ast.F2.[o].Idx ast (depth + 1)
         | NodeKind.EnumCast -> anIsPureSelectExpr ast.F3.[o].Idx ast (depth + 1)

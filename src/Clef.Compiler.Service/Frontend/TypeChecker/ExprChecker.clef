@@ -1101,6 +1101,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let kwTokU = ast.F4.[stmtN].Idx
                     let kwOffU = if kwTokU >= 0 then tokStart tok kwTokU else 0
                     let kwLenU = if kwTokU >= 0 then tokLen tok kwTokU else 1
+                    if ast.F3.[stmtN].Idx <> 0 then
+                        reportOblDiagAt "CCS0010 [StatementOutsideComputationExpression]: use! requires a computation expression" kwOffU kwLenU (int DiagKind.CeStatementOutside) sym st
                     if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
                         reportOblDiagAt "CCS8480 [ContractImpureExpression]: `use` binding is forbidden inside erased contracts" kwOffU kwLenU (int DiagKind.ContractImpure) sym st
                     let rhsTyU = checkExpr rhsU (int PrimType.Unknown) src tok ast ex sym strBuf st
@@ -8865,6 +8867,17 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 elif i = 3 then t3 <- et
                 i <- i + 1
             ty <- internTupType sym st armCnt t0 t1 t2 t3
+        | NodeKind.CeReturn | NodeKind.CeLetBang | NodeKind.CeDoBang | NodeKind.CeMatchBang ->
+            // Builder elaboration consumes these statements before ordinary expression checking.
+            // @spec-rule: rule.ce.builder-resolved@0164, rule.ce.type-directed-dispatch@0164
+            let kw =
+                match ast.Kind.[o] with
+                | NodeKind.CeReturn -> ast.F3.[o].Idx
+                | NodeKind.CeLetBang -> ast.F5.[o]
+                | NodeKind.CeDoBang -> ast.F2.[o].Idx
+                | _ -> ast.F4.[o].Idx
+            reportOblDiagAt "CCS0010 [StatementOutsideComputationExpression]: a computation expression is required" (if kw >= 0 then tokStart tok kw else 0) (if kw >= 0 then tokLen tok kw else 1) (int DiagKind.CeStatementOutside) sym st
+            ty <- int PrimType.Unknown
         | NodeKind.CeWhileBang ->
             let kwTokW = ast.F3.[o].Idx
             reportOblDiagAt "CLEF4028 [WhileBangOutsideCe]: 'while!' is only allowed inside a computation expression" (if kwTokW >= 0 then tokStart tok kwTokW else 0) (if kwTokW >= 0 then tokLen tok kwTokW else 1) (int DiagKind.WhileBangOutsideCe) sym st
