@@ -1596,6 +1596,7 @@ let rec tcRewriteLawWitnessCalls (nid: int) (pOffs: int array) (pLens: int array
             ast.F2.[o] <- nodeIndex (tcRewriteLawWitnessCalls ast.F2.[o].Idx pOffs pLens wKinds wOps wFis wCnt src tok ast ex st (depth + 1))
             nid
         | NodeKind.Forall ->
+            if ast.F5.[o] > 0 then ast.F5.[o] <- tcRewriteLawWitnessCalls (ast.F5.[o] - 1) pOffs pLens wKinds wOps wFis wCnt src tok ast ex st (depth + 1) + 1
             ast.F2.[o] <- nodeIndex (tcRewriteLawWitnessCalls ast.F2.[o].Idx pOffs pLens wKinds wOps wFis wCnt src tok ast ex st (depth + 1))
             ast.F3.[o] <- nodeIndex (tcRewriteLawWitnessCalls ast.F3.[o].Idx pOffs pLens wKinds wOps wFis wCnt src tok ast ex st (depth + 1))
             ast.F4.[o] <- nodeIndex (tcRewriteLawWitnessCalls ast.F4.[o].Idx pOffs pLens wKinds wOps wFis wCnt src tok ast ex st (depth + 1))
@@ -2261,6 +2262,7 @@ let rec tcDisableTemplateTypeMatchTrack (nid: int) (ast: AstSoA) (ex: int array)
             tcDisableTemplateTypeMatchTrack ast.F3.[o].Idx ast ex (depth + 1)
             tcDisableTemplateTypeMatchTrack ast.F5.[o] ast ex (depth + 1)
         | NodeKind.Forall ->
+            if ast.F5.[o] > 0 then tcDisableTemplateTypeMatchTrack (ast.F5.[o] - 1) ast ex (depth + 1)
             tcDisableTemplateTypeMatchTrack ast.F2.[o].Idx ast ex (depth + 1)
             tcDisableTemplateTypeMatchTrack ast.F3.[o].Idx ast ex (depth + 1)
             tcDisableTemplateTypeMatchTrack ast.F4.[o].Idx ast ex (depth + 1)

@@ -3326,25 +3326,25 @@ let tcSettleInvRecNonZi (ri: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
 /// reachable from `ty` through record fields, tuple elements, union tag-0 payloads, and `Result` Ok payloads.
 /// Generic instances first named inside a Pass 2 body (`ActorRef<int>`) are created after Pass 1b settled the
 /// declared records, so `Array.zeroCreate` / `Arena.alloc` call this before reading the `ZeroInhabited` memo
-/// (RFC 0007 §4.2, `CCS8530`). Fails closed (`ZeroInhabited = false`) on depth exhaustion (>= 16).
-let rec tcSettleLazyInvZi (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bnd: int array) (depth: int) : unit =
-    require (bnd.Length >= 4 && 0 <= depth && depth <= 16)
-    decreases (16 - depth)
+/// (RFC 0007 §4.2, `CCS8530`). Each type contributes its local refutations
+/// once. The structural derivation checks recursive value cycles separately.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.invariant.type.obligation-construct@0159
+let rec tcSettleLazyInvZi (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bnd: int array) (seen: int array) (remaining: int) : unit =
+    require (bnd.Length >= 4 && seen.Length >= SYM_ZI_WORDS && remaining >= 0)
+    decreases remaining
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     let _sDu = sym.Core.Du
     let _sDuCase = sym.Core.DuCase
     let _sRes = sym.Core.Res
     let _sTup = sym.Core.Tup
-    if ty >= 0 then
-        if depth >= 16 then
-            if ty < SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD && (int SymRegion.ZiValBase) + SYM_ZI_WORDS <= sym.Raw.Length then
-                let wi = ziWordIdx ty
-                let bm = ziBitMask ty
-                let zi = sym.Zi
-                check (ziWordInRange zi wi) then
-                    tcZiBitsetMark zi wi bm false
-                else ()
+    if ty >= 0 && ty < SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD && (seen.[ziWordIdx ty] &&& ziBitMask ty) = 0 then
+        let wi = ziWordIdx ty
+        seen.[wi] <- seen.[wi] ||| ziBitMask ty
+        // Each descent consumes a distinct type ID. An unseen ID after
+        // exhausting the entire domain implies an inconsistent traversal.
+        if remaining = 0 then
+            sym.Journal.State.[7] <- 1
         elif classifyType ty = TypeKind.Record then
             let ri = ty - (int TypeRange.RecBase)
             if ri >= 0 && ri < SYM_REC_FLAGS_CAP && ri < _sRec.FldCnt.Length then
@@ -3358,7 +3358,7 @@ let rec tcSettleLazyInvZi (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                     decreases (fCnt - fi)
                     let fo = fStart + fi
                     if fo >= 0 && fo < _sRecFld.Ty.Length && _sRecFld.Ty.[fo] <> ty then
-                        tcSettleLazyInvZi _sRecFld.Ty.[fo] src tok ast ex sym st bnd (depth + 1)
+                        tcSettleLazyInvZi _sRecFld.Ty.[fo] src tok ast ex sym st bnd seen (remaining - 1)
                     fi <- fi + 1
         elif classifyType ty = TypeKind.Union then
             let di = ty - (int TypeRange.DuBase)
@@ -3379,13 +3379,13 @@ let rec tcSettleLazyInvZi (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                             decreases (pc - pi)
                             let pTy = phgDuCasePayloadTy sym co pi
                             if pTy <> ty then
-                                tcSettleLazyInvZi pTy src tok ast ex sym st bnd (depth + 1)
+                                tcSettleLazyInvZi pTy src tok ast ex sym st bnd seen (remaining - 1)
                             pi <- pi + 1
                     ci <- ci + 1
         elif classifyType ty = TypeKind.Result then
             let ro = ty - (int TypeRange.ResBase)
             if ro >= 0 && ro < _sRes.OkTy.Length && _sRes.OkTy.[ro] <> ty then
-                tcSettleLazyInvZi _sRes.OkTy.[ro] src tok ast ex sym st bnd (depth + 1)
+                tcSettleLazyInvZi _sRes.OkTy.[ro] src tok ast ex sym st bnd seen (remaining - 1)
         elif classifyType ty = TypeKind.Tuple then
             let toff = ty - (int TypeRange.TupBase)
             if toff >= 0 && toff < _sTup.Arity.Length then
@@ -3394,5 +3394,5 @@ let rec tcSettleLazyInvZi (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                 while i < cnt do
                     invariant (0 <= i && i <= cnt)
                     decreases (cnt - i)
-                    tcSettleLazyInvZi (phgTupElemTy sym toff i) src tok ast ex sym st bnd (depth + 1)
+                    tcSettleLazyInvZi (phgTupElemTy sym toff i) src tok ast ex sym st bnd seen (remaining - 1)
                     i <- i + 1

@@ -2,8 +2,6 @@
 [<ClefCorePrelude>]
 module Clef.Core.Actors
 
-open Clef.SI
-
 /// Lifecycle state of a supervised slot.
 type SlotState : struct =
     | SlotVacant          // no incarnation; zero state
@@ -183,7 +181,7 @@ module Actor =
     /// @param request: Request passed to the callee.
     /// @returns: Reply or typed call fault.
     [<ClefIntrinsic("Actor.postAndReplySupervised")>]
-    val postAndReplySupervised<'Msg, 'Req, 'Reply> (timeout: int<ms>) (target: ActorRef<'Msg>) (request: 'Req) : Result<'Reply, RpcFault>
+    val postAndReplySupervised<'Msg, 'Req, 'Reply> (timeout: int<Clef.SI.ms>) (target: ActorRef<'Msg>) (request: 'Req) : Result<'Reply, RpcFault>
 
     /// Calls an actor and recovers request ownership on failure.
     /// @param timeout: Positive timeout in milliseconds.
@@ -191,7 +189,7 @@ module Actor =
     /// @param request: Request passed to the callee.
     /// @returns: Reply or typed call fault.
     [<ClefIntrinsic("Actor.tryPostAndReplyOwned")>]
-    val tryPostAndReplyOwned<'Msg, 'Req, 'Reply> (timeout: int<ms>) (target: ActorRef<'Msg>) (request: 'Req) : Result<'Reply, RpcOwnedFault<'Req>>
+    val tryPostAndReplyOwned<'Msg, 'Req, 'Reply> (timeout: int<Clef.SI.ms>) (target: ActorRef<'Msg>) (request: 'Req) : Result<'Reply, RpcOwnedFault<'Req>>
 
     /// Runs a turn with a strict logical fuel budget.
     /// @param fuel: Logical turn budget.
@@ -220,7 +218,7 @@ module Actor =
     /// @param tag: Tag carried by the `TimerExpiry` resumption edge.
     /// @returns: Armed timer tag.
     [<ClefIntrinsic("Actor.armTimer")>]
-    val armTimer (delay: int<ms>) (tag: int) : int
+    val armTimer (delay: int<Clef.SI.ms>) (tag: int) : int
 
     /// Boots a live supervision domain, runs `entry` as its root, then dispatches actor turns until the domain is
     /// quiescent or `maxTurns` dispatch steps have run.
@@ -622,7 +620,7 @@ module Prospero =
     /// @param restarts: Maximum restarts per window.
     /// @param window: Restart window duration.
     [<ClefIntrinsic("Prospero.checkGenWrap")>]
-    val checkGenWrap (genBits: int) (restarts: int) (window: int<ms>) : unit
+    val checkGenWrap (genBits: int) (restarts: int) (window: int<Clef.SI.ms>) : unit
 
     /// Checks actor confinement of a foreign handle transfer.
     /// @param handle: Foreign handle in the owning ledger.
@@ -654,7 +652,7 @@ module Prospero =
     /// @param window: Restart window duration.
     /// @returns: Directive applied to the faulted slot.
     [<ClefIntrinsic("Prospero.superviseFault")>]
-    val superviseFault<'Msg> (target: ActorRef<'Msg>) (strategy: RestartStrategy) (maxRestarts: int) (window: int<ms>) : SupervisorDirective
+    val superviseFault<'Msg> (target: ActorRef<'Msg>) (strategy: RestartStrategy) (maxRestarts: int) (window: int<Clef.SI.ms>) : SupervisorDirective
 
 /// Incarnation-bound asynchronous platform operations.
 [<ClefCorePrelude>]
@@ -781,11 +779,11 @@ module ActorRuntime =
     let rtBootEpoch : int array = Array.create 1 0
 
     let rtRegs : int array = Array.create RgRegs 0
-    let rtNow : int<ms> array = Array.create 1 0<ms>
+    let rtNow : int<Clef.SI.ms> array = Array.create 1 0<ms>
     let rtHeader : SlotHeader array = Array.create RtSlotCap { State = SlotVacant; Severity = StopUnrequested; Fate = FatePending; Gen = 0 }
     let rtSpawnOrder : int array = Array.create RtSlotCap 0
     let rtRestartCount : int array = Array.create RtSlotCap 0
-    let rtWindowStart : int<ms> array = Array.create RtSlotCap 0<ms>
+    let rtWindowStart : int<Clef.SI.ms> array = Array.create RtSlotCap 0<ms>
     let rtTeardown : int array = Array.create RtSlotCap 0
     let rtCutClaim : int array = Array.create RtSlotCap 0
     let rtSuspend : int array = Array.create RtSlotCap 0
@@ -807,13 +805,13 @@ module ActorRuntime =
     let rtRpSeq : int array = Array.create RtSlotCap (-1)
     let rtRpFault : int array = Array.create RtSlotCap 0
     let rtRpTimed : int array = Array.create RtSlotCap 0
-    let rtRpDeadline : int<ms> array = Array.create RtSlotCap 0<ms>
+    let rtRpDeadline : int<Clef.SI.ms> array = Array.create RtSlotCap 0<ms>
     let rtRpWords : int array = Array.create (RtSlotCap * RtEnvWords) 0
     let rtTmKind : int array = Array.create RtTimerCap 0
     let rtTmSlot : int array = Array.create RtTimerCap 0
     let rtTmGen : int array = Array.create RtTimerCap 0
     let rtTmTag : int array = Array.create RtTimerCap 0
-    let rtTmDeadline : int<ms> array = Array.create RtTimerCap 0<ms>
+    let rtTmDeadline : int<Clef.SI.ms> array = Array.create RtTimerCap 0<ms>
     let rtTurn : (int -> int -> int) array = Array.create RtSlotCap rtNoopTurn
 
     let rtNoHook (slot: int) : int = 0
@@ -900,7 +898,7 @@ module ActorRuntime =
         if rtSeverityRank cur < rtSeverityRank req then req else cur
 
     /// Saturating deadline `now + delay`, capped at `RtMaxClockMs` ms so arithmetic never overflows.
-    let rtSatDeadline (now: int<ms>) (delay: int<ms>) : int<ms> =
+    let rtSatDeadline (now: int<Clef.SI.ms>) (delay: int<Clef.SI.ms>) : int<Clef.SI.ms> =
         let n = if now >= 0<ms> then now else 0<ms>
         let d = if delay > 0<ms> then delay else 0<ms>
         let maxMs = RtMaxClockMs * 1<ms>
@@ -1123,7 +1121,7 @@ module ActorRuntime =
     /// number; a refused or undeliverable request settles the entry as faulted at once. `timed` arms `timeout`.
     /// Self-calls (`slot = me`) are refused with `RtFtAdmission` before pushing; overwriting an active pending
     /// reply entry is refused without disturbing the live pending entry.
-    let rtPostCore (epoch: int) (slot: int) (timed: bool) (timeout: int<ms>) (len: int) : int =
+    let rtPostCore (epoch: int) (slot: int) (timed: bool) (timeout: int<Clef.SI.ms>) (len: int) : int =
         ensure fun r -> -1 <= r
         let me = rtActive ()
         if not (rtLive ()) || me < 0 then -1
@@ -1165,7 +1163,7 @@ module ActorRuntime =
         rtPostCore epoch slot false 0<ms> len
 
     /// `Actor.postAndReplySupervised` / `tryPostAndReplyOwned`: a call that faults with `RpcTimeout` after `timeout`.
-    let rtPostTimed (epoch: int) (slot: int) (timeout: int<ms>) (len: int) : int =
+    let rtPostTimed (epoch: int) (slot: int) (timeout: int<Clef.SI.ms>) (len: int) : int =
         ensure fun r -> -1 <= r
         rtPostCore epoch slot true timeout len
 
@@ -1365,7 +1363,7 @@ module ActorRuntime =
             if s >= 0 && s < RtSlotCap && rtTeardown.[s] > 0 then rtTeardown.[s] <- rtTeardown.[s] - 1
 
     /// Opens an edge of kind `kind` for incarnation `(s, gen)`; `false` when the table is full.
-    let rtOpenEdge (kind: int) (s: int) (gen: int) (tag: int) (deadline: int<ms>) : bool =
+    let rtOpenEdge (kind: int) (s: int) (gen: int) (tag: int) (deadline: int<Clef.SI.ms>) : bool =
         let i = rtFreeEdge ()
         if i < 0 || s < 0 || s >= RtSlotCap then false
         else
@@ -1402,7 +1400,7 @@ module ActorRuntime =
         if s >= 0 && s < RtSlotCap then rtTeardown.[s] <- 0
 
     /// `Actor.armTimer`: arms a `TimerExpiry` edge delivering `tag` to the executing incarnation after `delay`.
-    let rtArmTimer (delay: int<ms>) (tag: int) : int =
+    let rtArmTimer (delay: int<Clef.SI.ms>) (tag: int) : int =
         let a = rtActive ()
         if rtLive () && a >= 0 then
             let _ = rtOpenEdge RtTmTimer a (rtGenOf a) tag (rtSatDeadline rtNow.[0] delay)
@@ -1513,7 +1511,7 @@ module ActorRuntime =
     /// without mutating the window counters. `Temporary` stops immediately before consulting restart intensity;
     /// `OneForOne` restarts the slot; `OneForAll` every active slot; `RestForOne` the slot and every active slot
     /// spawned after it.
-    let rtSuperviseFault (epoch: int) (slot: int) (strategy: RestartStrategy) (maxRestarts: int) (window: int<ms>) : SupervisorDirective =
+    let rtSuperviseFault (epoch: int) (slot: int) (strategy: RestartStrategy) (maxRestarts: int) (window: int<Clef.SI.ms>) : SupervisorDirective =
         if not (rtLive ()) then DirRestart
         elif epoch <> rtEpoch () || not (rtValidSlot slot) then DirStop
         else
@@ -1798,7 +1796,7 @@ module ActorRuntime =
                 rtAfterTurnCore s r genBefore
 
     /// Earliest pending deadline (timer expiry or supervised-call timeout), or `-1<ms>` when none is pending.
-    let rtNextDeadline () : int<ms> =
+    let rtNextDeadline () : int<Clef.SI.ms> =
         let mutable best = -1<ms>
         let mutable i = 0
         while i < RtTimerCap do
@@ -1819,7 +1817,7 @@ module ActorRuntime =
     /// Advances the logical clock to `now` and fires every due edge: an expired timer delivers its tag via the
     /// slot's control-plane timer ring (immune to data-plane mailbox saturation), and an expired supervised call
     /// faults with `RpcTimeout`.
-    let rtAdvance (now: int<ms>) : unit =
+    let rtAdvance (now: int<Clef.SI.ms>) : unit =
         let target = if now > RtMaxClockMs * 1<ms> then RtMaxClockMs * 1<ms> else now
         if target > rtNow.[0] then rtNow.[0] <- target
         let mutable i = 0

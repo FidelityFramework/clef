@@ -555,6 +555,7 @@ let rec csCollectExprMatchTpMask (nid: int) (tpStart: int) (tpCnt: int) (src: in
                 i <- i + 1
             m
         | NodeKind.Forall ->
+            csCollectExprMatchTpMask (ast.F5.[o] - 1) tpStart tpCnt src tok ast ex sym (depth + 1) |||
             csCollectExprMatchTpMask ast.F2.[o].Idx tpStart tpCnt src tok ast ex sym (depth + 1) |||
             csCollectExprMatchTpMask ast.F3.[o].Idx tpStart tpCnt src tok ast ex sym (depth + 1) |||
             csCollectExprMatchTpMask ast.F4.[o].Idx tpStart tpCnt src tok ast ex sym (depth + 1)
@@ -1266,11 +1267,18 @@ let csPushNestedMatchChildren (curN: int) (qTopIn: int) (qStack: int array) (qKi
                     qKind.[qTop + 2] <- 1; qStack.[qTop + 2] <- ast.F1.[co2].Idx
                     qKind.[qTop + 3] <- 0; qStack.[qTop + 3] <- ast.F3.[co2].Idx
                     qKind.[qTop + 4] <- 0; qStack.[qTop + 4] <- ast.F2.[co2].Idx
-                    qTop + 5
+                    if ast.F5.[co2] = 0 then qTop + 5
+                    elif qTop + 6 > 256 then -1
+                    else
+                        qKind.[qTop + 5] <- 0; qStack.[qTop + 5] <- ast.F5.[co2] - 1
+                        qTop + 6
                 else
                     qKind.[qTop + 2] <- 0; qStack.[qTop + 2] <- ast.F3.[co2].Idx
                     qKind.[qTop + 3] <- 0; qStack.[qTop + 3] <- ast.F2.[co2].Idx
-                    qTop + 4
+                    if ast.F5.[co2] = 0 then qTop + 4
+                    else
+                        qKind.[qTop + 4] <- 0; qStack.[qTop + 4] <- ast.F5.[co2] - 1
+                        qTop + 5
         | NodeKind.Call ->
             let s2 = ast.F2.[co2].Idx
             let c2 = ast.F3.[co2].Idx
@@ -2681,6 +2689,7 @@ let rec csScanBodyInteractMask (nid: int) (tpStart: int) (tpCnt: int) (constrain
         | NodeKind.Forall ->
             let m =
                 csScanBodyInteractMask ast.F2.[o].Idx tpStart tpCnt constrainedMask vOffs vLens vMasks vCnt interactOut src tok ast ex sym (depth + 1)
+                ||| csScanBodyInteractMask (ast.F5.[o] - 1) tpStart tpCnt constrainedMask vOffs vLens vMasks vCnt interactOut src tok ast ex sym (depth + 1)
                 ||| csScanBodyInteractMask ast.F3.[o].Idx tpStart tpCnt constrainedMask vOffs vLens vMasks vCnt interactOut src tok ast ex sym (depth + 1)
                 ||| csScanBodyInteractMask ast.F4.[o].Idx tpStart tpCnt constrainedMask vOffs vLens vMasks vCnt interactOut src tok ast ex sym (depth + 1)
             if m <> 0 then interactOut.[1] <- interactOut.[1] ||| m
@@ -3361,6 +3370,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                     csScanTypeMatchesInBody ast.F2.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                 | NodeKind.Forall ->
                     let savedLocFA = st.[(stSlotIdx StateSlot.LocCnt)]
+                    if ast.F5.[o] > 0 then csScanTypeMatchesInBody (ast.F5.[o] - 1) ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     csScanTypeMatchesInBody ast.F2.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     csScanTypeMatchesInBody ast.F3.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     let qvt = ast.F1.[o].Idx
@@ -3905,7 +3915,8 @@ let rec csExprRefsTaintInTypeMatch (nid: int) (tOffs: int array) (tLens: int arr
                         i <- i + 1
                     found
         | NodeKind.Forall ->
-            let c1 = csExprRefsTaintInTypeMatch ast.F2.[o].Idx tOffs tLens tCnt maskLo maskHi inTypeMatch src tok ast ex (depth + 1)
+            let step = csExprRefsTaintInTypeMatch (ast.F5.[o] - 1) tOffs tLens tCnt maskLo maskHi inTypeMatch src tok ast ex (depth + 1)
+            let c1 = if step >= 0 then step else csExprRefsTaintInTypeMatch ast.F2.[o].Idx tOffs tLens tCnt maskLo maskHi inTypeMatch src tok ast ex (depth + 1)
             if c1 >= 0 then c1
             else
                 let c2 = csExprRefsTaintInTypeMatch ast.F3.[o].Idx tOffs tLens tCnt maskLo maskHi inTypeMatch src tok ast ex (depth + 1)

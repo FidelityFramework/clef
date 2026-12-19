@@ -433,6 +433,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.ProofUnsettled ->
         if aux = PROOF_INDEX_UNSETTLED then "ArrayBoundsUnsettled"
         elif aux = PROOF_DIVISOR_UNSETTLED then "DivisorNonZeroUnsettled"
+        elif aux = PROOF_MATCH_UNSETTLED then "MatchCoverageUnsettled"
         elif aux = PROOF_SHIFT_UNSETTLED then "ShiftCountUnsettled"
         elif aux = PROOF_LENGTH_UNSETTLED then "ArrayLengthUnsettled"
         elif aux = PROOF_CAPACITY_UNSETTLED then "ProofStorageExhausted"
@@ -564,6 +565,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.ProofUnsettled ->
         if aux = PROOF_INDEX_UNSETTLED then "The array index could not be proved in bounds at this access or call"
         elif aux = PROOF_DIVISOR_UNSETTLED then "The divisor or range step could not be proved nonzero"
+        elif aux = PROOF_MATCH_UNSETTLED then "The match may select no arm"
         elif aux = PROOF_SHIFT_UNSETTLED then "The shift count could not be proved in range"
         elif aux = PROOF_LENGTH_UNSETTLED then "The requested array length could not be proved nonnegative"
         elif aux = PROOF_CAPACITY_UNSETTLED then "PHG storage was exhausted before all required obligations were recorded"
@@ -768,6 +770,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.ProofUnsettled ->
         if aux = PROOF_INDEX_UNSETTLED then "Guard the index with `0 <= i && i < a.Length` at its current storage version"
         elif aux = PROOF_DIVISOR_UNSETTLED then "Prove the divisor or range step is nonzero at its current storage version"
+        elif aux = PROOF_MATCH_UNSETTLED then "Cover the remaining values or prove that the scrutinee is restricted to covered values"
         elif aux = PROOF_SHIFT_UNSETTLED then "Prove the shift count is nonnegative and within the operand width"
         elif aux = PROOF_LENGTH_UNSETTLED then "Prove the length is nonnegative before allocating the array"
         elif aux = PROOF_CAPACITY_UNSETTLED then "Check the proof storage configuration and available memory"
@@ -1014,7 +1017,7 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
     while oi < obCnt do
         invariant (0 <= oi && oi <= obCnt)
         decreases (obCnt - oi)
-        if phgObs.Status.[oi] = ObligationStatus.Violated then
+        if phgObs.Status.[oi] = ObligationStatus.Violated && phgObs.Kind.[oi] <> ObligationKind.ContractCheck then
             let siteN = phgObs.Site.[oi].Idx
             let (off, len) = diagAstSpan tok ast (siteN - 1)
             let ok = phgObs.Kind.[oi]
@@ -1024,7 +1027,7 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
                 | ObligationKind.ArrBounds -> int DiagKind.OblBounds
                 | ObligationKind.BitwiseBounds -> int DiagKind.OblShift
                 | _ -> int DiagKind.OblBounds
-            diagPushDedup off len cid ok diags cntRef cap
+            diagPushDedup off len cid (int ok) diags cntRef cap
         oi <- oi + 1
     // 4. Vectorized PHG refuted / unsettled contracts & proofs
     let ctCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]

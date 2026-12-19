@@ -1657,7 +1657,11 @@ let rec convertCompForallToFor (ast: AstSoA) (ex: int array) (st: int array) (ni
                 else
                     let convPred = convertCompForallToFor ast ex st predN (depth + 1)
                     allocAst ast st (int NodeKind.CeYield) convPred 0 0 0 0
-            let modeFlag = if hiN >= 0 then int ForLoopMode.RangeUp else int ForLoopMode.ContigIn
+            // @spec-rule: rule.array-comprehension.is-array-expression@0069, rule.range.step-required@0183
+            let modeFlag =
+                if ast.F5.[o] > 0 && ast.F5.[o] <= 268435455 then packForLoopStepped ast.F5.[o]
+                elif hiN >= 0 then int ForLoopMode.RangeUp
+                else int ForLoopMode.ContigIn
             ast.Kind.[o] <- toNodeKind ((int NodeKind.For))
             ast.F1.[o] <- nodeIndex (vTok)
             ast.F2.[o] <- nodeIndex (domN)
@@ -1695,9 +1699,13 @@ let rec convertCompForallToFor (ast: AstSoA) (ex: int array) (st: int array) (ni
             nid
         | _ -> nid
 
+// In a parenthesized sequence the enclosing parser consumes the separators.
+// @spec-rule: rule.expression.parenthesized-grouping@0196, rule.loop.offside-ends@0041
+let literal PAREN_SEQUENCE_ITEM = 1
+
 // Unified recursive expression/block/statement parser:
 // mode = 0 : block (minCol)
-// mode = 1 : single statement/expr (minCol)
+// mode = 1 : single statement/expr (minCol, minPrec = enclosing sequence flag)
 // mode = 2 : infix Pratt expr (minCol, minPrec)
 // mode = 3 : unary / application / postfix / atom (minCol)
 // mode = 4 : single atom + postfix (.Length / .[idx] / .[lo..hi] / .Field)
@@ -1926,7 +1934,9 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                 recordParseErrAst ast (tokStart tok wTok) (tokLen tok wTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Do) <<< 8)) st
             else
                 let _ = expect tok st (int TokenKind.Do)
-                let body = parseRec ParserMode.Block (wCol + 1) 0 src tok ast ex stk st
+                let body =
+                    if minPrec <> PAREN_SEQUENCE_ITEM || curIsLineStart tok st then parseRec ParserMode.Block (wCol + 1) 0 src tok ast ex stk st
+                    else parseRec ParserMode.Stmt (wCol + 1) 0 src tok ast ex stk st
                 allocAst ast st (if isBangW then (int NodeKind.CeWhileBang) else (int NodeKind.While)) cond body wTok 0 0
         | TokenKind.Require | TokenKind.Prove | TokenKind.Invariant | TokenKind.Decreases ->
             let cCol = curCol tok st
@@ -2119,11 +2129,17 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                                         hiExpr <- parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
                                 else
                                     hiExpr <- e1
-                        if forAborted then
+                        if stepExpr > 268435454 then
+                            recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SyntaxExpr) st
+                        elif forAborted then
                             recordParseErrAst ast (tokStart tok abortTok) (tokLen tok abortTok) (int DiagKind.SyntaxExpr) st
                         elif curKind tok st = (int TokenKind.Do) then
                             let _ = advance tok st
-                            let body = parseRec ParserMode.Block (fCol + 1) 0 src tok ast ex stk st
+                            // Preserve a normal loop's inline block outside parentheses.
+                            // @spec-rule: rule.sequential.type-is-second@0031, rule.for.body-is-unit@0041
+                            let body =
+                                if minPrec <> PAREN_SEQUENCE_ITEM || curIsLineStart tok st then parseRec ParserMode.Block (fCol + 1) 0 src tok ast ex stk st
+                                else parseRec ParserMode.Stmt (fCol + 1) 0 src tok ast ex stk st
                             let modeFlag =
                                 if stepExpr >= 0 && stepExpr <= 268435454 then packForLoopStepped (stepExpr + 1)
                                 elif hiExpr >= 0 then int ForLoopMode.RangeUp
@@ -2138,7 +2154,9 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                             let predExpr =
                                 if curKind tok st = (int TokenKind.For) then parseRec ParserMode.Stmt (fCol + 1) 0 src tok ast ex stk st
                                 else parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
-                            allocAst ast st (int NodeKind.Forall) finalVar domExpr hiExpr predExpr 0
+                            // F5 stores step node + 1. Zero means the implicit unit step.
+                            // @spec-rule: rule.range.step-required@0183, rule.saturation.dependencies@0239
+                            allocAst ast st (int NodeKind.Forall) finalVar domExpr hiExpr predExpr (stepExpr + 1)
                 elif curKind tok st <> (int TokenKind.Eq) && isCol0DeclStart tok st then
                     recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Eq) <<< 8)) st
                 else
@@ -2161,7 +2179,9 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                             recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Do) <<< 8)) st
                         else
                             let _ = expect tok st (int TokenKind.Do)
-                            let body = parseRec ParserMode.Block (fCol + 1) 0 src tok ast ex stk st
+                            let body =
+                                if minPrec <> PAREN_SEQUENCE_ITEM || curIsLineStart tok st then parseRec ParserMode.Block (fCol + 1) 0 src tok ast ex stk st
+                                else parseRec ParserMode.Stmt (fCol + 1) 0 src tok ast ex stk st
                             let fnid = allocAst ast st (int NodeKind.For) finalVar loExpr hiExpr (int forMode) body
                             ast.Aux.[fnid] <- fTok
                             fnid
@@ -2982,7 +3002,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
             elif isCol0DeclStart tok st then
                 node <- recordParseErrAst ast (tokStart tok lpTok) (tokLen tok lpTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Rparen) <<< 8)) st
             else
-                let first = parseRec ParserMode.Stmt 0 0 src tok ast ex stk st
+                let first = parseRec ParserMode.Stmt 0 PAREN_SEQUENCE_ITEM src tok ast ex stk st
                 if curKind tok st = (int TokenKind.Comma) then
                     let tBase = st.[(stSlotIdx StateSlot.StkTop)]
                     pushStk stk st first
@@ -3007,7 +3027,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     while curKind tok st = (int TokenKind.In) || curKind tok st = (int TokenKind.Semi) do
                         let _ = advance tok st
                         if curKind tok st <> (int TokenKind.Rparen) && not (isCol0DeclStart tok st) then
-                            let nxt = parseRec ParserMode.Stmt 0 0 src tok ast ex stk st
+                            let nxt = parseRec ParserMode.Stmt 0 PAREN_SEQUENCE_ITEM src tok ast ex stk st
                             pushStk stk st nxt
                     let _ = expectAst tok ast st (int TokenKind.Rparen)
                     let bCnt = st.[(stSlotIdx StateSlot.StkTop)] - bBase
@@ -3624,8 +3644,6 @@ let parseTypeTraitList (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int a
             bits <- bits ||| (int TypeTraitFlag.StructOfArrays)
             if curKind tok st = (int TokenKind.Lparen) then
                 parseStructTraitArgs src tok ast st false outW
-        elif tokEqLit src tok t "flags" then
-            bits <- bits ||| (int TypeTraitFlag.Flags)
         elif tokEqLit src tok t "noCopy" then
             bits <- bits ||| (int TypeTraitFlag.NoCopy)
         elif tokEqLit src tok t "noEquality" then

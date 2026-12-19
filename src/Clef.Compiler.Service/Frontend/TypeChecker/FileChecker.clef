@@ -1448,7 +1448,12 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         let dt = tcAstTok ast bodyNode 0
                         recordWarnDiag (if dt >= 0 then tokStart tok dt else _sFn.NameOff.[fo]) (if dt >= 0 then tokLen tok dt else 2) (int DiagKind.NonUnitDiscarded) 0 sym st
                 else
-                    checkForeignCompat retTy bodyTy _sFn.NameOff.[fo] _sFn.NameLen.[fo] sym st
+                    // The Boolean body is a proof obligation. The lemma itself returns unit.
+                    // @spec-rule: rule.prove.boolean-or-unit@0039, rule.prove.obligation@0039, rule.lemma.is-function@0039
+                    let expectedBody =
+                        if ast.Kind.[dn] = NodeKind.DeclProve && bodyTy = int PrimType.Bool then int PrimType.Bool
+                        else retTy
+                    checkForeignCompat expectedBody bodyTy _sFn.NameOff.[fo] _sFn.NameLen.[fo] sym st
                     if isFloatTy retTy && isFloatTy bodyTy && retTy <> bodyTy then
                         reportOblDiagAt "CCS8710 [UnitMismatch]: function return unit of measure does not match annotation" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.UnitMismatch) sym st
                 if hasFnFlag flags FnFlag.ActivePat then

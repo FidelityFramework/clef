@@ -529,6 +529,14 @@ let rec ccValidateCheckReqLetHygiene
                         si <- si + 1
                     let savedRl = rlCntBox.[0]
                     ccValidateCheckReqLetHygiene ast.F2.[armN].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                    // A failed guard can taint the snapshot seen by every later arm.
+                    if ast.F2.[armN].Idx >= 0 then
+                        si <- 0
+                        while si < curRl do
+                            invariant (0 <= si && si <= curRl)
+                            decreases (curRl - si)
+                            if rlTbl.Head.Tainted.[si] <> 0 then snapT.[si] <- 1
+                            si <- si + 1
                     ccValidateCheckReqLetHygiene ast.F3.[armN].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
                     rlCntBox.[0] <- savedRl
                     si <- 0
@@ -1669,10 +1677,10 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
     let _sFn = sym.Core.Fn
     let _sDu = sym.Core.Du
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-    let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+    let fEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let relEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
     let fMeta : int array = Array.zeroCreate FMETA_LEN
-    let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+    let modFEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let modRelEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
     let modFMeta : int array = Array.zeroCreate FMETA_LEN
     let ccPool = ccPoolStoreCreate ()
@@ -1769,7 +1777,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                     let _ = feFindOrAdd fEnv fMeta ph
                     let pTy = ast.Ty.[pn].Idx
                     if isContiguousTy pTy then
-                        let pLenH = ccHashAppendLit ph ".Length"
+                        let pLenH = pkProjection ast.Values ph ".Length"
                         feAddLo fEnv fMeta pLenH 0
                     elif isEnumTy pTy then
                         let pei = pTy - (int TypeRange.EnumBase)

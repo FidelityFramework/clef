@@ -155,7 +155,7 @@ let ccAssumeTypeInvForNode (targetN: int) (ty: int) (src: int array) (tok: Token
                     invariant (0 <= ci && ci <= sFCnt)
                     decreases (sFCnt - ci)
                     let fo = sFStart + ci
-                    colHs.[ci] <- ccHashAppendSlice baseH src sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo]
+                    colHs.[ci] <- pkFieldKey ast.Values baseH src sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo]
                     ci <- ci + 1
                 let mutable a = 0
                 while a < sFCnt do
@@ -211,7 +211,7 @@ let ccAssumeFieldElimFacts (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
         let fKh = ccKeyHash nid src tok ast ccPool.Raw ccPool.Raw 0 0
         if fKh <> 0 then
             if isContiguousTy resTy then
-                let fLenH = ccHashAppendLit fKh ".Length"
+                let fLenH = pkProjection ast.Values fKh ".Length"
                 feAddLo fEnv fMeta fLenH 0
             elif isEnumTy resTy then
                 let fei = resTy - (int TypeRange.EnumBase)
@@ -341,7 +341,7 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                                     if fOff < _sRecFld.NameOff.Length then
                                         let fnOff = _sRecFld.NameOff.[fOff]
                                         let fnLen = _sRecFld.NameLen.[fOff]
-                                        let skFldH = ccHashAppendSlice skH src fnOff fnLen
+                                        let skFldH = pkFieldKey ast.Values skH src fnOff fnLen
                                         let mutable rhsN = -1
                                         let mutable li = 0
                                         while li < fCnt && rhsN < 0 do
@@ -363,10 +363,10 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                                             if isContiguousTy _sRecFld.Ty.[fOff] then
                                                 ccLinkSoaColLen rhsN src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 rTy
                                                 let rhsKH = ccKeyHash rhsN src tok ast emptyP emptyA 0 0
-                                                let skLenH = ccHashAppendLit skFldH ".Length"
+                                                let skLenH = pkProjection ast.Values skFldH ".Length"
                                                 feAddLo fEnv fMeta skLenH 0
                                                 if rhsKH <> 0 then
-                                                    let rLenH = ccHashAppendLit rhsKH ".Length"
+                                                    let rLenH = pkProjection ast.Values rhsKH ".Length"
                                                     let rlIdx = feFind fEnv fMeta rLenH
                                                     if rlIdx >= 0 then
                                                         if (feHasLo fv (rlIdx)) <> 0 then feAddLo fEnv fMeta skLenH fv.Lo.[rlIdx]
@@ -378,7 +378,7 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                                                 else
                                                     ccRecordLetViewProv skFldH rhsN src tok ast ex sym st fEnv relEnv fMeta
                                         elif baseH <> 0 then
-                                            let bFldH = ccHashAppendSlice baseH src fnOff fnLen
+                                            let bFldH = pkFieldKey ast.Values baseH src fnOff fnLen
                                             let bIdx = feFind fEnv fMeta bFldH
                                             if bIdx >= 0 then
                                                 if (feHasLo fv (bIdx)) <> 0 then feAddLo fEnv fMeta skFldH fv.Lo.[bIdx]
@@ -388,8 +388,8 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                                             feAddRelLe relEnv fMeta skFldH bFldH 0
                                             feAddRelLe relEnv fMeta bFldH skFldH 0
                                             if isContiguousTy _sRecFld.Ty.[fOff] then
-                                                let skLenH = ccHashAppendLit skFldH ".Length"
-                                                let bLenH = ccHashAppendLit bFldH ".Length"
+                                                let skLenH = pkProjection ast.Values skFldH ".Length"
+                                                let bLenH = pkProjection ast.Values bFldH ".Length"
                                                 feAddLo fEnv fMeta skLenH 0
                                                 feAddEq fEnv fMeta skLenH bLenH 0
                                                 feAddRelLe relEnv fMeta skLenH bLenH 0
@@ -544,7 +544,7 @@ let ccDischargeZeroInitInv (root: int) (siteN: int) (ownerNid: int) (src: int ar
                                                 decreases (fC - fi)
                                                 let fOff = fS + fi
                                                 if fOff < _sRecFld.NameOff.Length then
-                                                    let skFldH = ccHashAppendSlice skH src _sRecFld.NameOff.[fOff] _sRecFld.NameLen.[fOff]
+                                                    let skFldH = pkFieldKey ast.Values skH src _sRecFld.NameOff.[fOff] _sRecFld.NameLen.[fOff]
                                                     feAddLo fEnv fMeta skFldH 0
                                                     feAddHi fEnv fMeta skFldH 0
                                                 fi <- fi + 1
@@ -701,6 +701,7 @@ let ccCheckInvStratification (root: int) (targetTy: int) (typeDeclPos: int) (tok
                 phgVisitAdd work ast.F1.[o].Idx
                 phgVisitAdd work ast.F2.[o].Idx
             | NodeKind.Forall ->
+                if ast.F5.[o] > 0 then phgVisitAdd work (ast.F5.[o] - 1)
                 phgVisitAdd work ast.F2.[o].Idx
                 phgVisitAdd work ast.F3.[o].Idx
                 phgVisitAdd work ast.F4.[o].Idx

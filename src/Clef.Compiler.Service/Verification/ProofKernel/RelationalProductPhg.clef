@@ -2580,8 +2580,8 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
                                     let hB = pkTokenKey src tok tB
                                     pkVerifyAlignInvBody invBody hA hB sA sB dA dB callA callB src tok ast ex sym st 0
 
-/// Column count of the FactEnv variable table (`Hash`, `Flags`, `Lo`, `Hi`, `EqBase`, `EqOff`).
-let literal FE_STRIDE = 6
+/// Column count of the FactEnv variable table (`Hash`, `Flags`, `Lo`, `Hi`, `EqBase`, `EqOff`, `Version`).
+let literal FE_STRIDE = 7
 
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.contracts.erased-clauses-proof-only@0038
@@ -2651,7 +2651,7 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                 let baseH = pkKeyHash bArg src tok ast emptyP emptyP 0 0
                                 let bh =
                                     if baseH = 0 then 0
-                                    elif dA.[2] = 3 then pkHashAppendLit baseH ".Length"
+                                    elif dA.[2] = 3 then pkProjection ast.Values baseH ".Length"
                                     else baseH
                                 if bh <> 0 then
                                     let cnt = fMeta.[0]

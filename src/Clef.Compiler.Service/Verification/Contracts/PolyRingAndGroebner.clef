@@ -2080,8 +2080,8 @@ let ccCheckEuclidDivRem (sumN: int) (targetN: int) (src: int array) (tok: TokenS
     require (subCnt >= 0)
     if sumN < 0 || (int ast.Kind.[sumN]) <> (int NodeKind.Binop) || ast.F1.[sumN].Idx <> (int TokenKind.Plus) then false
     else
-        let t1 = ast.F2.[sumN].Idx
-        let t2 = ast.F3.[sumN].Idx
+        let t1 = ccFormulaNode ast.F2.[sumN].Idx src tok ast fEnv fMeta subCnt
+        let t2 = ccFormulaNode ast.F3.[sumN].Idx src tok ast fEnv fMeta subCnt
         let mutable mulN = -1
         let mutable modN = -1
         if t1 >= 0 && (int ast.Kind.[t1]) = (int NodeKind.Binop) && ast.F1.[t1].Idx = (int TokenKind.Star) &&
@@ -2099,8 +2099,8 @@ let ccCheckEuclidDivRem (sumN: int) (targetN: int) (src: int array) (tok: TokenS
             if not (ccExprSame modNum targetN src tok ast ex subParamH subArgNode subCnt) then false
             elif not (ccCheckGe0Helper modDen true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
             else
-                let m1 = ast.F2.[mulN].Idx
-                let m2 = ast.F3.[mulN].Idx
+                let m1 = ccFormulaNode ast.F2.[mulN].Idx src tok ast fEnv fMeta subCnt
+                let m2 = ccFormulaNode ast.F3.[mulN].Idx src tok ast fEnv fMeta subCnt
                 let ok1 =
                     m1 >= 0 && (int ast.Kind.[m1]) = (int NodeKind.Binop) && ast.F1.[m1].Idx = (int TokenKind.Slash) &&
                     ccExprSame ast.F2.[m1].Idx targetN src tok ast ex subParamH subArgNode subCnt &&
@@ -2125,7 +2125,7 @@ let ccCheckMulModZero (modN: int) (zeroN: int) (src: int array) (tok: TokenSoA) 
         ccEvalArith zeroN src tok ast fEnv fMeta subParamH subArgNode subCnt zB 0
         if not (zB.[abSlot ArithBoundSlot.HasLo] <> 0 && zB.[abSlot ArithBoundSlot.HasHi] <> 0 && zB.[abSlot ArithBoundSlot.Lo] = 0 && zB.[abSlot ArithBoundSlot.Hi] = 0) then false
         else
-            let numN = ast.F2.[modN].Idx
+            let numN = ccFormulaNode ast.F2.[modN].Idx src tok ast fEnv fMeta subCnt
             let denN = ast.F3.[modN].Idx
             if numN < 0 || (int ast.Kind.[numN]) <> (int NodeKind.Binop) || ast.F1.[numN].Idx <> (int TokenKind.Star) then false
             elif not (ccCheckGe0Helper denN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false

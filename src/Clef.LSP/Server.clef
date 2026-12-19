@@ -521,7 +521,8 @@ let lspAnalyzeWorkBuf
                     if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && pDeclCnt > 0 && pDeclCnt <= prefixSnap.Decls.Length && pDeclStart >= 0 && pDeclStart + pDeclCnt <= ex.Length then
                         checkFile workBuf tok ast ex sym strBuf st
                         if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                            buildPhgFromAst workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                            let userAstCnt = preparePhgAst workBuf tok ast ex sym st
+                            buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
                             runNtuAnalysisForLspInc 0 0 prefixSnap.FnRetAcc workBuf tok ast ex sym st phgHdr phgNodes
                             if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                                 let mutable dci = 0
@@ -581,7 +582,8 @@ let lspAnalyzeWorkBuf
                         checkFileSuffix prefixSnap.Pfx workBuf tok ast ex sym strBuf st
                         if lspPollSuperseded pq then aborted <- true
                     if not aborted then
-                        buildPhgSuffix prefixSnap.Meta.[6] prefixSnap.Pfx.[2] workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                        let userAstCnt = preparePhgAst workBuf tok ast ex sym st
+                        buildPhgSuffix userAstCnt prefixSnap.Meta.[6] prefixSnap.Pfx.[2] workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
                         if lspPollSuperseded pq then aborted <- true
                     if not aborted then
                         checkContractsIncremental workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
@@ -607,7 +609,8 @@ let lspAnalyzeWorkBuf
             checkFile workBuf tok ast ex sym strBuf st
             if lspPollSuperseded pq then aborted <- true
         if not aborted then
-            buildPhgFromAst workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+            let userAstCnt = preparePhgAst workBuf tok ast ex sym st
+            buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
             if lspPollSuperseded pq then aborted <- true
         if not aborted then
             checkContractsIncremental workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
@@ -875,6 +878,7 @@ let lspRecomputeDownstreamProject
                 hostFillRuntimeTrust pFiles dagCnt pRtTrust
             parseFileWithSpans (hostIsClefCorePath wsProjPaths.[projIdx]) pSpans pRtTrust dagCnt pBuf pTok pAst pEx pStk pSt
             checkFile pBuf pTok pAst pEx pSym pStr pSt
+            let userAstCnt = preparePhgAst pBuf pTok pAst pEx pSym pSt
             let phgN = pSt.[(stSlotIdx StateSlot.AstCnt)] + 1
             let obsCap = if phgN > 2048 then phgN else 2048
             let ctsCap = if phgN / 2 > 1024 then phgN / 2 else 1024
@@ -883,7 +887,7 @@ let lspRecomputeDownstreamProject
             let pEdges = phgEdgesSoaCreate (phgN * 2 + 32)
             let pObs = phgObsSoaCreate obsCap
             let pCts = phgCtsSoaCreate ctsCap
-            buildPhgFromAst pBuf pTok pAst pEx pSym pStr pSt pHdr pNodes pEdges pObs pCts
+            buildPhgFromAst userAstCnt pBuf pTok pAst pEx pSym pStr pSt pHdr pNodes pEdges pObs pCts
             checkContracts pBuf pTok pAst pEx pSym pSt pHdr pObs pCts
             let po = projIdx
             wsProjs.NodeCnt.[po] <- nodeIndex pHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
@@ -1292,10 +1296,10 @@ let cmdLsp () : int =
     let mutable phgCts = phgCtsSoaCreate 16384
     // Persistent Incremental Proof Engine buffers (allocated ONCE per LSP session — zero 40 MB/keystroke alloc!)
     let ccPool = ccPoolStoreCreate ()
-    let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+    let fEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let relEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
     let fMeta : int array = Array.zeroCreate FMETA_LEN
-    let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+    let modFEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let modRelEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
     let modFMeta : int array = Array.zeroCreate FMETA_LEN
     let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
@@ -1393,7 +1397,8 @@ let cmdLsp () : int =
             tokCacheMeta.[0] <- -1
             prefixSnap.Meta.[0] <- 0
         if ast.Kind.Length < needAst then
-            ast <- astSoaCreate needAst
+            let resized = astSoaCreate needAst
+            ast <- { resized with Values = ast.Values }
             prefixSnap.Meta.[0] <- 0
         if ex.Length < needEx then
             ex <- Array.zeroCreate needEx

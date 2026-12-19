@@ -693,7 +693,7 @@ let ccCondEvalPremiseInCaller (kind: int) (arrArgN: int) (argAN: int) (argBN: in
         if arrArgN < 0 || argAN < 0 then false
         else
             let arrH = ccKeyHash arrArgN src tok ast emptyP emptyP 0 0
-            let lenH = if arrH <> 0 then ccHashAppendLit arrH ".Length" else 0
+            let lenH = if arrH <> 0 then pkProjection ast.Values arrH ".Length" else 0
             if lenH = 0 then false
             else
                 let rhsC = if kind = (int CondPremKind.LtLen) then cOff + 1 else cOff
@@ -719,7 +719,7 @@ let ccCondEvalPremiseInCaller (kind: int) (arrArgN: int) (argAN: int) (argBN: in
         if arrArgN < 0 || argAN < 0 || argBN < 0 then false
         else
             let arrH = ccKeyHash arrArgN src tok ast emptyP emptyP 0 0
-            let lenH = if arrH <> 0 then ccHashAppendLit arrH ".Length" else 0
+            let lenH = if arrH <> 0 then pkProjection ast.Values arrH ".Length" else 0
             if lenH = 0 then false
             else
                 let aB : int array = Array.zeroCreate 8
@@ -2092,6 +2092,8 @@ let ccRejectExtentConflicts (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: i
         if site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.ArrBounds &&
            phgObs.Status.[i] = ObligationStatus.Pending && ast.BoundsConflict.[site] then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: a required array index has an unresolved out-of-bounds input" tok ast site (int DiagKind.ProofUnsettled) PROOF_INDEX_UNSETTLED sym st
+        elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.MatchExhaustive && phgObs.Status.[i] = ObligationStatus.Pending then
+            ccReportDiagAtAux "CCS8483 [MatchCoverageUnsettled]: the match may select no arm" tok ast site (int DiagKind.ProofUnsettled) PROOF_MATCH_UNSETTLED sym st
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.DivNonZero &&
              phgObs.Status.[i] <> ObligationStatus.Static && phgObs.Status.[i] <> ObligationStatus.Solver then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: nonzero divisor or range step required" tok ast site (int DiagKind.ProofUnsettled) PROOF_DIVISOR_UNSETTLED sym st
@@ -2266,7 +2268,7 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
             if rk = NodeKind.ArrLit then
                 let litLen = ast.F2.[rhsN].Idx
                 if litLen >= 0 then
-                    let lh = ccHashAppendLit vh ".Length"
+                    let lh = pkProjection ast.Values vh ".Length"
                     feAddLo fEnv fMeta lh litLen
                     feAddHi fEnv fMeta lh litLen
         elif rk = NodeKind.Call then
@@ -2277,7 +2279,7 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
                 let rid = feNextVProvSeq relEnv
                 feSetVProv relEnv vh rid 0 0 (-1) (-1)
                 if (ck = CallKind.ArrZero || ck = CallKind.ArrCreate || ck = CallKind.ArrInit) && aCnt >= 1 then
-                    let lh = ccHashAppendLit vh ".Length"
+                    let lh = pkProjection ast.Values vh ".Length"
                     feAddLo fEnv fMeta lh 0
                     let cntArg = ex.[aStart]
                     let cntB : int array = Array.zeroCreate 8
@@ -2305,7 +2307,7 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
                     arRoot <- feNextVProvSeq relEnv
                 let aSeq = feNextVProvSeq relEnv
                 feSetVProv relEnv vh arRoot aSeq 0 (-1) (-1)
-                let lh = ccHashAppendLit vh ".Length"
+                let lh = pkProjection ast.Values vh ".Length"
                 feAddLo fEnv fMeta lh 0
                 if aCnt >= 2 then
                     let cntArg = ex.[aStart + 1]
@@ -2329,10 +2331,10 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
                     srcArg <- ex.[ast.F2.[srcArg].Idx]
                     unwrapHops <- unwrapHops + 1
                 let srcH = ccKeyHash srcArg src tok ast emptyP emptyP 0 0
-                let lh = ccHashAppendLit vh ".Length"
+                let lh = pkProjection ast.Values vh ".Length"
                 feAddLo fEnv fMeta lh 0
                 if srcH <> 0 then
-                    let sLenH = ccHashAppendLit srcH ".Length"
+                    let sLenH = pkProjection ast.Values srcH ".Length"
                     let slIdx = feFind fEnv fMeta sLenH
                     if slIdx >= 0 then
                         if (feHasLo fv (slIdx)) <> 0 then feAddLo fEnv fMeta lh fv.Lo.[slIdx]
@@ -2354,7 +2356,7 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
                 let loN = ex.[aStart]
                 let hiN = ex.[aStart + 1]
                 let baseN = ex.[aStart + 2]
-                let lh = ccHashAppendLit vh ".Length"
+                let lh = pkProjection ast.Values vh ".Length"
                 let loBS : int array = Array.zeroCreate 8
                 let hiBS : int array = Array.zeroCreate 8
                 ccEvalArith loN src tok ast fEnv fMeta emptyP emptyP 0 loBS 0
@@ -2364,7 +2366,7 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
                     let hiCap = hiBS.[abSlot ArithBoundSlot.Hi] - loBS.[abSlot ArithBoundSlot.Lo] + 1
                     feAddHi fEnv fMeta lh (if hiCap > 0 then hiCap else 0)
                 let bKeyS = ccKeyHash baseN src tok ast emptyP emptyP 0 0
-                let bLenH = if bKeyS <> 0 then ccHashAppendLit bKeyS ".Length" else 0
+                let bLenH = if bKeyS <> 0 then pkProjection ast.Values bKeyS ".Length" else 0
                 if loBS.[abSlot ArithBoundSlot.HasLo] <> 0 && loBS.[abSlot ArithBoundSlot.HasHi] <> 0 && loBS.[abSlot ArithBoundSlot.Lo] = loBS.[abSlot ArithBoundSlot.Hi] && loBS.[abSlot ArithBoundSlot.Lo] >= 0 && hiBS.[abSlot ArithBoundSlot.HasLo] <> 0 && hiBS.[abSlot ArithBoundSlot.HasHi] <> 0 && hiBS.[abSlot ArithBoundSlot.Lo] = hiBS.[abSlot ArithBoundSlot.Hi] && hiBS.[abSlot ArithBoundSlot.Lo] >= loBS.[abSlot ArithBoundSlot.Lo] then
                     let bLenIdx = if bLenH <> 0 then feFind fEnv fMeta bLenH else -1
                     if bLenIdx >= 0 && (feHasLo fv (bLenIdx)) <> 0 && hiBS.[abSlot ArithBoundSlot.Lo] < fv.Lo.[bLenIdx] then
@@ -2436,8 +2438,8 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
         elif (rk = NodeKind.Var || rk = NodeKind.Field) && isContiguousTy rTy then
             let srcH = ccKeyHash rhsN src tok ast emptyP emptyP 0 0
             if srcH <> 0 then
-                let lh = ccHashAppendLit vh ".Length"
-                let sLenH = ccHashAppendLit srcH ".Length"
+                let lh = pkProjection ast.Values vh ".Length"
+                let sLenH = pkProjection ast.Values srcH ".Length"
                 feAddLo fEnv fMeta lh 0
                 let slIdx = feFind fEnv fMeta sLenH
                 if slIdx >= 0 then

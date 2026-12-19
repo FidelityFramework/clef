@@ -207,6 +207,7 @@ let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
     require (subCnt >= 0 && depth >= 0)
     if nid < 0 || depth > ast.Kind.Length then false
     else
+        let nid = ccFormulaNode nid src tok ast fEnv fMeta subCnt
         let o = nid
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Int) then

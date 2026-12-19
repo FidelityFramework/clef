@@ -625,6 +625,7 @@ let lspCheckOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string
             hostFillRuntimeTrust dagFiles dagCnt rtTrust
         parseFileWithSpans (hostIsClefCorePath fidprojPath) fileSpans rtTrust dagCnt combined tok ast ex stk pSt
         checkFile combined tok ast ex sym strBuf pSt
+        let userAstCnt = preparePhgAst combined tok ast ex sym pSt
         let phgN = pSt.[(stSlotIdx StateSlot.AstCnt)] + 1
         let obsCap = if phgN > 2048 then phgN else 2048
         let ctsCap = if phgN / 2 > 1024 then phgN / 2 else 1024
@@ -633,7 +634,7 @@ let lspCheckOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string
         let phgEdges = phgEdgesSoaCreate (phgN * 2 + 32)
         let phgObs = phgObsSoaCreate obsCap
         let phgCts = phgCtsSoaCreate ctsCap
-        buildPhgFromAst combined tok ast ex sym strBuf pSt phgHdr phgNodes phgEdges phgObs phgCts
+        buildPhgFromAst userAstCnt combined tok ast ex sym strBuf pSt phgHdr phgNodes phgEdges phgObs phgCts
         checkContracts combined tok ast ex sym pSt phgHdr phgObs phgCts
         nodeCnt <- phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
         obCnt <- phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]

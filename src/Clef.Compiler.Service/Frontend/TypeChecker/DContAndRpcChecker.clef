@@ -4680,10 +4680,11 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                         while a < lim do
                             invariant (0 <= a && a <= lim)
                             decreases (lim - a)
-                            if (int ast.Kind.[a]) = (int NodeKind.AssignVar) && ast.F1.[a].Idx >= 0 && ast.F2.[a].Idx >= 0
+                            let assigned = ast.F2.[a].Idx
+                            if (int ast.Kind.[a]) = (int NodeKind.AssignVar) && ast.F1.[a].Idx >= 0 && assigned >= 0
                                 && bytesEq src (tokStart tok ast.F1.[a].Idx) (tokLen tok ast.F1.[a].Idx) src (tokStart tok t) (tokLen tok t)
                                 && fnBody >= 0 && acBinderAt fnBody lim a (tokStart tok t) (tokLen tok t) src tok ast ex = mb then
-                                let ua = acUseCntAt ast.F2.[a].Idx (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                                let ua = acUseCntAt assigned (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st
                                 best <- acCombineCount best ua true
                             a <- a + 1
                         best
@@ -4741,6 +4742,7 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                 let sC = pC.[top]
                 if sK = AC_PROJ_FIELD then
                     if rk = (int NodeKind.Record) then
+                        let baseRecord = ast.F1.[r].Idx
                         let fi = acRecordFieldInit r sA sB src tok ast ex
                         if fi >= 0 then
                             if acIsBoundComponent fi src tok ast sym st then
@@ -4751,8 +4753,8 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                                 pC.[top] <- sC
                                 res
                             else 0
-                        elif ast.F1.[r].Idx >= 0 && acIsBoundComponent ast.F1.[r].Idx src tok ast sym st then
-                            acUseCntAt ast.F1.[r].Idx (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                        elif baseRecord >= 0 && acIsBoundComponent baseRecord src tok ast sym st then
+                            acUseCntAt baseRecord (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
                         else 0
                     else 0
                 elif sK = AC_PROJ_TUP then
@@ -4922,12 +4924,14 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                                     best <- acCombineCount best u true
                                 ei <- ei + 1
                         elif acIsConsExpr r ast then
-                            if ast.F2.[r].Idx >= 0 && acIsBoundComponent ast.F2.[r].Idx src tok ast sym st then
-                                let u1 = acUseCntAt ast.F2.[r].Idx (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                            let consHead = ast.F2.[r].Idx
+                            if consHead >= 0 && acIsBoundComponent consHead src tok ast sym st then
+                                let u1 = acUseCntAt consHead (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st
                                 pKind.[top] <- sK; pA.[top] <- sA; pB.[top] <- sB; pC.[top] <- sC
                                 best <- acCombineCount best u1 true
-                            if ast.F3.[r].Idx >= 0 && acIsBoundComponent ast.F3.[r].Idx src tok ast sym st then
-                                let u2 = acUseCntAt ast.F3.[r].Idx (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                            let consTail = ast.F3.[r].Idx
+                            if consTail >= 0 && acIsBoundComponent consTail src tok ast sym st then
+                                let u2 = acUseCntAt consTail (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st
                                 best <- acCombineCount best u2 true
                         let mutable a = 0
                         while a < lim do

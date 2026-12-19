@@ -246,7 +246,8 @@ let ccIncInputNode (rows: PhgProofInput array) (fi: int) (o: int) (depth: int) (
     | NodeKind.Block | NodeKind.ArrLit | NodeKind.Tuple | NodeKind.Let | NodeKind.LetTup ->
         phgInputWord rows fi ast.F2.[o].Idx
     | NodeKind.Match | NodeKind.Record -> phgInputWord rows fi ast.F3.[o].Idx
-    | NodeKind.For -> phgInputWord rows fi ast.F4.[o].Idx
+    | NodeKind.For -> phgInputWord rows fi (int (forLoopMode ast.F4.[o].Idx))
+    | NodeKind.PatInt -> phgInputWord rows fi ast.F2.[o].Idx
     | _ -> ()
 
 /// Structural AST digest invariant under line/column/comment shifts (hashes token text bytes, never offsets).
@@ -369,8 +370,12 @@ let rec ccIncWalk (rows: PhgProofInput array) (fi: int) (nid: int) (useCalleeDig
         | NodeKind.For ->
             let vt = ast.F1.[o].Idx
             let vh = if vt >= 0 then ccIncInputToken rows fi src tok vt else 31
-            acc.[0] <- (acc.[0] ^^^ (vh + ast.F4.[o].Idx * 11)) * 1099511628211
+            acc.[0] <- (acc.[0] ^^^ (vh + int (forLoopMode ast.F4.[o].Idx) * 11)) * 1099511628211
             ccIncWalk rows fi ast.F2.[o].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
+            // @spec-rule: rule.saturation.revision@0239, rule.saturation.identity@0239
+            let step = forLoopStepNode ast.F4.[o].Idx
+            if step >= 0 then
+                ccIncWalk rows fi step useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
             ccIncWalk rows fi ast.F3.[o].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
             ccIncWalk rows fi ast.F5.[o] useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
         | NodeKind.Match ->
@@ -381,6 +386,7 @@ let rec ccIncWalk (rows: PhgProofInput array) (fi: int) (nid: int) (useCalleeDig
             let mutable i = 0
             while i < aCnt do
                 let armN = ex.[aStart + i]
+                if fi >= 0 then phgInputWord rows fi (if ast.F2.[armN].Idx >= 0 then 1 else 0)
                 ccIncWalk rows fi ast.F1.[armN].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
                 ccIncWalk rows fi ast.F2.[armN].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
                 ccIncWalk rows fi ast.F3.[armN].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
@@ -467,6 +473,9 @@ let rec ccIncWalk (rows: PhgProofInput array) (fi: int) (nid: int) (useCalleeDig
             ccIncWalk rows fi ast.F1.[o].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
         | NodeKind.Forall ->
             let vt = ast.F1.[o].Idx
+            phgInputWord rows fi (if ast.F5.[o] > 0 then 1 else 0)
+            if ast.F5.[o] > 0 then
+                ccIncWalk rows fi (ast.F5.[o] - 1) useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
             let vh = if vt >= 0 then ccIncInputToken rows fi src tok vt else 37
             acc.[0] <- (acc.[0] ^^^ vh) * 1099511628211
             ccIncWalk rows fi ast.F2.[o].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
@@ -730,9 +739,9 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                                     invariant (0 <= ci && ci <= fCnt)
                                     decreases (fCnt - ci)
                                     let fo = fStart + ci
-                                    let ch = ccHashAppendSlice selfH src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo]
+                                    let ch = pkFieldKey ast.Values selfH src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo]
                                     colH.[ci] <- ch
-                                    colLenH.[ci] <- ccHashAppendLit ch ".Length"
+                                    colLenH.[ci] <- pkProjection ast.Values ch ".Length"
                                     ci <- ci + 1
                                 // Populate dense `PhgLenClassBase` equivalence classes (symmetric + transitive via `feCheckRelLe`!)
                                 let class0 = 1
@@ -1964,7 +1973,7 @@ let checkContractsIncrementalSharded
                             let _ = feFindOrAdd fEnv fMeta ph
                             let pTy = ast.Ty.[pn].Idx
                             if isContiguousTy pTy then
-                                let pLenH = ccHashAppendLit ph ".Length"
+                                let pLenH = pkProjection ast.Values ph ".Length"
                                 feAddLo fEnv fMeta pLenH 0
                             elif isEnumTy pTy then
                                 let pei = pTy - (int TypeRange.EnumBase)
