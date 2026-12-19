@@ -21,6 +21,91 @@ open Clef.Compiler.Service.Baker.GeometricFrameElaborator
 open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
 open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+open Clef.Compiler.Service.Baker.DContStateMachineElaborator
+open Clef.Compiler.Service.Baker.LiveActorLowering
+open Clef.Compiler.Service.Baker.ReplyContractElaborator
+
+// Unused slots 13..15 within `SymRegion.TcFlags` (`398000..398015`, proven in-bounds by `phg_phase1_sym_tables_in_bounds`).
+let literal TC_FLAG_PRELUDE_END_OFF = 13
+let literal TC_FLAG_ACTOR_MSG_TY = 14
+let literal TC_FLAG_MONO_SITE_TOK = 15
+
+/// True iff `modId` is an internal compiler runtime module declared inside the auto-prepended `Clef.Core` prelude
+/// (`DContRuntime`, `ActorRuntime`, or `IncrementalRuntime`).
+let tcIsInternalRuntimeMod (modId: int) (src: int array) (sym: SymStore) : bool =
+    let userOff = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF]
+    let _sMod = sym.Core.Mod
+    userOff > 0 && modId >= 0 && modId < _sMod.NameOff.Length && _sMod.NameOff.[modId] < userOff
+    && (bytesEqLit src _sMod.NameOff.[modId] _sMod.NameLen.[modId] "DContRuntime"
+        || bytesEqLit src _sMod.NameOff.[modId] _sMod.NameLen.[modId] "ActorRuntime"
+        || bytesEqLit src _sMod.NameOff.[modId] _sMod.NameLen.[modId] "IncrementalRuntime")
+
+/// Reject user-source references (`off >= userOff`) into internal `Clef.Core` runtime modules with `CCS0039`.
+/// Compiler-synthesized Baker nodes reuse prelude tokens (`off < userOff`) and pass cleanly.
+let tcCheckInternalRuntimeModAccess (modId: int) (off: int) (len: int) (src: int array) (sym: SymStore) (st: int array) : bool =
+    let userOff = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF]
+    if userOff > 0 && off >= userOff && tcIsInternalRuntimeMod modId src sym then
+        reportOblDiagAtAux "CCS0039 [InaccessibleModule]: module is internal to the Clef.Core runtime and is not accessible from user code" off (if len > 0 then len else 1) (int DiagKind.UndefIdent) DIAG_AUX_INTERNAL_MODULE sym st
+        true
+    else false
+
+/// True iff nominal type name `(rOff, rLen)` matches base token `nt` (exact or generic-instantiation suffix).
+let tcNominalNameMatchesTok (src: int array) (rOff: int) (rLen: int) (tok: TokenSoA) (nt: int) : bool =
+    let nOff = tokStart tok nt
+    let nLen = tokLen tok nt
+    if rOff < 0 || nOff < 0 || rLen < nLen || nLen <= 0 || rOff + rLen > src.Length || nOff + nLen > src.Length then false
+    elif not (bytesEq src rOff nLen src nOff nLen) then false
+    elif rLen = nLen then true
+    else
+        let c = src.[rOff + nLen]
+        c = 60 || c = 95 || c = 96
+
+/// Structural head check for `[<ClefIntrinsic>]` type-pattern unification: returns `false` on head mismatch
+/// (`ActorRef<'Msg>` vs `int`, `ReplyToken<'Reply>` vs `string`, `'A -> 'B` vs `int`, etc.).
+let tcAcUnifyTypeChecked (tyNode: int) (actTy: int) (fi: int) (inferred: int array) (scrCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    require (scrCnt.Length >= 1)
+    let headOk =
+        if tyNode = -2 then actTy = (int PrimType.Unit) || actTy = (int PrimType.Unknown) || isTyVarTy actTy
+        elif tyNode < 0 || tyNode >= ast.Kind.Length || actTy = (int PrimType.Unknown) || isTyVarTy actTy then true
+        else
+            let k = (int ast.Kind.[tyNode])
+            if k = (int NodeKind.TyNamed) then
+                let nt = ast.F1.[tyNode].Idx
+                let aStart = ast.F2.[tyNode].Idx
+                let aCnt = ast.F3.[tyNode].Idx
+                let varTok = if ast.F4.[tyNode].Idx = 1 && aCnt = 1 && tokKind tok aStart = (int TokenKind.Typar) then aStart else nt
+                if tokLen tok varTok >= 2 && src.[tokStart tok varTok] = 39 then true
+                elif ast.F5.[tyNode] = 0 && csFindAbbrevForNamed tyNode src tok ast ex sym >= 0 then true
+                elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 then
+                    actTy >= (int TypeRange.OptBase) && actTy < (int TypeRange.ResBase)
+                elif (tokEqLit src tok nt "Result" || tokEqLit src tok nt "result") && aCnt >= 2 then
+                    actTy >= (int TypeRange.ResBase) && actTy < (int TypeRange.FnBase)
+                elif tokEqLit src tok nt "array" && aCnt >= 1 then isAnyArrTy actTy
+                elif (tokEqLit src tok nt "list" || tokEqLit src tok nt "List") && aCnt >= 1 then isBuiltinListTy actTy
+                elif tokEqLit src tok nt "inref" && aCnt = 1 then isInRefTy actTy || isByRefTy actTy
+                elif tokEqLit src tok nt "outref" && aCnt = 1 then isOutRefTy actTy || isByRefTy actTy
+                elif tokEqLit src tok nt "byref" && aCnt = 1 then isByRefTy actTy
+                elif tokEqLit src tok nt "View" && aCnt >= 1 then isViewTy actTy
+                elif tokEqLit src tok nt "ReadOnlyView" && aCnt >= 1 then isRoViewTy actTy || isViewTy actTy || isAnyArrTy actTy
+                elif tokEqLit src tok nt "WriteOnlyView" && aCnt = 1 then isWoViewTy actTy || isViewTy actTy || isAnyArrTy actTy
+                elif aCnt >= 1 && ast.F4.[tyNode].Idx = 0 then
+                    if actTy >= (int TypeRange.RecBase) && actTy < (int TypeRange.DuBase) then
+                        let ri = actTy - (int TypeRange.RecBase)
+                        ri >= 0 && ri < sym.Core.Rec.NameOff.Length && tcNominalNameMatchesTok src sym.Core.Rec.NameOff.[ri] sym.Core.Rec.NameLen.[ri] tok nt
+                    elif actTy >= (int TypeRange.DuBase) && actTy < (int TypeRange.TupBase) then
+                        let di = actTy - (int TypeRange.DuBase)
+                        di >= 0 && di < sym.Core.Du.NameOff.Length && tcNominalNameMatchesTok src sym.Core.Du.NameOff.[di] sym.Core.Du.NameLen.[di] tok nt
+                    else false
+                else true
+            elif k = (int NodeKind.TyFn) then actTy >= (int TypeRange.FnBase) && actTy < (int TypeRange.TvarBase)
+            elif k = (int NodeKind.TyArr) then isAnyArrTy actTy
+            elif k = (int NodeKind.TyOpt) then actTy >= (int TypeRange.OptBase) && actTy < (int TypeRange.ResBase)
+            elif k = (int NodeKind.TyTup) then actTy >= (int TypeRange.TupBase) && actTy < (int TypeRange.OptBase)
+            else true
+    if headOk then
+        acUnifyType tyNode actTy fi inferred scrCnt src tok ast ex sym
+    headOk
 
 /// Return true if expression `n` reads an existing value binding/field/element that would perform an implicit copy if used by value.
 /// Fresh constructions (`Record`, `Call`, `Var(NullaryDu/OptionNone/ConstLit)`, `Unary(Amp)`) return false.
@@ -1487,6 +1572,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                         let savedInC = st.[(stSlotIdx StateSlot.InContract)]
                         let savedCurMod = st.[(stSlotIdx StateSlot.CurMod)]
                         let savedCurFn = st.[(stSlotIdx StateSlot.CurFn)]
+                        let savedActorMsgM = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY]
+                        sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY] <- (int PrimType.Unknown)
                         st.[(stSlotIdx StateSlot.CurMod)] <- if ownerTag > 0 then ownerTag - 1 else -1
                         st.[(stSlotIdx StateSlot.LocFloor)] <- savedLoc
                         st.[(stSlotIdx StateSlot.CurFn)] <- cfi
@@ -1520,6 +1607,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                         st.[(stSlotIdx StateSlot.InContract)] <- savedInC
                         st.[(stSlotIdx StateSlot.CurMod)] <- savedCurMod
                         st.[(stSlotIdx StateSlot.CurFn)] <- savedCurFn
+                        sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY] <- savedActorMsgM
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScope
                         openModLoadSnap sym savedOpenSnap
                         cfi
@@ -1740,6 +1828,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             let pCntV = _sFn.ParamCnt.[foV]
                             let uTagV = (flagsV >>> 16) &&& 4095
                             let uModV = if uTagV > 0 then uTagV - 1 else -1
+                            let _ = tcCheckInternalRuntimeModAccess uModV ns nl src sym st
                             if hasFnFlag flagsV FnFlag.Hidden && (st.[(stSlotIdx StateSlot.CurMod)] <> uModV || sym.Raw.[(symSlot SymRegion.CsCurScope)] < 0) then
                                 reportOblDiagAt "CCS8460 [SignatureConformance]: cannot access private member of sealed module" ns nl (int DiagKind.SigConform) sym st
                             tcCheckFnAccess fi ns nl sym st
@@ -1941,6 +2030,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                     if modId >= 0 then
                         let fi = findFnInMod src sym st modId (tokStart tok fTok) (tokLen tok fTok)
                         if fi >= 0 then
+                            let _ = tcCheckInternalRuntimeModAccess modId mns mnl src sym st
                             let foF = fi
                             let flags = _sFn.Flags.[foF]
                             let dnF = _sFn.DeclNode.[foF]
@@ -2017,6 +2107,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                         else
                             let lci = csFindConstInMod modId src tok ast ex sym st (tokStart tok fTok) (tokLen tok fTok)
                             if lci >= 0 then
+                                let _ = tcCheckInternalRuntimeModAccess modId mns mnl src sym st
                                 if csConstIsHiddenBySealedMod lci st.[(stSlotIdx StateSlot.CurMod)] src tok ast ex sym st then
                                     reportOblDiagAt "CCS8460 [SignatureConformance]: hidden module member not exposed by signature" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SigConform) sym st
                                 tcCheckConstAccess lci (tokStart tok fTok) (tokLen tok fTok) tok ast ex sym st
@@ -2030,7 +2121,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 ty <- _sConst.Ty.[lci]
                                 handled <- true
                             elif findFn src sym st mns mnl < 0 && findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl < 0 && findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl < 0 then
-                                reportOblDiagAt "CCS0039 [UndefinedIdent]: module does not define requested member" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefFn) sym st
+                                if not (tcCheckInternalRuntimeModAccess modId mns mnl src sym st) then
+                                    reportOblDiagAt "CCS0039 [UndefinedIdent]: module does not define requested member" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefFn) sym st
                                 ty <- (int PrimType.Unknown)
                                 handled <- true
                     if not handled then
@@ -2146,6 +2238,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 if mId >= 0 then
                     let ei = findEnumInMod src sym mId (tokStart tok enumTok) (tokLen tok enumTok)
                     if ei >= 0 then
+                        let _ = tcCheckInternalRuntimeModAccess mId (tokStart tok modTok) (tokLen tok modTok) src sym st
                         let eoQ2 = ei
                         if tcTypeIsHiddenOutside (tcEnumOwnerMod sym ei) _sEnum.NameOff.[eoQ2] _sEnum.NameLen.[eoQ2] src sym st then
                             reportOblDiagAt "CCS8460 [SignatureConformance]: hidden enum not exposed by module signature" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SigConform) sym st
@@ -2238,7 +2331,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
             if not handled then
                 let lhsTyRaw = checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
                 let lhsTy = if isPassingRefTy lhsTyRaw then passingRefElemTy sym lhsTyRaw else lhsTyRaw
-                if gfGeoKind sym lhsTy = GF_KIND_VEC then
+                let synthRead = ast.F5.[o] = -2
+                if not synthRead && gfGeoKind sym lhsTy = GF_KIND_VEC then
                     // RFC 0012 `v.X` / `v.Y` / `v.Z`: a component of the vector's measure.
                     let vIdx = gfVecFieldIdx fTok src tok
                     if vIdx >= 0 then
@@ -2248,7 +2342,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                     else
                         reportOblDiagAt "CCS0039 [UndefinedIdent]: a vector has components X, Y and Z" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
                         ty <- (int PrimType.Unknown)
-                elif gfIsGeoTy sym lhsTy then
+                elif not synthRead && gfIsGeoTy sym lhsTy then
                     reportOblDiagAt "CCS0039 [UndefinedIdent]: transforms and multivectors have no named components" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
                     ty <- (int PrimType.Unknown)
                 elif lhsTy >= (int TypeRange.RecBase) && lhsTy < (int TypeRange.DuBase) then
@@ -2504,7 +2598,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                     recordTypeDiag (tokStart tok qTokR) (tokLen tok qTokR) (int DiagKind.NotRecord) sym st
                     qualConflict <- true
             else
-                if expectedTy >= (int TypeRange.RecBase) && expectedTy < (int TypeRange.DuBase) then
+                if ast.F5.[o] = -2 && ast.F4.[o].Idx >= 0 && ast.F4.[o].Idx < st.[(stSlotIdx StateSlot.RecCnt)] then
+                    // A synthesized record literal pinned to its record type (`LiveActorLowering` decoders).
+                    recId <- ast.F4.[o].Idx
+                elif expectedTy >= (int TypeRange.RecBase) && expectedTy < (int TypeRange.DuBase) then
                     recId <- expectedTy - (int TypeRange.RecBase)
                 elif fCnt > 0 then
                     recId <- findRecByAllFields src tok ex sym st fStart fCnt
@@ -3390,6 +3487,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 // Idempotent fast-path for already-synthesized case-as-function lambdas (`Set 0070`)
                 ty <- ast.Ty.[o].Idx
             else
+            // A let-bound function that may be spawned as a split behavior keeps an unchecked copy (live runtime).
+            if boundNameTok >= 0 && bodyN >= 0 then laRecordPristine boundNameTok o bodyN src tok ast ex sym st
             let isRec = (rawLamAux &&& 1) <> 0
             let isNamed = ((rawLamAux >>> 1) &&& 1) <> 0
             let hasExpFn = expectedTy >= (int TypeRange.FnBase) && expectedTy < (int TypeRange.TvarBase)
@@ -3397,7 +3496,9 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
             let expPCnt = if hasExpFn then _sFnSig.ParamCnt.[expSigOff] else 0
             let expRet = if hasExpFn then _sFnSig.RetTy.[expSigOff] else (int PrimType.Unknown)
             let annotRet = if retTyNode >= 0 then resolveTypeNode retTyNode src tok ast ex sym st else (int PrimType.Unknown)
-            let targetRet = if annotRet <> (int PrimType.Unknown) then annotRet else expRet
+            // An expected return that is still a type variable (an uninferred callee type parameter) carries no
+            // information: the body's own type settles the signature, so the lambda joins its concrete closure set.
+            let targetRet = if annotRet <> (int PrimType.Unknown) then annotRet elif isTyVarTy expRet then (int PrimType.Unknown) else expRet
             let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
             let savedFloor = st.[(stSlotIdx StateSlot.LocFloor)]
             let pcSafeL = if pCnt > 0 then pCnt else 0
@@ -3409,6 +3510,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 let pty =
                     if pTyNode = -2 then (int PrimType.Unit)
                     elif pTyNode >= 0 then resolveTypeNode pTyNode src tok ast ex sym st
+                    elif pTyNode <= -100 then 0 - pTyNode - 100
                     elif hasExpFn && pi < expPCnt then
                         let ep = tcFnParamTy sym expSigOff pi
                         if ep <> (int PrimType.Unknown) && not (isTyVarTy ep) then ep else (int PrimType.Int)
@@ -3555,6 +3657,284 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 if argCnt <> 1 || not hasSpan || ty = (int PrimType.Unknown) then
                     reportOblDiagAt "CCS0001 [TypeMismatch]: Measure.convert<'V> expects an explicit target measure and one measured int or float argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                     ty <- aTy
+            elif laIsBehaviorSpawn o callee src tok ast sym st then
+                // `Actor.spawn behavior` of an `ActorBehavior<'Msg>`: checked here, then typed as the state-passing spawn.
+                let behB = ex.[argStart]
+                let isLamB = behB >= 0 && (int ast.Kind.[behB]) = (int NodeKind.Lambda)
+                let copyB = if isLamB then behB else tcCloneAstSubtree behB ast ex st 0
+                let errB = st.[(stSlotIdx StateSlot.ErrCnt)]
+                let tyB = if isLamB then (int PrimType.Unknown) else checkExpr behB (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let sigB = if tyB >= (int TypeRange.FnBase) && tyB < (int TypeRange.TvarBase) then tyB - (int TypeRange.FnBase) else -1
+                let okB = if isLamB then ast.F2.[behB].Idx = 1 else sigB >= 0 && _sFnSig.ParamCnt.[sigB] = 1 && _sFnSig.RetTy.[sigB] = (int PrimType.Unit)
+                if okB && not isLamB then tcMarkEscapeExpr behB ast ex sym st 0
+                let lastB = if okB then laWrapBehavior o copyB (if isLamB then -1 else behB) (if isLamB then (int PrimType.Unknown) else laFnParam tyB 0 sym) src tok ast ex sym st else -1
+                if lastB >= 0 then ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
+                let badB = lastB < 0 || (isLamB && ast.Ty.[lastB].Idx <> (int PrimType.Unit) && ast.Ty.[lastB].Idx <> (int PrimType.Unknown))
+                if badB && st.[(stSlotIdx StateSlot.ErrCnt)] = errB then
+                    let tokB = acCallTok o ast
+                    let rTokB = if tokB >= 0 then tokB else tcAstTok ast behB 0
+                    // Name the mismatch: the behavior's result against `unit`, else the argument count.
+                    let isArity1 = isLamB || (sigB >= 0 && _sFnSig.ParamCnt.[sigB] = 1)
+                    let gotB = if isLamB && lastB >= 0 then ast.Ty.[lastB].Idx else tyB
+                    let wantP : int array = Array.create 1 (laFnParam tyB 0 sym)
+                    let wantB = if isLamB then (int PrimType.Unit) elif isArity1 then internFnSigArr sym st 1 (int PrimType.Unit) wantP else (int PrimType.Unknown)
+                    let auxB = if isArity1 && lastB >= 0 || (isArity1 && sigB >= 0) then ((wantB &&& 65535) <<< 16) ||| (gotB &&& 65535) else -5
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: Actor.spawn with one argument expects an ActorBehavior<'Msg> ('Msg -> unit)" (if rTokB >= 0 then tokStart tok rTokB else 0) (if rTokB >= 0 then tokLen tok rTokB else 1) (int DiagKind.TypeMismatch) auxB sym st
+            elif acIntrinsicFnOf callee src tok ast sym st >= 0 then
+                // `Clef.Core.Actors` intrinsics: bodiless generic vals, so the declared signature is instantiated in
+                // place (return-first, then argument-by-argument) instead of specialized. Phase A wait, continuation
+                // and supervision checks run after typing (`acCheckActorPhaseA`); Baker saturates the frames.
+                let fiA = acIntrinsicFnOf callee src tok ast sym st
+                let dnA = _sFn.DeclNode.[fiA]
+                let pStartA = _sFn.ParamStart.[fiA]
+                let pCntA = if _sFn.ParamCnt.[fiA] > 0 then _sFn.ParamCnt.[fiA] else 0
+                let retNA = if dnA >= 0 then ast.F4.[dnA].Idx else -1
+                let dcErrBeforeA = st.[(stSlotIdx StateSlot.ErrCnt)]
+                let lhsPreA = ast.F1.[callee].Idx
+                let ckPreA = classifyBuiltinQName src tok ast.F1.[lhsPreA].Idx ast.F2.[callee].Idx
+                let laCodeA = acCallKindToCode ckPreA
+                if argCnt <> pCntA then
+                    let cTokA = acCallTok o ast
+                    let rTokA = if cTokA >= 0 then cTokA else tcAstTok ast callee 0
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: intrinsic call argument count mismatch" (if rTokA >= 0 then tokStart tok rTokA else 0) (if rTokA >= 0 then tokLen tok rTokA else 1) (int DiagKind.TypeMismatch) (-5) sym st
+                let inferredA : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                let tpCntA : int array = Array.zeroCreate 1
+                let tpOwnA : int array = Array.zeroCreate 1
+                let effectiveExpA =
+                    if expectedTy <> (int PrimType.Unknown) then expectedTy
+                    elif laCodeA = AC_IN_RECEIVE then
+                        let encMsg = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY]
+                        if encMsg <> (int PrimType.Unknown) then encMsg
+                        else
+                            let curFiR = st.[(stSlotIdx StateSlot.CurFn)]
+                            if curFiR >= 0 && curFiR < st.[(stSlotIdx StateSlot.FnCnt)] && curFiR < _sFn.ParamCnt.Length then
+                                let curPcR = _sFn.ParamCnt.[curFiR]
+                                let curPsR = _sFn.ParamStart.[curFiR]
+                                if (curPcR = 1 || curPcR = 2) && curPsR >= 0 && curPsR + curPcR <= ex.Length then
+                                    let lastPnR = ex.[curPsR + curPcR - 1]
+                                    let lastTyR = if lastPnR >= 0 && lastPnR < ast.Ty.Length then ast.Ty.[lastPnR].Idx else (int PrimType.Unknown)
+                                    if lastTyR <> (int PrimType.Unknown) && lastTyR <> (int PrimType.Unit) && not (isTyVarTy lastTyR) then lastTyR
+                                    else (int PrimType.Unknown)
+                                else (int PrimType.Unknown)
+                            else (int PrimType.Unknown)
+                    else (int PrimType.Unknown)
+                if effectiveExpA <> (int PrimType.Unknown) then
+                    let _ = tcAcUnifyTypeChecked retNA effectiveExpA fiA inferredA tpCntA src tok ast ex sym
+                    ()
+                // Real delimited continuations: `DCont.create` keeps an unchecked copy of its body for the suspension recipe.
+                let isDcCreateA = ckPreA = (int CallKind.DContCreate) && argCnt = 2
+                let dcPristineA = if isDcCreateA then tcCloneAstSubtree ex.[argStart + 1] ast ex st 0 else -1
+                // `elaborateReplyContracts` turns every contract call it can settle into a plain one.
+                if laCodeA = AC_IN_PAR_CONTRACT && argCnt = pCntA then rcReport RC_AUX_UNSETTLED (acCallTok o ast) tok sym st
+                let laOnA = laLowers laCodeA (laLiveProgram src tok sym st)
+                let laPrisA : int array = Array.create LA_ARG_CAP (-1)
+                if laOnA && laInPlace laCodeA then
+                    let mutable lpi = 0
+                    while lpi < argCnt && lpi < LA_ARG_CAP do
+                        laPrisA.[lpi] <- tcCloneAstSubtree ex.[argStart + lpi] ast ex st 0
+                        lpi <- lpi + 1
+                let argCapA = if argCnt > 0 then argCnt else 1
+                let argTysA : int array = Array.create argCapA (int PrimType.Unknown)
+                let argUnifyOkA : int array = Array.create argCapA 1
+                let argReportedA : int array = Array.zeroCreate argCapA
+                // For `Incremental.map1` / `map2`, check `src` (`srcA`, `srcB`) and `compute` BEFORE `cutoff` so
+                // `'A`/`'B`/`'C` are bound before checking `cutoff: 'Res -> 'Res -> bool` without annotations.
+                let isIncMapA = (laCodeA = AC_IN_INC_MAP1 && argCnt = 3) || (laCodeA = AC_IN_INC_MAP2 && argCnt = 4)
+                let mutable stepA = 0
+                while stepA < argCnt do
+                    let aiA = if isIncMapA then (if stepA + 1 < argCnt then stepA + 1 else 0) else stepA
+                    let argNA = ex.[argStart + aiA]
+                    let pTyNA = if aiA < pCntA then ast.F2.[ex.[pStartA + aiA]].Idx else -1
+                    let expA = acInstType pTyNA fiA inferredA false tpCntA tpOwnA src tok ast ex sym st
+                    // When a function parameter's return type variable is still unsolved (e.g. `compute: 'A -> 'B`
+                    // after `src: IncNode<'A>` solved `'A`), synthesize a partial function-signature hint with the
+                    // solved parameter types and `Unknown` return so lambda parameters get their exact types.
+                    let mutable hintExpA = expA
+                    if hintExpA = (int PrimType.Unknown) && pTyNA >= 0 && pTyNA < ast.Kind.Length && (int ast.Kind.[pTyNA]) = (int NodeKind.TyFn) then
+                        let fpStartA = ast.F1.[pTyNA].Idx
+                        let fpCntA = ast.F2.[pTyNA].Idx
+                        let frNodeA = ast.F3.[pTyNA].Idx
+                        if fpCntA > 0 && fpCntA <= 8 && fpStartA >= 0 && fpStartA + fpCntA <= ex.Length then
+                            let fpArrA : int array = Array.create fpCntA (int PrimType.Unknown)
+                            let mutable anyKnownA = false
+                            let mutable fpiA = 0
+                            while fpiA < fpCntA do
+                                let ptI = acInstType ex.[fpStartA + fpiA] fiA inferredA false tpCntA tpOwnA src tok ast ex sym st
+                                fpArrA.[fpiA] <- ptI
+                                if ptI <> (int PrimType.Unknown) then anyKnownA <- true
+                                fpiA <- fpiA + 1
+                            if anyKnownA then
+                                let rHintA = acInstType frNodeA fiA inferredA false tpCntA tpOwnA src tok ast ex sym st
+                                // Preserve unsolved return type variables across `internFnSigArr` (which defaults `Unknown` to `int`).
+                                let rHintPassA = if rHintA = (int PrimType.Unknown) then (int TypeRange.TvarBase) else rHintA
+                                hintExpA <- internFnSigArr sym st fpCntA rHintPassA fpArrA
+                    let prevActorMsgA = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY]
+                    if laCodeA = AC_IN_SPAWN && aiA = 0 && argNA >= 0 && argNA < ast.Kind.Length && (int ast.Kind.[argNA]) = (int NodeKind.Lambda) && ast.F2.[argNA].Idx = 2 then
+                        let msgPStartA = ast.F1.[argNA].Idx
+                        if msgPStartA >= 0 && msgPStartA + 1 < ex.Length then
+                            let msgPnA = ex.[msgPStartA + 1]
+                            if msgPnA >= 0 && msgPnA < ast.F2.Length then
+                                let msgTyNA = ast.F2.[msgPnA].Idx
+                                let behMsgTyA =
+                                    if msgTyNA = -2 then (int PrimType.Unit)
+                                    elif msgTyNA >= 0 then resolveTypeNode msgTyNA src tok ast ex sym st
+                                    elif msgTyNA <= -100 then 0 - msgTyNA - 100
+                                    elif hintExpA >= (int TypeRange.FnBase) && hintExpA < (int TypeRange.TvarBase) && _sFnSig.ParamCnt.[hintExpA - (int TypeRange.FnBase)] >= 2 then
+                                        let hPt1 = tcFnParamTy sym (hintExpA - (int TypeRange.FnBase)) 1
+                                        if hPt1 <> (int PrimType.Unknown) && not (isTyVarTy hPt1) then hPt1 else (int PrimType.Unknown)
+                                    else (int PrimType.Unknown)
+                                if behMsgTyA <> (int PrimType.Unknown) then
+                                    sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY] <- behMsgTyA
+                    let atA = checkExpr argNA hintExpA src tok ast ex sym strBuf st
+                    sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY] <- prevActorMsgA
+                    argTysA.[aiA] <- atA
+                    if aiA < pCntA then
+                        let uOkA = tcAcUnifyTypeChecked pTyNA atA fiA inferredA tpCntA src tok ast ex sym
+                        if not uOkA then argUnifyOkA.[aiA] <- 0
+                    if argCnt = pCntA && expA <> (int PrimType.Unknown) && atA <> (int PrimType.Unknown) && not (isTyVarTy atA) && atA <> expA && not (tcTypesTupleCompat atA expA false sym 0) then
+                        let atTokA = tcAstTok ast argNA 0
+                        let tmAuxA = ((expA &&& 65535) <<< 16) ||| (atA &&& 65535)
+                        reportOblDiagAtAux "CCS0001 [TypeMismatch]: intrinsic argument type mismatch" (if atTokA >= 0 then tokStart tok atTokA else 0) (if atTokA >= 0 then tokLen tok atTokA else 1) (int DiagKind.TypeMismatch) tmAuxA sym st
+                        argReportedA.[aiA] <- 1
+                    if atA >= (int TypeRange.FnBase) && atA < (int TypeRange.TvarBase) then
+                        tcMarkEscapeExpr argNA ast ex sym st 0
+                    stepA <- stepA + 1
+                // Post-inference validation: re-instantiate every parameter type with final `inferredA` (defaulting
+                // uninferred variables to `int`) and reject any argument whose type or structural head mismatches.
+                let checkLimA = if argCnt = pCntA then pCntA else 0
+                let mutable ciA = 0
+                while ciA < checkLimA do
+                    if argReportedA.[ciA] = 0 then
+                        let argNA = ex.[argStart + ciA]
+                        let pTyNA = ast.F2.[ex.[pStartA + ciA]].Idx
+                        let atA = argTysA.[ciA]
+                        let finalExpA = acInstType pTyNA fiA inferredA true tpCntA tpOwnA src tok ast ex sym st
+                        let badHeadA = argUnifyOkA.[ciA] = 0
+                        let badTyA = finalExpA <> (int PrimType.Unknown) && atA <> (int PrimType.Unknown) && not (isTyVarTy atA) && atA <> finalExpA && not (tcTypesTupleCompat atA finalExpA false sym 0)
+                        if badHeadA || badTyA then
+                            let atTokA = tcAstTok ast argNA 0
+                            let tmAuxA = if finalExpA <> (int PrimType.Unknown) && atA <> (int PrimType.Unknown) then ((finalExpA &&& 65535) <<< 16) ||| (atA &&& 65535) else 0
+                            reportOblDiagAtAux "CCS0001 [TypeMismatch]: intrinsic argument type mismatch" (if atTokA >= 0 then tokStart tok atTokA else 0) (if atTokA >= 0 then tokLen tok atTokA else 1) (int DiagKind.TypeMismatch) tmAuxA sym st
+                    ciA <- ciA + 1
+                // Stamp the intrinsic's own call kind (122..154); Baker rewrites every one before the PHG reaches Alex.
+                let lhsA = ast.F1.[callee].Idx
+                let ckA = classifyBuiltinQName src tok ast.F1.[lhsA].Idx ast.F2.[callee].Idx
+                ast.F4.[o] <- nodeIndex (if ckA >= (int CallKind.ActorSelf) then ckA else (int CallKind.User))
+                ast.F5.[o] <- fiA
+                ty <- acInstType retNA fiA inferredA true tpCntA tpOwnA src tok ast ex sym st
+                let dcTokA = ast.F1.[lhsA].Idx
+                if isDcCreateA && ckA = (int CallKind.DContCreate) && dcPristineA >= 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA then
+                    // Saturate the site: an unchecked creation block and step lambda, typed here and stashed past the
+                    // call's arguments (`[cuts; body; creation; step]`) for Baker (`bakeDContFrames`).
+                    let cOkA : int array = Array.create 1 1
+                    let cutsA = acConst ex.[argStart] cOkA src tok ast ex sym st
+                    let outA : int array = Array.create 3 (-1)
+                    let anchorA = acCallTok o ast
+                    if cOkA.[0] <> 0 && dsmSaturate o cutsA dcPristineA ex.[argStart + 1] (if anchorA >= 0 then anchorA else dcTokA) dcTokA outA src tok ast ex sym st then
+                        let rTyNA = if retNA >= 0 && (int ast.Kind.[retNA]) = (int NodeKind.TyNamed) && ast.F3.[retNA].Idx >= 3 then ex.[ast.F2.[retNA].Idx + 1] else -1
+                        let resumeTyA = if rTyNA >= 0 then acInstType rTyNA fiA inferredA true tpCntA tpOwnA src tok ast ex sym st else (int PrimType.Int)
+                        let _ = checkExpr outA.[0] ty src tok ast ex sym strBuf st
+                        let psA : int array = Array.create 2 ty
+                        psA.[1] <- resumeTyA
+                        let _ = checkExpr outA.[1] (internFnSigArr sym st 2 (int PrimType.Unknown) psA) src tok ast ex sym strBuf st
+                        // Defense-in-depth (`F1-02`): the synthesized `DCont.create` step function must be capture-free.
+                        let stepFiA = if outA.[1] >= 0 && outA.[1] < ast.Kind.Length then ast.F5.[outA.[1]] else -1
+                        let stepLamIdA = if stepFiA >= 0 && stepFiA < st.[(stSlotIdx StateSlot.FnCnt)] && stepFiA < _sFn.Aux.Length then _sFn.Aux.[stepFiA] else -1
+                        let stepCapCntA = if stepLamIdA >= 0 && stepLamIdA < SYM_LAM_META_CAP && stepLamIdA < _sLamMeta.CapCnt.Length then _sLamMeta.CapCnt.[stepLamIdA] else 0
+                        if stepCapCntA <> 0 then
+                            let capTokA = if anchorA >= 0 then anchorA else dcTokA
+                            reportOblDiagAtAux "CCS0001 [TypeMismatch]: DCont.create step function unexpectedly captured an outer variable" (if capTokA >= 0 then tokStart tok capTokA else 0) (if capTokA >= 0 then tokLen tok capTokA else 1) (int DiagKind.TypeMismatch) (-6) sym st
+                        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA && at >= 0 && at + 4 <= ex.Length then
+                            ex.[at] <- ex.[argStart]
+                            ex.[at + 1] <- ex.[argStart + 1]
+                            ex.[at + 2] <- outA.[0]
+                            ex.[at + 3] <- outA.[1]
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- at + 4
+                            ast.F2.[o] <- nodeIndex (at)
+                            ast.Aux.[o] <- -1
+                            if outA.[2] >= 0 then ast.Aux.[outA.[2]] <- -(o + 2)
+                elif (ckA = (int CallKind.DContStep) && argCnt = 2) || ((ckA = (int CallKind.DContClone) || ckA = (int CallKind.DContAbort)) && argCnt = 1) then
+                    // Helper for a handle whose site is not known statically: the aborted step, slot-copying clone or
+                    // first-claim abort, stashed at `ex.[F2 + F3]`.
+                    let helperA = dsmIntrinsicHelper ckA dcTokA src tok ast ex sym st
+                    if helperA >= 0 then
+                        let psA : int array = Array.create 2 argTysA.[0]
+                        if argCnt = 2 then psA.[1] <- argTysA.[1]
+                        let _ = checkExpr helperA (internFnSigArr sym st argCnt (int PrimType.Unknown) psA) src tok ast ex sym strBuf st
+                        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if at >= 0 && at + argCnt + 1 <= ex.Length then
+                            let mutable hiA = 0
+                            while hiA < argCnt do
+                                ex.[at + hiA] <- ex.[argStart + hiA]
+                                hiA <- hiA + 1
+                            ex.[at + argCnt] <- helperA
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- at + argCnt + 1
+                            ast.F2.[o] <- nodeIndex (at)
+                            ast.Aux.[o] <- -1
+                let incA = acIsIncremental laCodeA
+                let mutable witnessA = false
+                if incA && st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA then
+                    let mutable eqBadA = false
+                    let mutable eqiA = 0
+                    while eqiA < CS_MAX_TP do
+                        if acTyReaches inferredA.[eqiA] AC_TY_NO_EQUALITY src sym st then eqBadA <- true
+                        // A generic body is lowered per instantiation, not for its type-parameter witnesses.
+                        if acTyReaches inferredA.[eqiA] AC_TY_WITNESS src sym st then witnessA <- true
+                        eqiA <- eqiA + 1
+                    if eqBadA then
+                        let userOffEq = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF]
+                        let rawEqTok = acCallTok o ast
+                        let monoTokEq = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK]
+                        let ceOffEq = sym.Raw.[tcFlagIdx TcFlagSlot.CeSiteOff]
+                        let eqOff =
+                            if rawEqTok >= 0 && (userOffEq <= 0 || tokStart tok rawEqTok >= userOffEq) then tokStart tok rawEqTok
+                            elif monoTokEq >= 0 && (userOffEq <= 0 || tokStart tok monoTokEq >= userOffEq) then tokStart tok monoTokEq
+                            elif ceOffEq > 0 && (userOffEq <= 0 || ceOffEq >= userOffEq) then ceOffEq
+                            elif rawEqTok >= 0 then tokStart tok rawEqTok
+                            else 0
+                        let eqLen =
+                            if rawEqTok >= 0 && (userOffEq <= 0 || tokStart tok rawEqTok >= userOffEq) then tokLen tok rawEqTok
+                            elif monoTokEq >= 0 && (userOffEq <= 0 || tokStart tok monoTokEq >= userOffEq) then tokLen tok monoTokEq
+                            elif ceOffEq > 0 && (userOffEq <= 0 || ceOffEq >= userOffEq) then 1
+                            elif rawEqTok >= 0 then tokLen tok rawEqTok
+                            else 1
+                        reportOblDiagAtAux "CCS0001 [TypeMismatch]: Incremental node type does not satisfy equality" eqOff eqLen (int DiagKind.TypeMismatch) (-8) sym st
+                if laOnA && not witnessA && st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA then
+                    // Live runtime: the typed lowering (closed helper over the arguments, or in-place block) is stashed
+                    // past the arguments (`ex.[F2 + F3]`) for Baker (`bakeLiveActors`).
+                    let laTysA : int array = Array.create LA_ARG_CAP (int PrimType.Unknown)
+                    let mutable lti = 0
+                    while lti < argCnt && lti < LA_ARG_CAP do
+                        laTysA.[lti] <- argTysA.[lti]
+                        lti <- lti + 1
+                    let checkedBehA = if argCnt >= 1 && argStart >= 0 && argStart < ex.Length then ex.[argStart] else -1
+                    let laRootA = if incA then laStaticRoot dcTokA src tok sym st else 0
+                    let laR = laLower laCodeA laPrisA checkedBehA laTysA argCnt ty laRootA src tok ast ex sym st
+                    if laR < 0 then
+                        let laTok = acCallTok o ast
+                        reportOblDiagAtAux "CCS0001 [TypeMismatch]: live actor runtime cannot lower this call (unsupported payload type, payload exceeds word limit, or split behavior outside the supported suspension shape)" (if laTok >= 0 then tokStart tok laTok else 0) (if laTok >= 0 then tokLen tok laTok else 1) (int DiagKind.TypeMismatch) (-7) sym st
+                    else
+                        let laErrA = st.[(stSlotIdx StateSlot.ErrCnt)]
+                        if laInPlace laCodeA then
+                            let _ = checkExpr laR ty src tok ast ex sym strBuf st
+                            ()
+                        else
+                            let laPc = if argCnt < 0 then 0 else argCnt
+                            let laSig = if laPc >= 0 then internFnSigArr sym st laPc ty laTysA else -1
+                            let _ = checkExpr laR laSig src tok ast ex sym strBuf st
+                            ()
+                        laMarkEscapes laR LA_DEPTH ast ex sym st
+                        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if st.[(stSlotIdx StateSlot.ErrCnt)] = laErrA && at >= 0 && at + argCnt + 1 <= ex.Length then
+                            let mutable lsi = 0
+                            while lsi < argCnt do
+                                ex.[at + lsi] <- ex.[argStart + lsi]
+                                lsi <- lsi + 1
+                            ex.[at + argCnt] <- laR
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- at + argCnt + 1
+                            ast.F2.[o] <- nodeIndex (at)
+                            ast.Aux.[o] <- -1
             elif naIntrinsicOf callee src tok ast sym st > 0 then
                 // RFC 0014 signal / named tensor intrinsics: typed and layout-checked here, elaborated by Baker (`bakeNamedTensors`).
                 let nCode = naIntrinsicOf callee src tok ast sym st
@@ -3624,6 +4004,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                     let modT = ast.F1.[lhsN].Idx
                     if findLocal src sym st (tokStart tok modT) (tokLen tok modT) < 0 then
                         bi <- classifyBuiltinQName src tok modT memT
+                        // Actor / reactor kinds are admitted only through the trusted-intrinsic branch above.
+                        if bi >= (int CallKind.ActorSelf) then bi <- -1
                         if bi = (int CallKind.AtomicFence) then
                             if tokEqLit src tok memT "fenceAcquire" then atomicOrd <- (int AtomicOrder.Acquire)
                             elif tokEqLit src tok memT "fenceRelease" then atomicOrd <- (int AtomicOrder.Release)
@@ -3678,6 +4060,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                         let targetArrZ = if explicitArrZ <> (int PrimType.Unknown) then explicitArrZ elif isAnyArrTy expectedTy then expectedTy else (int PrimType.Unknown)
                         if isAnyArrTy targetArrZ then
                             let elemZ = arrElemTy targetArrZ sym
+                            let ziBndZ : int array = Array.zeroCreate 4
+                            tcSettleLazyInvZi elemZ src tok ast ex sym st ziBndZ 0
                             if tcTyContainsOpaqueOutside elemZ sym st 0 then
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot forge opaque abstract elements with Array.zeroCreate" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                             elif not (tcZeroInhabited elemZ sym || tcZeroNeedsProof elemZ sym) then
@@ -3968,6 +4352,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 sym.Raw.[(symSlot SymRegion.OptBase) + (expectedTy - (int TypeRange.OptBase))]
                             else expectedTy
                         let elemA = if isAnyViewTy expViewTy then accessElemTy sym expViewTy else (int PrimType.Int)
+                        let ziBndA : int array = Array.zeroCreate 4
+                        tcSettleLazyInvZi elemA src tok ast ex sym st ziBndA 0
                         if tcTyContainsOpaqueOutside elemA sym st 0 then
                             reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot forge opaque abstract elements with Arena.alloc" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                         elif not (tcZeroInhabited elemA sym) then
@@ -5096,6 +5482,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                     tcCheckFnAccess modFi (tokStart tok memT) (tokLen tok memT) sym st
                     let modIsZeroArgFnVal = modFi >= 0 && _sFn.ParamCnt.[modFi] = 0 && argCnt > 0 && _sFn.RetTy.[modFi] >= (int TypeRange.FnBase) && _sFn.RetTy.[modFi] < (int TypeRange.TvarBase)
                     if modFi >= 0 && not modIsZeroArgFnVal then
+                        if resolvedModId >= 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Var) then
+                            let rtModT = ast.F1.[lhsN].Idx
+                            if rtModT >= 0 then
+                                let _ = tcCheckInternalRuntimeModAccess resolvedModId (tokStart tok rtModT) (tokLen tok rtModT) src sym st
+                                ()
                         let mFo = modFi
                         let mFlags = _sFn.Flags.[mFo]
                         let mDn = _sFn.DeclNode.[mFo]
@@ -5395,7 +5786,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                         _sTSub.ConcreteTy.[so] <- if sigEi >= 0 && modOwnerM >= 0 then tcUnwrapModAbsAbbrevTy rawArgT modOwnerM src tok ast ex sym st 0 else rawArgT
                                         sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                                         tiG <- tiG + 1
+                                    let prevMonoSiteM = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK]
+                                    let userOffM = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF]
+                                    if memT >= 0 && (userOffM <= 0 || tokStart tok memT >= userOffM) then
+                                        sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- memT
                                     let cfi = checkExpr (-1000 - modFi) tiG src tok ast ex sym strBuf st
+                                    sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- prevMonoSiteM
                                     sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubG
                                     if cfi >= 0 then
                                         if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
@@ -5872,7 +6268,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             else
                                 ty <- (int PrimType.Int)
                         | CallKind.FloatConv ->
-                            ty <- (int PrimType.Float)
+                            // A synthesized conversion (`laToFloat`) carries its measured result type in `Aux`.
+                            ty <- if ast.Aux.[o] <= -100 then 0 - ast.Aux.[o] - 100 else (int PrimType.Float)
                         | CallKind.Sqrt ->
                             let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Unknown)
                             if argCnt >= 1 && a0Ty <> (int PrimType.Unknown) && not (isFloatTy a0Ty) then
@@ -6220,6 +6617,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 let fnDn = _sFn.DeclNode.[fo]
                                 let uTagC = (fnFlags >>> 16) &&& 4095
                                 let uModC = if uTagC > 0 then uTagC - 1 else -1
+                                let _ = tcCheckInternalRuntimeModAccess uModC nns nnl src sym st
                                 if hasFnFlag fnFlags FnFlag.Hidden && (st.[(stSlotIdx StateSlot.CurMod)] <> uModC || sym.Raw.[(symSlot SymRegion.CsCurScope)] < 0) then
                                     reportOblDiagAt "CCS8460 [SignatureConformance]: cannot access private member of sealed module" nns nnl (int DiagKind.SigConform) sym st
                                 tcCheckFnAccess fi nns nnl sym st
@@ -6517,7 +6915,13 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                             _sTSub.ConcreteTy.[so] <- if sigEiU >= 0 && modOwnerU >= 0 then tcUnwrapModAbsAbbrevTy rawArgTU modOwnerU src tok ast ex sym st 0 else rawArgTU
                                             sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                                             tiG <- tiG + 1
+                                        let prevMonoSiteU = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK]
+                                        let userOffU = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF]
+                                        let callTokU = ast.F1.[callee].Idx
+                                        if callTokU >= 0 && (userOffU <= 0 || tokStart tok callTokU >= userOffU) then
+                                            sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- callTokU
                                         let cfi = checkExpr (-1000 - fi) tiG src tok ast ex sym strBuf st
+                                        sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- prevMonoSiteU
                                         sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubG
                                         if cfi >= 0 then
                                             if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
@@ -6742,9 +7146,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 reportOblDiagAt "CCS8480 [ContractImpureExpression]: mutable binding is forbidden inside erased contracts" (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) (int DiagKind.ContractImpure) sym st
             let tyNode = ast.F3.[o].Idx
             let rhsN = ast.F4.[o].Idx
-            let mutable tyAnnot = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st else (int PrimType.Unknown)
+            // `tyNode <= -100` pins a synthesized binding to checked type `-tyNode - 100` (`LiveActorLowering`).
+            let mutable tyAnnot = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st elif tyNode <= -100 then 0 - tyNode - 100 else (int PrimType.Unknown)
             let mutable handledPolyLet = false
-            if isMut = 0 && tyNode < 0 && nameTok >= 0 && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
+            if isMut = 0 && tyNode < 0 && tyNode > -100 && nameTok >= 0 && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
                 let pRetNode : int array = Array.create 1 (-1)
                 let pTpInfo : int array = Array.zeroCreate 2
                 let pMeetTys : int array = Array.zeroCreate 64
@@ -8140,9 +8545,15 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
         | NodeKind.ParseErr ->
             ty <- (int PrimType.Unknown)
         | NodeKind.CeExpr ->
+            let ceTok = if ast.F4.[o].Idx >= 0 then ast.F4.[o].Idx else tcAstTok ast ast.F1.[o].Idx 0
+            let prevMonoSiteCe = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK]
+            let userOffCe = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF]
+            if ceTok >= 0 && (userOffCe <= 0 || tokStart tok ceTok >= userOffCe) then
+                sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- ceTok
             let elabN = ceElaborateExpr nid src tok ast ex sym st
             ceReplaceNodeInPlace nid elabN ast
             ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
+            sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- prevMonoSiteCe
         | NodeKind.InterpStr ->
             let ps = ast.F1.[o].Idx
             let pc = ast.F2.[o].Idx

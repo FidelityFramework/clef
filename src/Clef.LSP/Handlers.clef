@@ -294,6 +294,8 @@ let lspIsBuiltinMod (buf: int array) (off: int) (len: int) : bool =
     || bytesEqLit buf off len "Frac" || bytesEqLit buf off len "Neg" || bytesEqLit buf off len "Sys"
     || bytesEqLit buf off len "Platform" || bytesEqLit buf off len "Simd" || bytesEqLit buf off len "Promise"
     || bytesEqLit buf off len "NativeDefault" || bytesEqLit buf off len "StructOfArrays"
+    || bytesEqLit buf off len "DCont" || bytesEqLit buf off len "Prospero" || bytesEqLit buf off len "ReplyToken"
+    || bytesEqLit buf off len "PlatformAsync" || bytesEqLit buf off len "Pat" || bytesEqLit buf off len "Reactor"
 
 let lspEmitTypeAstPreview (buf: int array) (pos: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (tyN: int) : bool =
     require (pos.Length >= 1)
@@ -1750,14 +1752,14 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                     bufEmitStr resp rpos "\",\"kind\":13}"
                 cnt <- cnt + 1
             ei <- ei + 1
-        let builtins = [ "Console"; "Format"; "String"; "Array"; "View"; "ReadOnlyView"; "List"; "Arena"; "Observable"; "Incremental"; "Actor"; "Js"; "Proof"; "Trace"; "Distribution"; "Empty"; "abs"; "ignore"; "writeln"; "write"; "let"; "match"; "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" ]
+        let builtins = [ "Console"; "Format"; "String"; "Array"; "View"; "ReadOnlyView"; "List"; "Arena"; "Observable"; "Incremental"; "Actor"; "DCont"; "Prospero"; "ReplyToken"; "PlatformAsync"; "Pat"; "Reactor"; "Js"; "Proof"; "Trace"; "Distribution"; "Empty"; "abs"; "ignore"; "writeln"; "write"; "let"; "match"; "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" ]
         let mutable bi = 0
         while bi < builtins.Length do
             if cnt > 0 then bufEmitStr resp rpos ","
             bufEmitStr resp rpos "{\"label\":\""
             bufEmitStr resp rpos builtins.[bi]
             bufEmitStr resp rpos "\",\"kind\":"
-            bufEmitInt resp rpos (if bi < 12 then 9 elif bi < 16 then 2 else 14)
+            bufEmitInt resp rpos (if bi < 18 then 9 elif bi < 22 then 2 else 14)
             bufEmitStr resp rpos "}"
             cnt <- cnt + 1
             bi <- bi + 1
@@ -2184,7 +2186,7 @@ let lspFixedTokSemKind (k: int) : SemTokKind =
     | TokenKind.Let | TokenKind.Rec | TokenKind.Mutable | TokenKind.If | TokenKind.Then | TokenKind.Elif | TokenKind.Else | TokenKind.While | TokenKind.For | TokenKind.To | TokenKind.Downto | TokenKind.Do | TokenKind.In | TokenKind.Match | TokenKind.With | TokenKind.When | TokenKind.Module | TokenKind.Open | TokenKind.Type | TokenKind.Of | TokenKind.Fun | TokenKind.Val | TokenKind.Begin | TokenKind.End | TokenKind.True | TokenKind.False | TokenKind.Not -> SemTokKind.Keyword
     | TokenKind.Int | TokenKind.Float -> SemTokKind.Number
     | TokenKind.Str | TokenKind.Char -> SemTokKind.String
-    | TokenKind.Larrow | TokenKind.ColonEq | TokenKind.Bang | TokenKind.Or | TokenKind.And | TokenKind.Eq | TokenKind.Neq | TokenKind.Lt | TokenKind.Le | TokenKind.Gt | TokenKind.Ge | TokenKind.Band | TokenKind.Bor | TokenKind.Bxor | TokenKind.Shl | TokenKind.Shr | TokenKind.Plus | TokenKind.Minus | TokenKind.Star | TokenKind.Slash | TokenKind.Mod | TokenKind.Bnot | TokenKind.Pow | TokenKind.Rarrow | TokenKind.Pipe | TokenKind.PipeBack | TokenKind.Pipe2 | TokenKind.PipeBack2 | TokenKind.ComposeR | TokenKind.ComposeL | TokenKind.Bar | TokenKind.Dotdot -> SemTokKind.Operator
+    | TokenKind.Larrow | TokenKind.ColonEq | TokenKind.Bang | TokenKind.Or | TokenKind.And | TokenKind.Eq | TokenKind.Neq | TokenKind.Lt | TokenKind.Le | TokenKind.Gt | TokenKind.Ge | TokenKind.Band | TokenKind.Bor | TokenKind.Bxor | TokenKind.Shl | TokenKind.Shr | TokenKind.Plus | TokenKind.Minus | TokenKind.Star | TokenKind.Slash | TokenKind.Mod | TokenKind.Bnot | TokenKind.Pow | TokenKind.Rarrow | TokenKind.Pipe | TokenKind.PipeBack | TokenKind.Pipe2 | TokenKind.PipeBack2 | TokenKind.ComposeR | TokenKind.ComposeL | TokenKind.Bar | TokenKind.Dotdot | TokenKind.TellOp -> SemTokKind.Operator
     | _ -> SemTokKind.None
 
 let lspHandleSemanticTokens (idRaw: string) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =

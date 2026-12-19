@@ -18,9 +18,15 @@ open Clef.Compiler.Service.Baker.GeometricFrameElaborator
 open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
 open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Baker.LiveActorLowering
+open Clef.Compiler.Service.Baker.ReplyContractElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.ActorCallees
+open Clef.Compiler.Service.Frontend.TypeChecker.PatMailboxProtocolChecker
+open Clef.Compiler.Service.Baker.ReactorIncrementalElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
@@ -500,6 +506,81 @@ let tcScanDeclDocTags (dStart: int) (dCnt: int) (srcLen: int) (src: int array) (
                             tcDocAttrMerge itemKind itemId (m &&& DOC_SCAN_FLAG_MASK) grpSlot lifeSlot sym
         i <- i + 1
 
+/// Whether token `t` spells a compiler-internal runtime module of the `Clef.Core` prelude.
+let tcIsRuntimeModuleTok (src: int array) (tok: TokenSoA) (t: int) : bool =
+    tokEqLit src tok t "DContRuntime" || tokEqLit src tok t "ActorRuntime" || tokEqLit src tok t "IncrementalRuntime"
+
+/// First token after the auto-prepended `Clef.Core` prelude, or `0` when the source has none. The parser admits
+/// `[<ClefCorePrelude>]` only inside that slice, and its modules are the only column-0 declarations that carry it.
+let tcPreludeEndTok (tkCnt: int) (src: int array) (tok: TokenSoA) : int =
+    ensure fun r -> r >= 0
+    let mutable last = 0
+    let mutable i = 0
+    while i < tkCnt - 2 do
+        invariant (0 <= i)
+        decreases (tkCnt - i)
+        if tok.Kind.[i] = TokenKind.Lattr && tokCol tok i = 0 && tokEqLit src tok (i + 1) "ClefCorePrelude" && tok.Kind.[i + 2] = TokenKind.Rattr then
+            last <- i + 4
+        i <- i + 1
+    if last <= 0 then 0
+    else
+        let mutable t = last
+        while t < tkCnt && tokCol tok t > 0 do
+            invariant (0 <= t)
+            decreases (tkCnt - t)
+            t <- t + 1
+        t
+
+/// First token segment of user `DeclOpen` node `dn` that names a prelude internal runtime module, or `-1`.
+let tcDeclOpenBadTok (dn: int) (userOff: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> r >= -1
+    if userOff <= 0 || dn < 0 || dn >= ast.Kind.Length || (int ast.Kind.[dn]) <> (int NodeKind.DeclOpen) then -1
+    else
+        let lastTok = ast.F1.[dn].Idx
+        let firstTok = ast.F2.[dn].Idx
+        let tkCnt = st.[(stSlotIdx StateSlot.TokCnt)]
+        let tkLim = if tkCnt < 0 then 0 elif tkCnt > tok.Kind.Length then tok.Kind.Length else tkCnt
+        if lastTok < 0 || lastTok >= tkLim || tokStart tok lastTok < userOff then -1
+        else
+            let lo = if firstTok >= 0 && firstTok <= lastTok then firstTok else lastTok
+            let _sMod = sym.Core.Mod
+            let mutable hit = -1
+            let mutable t = lo
+            while t <= lastTok && hit < 0 do
+                invariant (lo <= t && t <= lastTok + 1 && hit >= -1)
+                decreases (lastTok + 1 - t)
+                if tok.Kind.[t] = TokenKind.Ident && tcIsRuntimeModuleTok src tok t then
+                    let m = findMod src sym st (tokStart tok t) (tokLen tok t)
+                    if m >= 0 && m < _sMod.NameOff.Length && _sMod.NameOff.[m] < userOff then hit <- t
+                t <- t + 1
+            hit
+
+/// Rejects user `open` declarations targeting prelude internal runtime modules across top-level and nested modules.
+let rec tcFenceOpenDecls (dStart: int) (dCnt: int) (userOff: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (rem >= 0)
+    decreases rem
+    if userOff > 0 && dStart >= 0 && dCnt > 0 && dStart + dCnt <= ex.Length then
+        let mutable i = 0
+        while i < dCnt do
+            invariant (0 <= i && i <= dCnt)
+            decreases (dCnt - i)
+            let dn = ex.[dStart + i]
+            if dn >= 0 && dn < ast.Kind.Length then
+                let dk = (int ast.Kind.[dn])
+                if dk = (int NodeKind.DeclOpen) then
+                    let bt = tcDeclOpenBadTok dn userOff src tok ast sym st
+                    if bt >= 0 && bt < tok.Kind.Length then
+                        reportOblDiagAtAux "CCS0039 [InaccessibleModule]: module is internal to the Clef.Core runtime and is not accessible from user code" (tokStart tok bt) (tokLen tok bt) (int DiagKind.UndefIdent) DIAG_AUX_INTERNAL_MODULE sym st
+                elif dk = (int NodeKind.DeclMod) && rem > 0 then
+                    tcFenceOpenDecls ast.F2.[dn].Idx ast.F3.[dn].Idx userOff (rem - 1) src tok ast ex sym st
+            i <- i + 1
+
+/// Rejects user `open` directives referencing the prelude's internal runtime modules. Expression-level accesses
+/// (including parenthesized forms) are enforced semantically during type checking (`ExprChecker`).
+let tcFenceRuntimeModules (dStart: int) (dCnt: int) (userOff: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if userOff > 0 then
+        tcFenceOpenDecls dStart dCnt userOff 8 src tok ast ex sym st
+
 /// @spec-rule: rule.contracts.position-permitted@0012, rule.module.strict-file-order@0160, rule.signature.conformance@0162, rule.signature.hides-unlisted@0162, rule.module.do.unit-type@0163
 /// @spec-diag: CLEF3049@0183, CLEF3050@0132, CLEF4002@0150, CLEF4018@0163, CLEF5002@0159, CLEF5006@0159, CLEF6012@0162
 let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
@@ -597,6 +678,12 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.CurSynthRetTy] <- (int PrimType.Int)
+    let tkCntPre = st.[(stSlotIdx StateSlot.TokCnt)]
+    let userTokPre = tcPreludeEndTok tkCntPre src tok
+    let userOffPre = if userTokPre > 0 && userTokPre < tok.Kind.Length then tokStart tok userTokPre else 0
+    sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF] <- userOffPre
+    sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY] <- (int PrimType.Unknown)
+    sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- -1
     let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
     let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
     let dSufStart = dStart + dSkip
@@ -674,7 +761,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     if hdrModId < SYM_CE_MOD_FLAGS_CAP then
                         sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + hdrModId] <- ast.Ty.[dn].Idx ||| (ast.F5.[dn] &&& (int ModFlag.RequireQualifiedAccess))
         elif dk = (int NodeKind.DeclOpen) then
-            pass0aSnap <- openModApplyAndCapture dn pass0aSnap src tok ast sym st
+            if tcDeclOpenBadTok dn userOffPre src tok ast sym st < 0 then
+                pass0aSnap <- openModApplyAndCapture dn pass0aSnap src tok ast sym st
         elif dk = (int NodeKind.DeclSig) then
             if ast.F1.[dn].Idx < 0 then
                 let st0 = if ast.F3.[dn].Idx > 0 then ast.F2.[ex.[ast.F2.[dn].Idx]].Idx else -1
@@ -1229,10 +1317,13 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         rfi <- rfi + 1
     // Pass 1b (RFC 0007): settle declaration-local LayoutKind.BitPacked bit maps, carriers, and logical-zero ZeroInhabited BEFORE function bodies!
     tcSettleAllBitPackedRecs src tok ast ex sym st
+    tcFenceRuntimeModules dSufStart dSufCnt userOffPre src tok ast ex sym st
     // Pass 2: type-check every non-extern, non-lambda, non-template function body (lambdas are checked inline when lifted)
     // Sweep 0 checks unannotated non-entry functions and 0-arg module/top-level bindings in declaration order so both helper
     // return types (e.g. `computeForce` before `let f = computeForce ...`) and cross-module globals (`Config.tbl`) are settled before `main`!
     let origFnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    elaborateReplyContracts fnSkip origFnCnt src tok ast ex sym st
+    laInitLiveProgram fnSkip origFnCnt src tok ast ex sym st
     let checkedP2 : int array = Array.zeroCreate (if origFnCnt > 0 then origFnCnt else 1)
     let mutable p2Sweep = 0
     while p2Sweep < 2 do
@@ -1295,6 +1386,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     st.[(stSlotIdx StateSlot.InContract)] <-
                         if dkP2 = (int NodeKind.DeclRequireLet) then (int ContractTier.Check)
                         else (int ContractTier.Proof)
+                // A function that may be spawned as a split behavior keeps an unchecked copy of its body (live runtime).
+                if (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then laRecordPristine ast.F1.[dn].Idx dn bodyNode src tok ast ex sym st
                 let bodyTy = checkExpr bodyNode retTy src tok ast ex sym strBuf st
                 foldMaximalRealConsts bodyNode src tok ast ex sym strBuf st 0
                 if bodyTy >= (int TypeRange.FnBase) && bodyTy < (int TypeRange.TvarBase) then
@@ -2271,8 +2364,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         if dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.DeclModHdr) then
             openModReset sym
         elif dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.DeclOpen) then
-            let _ = openModApplyDecl dn2 src tok ast sym st
-            ()
+            if tcDeclOpenBadTok dn2 userOffPre src tok ast sym st < 0 then
+                let _ = openModApplyDecl dn2 src tok ast sym st
+                ()
         elif dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.Prove) then
             st.[(stSlotIdx StateSlot.LocCnt)] <- 0
             st.[(stSlotIdx StateSlot.LocFloor)] <- 0
@@ -2345,6 +2439,13 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         invFixIter <- invFixIter + 1
     // Enforce polarized untrusted foreign/JS boundary checks on invariant-bearing types (RFC 0006 §3.2 #6, CCS8489)
     tcCheckForeignInvBoundaries ast ex sym st
+    // Phase A actor / continuation / supervision checks (CLEF7009, CLEF7010, CLEF7045, CCS8364-CCS8375) over the typed bodies.
+    if not isSuffix then
+        acySettleRpcWaits src tok ast ex sym st
+        acCheckActorPhaseA src tok ast ex sym st
+        // Phase B mailbox protocols (CCS8376-CCS8378) and reactor joins / port shares (CCS8379).
+        pmCheckPatProtocols src tok ast ex sym st
+        rxCheckReactorPhaseB src tok ast ex sym st
     // Pass 2c: interprocedural closure-escape fixed-point propagation
     // Promotes function-valued arguments (lambdas & top-level fn refs) passed into callees
     // whose parameter escapes (array store, record/tuple/DU ctor, return, mutable assign, or

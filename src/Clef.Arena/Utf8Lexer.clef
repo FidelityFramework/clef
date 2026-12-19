@@ -725,6 +725,7 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                         if sc1 >= 0 then opTk <- sc1
                 elif opLen = 2 then
                     if c = 60 && c1 = 45 then opTk <- int TokenKind.Larrow
+                    elif c = 60 && c1 = 33 then opTk <- int TokenKind.TellOp
                     elif c = 45 && c1 = 62 then opTk <- int TokenKind.Rarrow
                     elif c = 124 && c1 = 62 then opTk <- int TokenKind.Pipe
                     elif c = 60 && c1 = 124 then opTk <- int TokenKind.PipeBack

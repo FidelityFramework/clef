@@ -22,27 +22,56 @@ open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
 // =========================================================================
 
 /// @spec-rule: rule.closure.flat-and-non-null@0217, rule.closure.immutable-and-ref-capture@0217, rule.closure.mutable-capture@0217
-let tcStampCapCells (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+let rec tcStampCapCellsRec (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    let _sFn = sym.Core.Fn
+    let _sFnSig = sym.Core.FnSig
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
-    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+    if lamId >= 0 && lamId < SYM_LAM_META_CAP && lamId < _sLamMeta.CapStart.Length && lamId < _sLamMeta.CapCnt.Length && depth < 32 then
         let mo = lamId
         let cStart = _sLamMeta.CapStart.[mo]
         let cCnt = _sLamMeta.CapCnt.[mo]
+        let lim = if cStart >= 0 && cCnt > 0 && cStart + cCnt <= _sCap.Ty.Length && cStart + cCnt <= _sCap.Flags.Length then cCnt else 0
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
         let mutable ci = 0
-        while ci < cCnt do
+        while ci < lim do
+            invariant (0 <= ci && ci <= lim)
+            decreases (lim - ci)
             let co = cStart + ci
             let cTy = _sCap.Ty.[co]
             let cFl = _sCap.Flags.[co]
             if (cFl &&& 1) <> 0 then
                 st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
                 let letN = (cFl >>> 1) - 1
-                if letN >= 0 then
+                if letN >= 0 && letN < ast.Aux.Length then
                     let bits = if markEscaping then 3 else 1
                     ast.Aux.[letN] <- ast.Aux.[letN] ||| bits
             else
                 noteBoxNeed sym cTy st
+                let capFi = (cFl >>> 1) - 1
+                if markEscaping && capFi >= 0 && capFi < fnCnt && capFi < _sFn.Flags.Length && capFi < _sFn.Aux.Length && capFi < _sFn.DeclNode.Length then
+                    let fFlags = _sFn.Flags.[capFi]
+                    if (fFlags &&& (int FnFlag.Lambda)) <> 0 then
+                        let cLamId = _sFn.Aux.[capFi]
+                        if cLamId >= 0 && cLamId < SYM_LAM_META_CAP && cLamId < _sLamMeta.Flags.Length then
+                            let prevFl = _sLamMeta.Flags.[cLamId]
+                            let nextFl = (prevFl &&& (~~~(int LamFlag.Direct))) ||| (int LamFlag.Escapes)
+                            if nextFl <> prevFl then
+                                _sLamMeta.Flags.[cLamId] <- nextFl
+                                tcStampCapCellsRec cLamId true ast sym st (depth + 1)
+                    let dn = _sFn.DeclNode.[capFi]
+                    if dn >= 0 && dn < ast.Ty.Length then
+                        let fnTy = ast.Ty.[dn].Idx
+                        if fnTy >= (int TypeRange.FnBase) && fnTy < (int TypeRange.TvarBase) then
+                            let sigIdx = fnTy - (int TypeRange.FnBase)
+                            if sigIdx >= 0 && sigIdx < _sFnSig.Flags.Length then
+                                _sFnSig.Flags.[sigIdx] <- 1
             ci <- ci + 1
+
+let tcStampCapCells (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    tcStampCapCellsRec lamId markEscaping ast sym st 0
 
 let tcDemoteLocalFn (fi: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
@@ -189,8 +218,13 @@ let tcAddOuterLocCap (li: int) (src: int array) (sym: SymStore) (capStart: int) 
         // Skip erased `prove let` (bit 29) & `require let` (bit 30) bindings from direct closure packing
         if not (isErasedLocSlot _sLoc.SlotInfo.[lo]) then
             let isMut = _sLoc.SlotInfo.[lo] &&& 1
-            let letN = if isMut <> 0 && toLocKind _sLoc.Kind.[lo] = LocKind.MutLocal then _sLoc.AuxVal.[lo] else -1
-            let capFlags = (if isMut <> 0 then 1 else 0) ||| (if letN >= 0 then ((letN + 1) <<< 1) else 0)
+            let capFlags =
+                if isMut <> 0 then
+                    let letN = if toLocKind _sLoc.Kind.[lo] = LocKind.MutLocal then _sLoc.AuxVal.[lo] else -1
+                    1 ||| (if letN >= 0 then ((letN + 1) <<< 1) else 0)
+                elif toLocKind _sLoc.Kind.[lo] = LocKind.LocalFn && _sLoc.AuxVal.[lo] >= 0 then
+                    (_sLoc.AuxVal.[lo] + 1) <<< 1
+                else 0
             tcAddCapDedup sym capStart capCntRef _sLoc.NameOff.[lo] _sLoc.NameLen.[lo] _sLoc.Ty.[lo] capFlags
 
 /// @spec-rule: rule.closure.flat-and-non-null@0217, rule.closure.immutable-and-ref-capture@0217, rule.closure.mutable-capture@0217
@@ -718,6 +752,10 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
                     ex.[newS + i * 2 + 1] <- tcCloneAstSubtree ex.[oldS + i * 2 + 1] ast ex st (depth + 1)
                     i <- i + 1
                 ast.F2.[no] <- nodeIndex (newS)
+            // A synthesized record literal pinned to its record type (`F4 = record id`, `F5 = -2`) stays pinned.
+            if ast.F5.[o] = -2 then
+                ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+                ast.F5.[no] <- -2
         | NodeKind.PatCtor ->
             let oldS = ast.F2.[o].Idx
             let cnt = ast.F3.[o].Idx
@@ -1184,7 +1222,9 @@ let rec tcMatchConcreteTypePat (patN: int) (scrutStart: int) (scrutCnt: int) (sc
                     i <- i + 1
                 ok
         | _ ->
-            if scrutIdx >= 0 && scrutIdx < scrutCnt then
+            // A wait-class / turn-fuel coeffect never names a type (rejected at the def site with `CCS8503`).
+            if csCoeffectTokExpanded patN src tok ast ex sym st <> -1 then false
+            elif scrutIdx >= 0 && scrutIdx < scrutCnt then
                 let pTy = resolveTypeNode patN src tok ast ex sym st
                 pTy = scrutConcreteTys.[scrutIdx] || tcNormOctetForClosedSet pTy sym = tcNormOctetForClosedSet scrutConcreteTys.[scrutIdx] sym
             else false

@@ -9,6 +9,7 @@ open Fidelity.PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
 open Clef.Arena.Directives
 open Clef.Compiler.Service.Baker.PhgBuilder
+open Clef.Compiler.Service.Baker.ReplyContractElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -46,7 +47,7 @@ prove diag_stats_tier_sum (t2: int) (t3: int) (t4: int) =
     ensure (t2 + t3 + t4 >= t2 && t2 + t3 + t4 >= t3 && t2 + t3 + t4 >= t4)
 
 prove diag_parse_err_pack_roundtrip (baseCode: int) (tk: int) =
-    require (0 <= baseCode && baseCode <= 255 && 0 <= tk && tk <= 111)
+    require (0 <= baseCode && baseCode <= 255 && 0 <= tk && tk <= int TokenKind.TellOp)
     let packed = baseCode ||| (tk <<< 8)
     ensure ((packed &&& 255) = baseCode && ((packed >>> 8) &&& 255) = tk && 0 <= int DiagKind.SyntaxExpect && int DiagKind.SyntaxExpect <= 255)
 
@@ -86,6 +87,7 @@ let diagTokName (tk: int) : string =
     | TokenKind.Amp -> "'&'"
     | TokenKind.Rarrow -> "'->'"
     | TokenKind.Larrow -> "'<-'"
+    | TokenKind.TellOp -> "'<!'"
     | TokenKind.Eq -> "'='"
     | TokenKind.Lbarr -> "'[|'"
     | TokenKind.Rbarr -> "'|]'"
@@ -111,6 +113,13 @@ let diagIsWarning (diagId: int) : bool =
         || diagId = (int DiagKind.TighterTensorSupport)
         || diagId = (int DiagKind.SuboptimalRealBoundary)
         || diagId = (int DiagKind.RpcUnresolvedWait)
+
+/// `RpcUnresolvedWait` (`CLEF7010`, `diag.rpc.unresolved-wait`) carries the `RpcWaitReason` discriminant in aux;
+/// a site whose supervision was requested explicitly (`RequestedSupervision = 2`) reports at info severity.
+let diagSeverityStr (diagId: int) (aux: int) : string =
+    if diagId = int DiagKind.RpcUnresolvedWait && aux = 2 then "info"
+    elif diagIsWarning diagId then "warning"
+    else "error"
 
 /// @spec-rule: rule.party.violation-is-diagnosed@0002, rule.phase.diagnosed-at-compile-time@0008, rule.power.measure-needs-constant@0126, rule.module.require-qualified-access.no-open@0160, rule.struct.not-cyclic-by-value@0139, rule.struct.records-and-unions-only@0139, rule.inline-callback.parameter-only@0238, rule.use.no-escape@0144, rule.use.requires-disposable@0144, rule.use.no-manual-dispose@0224, rule.no-copy.requires-struct@0142, rule.no-copy.no-implicit-copy@0142, rule.require-qualified-access.case-alone-in-pattern@0074, rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075, rule.incremental.equality-required@0149, rule.comparison.incremental-refused@0149, rule.comparison.observable-refused@0179, rule.rpc.deadlock-refused@0173, rule.rpc.unresolved-supervised@0173, rule.durability.capability-required@0215, rule.prospero.gen-wrap-bounded@0227, rule.prospero.foreign-handle-confinement@0227, rule.prospero.turn-fuel-opaque-ffi@0227, rule.prospero.platform-async-quiescence@0227, rule.prospero.stale-incarnation-refused@0227, rule.prospero.no-data-plane-contention@0227, rule.dcont.vc-state@0228, rule.dcont.vc-one@0228, rule.dcont.vc-multi@0228, rule.dcont.vc-abort-drop@0228, rule.rpc.reply-token-consumed@0228, rule.rpc.reply-token-no-double-use@0228, rule.pat-protocol.star-free@0229, rule.pat-protocol.multiset-conformance@0229, rule.pat-protocol.selective-receive-table@0229, rule.reactor.associative-join@0230
 /// @spec-diag: CLEF1001@0231, CLEF4032@0126, CLEF6008@0160, CLEF3013@0139, CLEF3014@0139, CLEF6014@0238, CLEF4016@0224, CLEF4017@0144, CLEF4061@0224, CLEF3015@0142, CLEF4049@0142, CLEF4059@0184, CLEF4008@0179, CLEF3051@0125, CLEF4035@0134, CLEF4036@0185, CLEF3066@0171, CLEF3067@0171, CLEF3068@0226, CLEF3064@0233, CLEF7009@0173, CLEF7010@0173, CLEF7011@0215, CLEF7029@0227, CLEF7030@0227, CLEF7031@0227, CLEF7032@0227, CLEF7033@0227, CLEF7034@0227, CLEF7035@0228, CLEF7036@0228, CLEF7037@0228, CLEF7038@0228, CLEF7039@0228, CLEF7040@0228, CLEF7041@0229, CLEF7042@0229, CLEF7043@0229, CLEF4062@0230
@@ -288,6 +297,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.PatMultisetViolation -> "CCS8377"
     | DiagKind.PatDuplicateTag -> "CCS8378"
     | DiagKind.ReactorCombineNotAssoc -> "CCS8379"
+    | DiagKind.DurationNotPositive -> "CLEF7045"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -491,6 +501,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.PatMultisetViolation -> "PatProtocolMultisetViolation"
     | DiagKind.PatDuplicateTag -> "PatSelectiveReceiveDuplicateTag"
     | DiagKind.ReactorCombineNotAssoc -> "ReactorCombineNotAssociative"
+    | DiagKind.DurationNotPositive -> "DurationNotPositive"
     | _ -> "TypeMismatch"
 
 let diagMessageStr (diagId: int) (aux: int) : string =
@@ -502,6 +513,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.SyntaxPat -> "Syntax error: invalid pattern"
     | DiagKind.SyntaxExtern -> "Invalid [<FidelityExtern>] declaration (must be bodyless val)"
     | DiagKind.UndefType -> "Undefined type name"
+    | DiagKind.UndefIdent when aux = DIAG_AUX_INTERNAL_MODULE -> "Module is internal to the Clef.Core runtime and is not accessible from user code"
     | DiagKind.UndefIdent -> "Undefined value or identifier"
     | DiagKind.UndefFn -> "Undefined function or constructor"
     | DiagKind.UndefField -> "Record type does not define this field"
@@ -541,6 +553,14 @@ let diagMessageStr (diagId: int) (aux: int) : string =
         | ContractKind.Decreases -> "Termination measure (decreases) refuted statically"
         | ContractKind.TypeInvariant -> "Type invariant refuted statically"
         | _ -> "Contract / prove predicate refuted statically"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_TARGET -> "Reply contract target is not the `Ok` result of an Actor.spawn whose behavior is known statically"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_REPLY_SHAPE -> "Reply contract callee must take each message apart as `let (request, token) = message` and use the token only in ReplyToken.reply"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_NO_REPLY -> "Reply contract callee never replies"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_PREDICATE -> "Reply contract predicate is not a function of its parameters and constants alone"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_REQUEST -> "Reply contract request must be an immutable value without calls"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_REQ_OBLIGATION -> "Request does not provably satisfy the request predicate of Actor.postAndReplyContract"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_REP_OBLIGATION -> "Reply does not provably satisfy the reply predicate of Actor.postAndReplyContract"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_UNSETTLED -> "Actor.postAndReplyContract call could not be settled statically"
     | DiagKind.ProofUnsettled ->
         if aux = PROOF_INDEX_UNSETTLED then "The array index could not be proved in bounds at this access or call"
         elif aux = PROOF_DIVISOR_UNSETTLED then "The divisor or range step could not be proved nonzero"
@@ -575,7 +595,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.CsLegacyTypeTest -> "Legacy dynamic type test (:? / :?>) is forbidden in native Clef"
     | DiagKind.CsNotAType -> "Closed-set disjunction (T1 | T2) is a constraint form, not a value type"
     | DiagKind.CsEmptyMeet -> "Type does not satisfy closed-set constraint or intersection is empty"
-    | DiagKind.CsCoeffectGuard -> "Static type-match guard (when) cannot observe runtime values or impure coeffects"
+    | DiagKind.CsCoeffectGuard -> "Static type-match pattern or guard (when) cannot observe Tier-2 coeffects or runtime values"
     | DiagKind.CsRelMustDeclare -> "Relational closed-set constraint must be explicitly declared and cannot be synthesized for inference variables"
     | DiagKind.CsUntouchableVar -> "Cannot unify outer inference variable inside a static `match 'T with` arm"
     | DiagKind.CsNeedsExpected -> "Static `match 'T with` or closed-set expression requires an explicit expected type annotation"
@@ -718,11 +738,23 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.PatMultisetViolation -> "Send or receive violates declared bounded !/? Pat mailbox protocol multiset or advances on Error RpcAdmissionRefused (CLEF7042)"
     | DiagKind.PatDuplicateTag -> "Pat selective-receive O(1) tag dispatch table contains a duplicate, overlapping, or out-of-range tag discriminant (CLEF7043)"
     | DiagKind.ReactorCombineNotAssoc -> "Parallel reactor join combine lacks a discharged signature associativity proof or balanced pi = 1 port rejoin (CLEF4062)"
-    | DiagKind.TypeMismatch -> "Type mismatch"
+    | DiagKind.DurationNotPositive -> "Supervised synchronous call timeout or timer delay is not provably greater than 0<ms> (CLEF7045)"
+    | DiagKind.TypeMismatch ->
+        if aux = -1 then "Turn fuel can be neither elided nor charged at run time (a turn must make direct calls only, with no operation of unknown cost)"
+        elif aux = -2 then "Reactor levelization requires compile-time literal level >= 0 and width >= 1"
+        elif aux = -3 then "Reactor tie-break component must be proved within its canonical key field (0 <= tag < 32768; 0 <= microstep, level, slot < 65536)"
+        elif aux = -4 then "Reactor or protocol intrinsic has no single-image native elaboration"
+        elif aux = -5 then "Intrinsic call argument count mismatch"
+        elif aux = -6 then "Delimited continuation uses a suspension shape or live-across value not supported by flat-frame synthesis"
+        elif aux = -7 then "Live actor or incremental runtime lowering failed (unsupported payload type, payload exceeds 16 words, or unlowered live postAndReply)"
+        elif aux = -8 then "Incremental node type does not satisfy equality (it is or contains a function type or a 'noEquality' type)"
+        elif aux = -9 then "Actor.receive () can only be called inside a spawned actor behavior"
+        else "Type mismatch"
     | _ -> "Type error in Clef source"
 
 let diagHintStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
+    | DiagKind.UndefIdent when aux = DIAG_AUX_INTERNAL_MODULE -> "Use the public Actor, Mailbox, DCont and Incremental operations"
     | DiagKind.WidthNamedType -> "Use Pure-NTU `int` or `float` with `require` range bounds instead of fixed-width names"
     | DiagKind.ForeignOp -> "Pass JsRef<'T> handles only to Farscape [<JsExtern>] boundary functions; eliminate JsValue via narrowing"
     | DiagKind.ForeignSubsumption -> "Use an explicit Farscape boundary conversion or schema narrower returning Result<'T, JsValue>"
@@ -767,7 +799,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.CsLegacyTypeTest -> "Use static `match 'T with` over closed-set type constraints or a discriminated union for runtime heterogeneity"
     | DiagKind.CsNotAType -> "Declare a constrained type parameter `'T when 'T : (T1 | T2)` or a standard constrained type abbreviation"
     | DiagKind.CsEmptyMeet -> "Ensure the argument type belongs to the declared closed set and conjoined constraints have a non-empty intersection"
-    | DiagKind.CsCoeffectGuard -> "Restrict `when` guards on `match 'T with` to specialization-invariant static predicates (`Platform.*`, `let literal`, or nested `match 'U with`)"
+    | DiagKind.CsCoeffectGuard -> "Remove Tier-2 coeffects (`WaitClass`, `TurnFuel`, `PatProtocol`, `ReactorLevel`, `PortFraction`) from type patterns and restrict `when` guards on `match 'T with` to specialization-invariant static predicates"
     | DiagKind.CsRelMustDeclare -> "Declare the relational constraint `'T : ('A | 'B)` explicitly in the `<... when ...>` signature"
     | DiagKind.CsUntouchableVar -> "Annotate the outer binding's type before entering `match 'T with`"
     | DiagKind.CsNeedsExpected -> "Provide an explicit return or expected type annotation"
@@ -843,6 +875,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.PatMultisetViolation -> "Advance Pat protocol state only on `Ok` admission within the declared `!`/`?` multiset bounds"
     | DiagKind.PatDuplicateTag -> "Assign distinct in-range tag discriminants (`0 <= tag < cap`) in the Pat O(1) selective receive table"
     | DiagKind.ReactorCombineNotAssoc -> "Declare `combine` in a `signature ... end` with a discharged `prove` associativity law and balanced `pi = 1` port rejoin"
+    | DiagKind.DurationNotPositive -> "Establish that the timeout or delay exceeds `0<ms>` before the call, for example with `require (t > 0<ms>)` on the enclosing function"
     | _ -> ""
 
 // -------------------------------------------------------------------------
@@ -1295,6 +1328,11 @@ let diagFormatRichHint (src: int array) (sym: SymStore) (st: int array) (off: in
     let baseHint = diagHintStr diagId aux
     if diagId = (int DiagKind.RemovedAttr) && off >= 0 && len > 0 && off <= src.Length - len && bytesEqLit src off len "Measure" then
         "[<Measure>] was replaced by `measure Name` or `<measure 'U>`"
+    elif diagId = (int DiagKind.RemovedAttr) && off >= 0 && len > 0 && off <= src.Length - len then
+        if bytesEqLit src off len "RpcPriority" then "Pass the priority to Actor.postAndReplyWithPriority"
+        elif bytesEqLit src off len "SupervisedRpc" then "Pass a positive duration to Actor.postAndReplySupervised"
+        elif bytesEqLit src off len "IncrementalCutoff" then "Pass a typed cutoff predicate to Incremental.withCutoff or declare a signature cutoff member"
+        else baseHint
     elif baseHint.Length > 0 then baseHint
     elif diagId = (int DiagKind.UndefIdent) || diagId = (int DiagKind.UndefFn) || diagId = (int DiagKind.UndefType) || diagId = (int DiagKind.UndefField) then
         let matchSpan : int array = Array.zeroCreate 2
@@ -1438,7 +1476,8 @@ let diagRenderCli (src: int array) (sym: SymStore) (st: int array) (filePaths: s
         lpos.[0] <- 0
         let isWarn = diagIsWarning cid
         diagBufEmitAnsi lineBuf lpos useColor (if isWarn then "[1;33m" else "[1;31m")
-        bufEmitStr lineBuf lpos (if isWarn then "warning[" else "error[")
+        bufEmitStr lineBuf lpos (diagSeverityStr cid aux)
+        bufEmitOctet lineBuf lpos 91
         bufEmitStr lineBuf lpos codeStr
         bufEmitStr lineBuf lpos "] ["
         bufEmitStr lineBuf lpos catStr
@@ -1590,7 +1629,7 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
         bufEmitStr outBuf pos "\",\"category\":\""
         bufEmitJsonEscStr outBuf pos (diagCategoryStr cid aux)
         bufEmitStr outBuf pos "\",\"severity\":\""
-        bufEmitStr outBuf pos (if diagIsWarning cid then "warning" else "error")
+        bufEmitStr outBuf pos (diagSeverityStr cid aux)
         bufEmitStr outBuf pos "\",\"file\":\""
         bufEmitJsonEscStr outBuf pos fPath
         bufEmitStr outBuf pos "\",\"line\":"

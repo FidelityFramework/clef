@@ -1,0 +1,624 @@
+module Clef.Compiler.Service.Verification.Contracts.DContContractVerifier
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+
+// =========================================================================
+// Turn-fuel elision for `Actor.turnStrictFuel budget (fun () -> ...)`
+// (erasable-contracts.md §5 "Logical-fuel elision", scheduler-contract.md §4).
+//
+// A fuel check sits at every loop back-edge and recursive SCC entry of a turn.
+// It is elided to zero instructions only when the turn's total back-edge count
+// is bounded by `budget`:
+//   * every `while` carries an `invariant` and a `decreases E` clause (both are
+//     discharged by the ProofKernel as ordinary loop obligations), and `E`
+//     evaluates at loop entry to a literal `e0 >= 0`, so the body runs at most
+//     `e0 + 1` times and the condition at most `e0 + 2` times; both are costed;
+//   * every `for` has literal bounds;
+//   * a measure name is entry-evaluable only when it has exactly one `let`
+//     binder in the turn (no shadowing), declared before the loop and reassigned
+//     only inside that `while` (for bounds: never), or is a module `let literal`;
+//     all arithmetic is checked against signed 64-bit overflow;
+//   * every function reachable from the turn through direct calls (transitively,
+//     over the whole call graph, each function visited once) is non-recursive,
+//     has a concrete body, and contains no loop;
+//   * the turn reaches no indirect call (closure, callback parameter, record
+//     function field, collection higher-order builtin, `DCont.resume`), whose
+//     callee and invocation count are statically unknown;
+//   * the turn reaches no opaque foreign call (`CCS8372` already rejects one
+//     with no watchdog backstop).
+// Otherwise the check is retained as a structured `scf` fuel test whose
+// exhaustion returns `Error RpcBudgetFault` and reports `TurnBudgetFault`
+// (`FateBudgetFault`). The decision is pure and consumed by Baker's `FuelCheck`
+// elaboration; it never weakens a check, it only proves one redundant.
+//
+// Walkers allocate nothing: the caller owns the `ok`, `visited`, `work` and
+// `workCnt` scratch (sized `FnCnt + 1`) and `visited` is all-zero between uses.
+// =========================================================================
+
+/// Cost sentinel: no bound could be established.
+let literal CC_FUEL_UNBOUNDED = -1
+
+/// Call classification: no fuel of its own (builtin, constructor, trusted intrinsic); its arguments are still costed.
+let literal CC_CALL_FREE = -2
+
+/// Call classification: callee or invocation count statically unknown.
+let literal CC_CALL_OPAQUE = -1
+
+/// Signed 64-bit bounds used by the checked measure arithmetic (`CC_I64_MIN` is `-CC_I64_MAX`, one short of the
+/// true minimum, which only rejects more).
+let literal CC_I64_MAX = 9223372036854775807
+let literal CC_I64_MIN = -9223372036854775807
+
+/// Largest `turnStrictFuel` budget considered for elision; larger budgets keep the runtime fuel check. Keeps every
+/// saturated fuel product (`(budget + 1) * (budget + 2)`) far inside signed 64-bit range.
+let literal CC_BUDGET_CAP = 1073741824
+
+prove cc_fuel_sentinels =
+    ensure (CC_FUEL_UNBOUNDED < 0 && CC_CALL_FREE < 0 && CC_CALL_OPAQUE < 0 && CC_CALL_FREE <> CC_CALL_OPAQUE
+        && CC_I64_MIN = -CC_I64_MAX && CC_I64_MAX > 0 && CC_BUDGET_CAP > 0)
+
+/// `a + b`, or `ok.[0] <- 0` on signed overflow.
+let ccCheckedAdd (a: int) (b: int) (ok: int array) : int =
+    require (ok.Length >= 1)
+    if (b > 0 && a > CC_I64_MAX - b) || (b < 0 && a < CC_I64_MIN - b) then
+        ok.[0] <- 0
+        0
+    else a + b
+
+/// `a - b`, or `ok.[0] <- 0` on signed overflow.
+let ccCheckedSub (a: int) (b: int) (ok: int array) : int =
+    require (ok.Length >= 1)
+    if (b < 0 && a > CC_I64_MAX + b) || (b > 0 && a < CC_I64_MIN + b) then
+        ok.[0] <- 0
+        0
+    else a - b
+
+/// `a * b`, or `ok.[0] <- 0` on signed overflow.
+let ccCheckedMul (a: int) (b: int) (ok: int array) : int =
+    require (ok.Length >= 1)
+    if a = 0 || b = 0 then 0
+    else
+        let over =
+            if a > 0 then (if b > 0 then a > CC_I64_MAX / b else b < CC_I64_MIN / a)
+            else (if b > 0 then a < CC_I64_MIN / b else a < CC_I64_MAX / b)
+        if over then
+            ok.[0] <- 0
+            0
+        else a * b
+
+/// First statement of kind `kind` (`Invariant` / `Decreases`) directly inside loop body `body`, else `-1`.
+let ccLoopClause (body: int) (kind: NodeKind) (ast: AstSoA) (ex: int array) : int =
+    if body < 0 || body >= ast.Kind.Length then -1
+    elif (int ast.Kind.[body]) = (int kind) then body
+    elif (int ast.Kind.[body]) <> (int NodeKind.Block) then -1
+    else
+        let bs = ast.F1.[body].Idx
+        let bcRaw = ast.F2.[body].Idx
+        let bc = if bcRaw > 0 then bcRaw else 0
+        let mutable found = -1
+        let mutable i = 0
+        while i < bc && found < 0 do
+            invariant (0 <= i && i <= bc)
+            decreases (bc - i)
+            let s = acExAt ex (bs + i)
+            if s >= 0 && s < ast.Kind.Length && (int ast.Kind.[s]) = (int kind) then found <- s
+            i <- i + 1
+        found
+
+/// True iff token `t` spells `(nOff, nLen)`.
+let ccTokIs (t: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) : bool =
+    t >= 0 && bytesEq src (tokStart tok t) (tokLen tok t) src nOff nLen
+
+/// Smallest node id of the subtree rooted at `n` (for a turn lambda body, the lowest node of the body).
+let rec ccSubtreeMinAt (n: int) (rem: int) (ast: AstSoA) (ex: int array) : int =
+    require (n >= 0 && rem >= 0)
+    decreases rem
+    if n >= ast.Kind.Length then n
+    else
+        let cc = acChildCnt n ast
+        let mutable m = n
+        let mutable i = 0
+        while i < cc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt n i ast ex
+            if c >= 0 && rem > 0 then
+                let cm = ccSubtreeMinAt c (rem - 1) ast ex
+                if cm < m then m <- cm
+            i <- i + 1
+        m
+
+/// Root variable node underlying a byref target (`&x`, `&x.f`, `&x.[i]`), or `-1`.
+let ccAddrRootVar (n: int) (ast: AstSoA) : int =
+    let mutable cur = acPeel n ast
+    let mutable steps = 0
+    while cur >= 0 && cur < ast.Kind.Length && steps < 32
+        && ((int ast.Kind.[cur]) = (int NodeKind.Field) || (int ast.Kind.[cur]) = (int NodeKind.Index)) do
+        invariant (0 <= steps && steps <= 32)
+        decreases (32 - steps)
+        cur <- acPeel ast.F1.[cur].Idx ast
+        steps <- steps + 1
+    if cur >= 0 && cur < ast.Kind.Length && (int ast.Kind.[cur]) = (int NodeKind.Var) then cur else -1
+
+/// Number of `name <- ...` reassignments of `(nOff, nLen)` inside the subtree rooted at `n`.
+let rec ccAssignsInAt (n: int) (rem: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    require (n >= 0 && rem >= 0)
+    decreases rem
+    if n >= ast.Kind.Length then 0
+    else
+        let cc = acChildCnt n ast
+        let mutable total = if (int ast.Kind.[n]) = (int NodeKind.AssignVar) && ccTokIs ast.F1.[n].Idx nOff nLen src tok then 1 else 0
+        let mutable i = 0
+        while i < cc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt n i ast ex
+            if c >= 0 && rem > 0 then total <- total + ccAssignsInAt c (rem - 1) nOff nLen src tok ast ex
+            i <- i + 1
+        total
+
+/// Mutation facts for `(nOff, nLen)` over node range `[lo, hi]`: sets `ok.[0] <- 1` if any `byref` address-of
+/// (`&name`, `&name.f`, `&name.[i]`) appears in the range (external mutation through byref fails closed), else `0`;
+/// returns the number of `name <- ...` reassignments in the range.
+let ccNameAssignsAndByRef (lo: int) (hi: int) (nOff: int) (nLen: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
+    require (ok.Length >= 1)
+    let l = if lo < 0 then 0 else lo
+    let hRaw = if hi >= ast.Kind.Length then ast.Kind.Length - 1 else hi
+    let lim = if hRaw + 1 > l then hRaw + 1 else l
+    let mutable assigns = 0
+    let mutable hasByRef = 0
+    let mutable i = l
+    while i < lim do
+        invariant (l <= i && i <= lim)
+        decreases (lim - i)
+        let k = (int ast.Kind.[i])
+        let f1 = ast.F1.[i].Idx
+        if k = (int NodeKind.AssignVar) && ccTokIs f1 nOff nLen src tok then
+            assigns <- assigns + 1
+        elif k = (int NodeKind.Unary) && f1 = (int TokenKind.Amp) then
+            let rv = ccAddrRootVar ast.F2.[i].Idx ast
+            if rv >= 0 && ccTokIs ast.F1.[rv].Idx nOff nLen src tok then
+                hasByRef <- 1
+        i <- i + 1
+    ok.[0] <- hasByRef
+    assigns
+
+/// Value of measure expression `n` at loop entry inside turn body `scope` (node range `[lo, scope]`): literals,
+/// module `let literal` names, lexically bound `let` names inside the turn whose right-hand side is itself
+/// entry-evaluable, and overflow-checked unary `-`, `+`, `-`, `*`. A name may be reassigned only when `loop` is
+/// the `while` whose measure is being evaluated, its `let` precedes that loop, every reassignment lies inside the
+/// loop, and its address (`&name`) is never taken: then nothing changes the measure between iterations.
+/// `loop = -1` (for bounds / bulk lengths) admits no reassignment. `ok.[0] = 0` when not a compile-time constant.
+let rec ccEntryValueAt (n: int) (scope: int) (lo: int) (loop: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (n >= 0 && ok.Length >= 1)
+    decreases n
+    if n >= ast.Kind.Length then
+        ok.[0] <- 0
+        0
+    else
+        let k = (int ast.Kind.[n])
+        if k = (int NodeKind.Int) then
+            let v = evalConstIntScoped n src tok ast ex sym st
+            ok.[0] <- if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then 1 else 0
+            v
+        elif k = (int NodeKind.Var) then
+            let t = ast.F1.[n].Idx
+            if t < 0 then
+                ok.[0] <- 0
+                0
+            elif toVarKind ast.F4.[n].Idx = VarKind.ConstLit then
+                // The checker stamps `ConstLit` only after local lookup fails, so this is a module literal.
+                ok.[0] <- 1
+                ast.Aux.[n]
+            else
+                let nOff = tokStart tok t
+                let nLen = tokLen tok t
+                let b = acVarBinder n scope src tok ast ex
+                if b >= lo && b <= scope && b < ast.Kind.Length && (int ast.Kind.[b]) = (int NodeKind.Let) then
+                    let assigns = ccNameAssignsAndByRef lo scope nOff nLen ok src tok ast
+                    let hasByRef = ok.[0] <> 0
+                    let inLoop = if assigns > 0 && loop >= 0 then ccAssignsInAt loop ast.Kind.Length nOff nLen src tok ast ex else 0
+                    let rhs = ast.F4.[b].Idx
+                    let before = if assigns = 0 || loop < 0 then n else ccSubtreeMinAt loop ast.Kind.Length ast ex
+                    if hasByRef || assigns > inLoop || rhs < 0 || rhs >= n || rhs >= before then
+                        ok.[0] <- 0
+                        0
+                    else
+                        ccEntryValueAt rhs scope lo loop ok src tok ast ex sym st
+                else
+                    // Outer parameter/capture (`b < 0`), dead-branch non-enclosing binder, or non-`Let` binder.
+                    ok.[0] <- 0
+                    0
+        elif k = (int NodeKind.TyAnnot) then
+            let inner = ast.F1.[n].Idx
+            if inner >= 0 && inner < n then ccEntryValueAt inner scope lo loop ok src tok ast ex sym st
+            else
+                ok.[0] <- 0
+                0
+        elif k = (int NodeKind.Unary) && ast.F1.[n].Idx = (int TokenKind.Minus) then
+            let inner = ast.F2.[n].Idx
+            if inner >= 0 && inner < n then
+                let v = ccEntryValueAt inner scope lo loop ok src tok ast ex sym st
+                if ok.[0] <> 0 then ccCheckedSub 0 v ok
+                else
+                    ok.[0] <- 0
+                    0
+            else
+                ok.[0] <- 0
+                0
+        elif k = (int NodeKind.Binop) then
+            let op = ast.F1.[n].Idx
+            let l = ast.F2.[n].Idx
+            let r = ast.F3.[n].Idx
+            if l >= 0 && l < n && r >= 0 && r < n && (op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star)) then
+                let lv = ccEntryValueAt l scope lo loop ok src tok ast ex sym st
+                let lOk = ok.[0] <> 0
+                let rv = ccEntryValueAt r scope lo loop ok src tok ast ex sym st
+                if lOk && ok.[0] <> 0 then
+                    if op = (int TokenKind.Plus) then ccCheckedAdd lv rv ok
+                    elif op = (int TokenKind.Minus) then ccCheckedSub lv rv ok
+                    else ccCheckedMul lv rv ok
+                else
+                    ok.[0] <- 0
+                    0
+            else
+                ok.[0] <- 0
+                0
+        else
+            ok.[0] <- 0
+            0
+
+/// `iters * (1 + inner)` saturated to `budget + 1` (any value above the budget is equally "not elidable").
+/// `budget <= CC_BUDGET_CAP` and `inner` is first clamped to `budget + 1`, so no step can overflow.
+let ccFuelMul (iters: int) (inner: int) (budget: int) : int =
+    require (iters >= 0 && inner >= 0 && budget >= 0 && budget <= CC_BUDGET_CAP)
+    let per = (if inner > budget then budget + 1 else inner) + 1
+    if iters > budget / per then budget + 1
+    else
+        let p = iters * per
+        if p > budget then budget + 1 else p
+
+/// `a + b` saturated to `budget + 1`.
+let ccFuelAdd (a: int) (b: int) (budget: int) : int =
+    require (a >= 0 && b >= 0 && budget >= 0 && budget <= CC_BUDGET_CAP)
+    if a > budget || b > budget || a + b > budget then budget + 1 else a + b
+
+/// True iff kind `k` is an iteration construct whose trip count this phase does not bound.
+let ccIsUnboundedLoopKind (k: int) : bool =
+    k = (int NodeKind.ArrComp) || k = (int NodeKind.CeSeqFor) || k = (int NodeKind.CeAsyncAll)
+
+/// True iff subtree `n` contains a loop (its back-edges would count against the turn).
+let rec ccHasLoopAt (n: int) (rem: int) (ast: AstSoA) (ex: int array) : bool =
+    require (n >= 0 && rem >= 0)
+    decreases rem
+    if n >= ast.Kind.Length then false
+    else
+        let k = (int ast.Kind.[n])
+        if k = (int NodeKind.While) || k = (int NodeKind.For) || ccIsUnboundedLoopKind k then true
+        else
+            let cc = acChildCnt n ast
+            let mutable hit = false
+            let mutable i = 0
+            while i < cc && not hit do
+                invariant (0 <= i && i <= cc)
+                decreases (cc - i)
+                let c = acChildAt n i ast ex
+                if c >= 0 && rem > 0 then hit <- ccHasLoopAt c (rem - 1) ast ex
+                i <- i + 1
+            hit
+
+/// Argument index of the explicit count/length operand for linear-time bulk builtins whose cost can be
+/// bounded from one operand, else `-1`.
+let ccBulkLenArgIdx (ck: int) : int =
+    if ck = (int CallKind.ArrZero) || ck = (int CallKind.ArrCreate) || ck = (int CallKind.ArrTake) || ck = (int CallKind.ArenaCreate) then 0
+    elif ck = (int CallKind.ArenaAlloc) || ck = (int CallKind.ArenaAllocFill) then 1
+    elif ck = (int CallKind.ArrBlit) then 4
+    else -1
+
+/// True iff `ck` is a linear-time O(N) bulk builtin whose cost must never be elided as O(1) free.
+let ccIsBulkBuiltin (ck: int) : bool =
+    ccBulkLenArgIdx ck >= 0
+    || ck = (int CallKind.ArrCopy) || ck = (int CallKind.ArrSlice) || ck = (int CallKind.ArrSkip)
+    || ck = (int CallKind.ViewToArray) || ck = (int CallKind.ListLen)
+    || ck = (int CallKind.StrTobytes) || ck = (int CallKind.StrFrombytes) || ck = (int CallKind.StrCat2)
+
+/// Fuel class of a resolved function table index `fi`: `CC_CALL_FREE` (erased core intrinsic), `CC_CALL_OPAQUE`
+/// (recursive, foreign, bridge, generic template, or bodyless), or `fi` (concrete non-recursive `DeclFn`).
+let ccFnIndexClass (fi: int) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    if fi < 0 || fi >= fnCnt || fi >= sym.Core.Fn.Flags.Length || fi >= sym.Core.Fn.DeclNode.Length then CC_CALL_OPAQUE
+    else
+        let flags = sym.Core.Fn.Flags.[fi]
+        let dn = sym.Core.Fn.DeclNode.[fi]
+        if hasFnFlag flags FnFlag.CoreIntrinsic && hasFnFlag flags FnFlag.Erased then CC_CALL_FREE
+        elif hasFnFlag flags FnFlag.Rec || hasAnyForeignFnFlag flags || hasFnFlag flags FnFlag.JsBridge || hasFnFlag flags FnFlag.GenericTmpl then CC_CALL_OPAQUE
+        elif dn < 0 || dn >= ast.Kind.Length || (int ast.Kind.[dn]) <> (int NodeKind.DeclFn) || ast.F5.[dn] < 0 || ast.F5.[dn] >= ast.Kind.Length then CC_CALL_OPAQUE
+        else fi
+
+/// Fuel class of call node `n`: `CC_CALL_FREE`, `CC_CALL_OPAQUE`, or the index (`>= 0`) of a concrete user
+/// function reached by a direct call. Indirect, closure, record-field, higher-order, O(N) bulk builtins and
+/// `DCont.resume` calls are opaque; so is any direct callee that is recursive, foreign or lacks a `DeclFn` body.
+let ccCallClass (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    let code = acCallCode n src tok ast sym st
+    if code = AC_IN_DC_RESUME then CC_CALL_OPAQUE
+    elif code <> AC_IN_NONE then CC_CALL_FREE
+    else
+        let ck = ast.F4.[n].Idx
+        if ck = (int CallKind.FnIndirect) || ck = (int CallKind.FnLambda) || isCollHofCall ck || ccIsBulkBuiltin ck then CC_CALL_OPAQUE
+        elif ck <> (int CallKind.User) then CC_CALL_FREE
+        else
+            let f5 = ast.F5.[n]
+            let c = ast.F1.[n].Idx
+            // A direct call carries its resolved index; a `Mod.fn` callee can never name a local closure.
+            let fi =
+                if f5 >= 0 then f5
+                elif c >= 0 && c < ast.Kind.Length && (int ast.Kind.[c]) = (int NodeKind.Field) then acCallTargetFn n src tok ast sym st
+                else -1
+            ccFnIndexClass fi ast sym st
+
+/// Fuel class of a zero-arg module value reference (`VarKind.ZeroArgFn` or `FieldKind.ModZeroArgFn`);
+/// returns `CC_CALL_FREE` for non-zero-arg-fn nodes.
+let ccZeroArgRefClass (n: int) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    let k = (int ast.Kind.[n])
+    if k = (int NodeKind.Var) && toVarKind ast.F4.[n].Idx = VarKind.ZeroArgFn then
+        ccFnIndexClass ast.F5.[n] ast sym st
+    elif k = (int NodeKind.Field) && toFieldKind ast.F4.[n].Idx = FieldKind.ModZeroArgFn then
+        ccFnIndexClass ast.F5.[n] ast sym st
+    else CC_CALL_FREE
+
+/// Enqueue user function `fi` for the transitive callee scan; `false` when the queue cannot hold it.
+let ccEnqueue (fi: int) (visited: int array) (work: int array) (workCnt: int array) : bool =
+    require (workCnt.Length >= 1)
+    if fi < 0 || fi >= visited.Length then false
+    elif visited.[fi] <> 0 then true
+    elif workCnt.[0] < 0 || workCnt.[0] >= work.Length then false
+    else
+        visited.[fi] <- 1
+        work.[workCnt.[0]] <- fi
+        workCnt.[0] <- workCnt.[0] + 1
+        true
+
+/// Upper bound on fuel units (loop back-edges) consumed by turn sub-expression `n` within turn body `scope`
+/// (node range `[lo, scope]`), saturated at `budget + 1`; `CC_FUEL_UNBOUNDED` when no bound is established.
+/// Direct user callees and zero-arg module bindings are enqueued for the transitive scan in `ccTryElideTurnFuel`.
+let rec ccTurnFuelCostAt (n: int) (rem: int) (scope: int) (lo: int) (budget: int) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (n >= 0 && rem >= 0 && budget >= 0 && budget <= CC_BUDGET_CAP && ok.Length >= 1 && workCnt.Length >= 1)
+    decreases rem
+    // An exhausted depth budget (unreachable for a well-formed AST) establishes no bound.
+    if n >= ast.Kind.Length then 0
+    elif rem = 0 then CC_FUEL_UNBOUNDED
+    else
+        let k = (int ast.Kind.[n])
+        if k = (int NodeKind.While) then
+            let cond = ast.F1.[n].Idx
+            let body = ast.F2.[n].Idx
+            let inv = ccLoopClause body NodeKind.Invariant ast ex
+            let dec = ccLoopClause body NodeKind.Decreases ast ex
+            let measure = if dec >= 0 then ast.F2.[dec].Idx else -1
+            if inv < 0 || measure < 0 || measure >= n || body < 0 || body >= n || cond < 0 || cond >= n then CC_FUEL_UNBOUNDED
+            else
+                let e0 = ccEntryValueAt measure scope lo n ok src tok ast ex sym st
+                if ok.[0] = 0 || e0 < 0 then CC_FUEL_UNBOUNDED
+                else
+                    let inner = ccTurnFuelCostAt body (rem - 1) scope lo budget ok visited work workCnt src tok ast ex sym st
+                    let condC = ccTurnFuelCostAt cond (rem - 1) scope lo budget ok visited work workCnt src tok ast ex sym st
+                    if inner < 0 || condC < 0 then CC_FUEL_UNBOUNDED
+                    elif e0 >= budget then budget + 1
+                    else
+                        // Body: at most `e0 + 1` runs; condition: at most `e0 + 2` evaluations.
+                        let loopC = ccFuelMul (e0 + 1) inner budget
+                        let condTotal = if condC = 0 then 0 else ccFuelMul (e0 + 2) (condC - 1) budget
+                        if loopC < 0 || condTotal < 0 then CC_FUEL_UNBOUNDED else ccFuelAdd loopC condTotal budget
+        elif k = (int NodeKind.For) then
+            let mode = ast.F4.[n].Idx
+            let lo2 = ast.F2.[n].Idx
+            let hi = ast.F3.[n].Idx
+            let body = ast.F5.[n]
+            if (mode <> (int ForLoopMode.RangeUp) && mode <> (int ForLoopMode.RangeDown))
+                || lo2 < 0 || lo2 >= n || hi < 0 || hi >= n || body < 0 || body >= n then CC_FUEL_UNBOUNDED
+            else
+                let lv = ccEntryValueAt lo2 scope lo (-1) ok src tok ast ex sym st
+                let lOk = ok.[0] <> 0
+                let hv = ccEntryValueAt hi scope lo (-1) ok src tok ast ex sym st
+                if not lOk || ok.[0] = 0 then CC_FUEL_UNBOUNDED
+                else
+                    let inner = ccTurnFuelCostAt body (rem - 1) scope lo budget ok visited work workCnt src tok ast ex sym st
+                    if inner < 0 then CC_FUEL_UNBOUNDED
+                    elif mode = (int ForLoopMode.RangeUp) then
+                        if hv < lv then 0
+                        else
+                            ok.[0] <- 1
+                            let span = ccCheckedSub hv lv ok
+                            if ok.[0] = 0 || span < 0 then CC_FUEL_UNBOUNDED
+                            elif span >= budget then budget + 1
+                            else ccFuelMul (span + 1) inner budget
+                    else
+                        if lv < hv then 0
+                        else
+                            ok.[0] <- 1
+                            let span = ccCheckedSub lv hv ok
+                            if ok.[0] = 0 || span < 0 then CC_FUEL_UNBOUNDED
+                            elif span >= budget then budget + 1
+                            else ccFuelMul (span + 1) inner budget
+        elif ccIsUnboundedLoopKind k then CC_FUEL_UNBOUNDED
+        else
+            let mutable total = 0
+            if k = (int NodeKind.Call) then
+                let ck = ast.F4.[n].Idx
+                let lenIdx = ccBulkLenArgIdx ck
+                if lenIdx >= 0 then
+                    let lenArg = acArg n lenIdx ast ex
+                    if lenArg >= 0 && lenArg < n then
+                        let lenV = ccEntryValueAt lenArg scope lo (-1) ok src tok ast ex sym st
+                        if ok.[0] <> 0 && lenV >= 0 then
+                            total <- if lenV > budget then budget + 1 else lenV
+                        else total <- CC_FUEL_UNBOUNDED
+                    else total <- CC_FUEL_UNBOUNDED
+                else
+                    let cls = ccCallClass n src tok ast sym st
+                    if cls = CC_CALL_OPAQUE then total <- CC_FUEL_UNBOUNDED
+                    elif cls >= 0 && not (ccEnqueue cls visited work workCnt) then total <- CC_FUEL_UNBOUNDED
+            elif k = (int NodeKind.Var) || k = (int NodeKind.Field) then
+                let zCls = ccZeroArgRefClass n ast sym st
+                if zCls = CC_CALL_OPAQUE then total <- CC_FUEL_UNBOUNDED
+                elif zCls >= 0 && not (ccEnqueue zCls visited work workCnt) then total <- CC_FUEL_UNBOUNDED
+            let cc = acChildCnt n ast
+            let mutable i = 0
+            while i < cc && total >= 0 do
+                invariant (0 <= i && i <= cc)
+                decreases (cc - i)
+                let c = acChildAt n i ast ex
+                if c >= 0 then
+                    let cv = ccTurnFuelCostAt c (rem - 1) scope lo budget ok visited work workCnt src tok ast ex sym st
+                    if cv < 0 then total <- CC_FUEL_UNBOUNDED
+                    else total <- ccFuelAdd total cv budget
+                i <- i + 1
+            total
+
+/// `true` iff every call and zero-arg binding reference in callee body subtree `n` is free or a direct call
+/// (enqueued); `false` on any opaque call or unbounded bulk builtin.
+let rec ccScanCalleeCallsAt (n: int) (rem: int) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (n >= 0 && rem >= 0 && workCnt.Length >= 1)
+    decreases rem
+    if n >= ast.Kind.Length then true
+    else
+        let mutable ok = true
+        let k = (int ast.Kind.[n])
+        if k = (int NodeKind.Call) then
+            let cls = ccCallClass n src tok ast sym st
+            if cls = CC_CALL_OPAQUE then ok <- false
+            elif cls >= 0 && not (ccEnqueue cls visited work workCnt) then ok <- false
+        elif k = (int NodeKind.Var) || k = (int NodeKind.Field) then
+            let zCls = ccZeroArgRefClass n ast sym st
+            if zCls = CC_CALL_OPAQUE then ok <- false
+            elif zCls >= 0 && not (ccEnqueue zCls visited work workCnt) then ok <- false
+        let cc = acChildCnt n ast
+        let mutable i = 0
+        while i < cc && ok do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt n i ast ex
+            if c >= 0 && rem > 0 then ok <- ccScanCalleeCallsAt c (rem - 1) visited work workCnt src tok ast ex sym st
+            i <- i + 1
+        ok
+
+/// Whether callee body subtree `n` refers to a queued function still marked pending (`visited = 1`).
+let rec ccRefsPendingAt (n: int) (rem: int) (visited: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (rem >= 0)
+    decreases rem
+    if n < 0 || n >= ast.Kind.Length || rem = 0 then false
+    else
+        let k = (int ast.Kind.[n])
+        let cls =
+            if k = (int NodeKind.Call) then ccCallClass n src tok ast sym st
+            elif k = (int NodeKind.Var) || k = (int NodeKind.Field) then ccZeroArgRefClass n ast sym st
+            else CC_CALL_FREE
+        if cls >= 0 && cls < visited.Length && visited.[cls] = 1 then true
+        else
+            let cc = acChildCnt n ast
+            let mutable hit = false
+            let mutable i = 0
+            while i < cc && not hit do
+                invariant (0 <= i && i <= cc)
+                decreases (cc - i)
+                hit <- ccRefsPendingAt (acChildAt n i ast ex) (rem - 1) visited src tok ast ex sym st
+                i <- i + 1
+            hit
+
+/// True iff the call graph of the `cnt` queued functions has no cycle. Clef resolves forward references without `rec`,
+/// so mutual recursion can escape the `Rec` flag. Repeatedly settles (`visited = 2`) functions without a pending callee.
+let ccQueueIsAcyclic (cnt: int) (visited: int array) (work: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let rounds = cnt + 1
+    let mutable round = 0
+    let mutable pending = cnt
+    let mutable moved = true
+    while round < rounds && moved && pending > 0 do
+        invariant (0 <= round)
+        decreases (rounds - round)
+        moved <- false
+        let mutable i = 0
+        while i < cnt do
+            invariant (0 <= i)
+            decreases (cnt - i)
+            let fi = if i < work.Length then work.[i] else -1
+            if fi >= 0 && fi < visited.Length && visited.[fi] = 1 then
+                let dn = if fi < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[fi] else -1
+                let body = if dn >= 0 && dn < ast.Kind.Length then ast.F5.[dn] else -1
+                if not (ccRefsPendingAt body ast.Kind.Length visited src tok ast ex sym st) then
+                    visited.[fi] <- 2
+                    pending <- pending - 1
+                    moved <- true
+            i <- i + 1
+        round <- round + 1
+    pending <= 0
+
+/// Fuel-elision decision for one `Actor.turnStrictFuel budget turn` call node: `true` STRICTLY when the turn's
+/// loop/recursion back-edge count is proved within the literal `budget`, every transitively reachable callee is
+/// loop-free and non-recursive, and the turn makes no indirect or opaque foreign call. Accepts both inline
+/// `fun () -> ...` lambdas and direct references to concrete non-recursive, non-foreign `DeclFn` functions.
+/// `false` keeps the structured `scf` fuel check (`Error RpcBudgetFault` / `TurnBudgetFault` -> `FateBudgetFault`).
+/// `ok`, `visited`, `work` (`FnCnt + 1` long) and `workCnt` are caller-owned scratch; `visited` is all-zero on
+/// entry and is restored to all-zero on exit.
+let ccTryElideTurnFuel (turnCall: int) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (ok.Length >= 1 && workCnt.Length >= 1)
+    if acCallCode turnCall src tok ast sym st <> AC_IN_TURN_FUEL then false
+    else
+        let budget = acConst (acArg turnCall 0 ast ex) ok src tok ast ex sym st
+        let lam = acArg turnCall 1 ast ex
+        if ok.[0] = 0 || budget <= 0 || budget > CC_BUDGET_CAP || lam < 0 || lam >= ast.Kind.Length then false
+        else
+            let lk = (int ast.Kind.[lam])
+            let mutable body = -1
+            let mutable p0 = -1
+            if lk = (int NodeKind.Lambda) then
+                let lb = ast.F3.[lam].Idx
+                if lb >= 0 && lb < lam then
+                    body <- lb
+                    p0 <- if ast.F2.[lam].Idx > 0 then acExAt ex ast.F1.[lam].Idx else -1
+            elif (lk = (int NodeKind.Var) && toVarKind ast.F4.[lam].Idx = VarKind.FnRef)
+                || (lk = (int NodeKind.Field) && toFieldKind ast.F4.[lam].Idx = FieldKind.ModFnRef) then
+                let fi = ast.F5.[lam]
+                if ccFnIndexClass fi ast sym st = fi then
+                    let dn = sym.Core.Fn.DeclNode.[fi]
+                    body <- ast.F5.[dn]
+                    p0 <- if ast.F3.[dn].Idx > 0 then acExAt ex ast.F2.[dn].Idx else -1
+            if body < 0 || body >= ast.Kind.Length then false
+            elif acTurnOpaqueCall lam visited work workCnt src tok ast ex sym st >= 0 then false
+            else
+                let bMin = ccSubtreeMinAt body ast.Kind.Length ast ex
+                let lo = if p0 >= 0 && p0 < bMin then p0 else bMin
+                workCnt.[0] <- 0
+                let cost = ccTurnFuelCostAt body ast.Kind.Length body lo budget ok visited work workCnt src tok ast ex sym st
+                let mutable elidable = cost >= 0 && cost <= budget
+                // Transitive callee closure: each reachable function once, bounded by the function table.
+                let mutable wi = 0
+                while elidable && wi < work.Length && wi < workCnt.[0] do
+                    invariant (0 <= wi && wi <= work.Length)
+                    decreases (work.Length - wi)
+                    let fi = work.[wi]
+                    let dn = if fi >= 0 && fi < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[fi] else -1
+                    let fb = if dn >= 0 && dn < ast.Kind.Length then ast.F5.[dn] else -1
+                    if fb < 0 then elidable <- false
+                    elif ccHasLoopAt fb ast.Kind.Length ast ex then elidable <- false
+                    elif not (ccScanCalleeCallsAt fb ast.Kind.Length visited work workCnt src tok ast ex sym st) then elidable <- false
+                    wi <- wi + 1
+                let enq = if workCnt.[0] < 0 then 0 elif workCnt.[0] < work.Length then workCnt.[0] else work.Length
+                if elidable && not (ccQueueIsAcyclic enq visited work src tok ast ex sym st) then elidable <- false
+                let mutable ri = 0
+                while ri < enq do
+                    invariant (0 <= ri && ri <= enq)
+                    decreases (enq - ri)
+                    let fi = work.[ri]
+                    if fi >= 0 && fi < visited.Length then visited.[fi] <- 0
+                    ri <- ri + 1
+                elidable
