@@ -677,7 +677,7 @@ let rec tfRewrite (c: TfCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA
                     let b = tfBurns c ch src tok ast ex sym st
                     let pinned = j = 0 && (k = (int NodeKind.AssignIdx) || k = (int NodeKind.AssignField) || (k = (int NodeKind.Unary) && op = (int TokenKind.Amp)))
                     if not b && (dkIsTrivialArg ch ast || tfIsPlace ch ast.Kind.Length ast) then kept <- true
-                    elif cnt >= TF_SPILL_CAP || pinned || (kept && tfMutates ch ast.Kind.Length ast ex) then tfFail c
+                    elif cnt < 0 || cnt >= TF_SPILL_CAP || pinned || (kept && tfMutates ch ast.Kind.Length ast ex) then tfFail c
                     else
                         vals.[cnt] <- tfRewrite c ch (rem - 1) src tok ast ex sym st
                         burns.[cnt] <- if b then 1 else 0

@@ -51,6 +51,22 @@ let literal CC_INC_META_STRIDE = 8
 let literal CC_INC_OBS_CAP = 262144
 let literal CC_INC_CTS_CAP = 131072
 
+/// The last word of each complete entry stays in the pool region for that entry.
+let ccIncEdgeOffset (edge: int) : int =
+    require (edge >= 0 && edge < COND_EDGE_CACHE_CAP)
+    ensure fun off -> off >= 0 && off <= CC_POOL_LEN - COND_EDGE_CACHE_STRIDE && off + COND_EDGE_CACHE_STRIDE <= int CcPoolRegion.OwnerStackCnt
+    int CcPoolRegion.CondEdgeCache + edge * COND_EDGE_CACHE_STRIDE
+
+let ccIncPremOffset (slot: int) (prem: int) : int =
+    require (slot >= 0 && slot < CC_INC_FN_CAP && prem >= 0 && prem < COND_PREM_PER_FN)
+    ensure fun off -> off >= 0 && off <= CC_POOL_LEN - COND_PREM_STRIDE && off + COND_PREM_STRIDE <= int CcPoolRegion.CondEdgeCacheCnt
+    int CcPoolRegion.CondCache + slot * COND_CACHE_STRIDE + 2 + prem * COND_PREM_STRIDE
+
+let ccIncObsOffset (obs: int) : int =
+    require (obs >= 0 && obs < CC_INC_OBS_CAP)
+    ensure fun off -> off >= 0 && off <= 2 * CC_INC_OBS_CAP - 2
+    2 * obs
+
 let literal CLEF_FNC5_MAGIC = 0x35434E4646454C43 // "CLEFFNC5"
 let literal CLEF_FNC5_HDR_WORDS = 8
 
@@ -1574,7 +1590,8 @@ let checkContractsIncrementalSharded
             ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)] <- 0
             ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr) + 1] <- 0
             thmHitsBefore <- 0
-            let thmClr = ccPool.Thm
+            let thmClr = ccThmSoaOfPool ccPool.Raw
+            ccPool.Thm.Pages <- Array.create 1 thmClr
             let mutable tiClr = 0
             while tiClr < thmClr.Id.Length do
                 invariant (0 <= tiClr && tiClr <= thmClr.Id.Length)
@@ -1584,16 +1601,22 @@ let checkContractsIncrementalSharded
             fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ThmEnvDigest] <- thmEnvDigest
             fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.IfaceDigest] <- allIfaceDigest
         elif fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.IfaceDigest] <> allIfaceDigest then
-            let thmClr = ccPool.Thm
             let mutable thmCntNow = ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)]
-            let mutable tiClr = 0
-            while tiClr < thmClr.Id.Length do
-                invariant (0 <= tiClr && tiClr <= thmClr.Id.Length)
-                decreases (thmClr.Id.Length - tiClr)
-                if thmClr.Id.[tiClr] <> 0 && thmClr.Kind.[tiClr] <> 0 then
-                    thmClr.Id.[tiClr] <- 0
-                    if thmCntNow > 0 then thmCntNow <- thmCntNow - 1
-                tiClr <- tiClr + 1
+            let pages = ccPool.Thm.Pages
+            let mutable page = 0
+            while page < pages.Length do
+                invariant (0 <= page && page <= pages.Length)
+                decreases (pages.Length - page)
+                let thmClr = pages.[page]
+                let mutable tiClr = 0
+                while tiClr < thmClr.Id.Length do
+                    invariant (0 <= tiClr && tiClr <= thmClr.Id.Length)
+                    decreases (thmClr.Id.Length - tiClr)
+                    if thmClr.Id.[tiClr] <> 0 && thmClr.Kind.[tiClr] <> 0 then
+                        thmClr.Id.[tiClr] <- 0
+                        if thmCntNow > 0 then thmCntNow <- thmCntNow - 1
+                    tiClr <- tiClr + 1
+                page <- page + 1
             ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)] <- thmCntNow
             fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.IfaceDigest] <- allIfaceDigest
         // Precompute canonical `curFnKeys.[0..fnCnt-1]` and O(1) `curFnKeyHash` for sound `CondEdge` replay across edits!
@@ -1804,11 +1827,11 @@ let checkContractsIncrementalSharded
                         let ceCnt = ccPool.Raw.[cBaseHit + 23]
                         let ceTotNow = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)]
                         let mutable edgesValid = ceCnt = 0
-                        if ceCnt > 0 && ceStart >= 0 && ceStart + ceCnt <= ceTotNow && ceStart + ceCnt <= COND_EDGE_CACHE_CAP && curFnLim > 0 then
+                        if ceCnt > 0 && ceStart >= 0 && ceTotNow >= ceCnt && ceTotNow <= COND_EDGE_CACHE_CAP && ceStart <= ceTotNow - ceCnt && curFnLim > 0 then
                             edgesValid <- true
                             let mutable evi = 0
-                            while evi < ceCnt && edgesValid do
-                                let ceOff = (ccPoolSlot CcPoolRegion.CondEdgeCache) + (ceStart + evi) * COND_EDGE_CACHE_STRIDE
+                            while evi < ceCnt && edgesValid && ceStart + evi >= 0 && ceStart + evi < COND_EDGE_CACHE_CAP do
+                                let ceOff = ccIncEdgeOffset (ceStart + evi)
                                 let ck = ccPool.Raw.[ceOff]
                                 let relSite = ccPool.Raw.[ceOff + 1]
                                 let site = spanLo + relSite
@@ -1816,14 +1839,16 @@ let checkContractsIncrementalSharded
                                 if ck = 0 || relSite < 0 || site > spanHi || target < 0 || ccIncKeyHashFind curFnKeyHash curFnKeys curFnLim ck <> target then
                                     edgesValid <- false
                                 evi <- evi + 1
+                            if evi <> ceCnt then edgesValid <- false
                         // Check every reference before applying even the first cached standing.
                         let startCt = fnCacheMeta.CtsStart.[hitSlot].Idx
                         let lenCt = fnCacheMeta.CtsCnt.[hitSlot].Idx
                         let totalCt = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt]
                         let startOb = fnCacheMeta.ObsStart.[hitSlot].Idx
                         let totalOb = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt]
-                        if startCt < 0 || lenCt < 0 || startCt > totalCt - lenCt || totalCt > fnCacheCts.Packed.Length ||
-                           startOb < 0 || startOb > totalOb - obCntFn || totalOb > fnCacheObs.Length / 2 then edgesValid <- false
+                        if startCt < 0 || lenCt < 0 || totalCt < lenCt || totalCt > CC_INC_CTS_CAP ||
+                           startCt > totalCt - lenCt || totalCt > fnCacheCts.Packed.Length ||
+                           obCntFn < 0 || totalOb < obCntFn || totalOb > CC_INC_OBS_CAP || startOb < 0 || startOb > totalOb - obCntFn || totalOb > fnCacheObs.Length / 2 then edgesValid <- false
                         let mutable ciCheck = 0
                         while edgesValid && ciCheck < lenCt do
                             let idx = startCt + ciCheck
@@ -1839,10 +1864,10 @@ let checkContractsIncrementalSharded
                             ciCheck <- ciCheck + 1
                         if edgesValid && ccPool.Raw.[cBaseHit] >= 0 && ccPool.Raw.[cBaseHit] <= COND_PREM_PER_FN then
                             // 100% SOUND INCREMENTAL CACHE HIT (`CUTOFF-SOUNDNESS-D1`)!
-                            let obsStart = fnCacheMeta.ObsStart.[hitSlot].Idx
+                            let obsStart = startOb
                             let mutable oi = 0
-                            while oi < obCntFn && obsStart + oi < CC_INC_OBS_CAP do
-                                let cell = 2 * (obsStart + oi)
+                            while oi < obCntFn && obsStart + oi >= 0 && obsStart + oi < CC_INC_OBS_CAP do
+                                let cell = ccIncObsOffset (obsStart + oi)
                                 let packedOb = fnCacheObs.[cell]
                                 if obLo + oi < phgObs.Status.Length then
                                     phgObs.Status.[obLo + oi] <- toObligationStatus (packedOb &&& 15)
@@ -1856,9 +1881,9 @@ let checkContractsIncrementalSharded
                                 cMeta.CovLeafCnt.[fi] <- ccPool.Raw.[cBaseHit + 1]
                                 let cPrem = if cMeta.PremCnt.[fi] > 0 then ccCondReserve ccPool.Conditions.[0] fi 0 else ccPool.Conditions.[0].Rows.[fi]
                                 let mutable pki = 0
-                                while pki < cMeta.PremCnt.[fi] do
+                                while pki < cMeta.PremCnt.[fi] && pki < COND_PREM_PER_FN do
                                     let pIdx = pki
-                                    let cbP = cBaseHit + 2 + pki * COND_PREM_STRIDE
+                                    let cbP = ccIncPremOffset hitSlot pki
                                     cPrem.Kind.[pIdx] <- ccPool.Raw.[cbP]
                                     cPrem.ArrParam.[pIdx] <- ccPool.Raw.[cbP + 1]
                                     cPrem.ParamA.[pIdx] <- ccPool.Raw.[cbP + 2]
@@ -1867,8 +1892,8 @@ let checkContractsIncrementalSharded
                                     pki <- pki + 1
                             if ceCnt > 0 && curFnLim > 0 then
                                 let mutable eri = 0
-                                while eri < ceCnt do
-                                    let ceOff = (ccPoolSlot CcPoolRegion.CondEdgeCache) + (ceStart + eri) * COND_EDGE_CACHE_STRIDE
+                                while eri < ceCnt && ceStart + eri >= 0 && ceStart + eri < COND_EDGE_CACHE_CAP do
+                                    let ceOff = ccIncEdgeOffset (ceStart + eri)
                                     let ck = ccPool.Raw.[ceOff]
                                     let relSite = ccPool.Raw.[ceOff + 1]
                                     let stE = ccPool.Raw.[ceOff + 2]
@@ -2175,10 +2200,10 @@ let checkContractsIncrementalSharded
                         if dstSlot >= 0 && dstSlot < CC_INC_FN_CAP && dstSlot < fnCacheMeta.FnKey.Length && fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt] + obsAddNow <= CC_INC_OBS_CAP && fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] + ctsAddNow <= CC_INC_CTS_CAP then
                             let obsStart = if reuseObsNow then fnCacheMeta.ObsStart.[dstSlot].Idx else fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt]
                             let mutable oi = 0
-                            while oi < obCntFn do
+                            while oi < obCntFn && obsStart + oi >= 0 && obsStart + oi < CC_INC_OBS_CAP do
                                 let isLinked = if obLo + oi < ccPool.Conditions.[0].Links.Length && ccPool.Conditions.[0].Links.[obLo + oi] = fi + 1 then 16 else 0
                                 let stVal = if obLo + oi < phgObs.Status.Length then int phgObs.Status.[obLo + oi] else 0
-                                let cell = 2 * (obsStart + oi)
+                                let cell = ccIncObsOffset (obsStart + oi)
                                 fnCacheObs.[cell] <- (stVal &&& 15) ||| isLinked ||| (phgObs.IndexSign.[obLo + oi] <<< 5)
                                 fnCacheObs.[cell + 1] <- phgObs.IndexUpper.[obLo + oi]
                                 oi <- oi + 1
@@ -2191,9 +2216,9 @@ let checkContractsIncrementalSharded
                                 ccPool.Raw.[cBase + 1] <- cMeta.CovLeafCnt.[fi]
                                 let cPrem = ccPool.Conditions.[0].Rows.[fi]
                                 let mutable pki = 0
-                                while pki < cMeta.PremCnt.[fi] do
+                                while pki < cMeta.PremCnt.[fi] && pki < COND_PREM_PER_FN do
                                     let pIdx = pki
-                                    let cbP = cBase + 2 + pki * COND_PREM_STRIDE
+                                    let cbP = ccIncPremOffset dstSlot pki
                                     ccPool.Raw.[cbP] <- cPrem.Kind.[pIdx]
                                     ccPool.Raw.[cbP + 1] <- cPrem.ArrParam.[pIdx]
                                     ccPool.Raw.[cbP + 2] <- cPrem.ParamA.[pIdx]
@@ -2213,11 +2238,11 @@ let checkContractsIncrementalSharded
                                 let curEdgeTot = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)]
                                 let reuseEdgeNow = not didResetSlab && existingSlot >= 0 && existingSlot = dstSlot && prevEdgeStart >= 0 && prevEdgeCnt >= edgeCntFn && prevEdgeStart + edgeCntFn <= curEdgeTot && prevEdgeStart + edgeCntFn <= COND_EDGE_CACHE_CAP
                                 let edgeStart = if reuseEdgeNow then prevEdgeStart else curEdgeTot
-                                if edgeStart >= 0 && edgeStart + edgeCntFn <= COND_EDGE_CACHE_CAP then
+                                if edgeStart >= 0 && edgeCntFn >= 0 && edgeCntFn <= COND_EDGE_CACHE_CAP && edgeStart <= COND_EDGE_CACHE_CAP - edgeCntFn then
                                     let cEdgeSrc = ccPool.Conditions.[0].Edges
                                     let mutable allKeysOk = true
                                     let mutable eiC = 0
-                                    while eiC < edgeCntFn && allKeysOk do
+                                    while eiC < edgeCntFn && allKeysOk && edgeStart + eiC >= 0 && edgeStart + eiC < COND_EDGE_CACHE_CAP do
                                         let srcE = condEdgeBefore + eiC
                                         if srcE >= 0 && srcE < ccPool.Conditions.[0].Edges.CallerFi.Length then
                                             let calleeFiE = cEdgeSrc.CalleeFi.[srcE]
@@ -2225,7 +2250,7 @@ let checkContractsIncrementalSharded
                                             if calleeKeyE = 0 then
                                                 allKeysOk <- false
                                             else
-                                                let ceOff = (ccPoolSlot CcPoolRegion.CondEdgeCache) + (edgeStart + eiC) * COND_EDGE_CACHE_STRIDE
+                                                let ceOff = ccIncEdgeOffset (edgeStart + eiC)
                                                 let relSiteE = cEdgeSrc.CallSiteNid.[srcE] - baseNid
                                                 ccPool.Raw.[ceOff] <- calleeKeyE
                                                 ccPool.Raw.[ceOff + 1] <- if relSiteE >= 0 then relSiteE else -1
@@ -2233,7 +2258,7 @@ let checkContractsIncrementalSharded
                                         else
                                             allKeysOk <- false
                                         eiC <- eiC + 1
-                                    if allKeysOk then
+                                    if allKeysOk && eiC = edgeCntFn then
                                         ccPool.Raw.[cBase + 22] <- edgeStart
                                         ccPool.Raw.[cBase + 23] <- edgeCntFn
                                         if not reuseEdgeNow then
@@ -2249,7 +2274,7 @@ let checkContractsIncrementalSharded
                             let ctsStart = if reuseCtsNow then fnCacheMeta.CtsStart.[dstSlot].Idx else fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt]
                             let mutable ci = 0
                             // Additional obligations outside the indexed slice require a fresh check.
-                            let mutable replayable = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] = obsBefore
+                            let mutable replayable = oi = obCntFn && phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] = obsBefore
                             while ci < ctsCntFn do
                                 let srcCi = ctsBefore + ci
                                 let dstCi = ctsStart + ci

@@ -757,6 +757,7 @@ let feCheckOctLe (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (src
                 p >= 0 && row.[p + 1] <= needDelta
 
 let ccAddLiaTargetRowAt (qBuf: int array) (qRowsOff: int) (qRhsOff: int) (rowIdx: int) (vCnt: int) (vars: int array) (tVH: int array) (tVC: int array) (tCnt: int) (mul: int) (rhsVal: int) : unit =
+    require (tCnt >= 0 && tCnt <= tVH.Length && tCnt <= tVC.Length)
     let ro = qRowsOff + rowIdx * 8
     let mutable m = 0
     while m < vCnt do
@@ -1088,16 +1089,18 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
                 dN.[di] <- fDef.AstN.[di]
                 di <- di + 1
             pkAccumLinear eNode 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta (Array.zeroCreate 0) 0
+        let termKeys = tTerms.Keys
+        let termCoeffs = tTerms.Coeffs
         let tCnt = tMeta.[ltmSlot LinTermMetaSlot.TermCnt]
         let c0 = tMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
-        if tMeta.[ltmSlot LinTermMetaSlot.Valid] = 0 || tCnt <= 0 || tCnt > tTerms.Keys.Length || tCnt > tTerms.Coeffs.Length || not (pkMagnitudeWithin c0 PK_SAFE_SUM) then false
+        if tMeta.[ltmSlot LinTermMetaSlot.Valid] = 0 || tCnt <= 0 || tCnt > termKeys.Length || tCnt > termCoeffs.Length || not (pkMagnitudeWithin c0 PK_SAFE_SUM) then false
         else
             let vars : int array = Array.zeroCreate (max 1 tCnt)
             let mutable seedCnt = 0
             let mutable i = 0
             while i < tCnt && seedCnt < vars.Length do
-                if tTerms.Coeffs.[i] <> 0 && tTerms.Keys.[i] <> 0 && Simd.findEq4 vars 0 seedCnt tTerms.Keys.[i] < 0 then
-                    vars.[seedCnt] <- tTerms.Keys.[i]
+                if termCoeffs.[i] <> 0 && termKeys.[i] <> 0 && Simd.findEq4 vars 0 seedCnt termKeys.[i] < 0 then
+                    vars.[seedCnt] <- termKeys.[i]
                     seedCnt <- seedCnt + 1
                 i <- i + 1
             let csBase = relEnv.CutSatBase
@@ -1112,11 +1115,11 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
                     let mutable mCnt = 0
                     let mutable k = 0
                     while k < tCnt do
-                        if tTerms.Coeffs.[k] <> 0 then
-                            let vi = Simd.findEq4 vars 0 seedCnt tTerms.Keys.[k]
+                        if termCoeffs.[k] <> 0 then
+                            let vi = Simd.findEq4 vars 0 seedCnt termKeys.[k]
                             if vi >= 0 then
                                 tIds.[mCnt] <- vi
-                                tPos.[mCnt] <- tTerms.Coeffs.[k]
+                                tPos.[mCnt] <- termCoeffs.[k]
                                 mCnt <- mCnt + 1
                         k <- k + 1
                     let coreMask : int array = Array.zeroCreate 1
@@ -1141,11 +1144,12 @@ let pkLiaCheckUnsatAudited (inRows: int array) (inRowsOff: int) (inRhs: int arra
 let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (requireLinTouch: bool) (needRefute: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (auditOn: int) (auditOut: int array) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
+    let tCnt = tMeta.[ltmSlot LinTermMetaSlot.TermCnt]
     let rEdge = relEnv.Edge
     let fv = fEnv.Var
     if op <> (int TokenKind.Le) && op <> (int TokenKind.Lt) && op <> (int TokenKind.Ge) && op <> (int TokenKind.Gt) && op <> (int TokenKind.Eq) && op <> (int TokenKind.Neq) then
         (int ProofOutcome.Unsettled)
-    elif tMeta.[ltmSlot LinTermMetaSlot.Valid] = 0 then
+    elif tMeta.[ltmSlot LinTermMetaSlot.Valid] = 0 || tCnt < 0 || tCnt > tVH.Length || tCnt > tVC.Length then
         (int ProofOutcome.Unsettled)
     elif tMeta.[ltmSlot LinTermMetaSlot.TermCnt] > 8 then
         // Wider queries bypass the eight-column scratch matrix entirely.
@@ -1156,7 +1160,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
         let mutable vCnt = 0
         let mutable vMask = 0
         let mutable i = 0
-        while i < tMeta.[ltmSlot LinTermMetaSlot.TermCnt] && vCnt < 8 do
+        while i < tCnt && vCnt < 8 do
             if tVC.[i] <> 0 then
                 vars.[vCnt] <- tVH.[i]
                 vMask <- vMask ||| feVarBit tVH.[i]
@@ -1207,7 +1211,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                         vCnt <- vCnt + 1
                 ri <- ri + 1
         let mutable fastDiffProved = false
-        if not requireLinTouch && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && tMeta.[ltmSlot LinTermMetaSlot.TermCnt] = 2 && ((tVC.[0] = 1 && tVC.[1] = -1) || (tVC.[0] = -1 && tVC.[1] = 1)) && pkMagnitudeWithin tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] PK_SAFE_SUM then
+        if tVC.Length >= 2 && tVH.Length >= 2 && not requireLinTouch && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && tMeta.[ltmSlot LinTermMetaSlot.TermCnt] = 2 && ((tVC.[0] = 1 && tVC.[1] = -1) || (tVC.[0] = -1 && tVC.[1] = 1)) && pkMagnitudeWithin tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] PK_SAFE_SUM then
             let posH = if tVC.[0] = 1 then tVH.[0] else tVH.[1]
             let negH = if tVC.[0] = 1 then tVH.[1] else tVH.[0]
             let c0 = tMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
@@ -1220,7 +1224,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
         if not fastDiffProved && not requireLinTouch && fMeta.Length >= FMETA_LEN && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && pkMagnitudeWithin tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] (PK_SAFE_SUM / 4) then
             let tcO = tMeta.[ltmSlot LinTermMetaSlot.TermCnt]
             let c0O = tMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
-            if tcO = 1 && (tVC.[0] = 1 || tVC.[0] = -1) then
+            if tcO = 1 && tVC.Length >= 1 && tVH.Length >= 1 && (tVC.[0] = 1 || tVC.[0] = -1) then
                 let uH = tVH.[0]
                 let s0 = tVC.[0]
                 // `s0*u + c0 <= 0` => if s0=1: `u <= -c0` (`2u <= -2*c0 + 1`); if s0=-1: `-u <= -c0` (`-2u <= -2*c0 + 1`)
@@ -1229,7 +1233,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                 elif op = (int TokenKind.Ge) && feCheckOctLe fEnv relEnv fMeta uH (0 - s0) uH s0 (2 * c0O + 1) then fastDiffProved <- true
                 elif op = (int TokenKind.Gt) && feCheckOctLe fEnv relEnv fMeta uH (0 - s0) uH s0 (2 * (c0O - 1) + 1) then fastDiffProved <- true
                 elif op = (int TokenKind.Eq) && feCheckOctLe fEnv relEnv fMeta uH s0 uH (0 - s0) (2 * (0 - c0O) + 1) && feCheckOctLe fEnv relEnv fMeta uH (0 - s0) uH s0 (2 * c0O + 1) then fastDiffProved <- true
-            elif tcO = 2 && (tVC.[0] = 1 || tVC.[0] = -1) && (tVC.[1] = 1 || tVC.[1] = -1) then
+            elif tcO = 2 && tVC.Length >= 2 && tVH.Length >= 2 && (tVC.[0] = 1 || tVC.[0] = -1) && (tVC.[1] = 1 || tVC.[1] = -1) then
                 let uH = tVH.[0]
                 let vH = tVH.[1]
                 let a0 = tVC.[0]
@@ -1252,7 +1256,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
         elif requireLinTouch && not touchedLin then
             if vCnt = vars.Length && fMeta.Length >= FMETA_LEN && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 then ccCheckLiaCutSat true tVH tVC tMeta op needRefute fEnv relEnv fMeta
             else (int ProofOutcome.Unsettled)
-        elif vCnt = 1 && not touchedLin && tMeta.[ltmSlot LinTermMetaSlot.TermCnt] = 1 && pkAbs tVC.[0] = 1 then
+        elif vCnt = 1 && tVC.Length >= 1 && tVH.Length >= 1 && not touchedLin && tMeta.[ltmSlot LinTermMetaSlot.TermCnt] = 1 && pkAbs tVC.[0] = 1 then
             // Simplified 1-variable form `c*v + c0 op 0` (e.g. after cancelling `(int r + id) - int r -> id`): check `fEnv` unary bounds in O(1)!
             let idx1 = feFind fEnv fMeta tVH.[0]
             if idx1 < 0 then (int ProofOutcome.Unsettled)
@@ -1372,9 +1376,8 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                         linSkipped <- true
                 li <- li + 1
             let c0 = tMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
-            let tCnt = tMeta.[ltmSlot LinTermMetaSlot.TermCnt]
             let fmRes =
-                if bCnt = 0 && tCnt >= 1 && pkAbs tVC.[0] = 1 then
+                if tVC.Length >= 1 && bCnt = 0 && tCnt >= 1 && pkAbs tVC.[0] = 1 then
                     (int ProofOutcome.Unsettled)
                 else
                     if op = (int TokenKind.Le) || op = (int TokenKind.Lt) || op = (int TokenKind.Ge) || op = (int TokenKind.Gt) then
@@ -4849,18 +4852,20 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                         lMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
                         pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc lTerms lMeta (Array.zeroCreate 0) 0
                         pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc lTerms lMeta (Array.zeroCreate 0) 0
-                        if lMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && lMeta.[ltmSlot LinTermMetaSlot.TermCnt] >= 1 then
+                        let linKeys = lTerms.Keys
+                        let linCoeffs = lTerms.Coeffs
+                        let vc = lMeta.[ltmSlot LinTermMetaSlot.TermCnt]
+                        if vc <= linKeys.Length && vc <= linCoeffs.Length && lMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && lMeta.[ltmSlot LinTermMetaSlot.TermCnt] >= 1 then
                             let c0 = lMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
-                            let vc = lMeta.[ltmSlot LinTermMetaSlot.TermCnt]
-                            let isUnitSingleVar = (vc = 1) && (lTerms.Coeffs.[0] = 1 || lTerms.Coeffs.[0] = -1)
-                            if isUnitSingleVar then
+                            let isUnitSingleVar = vc = 1 && linCoeffs.Length > 0 && (linCoeffs.[0] = 1 || linCoeffs.[0] = -1)
+                            if linKeys.Length > 0 && linCoeffs.Length > 0 && isUnitSingleVar then
                                 // Route 1-variable unit-coefficient bounds (`v <= c` / `v >= c`) directly into scalar `fEnv`
                                 // instead of polluting the 64-slot multi-variable `linEnv` table!
-                                // Always record into `fEnv` for `lTerms.Keys.[0]` (even when `lh <> 0`, since `pkAccumLinear` may have
-                                // expanded a `let`-def `lh` into a distinct underlying variable `lTerms.Keys.[0]`).
-                                if lTerms.Keys.[0] <> 0 then
-                                    let vh0 = lTerms.Keys.[0]
-                                    let pos = lTerms.Coeffs.[0] = 1
+                                // Always record into `fEnv` for `linKeys.[0]` (even when `lh <> 0`, since `pkAccumLinear` may have
+                                // expanded a `let`-def `lh` into a distinct underlying variable `linKeys.[0]`).
+                                if linKeys.[0] <> 0 then
+                                    let vh0 = linKeys.[0]
+                                    let pos = linCoeffs.[0] = 1
                                     match toTokenKind (op) with
                                     | TokenKind.Le ->
                                         if pos then feAddHi fEnv fMeta vh0 (0 - c0) else feAddLo fEnv fMeta vh0 c0
@@ -4879,26 +4884,26 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                                 let negVC : int array = Array.zeroCreate (max 0 vc)
                                 let mutable ci = 0
                                 while ci < vc do
-                                    negVC.[ci] <- 0 - lTerms.Coeffs.[ci]
+                                    negVC.[ci] <- 0 - linCoeffs.[ci]
                                     ci <- ci + 1
                                 match toTokenKind (op) with
                                 | TokenKind.Le ->
-                                    feAddLinearFact ast relEnv fMeta lTerms.Keys lTerms.Coeffs vc (0 - c0) 1
+                                    feAddLinearFact ast relEnv fMeta linKeys linCoeffs vc (0 - c0) 1
                                 | TokenKind.Lt ->
-                                    feAddLinearFact ast relEnv fMeta lTerms.Keys lTerms.Coeffs vc (0 - c0 - 1) 1
+                                    feAddLinearFact ast relEnv fMeta linKeys linCoeffs vc (0 - c0 - 1) 1
                                 | TokenKind.Ge ->
-                                    feAddLinearFact ast relEnv fMeta lTerms.Keys negVC vc c0 1
+                                    feAddLinearFact ast relEnv fMeta linKeys negVC vc c0 1
                                 | TokenKind.Gt ->
-                                    feAddLinearFact ast relEnv fMeta lTerms.Keys negVC vc (c0 - 1) 1
+                                    feAddLinearFact ast relEnv fMeta linKeys negVC vc (c0 - 1) 1
                                 | TokenKind.Eq ->
-                                    feAddLinearFact ast relEnv fMeta lTerms.Keys lTerms.Coeffs vc (0 - c0) 1
-                                    feAddLinearFact ast relEnv fMeta lTerms.Keys negVC vc c0 1
+                                    feAddLinearFact ast relEnv fMeta linKeys linCoeffs vc (0 - c0) 1
+                                    feAddLinearFact ast relEnv fMeta linKeys negVC vc c0 1
                                 | _ -> ()
                                 // Also mirror pure 2-var unit difference constraints (`u - v <= d`, e.g., from `fDef`-expanded
                                 // `let runLen = safeEnd - i; if runLen > 0`) into the O(1) difference graph `relEnv.Edge` (BUG-089)!
-                                if vc = 2 && ((lTerms.Coeffs.[0] = 1 && lTerms.Coeffs.[1] = -1) || (lTerms.Coeffs.[0] = -1 && lTerms.Coeffs.[1] = 1)) && pkMagnitudeWithin c0 PK_SAFE_SUM then
-                                    let posH = if lTerms.Coeffs.[0] = 1 then lTerms.Keys.[0] else lTerms.Keys.[1]
-                                    let negH = if lTerms.Coeffs.[0] = 1 then lTerms.Keys.[1] else lTerms.Keys.[0]
+                                if vc = 2 && linKeys.Length >= 2 && linCoeffs.Length >= 2 && ((linCoeffs.[0] = 1 && linCoeffs.[1] = -1) || (linCoeffs.[0] = -1 && linCoeffs.[1] = 1)) && pkMagnitudeWithin c0 PK_SAFE_SUM then
+                                    let posH = if linCoeffs.[0] = 1 then linKeys.[0] else linKeys.[1]
+                                    let negH = if linCoeffs.[0] = 1 then linKeys.[1] else linKeys.[0]
                                     if posH <> 0 && negH <> 0 && posH <> negH then
                                         match toTokenKind (op) with
                                         | TokenKind.Le -> feAddRelLe relEnv fMeta posH negH (0 - c0)

@@ -366,7 +366,7 @@ prove sb_cap_within_64bit =
 //
 // A packed `Diagonal` / `UpperTriangular` / `LowerTriangular` / `Symmetric` /
 // `Antisymmetric` / `Matrix` value is a synthetic mono `: struct` record whose
-// flag word carries `RecFlag.Geo` (bit 2), kind `SB_KIND_BASE + symCls` in bits
+// GeoKey carries `RecFlag.Geo` (bit 2), kind `SB_KIND_BASE + symCls` in bits
 // 4..7, row frame tag (declaration node + 1) in bits 8..31 and column frame tag
 // in bits 32..55 — the same layout as RFC 0012 vectors, so Alex stays passive.
 // Field `s` of the carrier holds packed slot `s` (at most `SB_MAX_ENTRIES` fields).
@@ -379,7 +379,7 @@ let literal SB_TAG_MASK = 16777215
 prove sb_kind_layout_fits =
     ensure (SB_KIND_BASE + SB_SYM_DENSE < 16 && SB_KIND_BASE > 3)
 
-/// Symmetry class carried by a record flag word, or `-1` when the record is not a packed static-basis tensor.
+/// Symmetry class carried by a geometric key, or `-1` for other records.
 let sbFlagsSymCls (flags: int) : int =
     ensure (fun r -> r = -1 || (SB_SYM_DIAG <= r && r <= SB_SYM_DENSE))
     if (flags &&& SB_GEO_BIT) = 0 then -1
@@ -387,13 +387,13 @@ let sbFlagsSymCls (flags: int) : int =
         let kind = (flags >>> 4) &&& 15
         if kind >= SB_KIND_BASE + SB_SYM_DIAG && kind <= SB_KIND_BASE + SB_SYM_DENSE then kind - SB_KIND_BASE else -1
 
-/// Row frame tag (`frame` declaration node `+ 1`) of a packed tensor flag word.
+/// Row frame tag (`frame` declaration node `+ 1`) of a packed tensor key.
 let sbFlagsRowTag (flags: int) : int = (flags >>> 8) &&& SB_TAG_MASK
 
-/// Column frame tag (`frame` declaration node `+ 1`) of a packed tensor flag word.
+/// Column frame tag (`frame` declaration node `+ 1`) of a packed tensor key.
 let sbFlagsColTag (flags: int) : int = (flags >>> 32) &&& SB_TAG_MASK
 
-/// Settles a value of packed flag word `act` where packed flag word `exp` is required:
+/// Checks the actual geometric key `act` against the expected key `exp`.
 /// `-1` (not both packed tensors), `SB_ERR_DIM_MISMATCH` (CCS8555, different row / column frames),
 /// else `sbCheckRequirement` (`SB_OK`, `SB_INFO_TIGHTER` CCS8552, `SB_ERR_NOT_ESTABLISHED` CCS8550).
 /// @spec-rule: rule.tensor-symmetry.requirement-established@0204, rule.tensor-symmetry.per-slot-dimension@0204

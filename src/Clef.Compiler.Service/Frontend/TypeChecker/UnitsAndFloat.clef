@@ -609,7 +609,7 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
                     reportOblDiagAt "CCS8040 [UnitMismatch]: measure registry capacity exceeded" ns nl (int DiagKind.UnitMismatch) sym st
         elif findMeasure src sym st ns nl < 0 && mcMeasureIsGenerator dn src tok ast sym st vec info then
             let slot = measureGenCount sym st
-            if slot < SYM_DIM_STRIDE then
+            if slot >= 0 && slot < SYM_DIM_STRIDE then
                 let unit : int array = Array.zeroCreate SYM_DIM_STRIDE
                 unit.[slot] <- 1
                 if not (addRegistryEntry sym st ns nl (internDimVec unit sym st) MEAS_KIND_GEN) then

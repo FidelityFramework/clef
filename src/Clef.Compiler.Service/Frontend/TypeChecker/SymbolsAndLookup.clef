@@ -2779,8 +2779,8 @@ let checkForeignCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: Sym
                 // RFC 0013 §3.4: packed static-basis tensors settle on the symmetry lattice instead of nominal identity.
                 let eRi = expTy - (int TypeRange.RecBase)
                 let aRi = actTy - (int TypeRange.RecBase)
-                let eFl = if expTy < (int TypeRange.DuBase) && eRi >= 0 && eRi < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + eRi] else 0
-                let aFl = if actTy < (int TypeRange.DuBase) && aRi >= 0 && aRi < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + aRi] else 0
+                let eFl = if expTy < (int TypeRange.DuBase) then gfKeyAt sym eRi else 0
+                let aFl = if actTy < (int TypeRange.DuBase) then gfKeyAt sym aRi else 0
                 let sc = sbSettleFlags eFl aFl
                 if sc = SB_ERR_DIM_MISMATCH then
                     reportOblDiagAt "CCS8555 [IncompatibleBasisTensorDimensions]: the tensor is indexed by a different frame than required" off len (int DiagKind.IncompatibleBasisTensorDim) sym st

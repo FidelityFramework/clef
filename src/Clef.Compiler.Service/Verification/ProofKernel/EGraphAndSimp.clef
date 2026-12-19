@@ -3329,7 +3329,7 @@ let pkVerifyTriangleInequality (lhsN: int) (rhsN: int) (src: int array) (tok: To
                     let mutable allZ = true
                     let mutable vi = 0
                     while vi < meta.[2] && allZ do
-                        if terms.Coeffs.[vi] <> 0 then allZ <- false
+                        if vi >= terms.Coeffs.Length || terms.Coeffs.[vi] <> 0 then allZ <- false
                         vi <- vi + 1
                     if allZ then proved <- true
                 mask <- mask + 1

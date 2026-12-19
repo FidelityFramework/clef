@@ -918,7 +918,7 @@ let laReady (c: LaCtx) (inc: bool) : bool =
 // ---- Node construction ---------------------------------------------------------------------
 
 let laTk (c: LaCtx) (i: int) : int =
-    if i >= 0 && i < LA_TK_CNT then c.Tk.[i] else -1
+    if i >= 0 && i < LA_TK_CNT && i < c.Tk.Length then c.Tk.[i] else -1
 
 let laVar (c: LaCtx) (i: int) (ast: AstSoA) (st: int array) : int =
     dsmVar (laTk c i) ast st
@@ -932,7 +932,7 @@ let laField (c: LaCtx) (obj: int) (fieldTk: int) (ast: AstSoA) (st: int array) :
 
 /// Call of runtime function `f` over `args.[0 .. argCnt - 1]`, pre-resolved to its function symbol.
 let laCall (c: LaCtx) (f: int) (args: int array) (argCnt: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
-    if f < 0 || f >= LA_FN_CNT then
+    if f < 0 || f >= LA_FN_CNT || f >= c.Fn.Length || f >= c.FnTk.Length then
         laFail c
         dsmUnit ast st
     else
@@ -1616,7 +1616,7 @@ let rec laRebuild (c: LaCtx) (ty: int) (leafToks: int array) (leafCnt: int) (idx
 let laSubAdd (c: LaCtx) (nameTok: int) (tpl: int) : unit =
     let n = c.W.[LA_W_SUB_CNT]
     if nameTok < 0 || tpl < 0 then ()
-    elif n < 0 || n >= LA_SUB_CAP then laFail c
+    elif n < 0 || n >= LA_SUB_CAP || n >= c.SubKey.Length || n >= c.SubTpl.Length then laFail c
     else
         c.SubKey.[n] <- nameTok
         c.SubTpl.[n] <- tpl

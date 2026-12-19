@@ -370,6 +370,9 @@ prove cc_pool_cond_layout_slots =
         && int CcPoolRegion.OwnerStackCnt + 4 = int CcPoolRegion.OwnerStackBase
         && int CcPoolRegion.OwnerStackBase + CC_OWNER_STACK_CAP <= CC_POOL_LEN
     )
+prove cc_theorem_page_width =
+    ensure (THM_CAP = (1 <<< 12))
+
 prove cc_pool_layout_slots =
     ensure (REL_ENV_LEN >= EG_TOTAL_LEN && CC_POOL_FENV_LEN = 16 && int FeRegion.EgEnabled + 1 = int FeRegion.OrCnt && int FeRegion.OrCnt < CC_POOL_FENV_LEN && int CcPoolRegion.StackTop + 1 = int CcPoolRegion.SlabTop && int CcPoolRegion.SlabTop < int CcPoolRegion.ThmHdr && int CcPoolRegion.ThmHdr + 2 = int CcPoolRegion.SatCnt && int CcPoolRegion.ThmHdr + 3 = int CcPoolRegion.SatMask && int CcPoolRegion.ThmHdr + 4 = int CcPoolRegion.ThmBase && (int CcPoolRegion.ThmBase &&& 3) = 0 && int CcPoolRegion.ThmBase + THM_STRIDE * THM_CAP = int CcPoolRegion.RwCnt && int CcPoolRegion.RwCnt + 4 = int CcPoolRegion.RwBase && (int CcPoolRegion.RwBase &&& 3) = 0 && int CcPoolRegion.RwBase + EG_RW_CAP * EG_RW_STRIDE = int CcPoolRegion.AutoCnt && int CcPoolRegion.AutoCnt + 4 = int CcPoolRegion.AutoBase)
 // Compact `FEnvStore.Raw` scalar header: 10 dense, distinct slots `0..9` inside `CC_POOL_FENV_LEN` (discharged statically; 0 runtime MLIR ops).
@@ -711,6 +714,7 @@ type CondIndex : struct =
       Links: int array }
 
 let ccCondNewMeta (n: int) : CondFnMetaSoA =
+    require (n >= 0)
     let ar = Arena.create ((n + 8) * 8 + 16)
     let c0 : View<int> = Arena.alloc ar n
     let c1 : View<int> = Arena.alloc ar n
@@ -726,6 +730,7 @@ let ccCondNewMeta (n: int) : CondFnMetaSoA =
       FirstFailPrem = c6; Flags = c7 }
 
 let ccCondNewEdges (n: int) : CondEdgeSoA =
+    require (n >= 0)
     let ar = Arena.create ((n + 8) * 4 + 16)
     let c0 : View<int> = Arena.alloc ar n
     let c1 : View<int> = Arena.alloc ar n
@@ -735,6 +740,7 @@ let ccCondNewEdges (n: int) : CondEdgeSoA =
       CallSiteNid = c2; Status = c3 }
 
 let ccCondNewRow (n: int) : CondPremSoA =
+    require (n >= 0)
     let ar = Arena.create ((n + 8) * 5 + 16)
     let c0 : View<int> = Arena.alloc ar n
     let c1 : View<int> = Arena.alloc ar n
@@ -773,9 +779,14 @@ let ccCreateThmFrontier (slots: int) : ThmFrontier =
     require (slots > 0)
     { Keys = Array.zeroCreate slots; First = Array.zeroCreate slots; Next = Array.zeroCreate slots }
 
+/// Each page keeps the same SIMD probe layout. Appending a page preserves
+/// the slot of every candidate that is currently being replayed.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.identity@0239
+type ThmStore = { mutable Pages: PhgTheoremSoA array }
+
 type CcPoolStore : struct =
     { Raw: int array
-      Thm: PhgTheoremSoA
+      Thm: ThmStore
       Rw: EgRewriteIndex array
       Auto: AutoLemmaSoA array
       Conditions: CondIndex array
@@ -804,7 +815,7 @@ let ccPoolStoreCreate () : CcPoolStore =
     let ifTbl = vmTableCreate 1 VM_VSPACE_STD (CC_IF_WARM_FRAMES * CC_POOL_IF_STRIDE)
     let slabTbl = vmTableCreate 1 VM_VSPACE_LARGE CC_SLAB_WARM
     { Raw = raw
-      Thm = ccThmSoaOfPool raw
+      Thm = { Pages = Array.create 1 (ccThmSoaOfPool raw) }
       Rw = Array.create 1 { Head = (ccRwSoaOfPool raw).Head; Keys = Array.create EG_RW_CAP { Hashes = Array.zeroCreate 0 } }
       Auto = Array.create 1 (ccAutoSoaOfPool raw)
       Conditions = Array.create 1 { Meta = ccCondFnMetaSoaOfPool raw; Rows = Array.create COND_FN_CAP (ccCondPremSoaOfPool raw); Edges = ccCondEdgeSoaOfPool raw; Links = Array.zeroCreate COND_OB_CAP }
@@ -942,6 +953,7 @@ type ReqLetTrackSoA : struct = {
 }
 
 let rlTrackSoaCreate (slots: int) : ReqLetTrackSoA =
+    require (slots >= 0)
     let ar = Arena.create ((slots + 8) * 10 + 16)
     let h0 : View<int> = Arena.alloc ar slots
     let h1 : View<int> = Arena.alloc ar slots
@@ -1154,7 +1166,9 @@ let ccSnapshotPayload (op: CcSnapshotOp) (srcF: FEnvStore) (srcR: RelEnvStore) (
             CcSnapshotOp.Measure
         else op
     let egOp =
-        if op = CcSnapshotOp.Restore && dstR.Raw.[egHdrIdx EgHeaderSlot.MutSeq] = rel.[egHdrIdx EgHeaderSlot.MutSeq] && dstR.Raw.[egHdrIdx EgHeaderSlot.Cnt] = egCnt then
+        let seqSlot = egHdrIdx EgHeaderSlot.MutSeq
+        let cntSlot = egHdrIdx EgHeaderSlot.Cnt
+        if seqSlot >= 0 && seqSlot < dstR.Raw.Length && cntSlot >= 0 && cntSlot < dstR.Raw.Length && op = CcSnapshotOp.Restore && dstR.Raw.[seqSlot] = rel.[egHdrIdx EgHeaderSlot.MutSeq] && dstR.Raw.[cntSlot] = egCnt then
             CcSnapshotOp.Measure
         else op
     let mutable pos = start

@@ -43,7 +43,7 @@ let pkVerifyAbsBound (innerN: int) (boundN: int) (isStrict: bool) (src: int arra
         let mutable anyVar = false
         let mutable i = 0
         while i < meta.[2] do
-            if terms.Coeffs.[i] <> 0 then anyVar <- true
+            if i >= terms.Coeffs.Length || terms.Coeffs.[i] <> 0 then anyVar <- true
             i <- i + 1
         if not anyVar then
             let d = meta.[1]
@@ -1731,7 +1731,7 @@ let pkExtractLinearSensitivity (fi: int) (src: int array) (tok: TokenSoA) (ast: 
             meta.[1] <- 0
             meta.[2] <- 0
             pkAccumLinear retExpr 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 terms meta (Array.zeroCreate 0) 0
-            if meta.[0] <> 0 then
+            if meta.[0] <> 0 && meta.[2] >= 0 && meta.[2] <= terms.Keys.Length && meta.[2] <= terms.Coeffs.Length then
                 let mutable c0 = 0
                 let mutable i = 0
                 while i < meta.[2] do
@@ -1850,7 +1850,7 @@ let pkExtractGaussianBody (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                     meta.[1] <- 0
                     meta.[2] <- 0
                     pkAccumLinear valArg 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 terms meta (Array.zeroCreate 0) 0
-                    if meta.[0] = 0 then false
+                    if meta.[0] = 0 || meta.[2] < 0 || meta.[2] > terms.Keys.Length || meta.[2] > terms.Coeffs.Length then false
                     else
                         let mutable c0 = 0
                         let mutable i = 0

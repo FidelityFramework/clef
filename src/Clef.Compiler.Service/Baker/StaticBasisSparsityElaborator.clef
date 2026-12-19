@@ -95,10 +95,14 @@ let sbIsCanon (cls: int) (r: int) (c: int) : bool =
 
 /// Packed slot of entry `(r, c)` of a `k1 × k2` tensor of class `cls`, or `-1` when structurally zero / out of range.
 let sbSlotAt (cls: int) (k1: int) (k2: int) (r: int) (c: int) : int =
-    if r < 0 || c < 0 || r >= k1 || c >= k2 then -1
-    elif cls = SB_SYM_DENSE then r * k2 + c
-    elif k1 <> k2 || k1 > SB_MAX_ARITY || cls < SB_SYM_ZERO || cls > SB_SYM_DENSE then -1
-    else sbSlotIndex k1 cls r c
+    ensure fun slot -> slot >= -1 && slot < SB_MAX_ENTRIES
+    if r < 0 || c < 0 || r >= k1 || c >= k2 || k1 > SB_MAX_ARITY || k2 > SB_MAX_ARITY then -1
+    else
+        let slot =
+            if cls = SB_SYM_DENSE then r * k2 + c
+            elif k1 <> k2 || cls < SB_SYM_ZERO || cls > SB_SYM_DENSE then -1
+            else sbSlotIndex k1 cls r c
+        if slot >= 0 && slot < SB_MAX_ENTRIES then slot else -1
 
 // ---- Field-name tokens ---------------------------------------------------
 
@@ -161,14 +165,14 @@ let sbInternRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: int 
     let mutable found = -1
     let mutable i = 0
     while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
-        if sym.Raw.[(symSlot SymRegion.RecFlagsBase) + i] = flags && _sRec.FldCnt.[i] = fCnt && fCnt > 0 && _sRecFld.Ty.[_sRec.FldStart.[i]] = compTy then found <- i
+        if gfKeyAt sym i = flags && _sRec.FldCnt.[i] = fCnt && fCnt > 0 && _sRecFld.Ty.[_sRec.FldStart.[i]] = compTy then found <- i
         i <- i + 1
     if found >= 0 then (int TypeRange.RecBase) + found
     else
         let names : int array = Array.create SB_MAX_ENTRIES (-1)
         let picked = sbPickFieldToks src tok st names
         let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
-        if cnt < 0 || cnt >= 1000 || cnt >= SYM_REC_FLAGS_CAP || fCnt < 1 || fCnt > SB_MAX_ENTRIES || fldStart < 0 || fldStart + fCnt > SYM_REC_FLD_CAP then (int PrimType.Unknown)
+        if cnt < 0 || cnt >= SYM_REC_CAP || cnt >= SYM_REC_FLAGS_CAP || fCnt < 1 || fCnt > SB_MAX_ENTRIES || fldStart < 0 || fldStart + fCnt > SYM_REC_FLD_CAP then (int PrimType.Unknown)
         else
             let ri = cnt
             st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
@@ -179,7 +183,7 @@ let sbInternRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: int 
             _sRec.FldCnt.[ri] <- fCnt
             _sRec.DeclNode.[ri] <- -1
             _sRec.OwnerMod.[ri] <- 0
-            sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- flags
+            gfStoreKey sym ri flags
             if ri < SYM_REC_INV_CAP then sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- 0
             let mutable f = 0
             while f < fCnt do
@@ -199,7 +203,7 @@ let sbFindByFlags (flags: int) (sym: SymStore) (st: int array) : int =
     let mutable found = -1
     let mutable i = 0
     while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
-        if sym.Raw.[(symSlot SymRegion.RecFlagsBase) + i] = flags then found <- i
+        if gfKeyAt sym i = flags then found <- i
         i <- i + 1
     found
 
@@ -696,12 +700,13 @@ let rec sbIsCheap (n: int) (ast: AstSoA) (sym: SymStore) (depth: int) : bool =
 /// else a variable bound by a fresh `let` appended to `lets` (count in `cnt.[0]`).
 let sbBindOperandEx (force: bool) (n: int) (ty: int) (tmpTok: int) (lets: int array) (cnt: int array) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     require (cnt.Length >= 1)
-    if (not force && sbIsCheap n ast sym 0) || tmpTok < 0 || cnt.[0] < 0 || cnt.[0] >= lets.Length then n
+    let index = cnt.[0]
+    if (not force && sbIsCheap n ast sym 0) || tmpTok < 0 || index < 0 || index >= lets.Length then n
     else
         let l = allocAst ast st (int NodeKind.Let) tmpTok 0 (-1) n ty
         ast.Ty.[l] <- nodeIndex ((int PrimType.Unit))
-        lets.[cnt.[0]] <- l
-        cnt.[0] <- cnt.[0] + 1
+        lets.[index] <- l
+        cnt.[0] <- index + 1
         let v = allocAst ast st (int NodeKind.Var) tmpTok 0 0 0 0
         ast.Ty.[v] <- nodeIndex (ty)
         v
@@ -785,9 +790,9 @@ let sbElabProducts (o: int) (ty: int) (mode: int) (lN0: int) (lTy: int) (rN0: in
     let fp : int array = Array.create SB_MAX_ENTRIES (-1)
     if mode = 2 then
         let mutable i = 0
-        while i < k1 do
+        while i < k1 && i < SB_MAX_ARITY do
             let mutable m = 0
-            while m < kIn do
+            while m < kIn && m < SB_MAX_ARITY do
                 let mutable acc = -1
                 let mutable l = 0
                 while l < kIn do
@@ -802,12 +807,12 @@ let sbElabProducts (o: int) (ty: int) (mode: int) (lN0: int) (lTy: int) (rN0: in
         // Materialize FP once as a dense temporary so every output entry reads it instead of re-evaluating it.
         let fpTy = sbPackedTy SB_SYM_DENSE (sbRowTagOf sym lTy) (sbColTagOf sym lTy) (tcAstTok ast o 0) src tok ast sym st
         let fpTok = tmp.[SB_ROLE_FP]
-        if fpTok >= 0 && fpTy <> (int PrimType.Unknown) && cnt.[0] < lets.Length then
+        if kIn >= 0 && kIn <= SB_MAX_ARITY && k1 >= 0 && k1 <= SB_MAX_ARITY && fpTok >= 0 && fpTy <> (int PrimType.Unknown) && cnt.[0] < lets.Length then
             let fpVals : int array = Array.create SB_MAX_ENTRIES (-1)
             let mutable q = 0
-            while q < k1 do
+            while q < k1 && q < SB_MAX_ARITY do
                 let mutable m = 0
-                while m < kIn do
+                while m < kIn && m < SB_MAX_ARITY && q * kIn + m >= 0 && q * kIn + m < fpVals.Length do
                     fpVals.[q * kIn + m] <- fp.[q * SB_MAX_ARITY + m]
                     m <- m + 1
                 q <- q + 1
@@ -815,21 +820,21 @@ let sbElabProducts (o: int) (ty: int) (mode: int) (lN0: int) (lTy: int) (rN0: in
             if sbSetPackedLit fpN fpTy fpVals (k1 * kIn) src tok ast ex sym st then
                 let fpV = sbBindOperandEx true fpN fpTy fpTok lets cnt ast sym st
                 let mutable q2 = 0
-                while q2 < k1 do
+                while q2 < k1 && q2 < SB_MAX_ARITY do
                     let mutable m = 0
-                    while m < kIn do
+                    while m < kIn && m < SB_MAX_ARITY do
                         fp.[q2 * SB_MAX_ARITY + m] <- if fp.[q2 * SB_MAX_ARITY + m] >= 0 then sbReadSlot fpV (q2 * kIn + m) fpTy src tok ast ex sym st else -1
                         m <- m + 1
                     q2 <- q2 + 1
     let mutable r = 0
-    while r < k1 do
+    while r < k1 && r < SB_MAX_ARITY do
         let mutable c = 0
         while c < k2 do
             if sbIsCanon cls r c then
                 let slot = sbSlotAt cls k1 k2 r c
                 let mutable acc = -1
                 let mutable m = 0
-                while m < kIn do
+                while m < kIn && m < SB_MAX_ARITY do
                     if mode = 2 then
                         let a = fp.[r * SB_MAX_ARITY + m]
                         let b = sbEntry lN lTy c m gb src tok ast ex sym st
@@ -844,7 +849,7 @@ let sbElabProducts (o: int) (ty: int) (mode: int) (lN0: int) (lTy: int) (rN0: in
                 if slot >= 0 && slot < vals.Length then vals.[slot] <- acc
             c <- c + 1
         r <- r + 1
-    sbFinishLit o ty vals n lets cnt.[0] src tok ast ex sym st
+    k1 >= 0 && k1 <= SB_MAX_ARITY && k2 >= 0 && k2 <= SB_MAX_ARITY && kIn >= 0 && kIn <= SB_MAX_ARITY && sbFinishLit o ty vals n lets cnt.[0] src tok ast ex sym st
 
 /// True iff `(p, s)` is the identity signed permutation on `k` slots (`false` for an arity outside the arrays).
 let sbIsIdentityReorient (k: int) (p: int array) (s: int array) : bool =
@@ -927,11 +932,11 @@ let sbElabNode (o: int) (g: GeometricFrameStore) (frameNode: int array) (src: in
             let pTy = if lp then lt else rt
             let sN = if lp then rN else lN
             let mutable s = 0
-            while s < n do
+            while s < n && s < vals.Length do
                 let e = sbReadSlot pN s pTy src tok ast ex sym st
                 if e >= 0 then vals.[s] <- (if lp then gfBin op e sN fTy ast st else gfBin op sN e fTy ast st)
                 s <- s + 1
-            sbFinishLit o ty vals n lets cnt.[0] src tok ast ex sym st
+            s = n && sbFinishLit o ty vals n lets cnt.[0] src tok ast ex sym st
     elif sbIsPendingReorient o src tok ast ex sym st then
         let callee = ast.F1.[o].Idx
         let memT = ast.F2.[callee].Idx

@@ -4204,8 +4204,9 @@ let ceElabStaticMap (stmts: int array) (idx: int) (cnt: int) (modId: int) (src: 
                     let unpackStmts : int array = Array.create CE_STATIC_MAP_CAP (-1)
                     let unpackCnt : int array = Array.zeroCreate 1
                     let mid = k / 2
-                    let leftTopTok = if mid = 1 then pats.[0] else cePickStaticTmp used usedCnt pats k userBody src tok ast ex st
-                    let rightTopTok = if k - mid = 1 then pats.[mid] else cePickStaticTmp used usedCnt pats k userBody src tok ast ex st
+                    // For k >= 4 both halves contain at least two sources.
+                    let leftTopTok = cePickStaticTmp used usedCnt pats k userBody src tok ast ex st
+                    let rightTopTok = cePickStaticTmp used usedCnt pats k userBody src tok ast ex st
                     if leftTopTok < 0 || rightTopTok < 0 then -1
                     else
                         let leftN = ceBuildMergeTree 0 mid leftTopTok mrgFi args pats k userBody used usedCnt unpackStmts unpackCnt 8 src tok ast ex sym st

@@ -3678,7 +3678,7 @@ let csExpandCoupledStep (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (
                         vExpInst.[miP] <-
                             if btP >= 0 then
                                 let bI = csFindTpIdx tpStart tpCnt src sym (tokStart tok btP) (tokLen tok btP)
-                                if bI >= 0 then vSlice.[bI] else expP
+                                if bI >= 0 && bI < vSlice.Length then vSlice.[bI] else expP
                             else csSubstTypeAst expP offsV lensV vSlice tpCnt src tok ast ex st 0
                         miP <- miP + 1
                     if isRelP = 0 then
@@ -3734,7 +3734,7 @@ let csExpandCoupledStep (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (
                     let instR =
                         if btR >= 0 then
                             let bI = csFindTpIdx tpStart tpCnt src sym (tokStart tok btR) (tokLen tok btR)
-                            if bI >= 0 then vSlice.[bI] else expR
+                            if bI >= 0 && bI < vSlice.Length then vSlice.[bI] else expR
                         else csSubstTypeAst expR offsV lensV vSlice tpCnt src tok ast ex st 0
                     let mutable dupR = false
                     let mutable dk = 0

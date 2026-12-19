@@ -851,7 +851,10 @@ let dsmPush (c: DsmCtx) (n: int) : unit =
 
 /// Materializes list `l` as a `Block` (unit when empty).
 let dsmListBlock (c: DsmCtx) (l: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
-    if l < 0 || l >= DSM_LIST_CAP || c.LsCnt.[l] <= 0 then
+    if l >= c.LsCnt.Length || l >= c.LsHead.Length then
+        dsmFail c
+        -1
+    elif l < 0 || l >= DSM_LIST_CAP || c.LsCnt.[l] <= 0 then
         let u = dsmUnit ast st
         if u < 0 then dsmFail c
         u
@@ -860,12 +863,13 @@ let dsmListBlock (c: DsmCtx) (l: int) (ast: AstSoA) (ex: int array) (st: int arr
         let items : int array = Array.zeroCreate cnt
         let mutable cell = c.LsHead.[l]
         let mutable i = 0
-        while i < cnt && cell >= 0 && cell < DSM_CELL_CAP do
+        while i < cnt && cell >= 0 && cell < DSM_CELL_CAP && cell < c.CellNode.Length && cell < c.CellNext.Length do
             invariant (0 <= i && i <= cnt)
             decreases (cnt - i)
             items.[i] <- c.CellNode.[cell]
             cell <- c.CellNext.[cell]
             i <- i + 1
+        if i <> cnt then dsmFail c
         dsmBlockOk c items i ast ex st
 
 /// Moves the emission point to the list of state `s` (allocating it on first use).
@@ -897,7 +901,8 @@ let dsmAllocName (c: DsmCtx) (t: int) (fl: int) (tok: TokenSoA) : int =
     if t < 0 then -1
     else
         let n = c.W.[DSM_NAME_CNT]
-        if n < 0 || n >= DSM_NAME_CAP then
+        if n < 0 || n >= DSM_NAME_CAP ||
+           n >= c.NmOff.Length || n >= c.NmLen.Length || n >= c.NmTok.Length || n >= c.NmFlag.Length || n >= c.NmTy.Length || n >= c.NmMask.Length || n >= c.NmSlot.Length || n >= c.NmWords.Length then
             dsmFail c
             -1
         else
@@ -1277,7 +1282,8 @@ let rec dsmCollectLexical (c: DsmCtx) (n: int) (chkN: int) (sc: int array) (scTo
                 let t = ast.F1.[n].Idx
                 if t >= 0 then
                     let found = dsmLookupScope c sc 0 scTop t tok src
-                    if found >= 0 then
+                    if found >= c.NmFlag.Length then dsmFail c
+                    elif found >= 0 then
                         dsmSetBind c n found
                         if chkOk && k = (int NodeKind.Var) then dsmRecordTy c found ast.Ty.[chkN].Idx
                         if k = (int NodeKind.AssignVar) && (c.NmFlag.[found] &&& (DSM_NF_CAP ||| DSM_NF_BODY_PARAM)) <> 0 then
@@ -1288,7 +1294,8 @@ let rec dsmCollectLexical (c: DsmCtx) (n: int) (chkN: int) (sc: int array) (scTo
                             let _sLoc = sym.Core.Loc
                             let existing = dsmFindCapName c t tok src
                             let ci = if existing >= 0 then existing else dsmAllocName c t DSM_NF_CAP tok
-                            if ci >= 0 then
+                            if ci >= c.NmFlag.Length then dsmFail c
+                            elif ci >= 0 then
                                 dsmRecordTy c ci _sLoc.Ty.[li]
                                 let slotInfo = _sLoc.SlotInfo.[li]
                                 let lk = toLocKind _sLoc.Kind.[li]
@@ -1679,7 +1686,8 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dBindIdx: int) (dTok:
                     invariant (0 <= j && j <= ar)
                     decreases (ar - j)
                     let ni = dsmGetBind c (dsmLetTupKey s j)
-                    if ni >= 0 && ni < DSM_NAME_CAP && c.NmSlot.[ni] >= 0 then
+                    if ni >= c.NmSlot.Length || ni >= c.NmTok.Length || ni >= c.NmTy.Length then dsmFail c
+                    elif ni >= 0 && ni < DSM_NAME_CAP && c.NmSlot.[ni] >= 0 then
                         let v = dsmVar c.NmTok.[ni] ast st
                         dsmPush c (dsmStoreVal c c.NmSlot.[ni] c.NmTy.[ni] v src tok ast ex sym st)
                     j <- j + 1
@@ -1758,7 +1766,7 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dBindIdx: int) (dTok:
         elif (isFor && (dsmCut ast.F2.[n].Idx src tok ast ex sym st || dsmCut ast.F3.[n].Idx src tok ast ex sym st))
             || ((not isFor) && dsmCut ast.F1.[n].Idx src tok ast ex sym st) then dsmFail c
         else
-            let varSlot = if isFor && varBind >= 0 && varBind < DSM_NAME_CAP then c.NmSlot.[varBind] else -1
+            let varSlot = if isFor && varBind >= 0 && varBind < DSM_NAME_CAP && varBind < c.NmSlot.Length then c.NmSlot.[varBind] else -1
             let hiSlot = if isFor && dsmEmitting c then dsmHiddenSlot c else -1
             if isFor then
                 // Induction variable and bound are spilled once at loop entry.
@@ -1801,7 +1809,7 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dBindIdx: int) (dTok:
                 let bodyBlk = dsmListBlock c bodyList ast ex st
                 let hIf = if cond < 0 || bodyBlk < 0 then -1 else allocAst ast st (int NodeKind.If) cond bodyBlk (-1) 0 0
                 let d = c.W.[DSM_DEFER_CNT]
-                if hIf < 0 || d < 0 || d >= DSM_DEFER_CAP then dsmFail c
+                if hIf < 0 || d < 0 || d >= DSM_DEFER_CAP || d >= c.DefIf.Length || d >= c.DefList.Length then dsmFail c
                 else
                     c.DefIf.[d] <- hIf
                     c.DefList.[d] <- exitList

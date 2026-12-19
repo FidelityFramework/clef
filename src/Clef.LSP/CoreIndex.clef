@@ -203,7 +203,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                 let lineSpan : int array = Array.zeroCreate 2
                 let mutable count = 0
                 let addEntry (kind: CoreSymKind) (fId: int) (mo: int) (ml: int) (no: int) (nl: int) : unit =
-                    if count < CORE_IDX_CAP && no >= 0 && nl > 0 && no + nl <= cLen then
+                    if count >= 0 && count < CORE_IDX_CAP && no >= 0 && nl > 0 && no + nl <= cLen then
                         let fIdx = lspCoreFindFileIdx fileSpans fileCnt no
                         let fStart = if fIdx >= 0 && fIdx < fileSpans.Start.Length then fileSpans.Start.[fIdx].Pos else 0
                         lspCoreLineTrimSpan src cLen no lineSpan
@@ -247,7 +247,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                         let mnl = _sMod.NameLen.[iMod]
                         let mutable dupMod = false
                         let mutable ck = 0
-                        while ck < count && not dupMod do
+                        while ck < count && ck < CORE_IDX_CAP && not dupMod do
                             if symKind.[ck] = (int CoreSymKind.Mod) && bytesEq src nameOff.[ck] nameLen.[ck] src mno mnl then
                                 dupMod <- true
                             ck <- ck + 1
@@ -535,13 +535,13 @@ let lspCoreEmitSignatureHelp (resp: int array) (rpos: int array) (coreIdx: LspCo
             bufEmitStr resp rpos "\""
             let mutable matchTi = -1
             let mutable ti = 0
-            while ti < tbl.Count && matchTi < 0 do
+            while ti < tbl.Count && ti < DOC_TAG_CAP && matchTi < 0 do
                 if bytesEqLit tbl.TagBuf tbl.TagOff.[ti] tbl.TagLen.[ti] "param" &&
                    tbl.TgtLen.[ti] > 0 &&
                    bytesEq coreIdx.Src pNameOff.[pi] pNameLen.[pi] tbl.TagBuf tbl.TgtOff.[ti] tbl.TgtLen.[ti] then
                     matchTi <- ti
                 ti <- ti + 1
-            if matchTi >= 0 && tbl.BodyLen.[matchTi] > 0 then
+            if matchTi >= 0 && matchTi < DOC_TAG_CAP && tbl.BodyLen.[matchTi] > 0 then
                 bufEmitStr resp rpos ",\"documentation\":{\"kind\":\"markdown\",\"value\":\""
                 bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[matchTi] tbl.BodyLen.[matchTi]
                 bufEmitStr resp rpos "\"}"

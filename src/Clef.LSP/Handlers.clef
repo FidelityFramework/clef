@@ -1802,13 +1802,13 @@ let lspEmitUserFnSignatureHelp (resp: int array) (rpos: int array) (fi: int) (ac
         bufEmitStr resp rpos "\""
         let mutable matchTi = -1
         let mutable ti = 0
-        while ti < tbl.Count && matchTi < 0 do
+        while ti < tbl.Count && matchTi < 0 && ti < DOC_TAG_CAP do
             if bytesEqLit tbl.TagBuf tbl.TagOff.[ti] tbl.TagLen.[ti] "param" &&
                tbl.TgtLen.[ti] > 0 &&
                bytesEq sigBuf pNameOff.[pi] pNameLen.[pi] tbl.TagBuf tbl.TgtOff.[ti] tbl.TgtLen.[ti] then
                 matchTi <- ti
             ti <- ti + 1
-        if matchTi >= 0 && tbl.BodyLen.[matchTi] > 0 then
+        if matchTi >= 0 && matchTi < DOC_TAG_CAP && tbl.BodyLen.[matchTi] > 0 then
             bufEmitStr resp rpos ",\"documentation\":{\"kind\":\"markdown\",\"value\":\""
             bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[matchTi] tbl.BodyLen.[matchTi]
             bufEmitStr resp rpos "\"}"

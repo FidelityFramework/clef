@@ -2143,64 +2143,86 @@ prove cc_thm_probe_stride_bounds (bucket: int) (p: int) =
     let b = ((bucket + p) &&& 1023) * 4
     ensure (0 <= b && b <= 4092 && b + 4 <= THM_CAP)
 
-/// O(1) 4-way SIMD SwissTable lookup in pooled SoA `PhgTheoremStore` inside `ccPool` (1024 buckets x 4 slots).
-/// Probes up to 16 cache-line-aligned 4-wide buckets (64 slots) via `Simd.matchEq4` + `Bits.ctz`.
+/// Probe each page, including after a selective invalidation left holes.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.revision@0239
 /// Return a candidate verdict and slot. Only a successful replay counts as a hit.
 let ccThmLookup (ccPool: CcPoolStore) (thmId: int) (premiseFp: int) (bodyFp: int) (outFlags: int array) : int =
     require (outFlags.Length >= 1)
     ensure fun r -> r >= -1 && r <= (int ProofOutcome.Refuted)
     if ccPool.Raw.Length < CC_POOL_LEN || thmId = 0 || ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)] <= 0 then -1
     else
-        let thm = ccPool.Thm
+        let pages = ccPool.Thm.Pages
         let hMix = thmId ^^^ (premiseFp * 1099511628211)
         let b0 = ((hMix ^^^ (Bits.shrUnsigned hMix 17) ^^^ (Bits.shrUnsigned hMix 33)) &&& 1023) * 4
         let mutable found = -1
-        let mutable p = 0
-        while p < 16 && found < 0 do
-            invariant (0 <= p && p <= 16)
-            decreases (16 - p)
-            let b = (b0 + p * 4) &&& 4095
-            let mutable m = Simd.matchEq4 thm.Id b thmId
-            while m <> 0 && found < 0 do
-                let lane = Bits.ctz m
-                if lane >= 0 && lane < 4 then
-                    let idx = b + lane
-                    if idx < thm.Id.Length && thm.PremiseFp.[idx] = premiseFp && thm.BodyFp.[idx] = bodyFp then
-                        let v = thm.Verdict.[idx]
-                        if v >= 0 && v <= (int ProofOutcome.Refuted) then
-                            outFlags.[0] <- idx
-                            found <- v
-                m <- m &&& (m - 1)
-            p <- p + 1
+        let mutable cursor = 0
+        while cursor < pages.Length && found < 0 do
+            invariant (0 <= cursor && cursor <= pages.Length)
+            decreases (pages.Length - cursor)
+            let page = cursor
+            let thm = pages.[page]
+            let mutable p = 0
+            while p < 16 && found < 0 do
+                invariant (0 <= p && p <= 16)
+                decreases (16 - p)
+                let b = (b0 + p * 4) &&& 4095
+                let mutable m = Simd.matchEq4 thm.Id b thmId
+                while m <> 0 && found < 0 do
+                    let lane = Bits.ctz m
+                    if lane >= 0 && lane < 4 then
+                        let idx = b + lane
+                        if idx < thm.Id.Length && thm.PremiseFp.[idx] = premiseFp && thm.BodyFp.[idx] = bodyFp then
+                            let v = thm.Verdict.[idx]
+                            if v >= 0 && v <= (int ProofOutcome.Refuted) then
+                                outFlags.[0] <- page * THM_CAP + idx
+                                found <- v
+                    m <- m &&& (m - 1)
+                p <- p + 1
+            cursor <- cursor + 1
         if found >= -1 && found <= (int ProofOutcome.Refuted) then found else -1
 
-/// O(1) 4-way SIMD SwissTable insert with 16-bucket probing (64 slots) & 4-way replacement on hard ceiling overflow.
+/// A full probe sequence needs another page. Never replace a live verdict
+/// or mistake local collisions for exhaustion of the proof store.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.incomplete@0239
 let ccThmInsert (ccPool: CcPoolStore) (thmId: int) (premiseFp: int) (bodyFp: int) (verdict: ProofOutcome) (thmKind: int) (flags: int) : unit =
     require (verdict = ProofOutcome.Proved || verdict = ProofOutcome.Refuted)
     if ccPool.Raw.Length >= CC_POOL_LEN && thmId <> 0 then
-        let thm = ccPool.Thm
+        let pages = ccPool.Thm.Pages
         let hMix = thmId ^^^ (premiseFp * 1099511628211)
         let b0 = ((hMix ^^^ (Bits.shrUnsigned hMix 17) ^^^ (Bits.shrUnsigned hMix 33)) &&& 1023) * 4
         let mutable slot = -1
-        let mutable p = 0
-        while p < 16 && slot < 0 do
-            invariant (0 <= p && p <= 16)
-            decreases (16 - p)
-            let bp = (b0 + p * 4) &&& 4095
-            let mp = Simd.matchEq4 thm.Id bp 0
-            if mp <> 0 then
-                let lp = Bits.ctz mp
-                if lp >= 0 && lp < 4 then slot <- bp + lp
-            p <- p + 1
-        let isNew = slot >= 0
-        if not isNew then
+        let mutable page = 0
+        let mutable cursor = 0
+        while cursor < pages.Length && slot < 0 do
+            invariant (0 <= cursor && cursor <= pages.Length)
+            decreases (pages.Length - cursor)
+            page <- cursor
+            let thm = pages.[page]
+            let mutable p = 0
+            while p < 16 && slot < 0 do
+                invariant (0 <= p && p <= 16)
+                decreases (16 - p)
+                let bp = (b0 + p * 4) &&& 4095
+                let mp = Simd.matchEq4 thm.Id bp 0
+                if mp <> 0 then
+                    let lp = Bits.ctz mp
+                    if lp >= 0 && lp < 4 then slot <- bp + lp
+                p <- p + 1
+            cursor <- cursor + 1
+        if slot < 0 then
+            let backing : int array = Array.zeroCreate (THM_STRIDE * THM_CAP)
+            let next = Array.create (pages.Length + 1) (phgThmSoaOfStore backing)
+            Array.blit pages 0 next 0 pages.Length
+            ccPool.Thm.Pages <- next
+            page <- pages.Length
+            slot <- b0
+        let target = ccPool.Thm.Pages.[page]
+        check (thmSoaSlotValid target slot) then
+            phgThmSoaWriteRow target slot thmId premiseFp bodyFp (int verdict) thmKind 0 flags
+            ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)] + 1
+        else
             ccPool.Raw.[(ccPoolSlot CcPoolRegion.SatCnt)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.SatCnt)] + 1
             ccPool.Raw.[(ccPoolSlot CcPoolRegion.SatMask)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.SatMask)] ||| (int SatMaskBit.Thm)
-            slot <- b0 + (ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)] &&& 3)
-        check (thmSoaSlotValid thm slot) then
-            phgThmSoaWriteRow thm slot thmId premiseFp bodyFp (int verdict) thmKind 0 flags
-            if isNew then ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)] + 1
-        else ()
 
 /// Grow only when a new key or incidence exceeds the current allocation.
 /// @spec-rule: rule.saturation.unbounded@0239

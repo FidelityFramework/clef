@@ -310,7 +310,7 @@ let rec csValidateTypePat (patN: int) (ownerKind: CsOwnerKind) (ownerId: int) (s
                         // Constructed/nominal pattern atom `C`: reject unbound type variables (`CCS8511`, §4.1.2)
                         // and enforce symmetric outer-parametric invariance against every `M ∈ S_{'T}` on reachable rows `rIn`!
                         let patTpMask = csCollectTpMask expPat tpStart tpCnt src tok ast ex sym 0
-                        if (patTpMask &&& (1 <<< 29)) <> 0 then
+                        if scrutTpIdx < 0 || scrutTpIdx >= CS_MAX_TP || (patTpMask &&& (1 <<< 29)) <> 0 then
                             let errT = if (int ast.Kind.[patN]) = (int NodeKind.TyNamed) then ast.F1.[patN].Idx else ex.[scrutStart]
                             csRecordDiag (tokStart tok errT) (tokLen tok errT) (int DiagKind.CsInvalidMember) sym st
                             false
@@ -711,40 +711,44 @@ let rec csTypeAstHashRec (tyN: int) (envOffs: int array) (envLens: int array) (e
                 (hArr ^^^ csTypeAstHashRec ex.[aStart] envOffs envLens envArgs envPrevS envPrevE envScope fStart fEnd envTop src tok ast ex sym (depth + 1)) * 16777619
             elif isMeas = 0 && ast.F5.[o] = 0 && nt >= 0 && sym.Raw.Length >= (symSlot SymRegion.AbbrevBase) + SYM_ABBREV_CAP * SYM_ABBREV_STRIDE && csFindAbbrevForNamed tyN src tok ast ex sym >= 0 then
                 let abId = csFindAbbrevForNamed tyN src tok ast ex sym
-                let ao = abId
-                let rhsN = _sAbbrev.C2.[ao]
-                let abTpS = _sAbbrev.C3.[ao]
-                let abTpC = _sAbbrev.C4.[ao]
-                if toAbbrevCycleState _sAbbrev.C7.[ao] = AbbrevCycleState.Acyclic && rhsN >= 0 then
-                    if abTpC = 0 then
-                        let savedScH0 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csAbbrevLexScope sym.Raw.[(symSlot SymRegion.AbbrevOwnerBase) + abId]
-                        let rH0 = csTypeAstHashRec rhsN envOffs envLens envArgs envPrevS envPrevE envScope 0 0 envTop src tok ast ex sym (depth + 1)
-                        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScH0
-                        rH0
-                    elif abTpC > 0 && abTpC <= CS_MAX_TP && aCnt >= abTpC && envTop + abTpC <= 128 then
-                        let savedScH1 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                        let ns = envTop
-                        let ne = envTop + abTpC
-                        let mutable ti = 0
-                        while ti < abTpC do
-                            invariant (0 <= ti && ti <= abTpC)
-                            decreases (abTpC - ti)
-                            envOffs.[ns + ti] <- _sTParam.Off.[abTpS + ti]
-                            envLens.[ns + ti] <- _sTParam.Len.[abTpS + ti]
-                            envArgs.[ns + ti] <- ex.[aStart + ti]
-                            envPrevS.[ns + ti] <- fStart
-                            envPrevE.[ns + ti] <- fEnd
-                            envScope.[ns + ti] <- savedScH1
-                            ti <- ti + 1
-                        if 0 <= ns && ns <= ne && ne <= 128 then
-                            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csAbbrevLexScope sym.Raw.[(symSlot SymRegion.AbbrevOwnerBase) + abId]
-                            let rH1 = csTypeAstHashRec rhsN envOffs envLens envArgs envPrevS envPrevE envScope ns ne ne src tok ast ex sym (depth + 1)
-                            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScH1
-                            rH1
+                let ownerSlot = symSlot SymRegion.AbbrevOwnerBase + abId
+                if abId < 0 || abId >= SYM_ABBREV_CAP || ownerSlot < 0 || ownerSlot >= sym.Raw.Length then (2166136261 ^^^ k) * 16777619
+                else
+                    let ao = abId
+                    let abScope = csAbbrevLexScope sym.Raw.[ownerSlot]
+                    let rhsN = _sAbbrev.C2.[ao]
+                    let abTpS = _sAbbrev.C3.[ao]
+                    let abTpC = _sAbbrev.C4.[ao]
+                    if toAbbrevCycleState _sAbbrev.C7.[ao] = AbbrevCycleState.Acyclic && rhsN >= 0 then
+                        if abTpC = 0 then
+                            let savedScH0 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+                            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- abScope
+                            let rH0 = csTypeAstHashRec rhsN envOffs envLens envArgs envPrevS envPrevE envScope 0 0 envTop src tok ast ex sym (depth + 1)
+                            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScH0
+                            rH0
+                        elif abTpC > 0 && abTpC <= CS_MAX_TP && aCnt >= abTpC && envTop + abTpC <= 128 then
+                            let savedScH1 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+                            let ns = envTop
+                            let ne = envTop + abTpC
+                            let mutable ti = 0
+                            while ti < abTpC do
+                                invariant (0 <= ti && ti <= abTpC)
+                                decreases (abTpC - ti)
+                                envOffs.[ns + ti] <- _sTParam.Off.[abTpS + ti]
+                                envLens.[ns + ti] <- _sTParam.Len.[abTpS + ti]
+                                envArgs.[ns + ti] <- ex.[aStart + ti]
+                                envPrevS.[ns + ti] <- fStart
+                                envPrevE.[ns + ti] <- fEnd
+                                envScope.[ns + ti] <- savedScH1
+                                ti <- ti + 1
+                            if 0 <= ns && ns <= ne && ne <= 128 then
+                                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- abScope
+                                let rH1 = csTypeAstHashRec rhsN envOffs envLens envArgs envPrevS envPrevE envScope ns ne ne src tok ast ex sym (depth + 1)
+                                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScH1
+                                rH1
+                            else (2166136261 ^^^ k) * 16777619
                         else (2166136261 ^^^ k) * 16777619
                     else (2166136261 ^^^ k) * 16777619
-                else (2166136261 ^^^ k) * 16777619
             else
                 let mutable h = (2166136261 ^^^ k) * 16777619
                 let cTagH = if isMeas = 0 then csResolveNominalOwnerTag tyN src tok ast ex sym else 0
@@ -1417,7 +1421,8 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
         let mTok = ast.F5.[o]
         let mOff = if mTok >= 0 then tokStart tok mTok else 0
         let mLen = if mTok >= 0 then tokLen tok mTok else 5
-        if depth > 16 || tpCnt > CS_MAX_TP || armCnt > CS_MAX_ARMS then
+        if depth > 16 || tpCnt > CS_MAX_TP || armCnt > CS_MAX_ARMS ||
+           (hasParentSpace && (pRowCnt < 0 || pRowCnt > CS_MAX_ROWS || pRowCnt > pWorldMask.Length)) then
             csRecordDiag mOff mLen (int DiagKind.CsResourceBudget) sym st
         else
             // 1. Identify constrained typars of owner declaration (when `tpCnt = 0`, `constrainedMask = 0` so Step 2 still emits `CCS8512`!)
@@ -1457,7 +1462,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                 if hasParentSpace then
                     phgBitsetCopy rIn pRIn CS_UNIV_WORDS
                     let mutable u = 0
-                    while u < rowCnt do
+                    while u < rowCnt && u < CS_MAX_ROWS && u < pWorldMask.Length do
                         invariant (0 <= u)
                         decreases (rowCnt - u)
                         worldMask.[u] <- pWorldMask.[u]
@@ -1518,7 +1523,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         while cand < tpCnt do
                             invariant (0 <= cand)
                             decreases (tpCnt - cand)
-                            if (activeMask &&& (1 <<< cand)) <> 0 && (doneMask &&& (1 <<< cand)) = 0 && (dep.[cand] &&& (~~~doneMask)) = 0 then
+                            if topoCnt >= 0 && topoCnt < CS_MAX_TP && (activeMask &&& (1 <<< cand)) <> 0 && (doneMask &&& (1 <<< cand)) = 0 && (dep.[cand] &&& (~~~doneMask)) = 0 then
                                 topo.[topoCnt] <- cand
                                 topoCnt <- topoCnt + 1
                                 doneMask <- doneMask ||| (1 <<< cand)
@@ -1543,7 +1548,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                     let relSet : int array = Array.zeroCreate memberCount
                     let mutable budgetExceeded = false
                     let mutable ti = 0
-                    while ti < topoCnt && not budgetExceeded do
+                    while ti < topoCnt && ti < CS_MAX_TP && not budgetExceeded do
                         invariant (0 <= ti)
                         decreases (topoCnt - ti)
                         let curTp = topo.[ti]
@@ -1623,7 +1628,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                             while ci2 < rc && not budgetExceeded do
                                 invariant (0 <= ci2)
                                 decreases (rc - ci2)
-                                if nextCnt >= CS_MAX_ROWS then budgetExceeded <- true
+                                if nextCnt < 0 || nextCnt >= CS_MAX_ROWS || curTp < 0 || curTp >= CS_MAX_TP then budgetExceeded <- true
                                 else
                                     k <- 0
                                     while k < tpCnt do
@@ -1638,7 +1643,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         rowCnt <- nextCnt
                         let copyLim = rowCnt * CS_MAX_TP
                         let mutable cp = 0
-                        while cp < copyLim do
+                        while cp < copyLim && cp < nextRows.Length do
                             invariant (0 <= cp)
                             decreases (copyLim - cp)
                             rowTys.[cp] <- nextRows.[cp]
@@ -1652,7 +1657,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         let csUniv = phgCsUnivSoaCreate csUnivArena
                         let univCntBox : int array = Array.zeroCreate 1
                         let mutable u = 0
-                        while u < rowCnt do
+                        while u < rowCnt && u < CS_MAX_ROWS do
                             invariant (0 <= u)
                             decreases (rowCnt - u)
                             let mutable rh = 2166136261
@@ -1717,7 +1722,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         phgCsZeroBitset mValid CS_UNIV_WORDS
                         let mutable unsettledDiag = false
                         let mutable u = 0
-                        while u < rowCnt do
+                        while u < rowCnt && u < CS_MAX_ROWS do
                             invariant (0 <= u)
                             decreases (rowCnt - u)
                             if phgBitsetTest rIn u <> 0 then
@@ -1763,7 +1768,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         if phgBitsetAnyNonZero4 selected CS_UNIV_WORDS then
                             let actCnt = phgBitsetCollectSet selected CS_UNIV_WORDS rowCnt actIdx
                             let mutable ai = 0
-                            while ai < actCnt do
+                            while ai < actCnt && ai < CS_MAX_ROWS do
                                 invariant (0 <= ai)
                                 decreases (actCnt - ai)
                                 let bitU = actIdx.[ai]
@@ -1797,7 +1802,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                             let mutable aInB = true
                             let mutable bInA = true
                             let mutable u = 0
-                            while u < rowCnt do
+                            while u < rowCnt && u < CS_MAX_ROWS do
                                 invariant (0 <= u)
                                 decreases (rowCnt - u)
                                 if phgBitsetTest rIn u <> 0 then
@@ -1846,7 +1851,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                             elif rel = CsArmOverlapRel.Incomparable then
                                 let mutable deltaNonEmpty = false
                                 let mutable u = 0
-                                while u < rowCnt do
+                                while u < rowCnt && u < CS_MAX_ROWS do
                                     invariant (0 <= u)
                                     decreases (rowCnt - u)
                                     if phgBitsetTest rIn u <> 0 then
@@ -1891,7 +1896,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                                 armRIn.[w] <- mNom.[a * CS_UNIV_WORDS + w]
                                 w <- w + 1
                             let mutable u = 0
-                            while u < rowCnt do
+                            while u < rowCnt && u < CS_MAX_ROWS do
                                 invariant (0 <= u)
                                 decreases (rowCnt - u)
                                 armWM.[u] <- if phgBitsetTest armRIn u <> 0 then worldMask.[u] else 0
@@ -1929,7 +1934,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         if bodyN >= 0 && csAstHasTypeMatch bodyN ast ex 0 then
                             phgCsZeroBitset armRIn CS_UNIV_WORDS
                             let mutable u = 0
-                            while u < rowCnt do
+                            while u < rowCnt && u < CS_MAX_ROWS do
                                 invariant (0 <= u)
                                 decreases (rowCnt - u)
                                 armWM.[u] <- 0

@@ -1823,12 +1823,14 @@ type OctScopeSoA : struct(alignment = CacheLine) =
     invariant (Arr.Length = Hash.Length && VK.Length = Hash.Length && VS.Length = Hash.Length && View.disjoint Hash Arr && View.disjoint Hash VK && View.disjoint Hash VS && View.disjoint Arr VK && View.disjoint Arr VS && View.disjoint VK VS)
 
 let octEdgeSoaCreate (space: int) : OctEdgeSoA =
+    require (space >= 0)
     let a = Arena.create (space + 24)
     let c0 : View<NodeIndex> = Arena.alloc a space
     let c1 : View<NodeIndex> = Arena.alloc a space
     { Src = c0; Dst = c1 }
 
 let octRwSoaCreate (space: int) : OctRwSoA =
+    require (space >= 0)
     let a = Arena.create (space * 2 + 24)
     let c0 : View<NodeIndex> = Arena.alloc a space
     let c1 : View<SmallCount> = Arena.alloc a space
@@ -1836,6 +1838,7 @@ let octRwSoaCreate (space: int) : OctRwSoA =
     { Node = c0; Slot = c1; Id = c2 }
 
 let octScopeSoaCreate (space: int) : OctScopeSoA =
+    require (space >= 0)
     let a = Arena.create (space * 3 + 32)
     let c0 : View<int> = Arena.alloc a space
     let c1 : View<NodeIndex> = Arena.alloc a space

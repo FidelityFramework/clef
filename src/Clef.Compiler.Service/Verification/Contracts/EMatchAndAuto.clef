@@ -2915,16 +2915,18 @@ let ccEvalPred (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
                         hitV <- ccThmLookupProvedCore ccPool tk0 tk4 tk2 hitFlags
                     if hitV < 0 && tk5 <> 0 && tk5 <> tk1 then
                         hitV <- ccThmLookupProvedCore ccPool tk0 tk5 tk2 hitFlags
-                let slot = hitFlags.[0]
+                let page = hitFlags.[0] >>> 12
+                let slot = hitFlags.[0] &&& (THM_CAP - 1)
                 let mutable replay = int ProofOutcome.Unsettled
-                if hitV >= 0 && slot >= 0 && slot < ccPool.Thm.Id.Length then
+                if hitV >= 0 && page >= 0 && page < ccPool.Thm.Pages.Length && slot >= 0 && slot < ccPool.Thm.Pages.[page].Id.Length then
                     replay <- ccEvalPredCore nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt 0
                     if replay = int ProofOutcome.Unsettled && hitV = int ProofOutcome.Proved &&
                        ccAllDivisorsNonZero nid src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0 &&
                        ccGoalEntailedByRelCoreOnly nid src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt then
                         replay <- int ProofOutcome.Proved
                 if replay = hitV && replay <> int ProofOutcome.Unsettled then
-                    ccPool.Thm.Hits.[slot] <- ccPool.Thm.Hits.[slot] + 1
+                    let hits = ccPool.Thm.Pages.[page].Hits
+                    hits.[slot] <- hits.[slot] + 1
                     let counter = ccPoolSlot CcPoolRegion.ThmHdr + 1
                     ccPool.Raw.[counter] <- ccPool.Raw.[counter] + 1
                     replay

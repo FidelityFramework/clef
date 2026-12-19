@@ -1375,6 +1375,10 @@ let tcEnsureOpaqueWitnesses (wTys: int array) (sym: SymStore) (st: int array) : 
                 wTys.[wi] <- (int TypeRange.RecBase) + ri
                 wi <- wi + 1
 
+let tcOpaqueWitnessAt (wTys: int array) (slot: int) : int =
+    if slot >= 0 && slot < CS_MAX_TP && slot < wTys.Length then wTys.[slot]
+    else int PrimType.Unknown
+
 /// True iff token kind `k` is a binary operator admissible as a `with Law(op)` witness (§2.1.4).
 let tcIsWitnessBinOp (k: int) : bool =
     k = (int TokenKind.Plus) || k = (int TokenKind.Minus) || k = (int TokenKind.Star) || k = (int TokenKind.Slash) || k = (int TokenKind.Mod) ||
@@ -2038,7 +2042,7 @@ let tcDischargeOwnerLawsOnRow (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: 
                                         if matchDeclIdx >= 0 && matchDeclIdx < CS_MAX_TP then rowConc.[matchDeclIdx]
                                         else
                                             let wSlotL = if lti < CS_MAX_TP then lti else CS_MAX_TP - 1
-                                            wTys.[wSlotL]
+                                            tcOpaqueWitnessAt wTys wSlotL
                                 _sTSub.ConcreteTy.[so] <- boundTy
                                 sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                                 lti <- lti + 1
@@ -2133,15 +2137,16 @@ let tcDrainAbbrevLawObligations (abLawCursor: int array) (wTys: int array) (src:
                                     let tpo = lTpStart + lti
                                     _sTSub.Off.[so] <- _sTParam.Off.[tpo]
                                     _sTSub.Len.[so] <- _sTParam.Len.[tpo]
+                                    let witness = tcOpaqueWitnessAt wTys lti
                                     let rawBound =
                                         if lti = 0 then concArgTy
                                         else
                                             let mAbIdx = csFindTpIdx abTpStart abTpCnt src sym _sTParam.Off.[tpo] _sTParam.Len.[tpo]
                                             if mAbIdx >= 0 && mAbIdx < abTpCnt then phgCsAblawGetArg (sym.Cs.CsAblaw) alo mAbIdx
                                             elif lti < abTpCnt then phgCsAblawGetArg (sym.Cs.CsAblaw) alo lti
-                                            else wTys.[lti]
+                                            else witness
                                     let boundLawTy =
-                                        if rawBound = (int PrimType.Unknown) || tcTypeContainsTvar rawBound sym 0 then wTys.[lti]
+                                        if rawBound = (int PrimType.Unknown) || tcTypeContainsTvar rawBound sym 0 then witness
                                         else rawBound
                                     _sTSub.ConcreteTy.[so] <- boundLawTy
                                     sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1

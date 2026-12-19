@@ -959,7 +959,7 @@ let docParseTags (textBuf: int array) (dOff: int) (dLen: int) : DocTagTable =
 /// @spec-rule: rule.doc-tag.deprecated-warning@0212, rule.doc-tag.experimental-warning@0212
 /// @spec-diag: CLEF2003@0212, CLEF2002@0212
 let docTagKindAt (tbl: DocTagTable) (i: int) : int =
-    require (0 <= i && i < tbl.Count)
+    require (0 <= i && i < tbl.Count && i < DOC_TAG_CAP)
     let o = tbl.TagOff.[i]
     let l = tbl.TagLen.[i]
     if bytesEqLit tbl.TagBuf o l "group" then DOC_TAG_GROUP
@@ -971,13 +971,14 @@ let docTagKindAt (tbl: DocTagTable) (i: int) : int =
 
 /// Index of the first parsed tag of kind `kind` in `tbl`, or `-1`.
 let docFindTagKind (tbl: DocTagTable) (kind: int) : int =
+    ensure fun r -> r >= -1 && r < DOC_TAG_CAP
     let lim = if tbl.Count <= 0 then 0 elif tbl.Count < DOC_TAG_CAP then tbl.Count else DOC_TAG_CAP
     let mutable hit = -1
     let mutable i = 0
     while i < lim && hit < 0 do
-        invariant (0 <= i && i <= lim)
+        invariant (0 <= i && i <= lim && hit >= -1 && hit < DOC_TAG_CAP)
         decreases (lim - i)
-        if i < tbl.Count && docTagKindAt tbl i = kind then hit <- i
+        if i < tbl.Count && i < DOC_TAG_CAP && docTagKindAt tbl i = kind then hit <- i
         i <- i + 1
     hit
 
@@ -1059,7 +1060,7 @@ let docEmitFormattedMarkdown (resp: int array) (rpos: int array) (tbl: DocTagTab
         hasOutput <- true
     let mutable paramCnt = 0
     let mutable i = 0
-    while i < tbl.Count do
+    while i < tbl.Count && i < DOC_TAG_CAP do
         if bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "param" && tbl.TgtLen.[i] > 0 then
             if paramCnt = 0 then
                 if hasOutput then fdEmitStr resp rpos "\\n\\n"
@@ -1079,7 +1080,7 @@ let docEmitFormattedMarkdown (resp: int array) (rpos: int array) (tbl: DocTagTab
         i <- i + 1
     let mutable tpCnt = 0
     i <- 0
-    while i < tbl.Count do
+    while i < tbl.Count && i < DOC_TAG_CAP do
         if (bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "typeParam" || bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "typeparam") && tbl.TgtLen.[i] > 0 then
             if tpCnt = 0 then
                 if hasOutput then fdEmitStr resp rpos "\\n\\n"
@@ -1098,7 +1099,7 @@ let docEmitFormattedMarkdown (resp: int array) (rpos: int array) (tbl: DocTagTab
             tpCnt <- tpCnt + 1
         i <- i + 1
     i <- 0
-    while i < tbl.Count do
+    while i < tbl.Count && i < DOC_TAG_CAP do
         if bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "returns" || bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "return" then
             if hasOutput then fdEmitStr resp rpos "\\n\\n"
             fdEmitStr resp rpos "**Returns:**"
@@ -1112,7 +1113,7 @@ let docEmitFormattedMarkdown (resp: int array) (rpos: int array) (tbl: DocTagTab
                     bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i]
         i <- i + 1
     i <- 0
-    while i < tbl.Count do
+    while i < tbl.Count && i < DOC_TAG_CAP do
         let isParam = bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "param"
         let isTp = bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "typeParam" || bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "typeparam"
         let isRet = bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "returns" || bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "return"
@@ -1429,14 +1430,14 @@ let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int ar
     while spi < sigPCnt do
         let mutable matchTi = -1
         let mutable ti = 0
-        while ti < tbl.Count && matchTi < 0 do
+        while ti < tbl.Count && matchTi < 0 && ti < DOC_TAG_CAP do
             if bytesEqLit tbl.TagBuf tbl.TagOff.[ti] tbl.TagLen.[ti] "param" &&
                tbl.TgtLen.[ti] > 0 &&
                bytesEq sigBuf pNameOff.[spi] pNameLen.[spi] tbl.TagBuf tbl.TgtOff.[ti] tbl.TgtLen.[ti] then
                 matchTi <- ti
                 usedTag.[ti] <- 1
             ti <- ti + 1
-        if matchTi >= 0 then
+        if matchTi >= 0 && matchTi < DOC_TAG_CAP then
             if parEm > 0 then fdEmitByte resp rpos 44
             fdEmitStr resp rpos "{\"name\":\""
             bufEmitJsonEscSlice resp rpos sigBuf pNameOff.[spi] pNameLen.[spi]
@@ -1451,7 +1452,7 @@ let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int ar
             parEm <- parEm + 1
         spi <- spi + 1
     let mutable ti2 = 0
-    while ti2 < tbl.Count do
+    while ti2 < tbl.Count && ti2 < DOC_TAG_CAP do
         if usedTag.[ti2] = 0 && bytesEqLit tbl.TagBuf tbl.TagOff.[ti2] tbl.TagLen.[ti2] "param" && tbl.TgtLen.[ti2] > 0 then
             if parEm > 0 then fdEmitByte resp rpos 44
             fdEmitStr resp rpos "{\"name\":\""
@@ -1467,7 +1468,7 @@ let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int ar
     fdEmitStr resp rpos "],\"typeParams\":["
     let mutable tpEm = 0
     let mutable tpi = 0
-    while tpi < tbl.Count do
+    while tpi < tbl.Count && tpi < DOC_TAG_CAP do
         if (bytesEqLit tbl.TagBuf tbl.TagOff.[tpi] tbl.TagLen.[tpi] "typeParam" || bytesEqLit tbl.TagBuf tbl.TagOff.[tpi] tbl.TagLen.[tpi] "typeparam") && tbl.TgtLen.[tpi] > 0 then
             if tpEm > 0 then fdEmitByte resp rpos 44
             fdEmitStr resp rpos "{\"name\":\""
@@ -1482,22 +1483,22 @@ let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int ar
         tpi <- tpi + 1
     let mutable retTi = -1
     let mutable ri = 0
-    while ri < tbl.Count && retTi < 0 do
+    while ri < tbl.Count && retTi < 0 && ri < DOC_TAG_CAP do
         if bytesEqLit tbl.TagBuf tbl.TagOff.[ri] tbl.TagLen.[ri] "returns" || bytesEqLit tbl.TagBuf tbl.TagOff.[ri] tbl.TagLen.[ri] "return" then
             retTi <- ri
         ri <- ri + 1
     fdEmitStr resp rpos "],\"returns\":"
-    if retTi >= 0 && tbl.BodyLen.[retTi] > 0 then
+    if retTi >= 0 && retTi < DOC_TAG_CAP && tbl.BodyLen.[retTi] > 0 then
         fdEmitByte resp rpos 34
         bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[retTi] tbl.BodyLen.[retTi]
         fdEmitByte resp rpos 34
     else fdEmitStr resp rpos "null"
     fdEmitStr resp rpos ",\"returnsIsBlock\":"
-    fdEmitStr resp rpos (if retTi >= 0 && tbl.IsBlock.[retTi] <> 0 then "true" else "false")
+    fdEmitStr resp rpos (if retTi >= 0 && retTi < DOC_TAG_CAP && tbl.IsBlock.[retTi] <> 0 then "true" else "false")
     fdEmitStr resp rpos ",\"tags\":["
     let mutable tagEm = 0
     let mutable xi = 0
-    while xi < tbl.Count do
+    while xi < tbl.Count && xi < DOC_TAG_CAP do
         let isParam = bytesEqLit tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi] "param"
         let isTp = bytesEqLit tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi] "typeParam" || bytesEqLit tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi] "typeparam"
         let isRet = bytesEqLit tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi] "returns" || bytesEqLit tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi] "return"
@@ -1762,7 +1763,7 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                 let dLim = if dOff >= 0 && dLen >= 0 && dOff <= textBuf.Length - dLen then dOff + dLen else dOff
                 let tbl = docParseTags textBuf dOff dLen
                 let mutable ti = 0
-                while ti < tbl.Count do
+                while ti < tbl.Count && ti < DOC_TAG_CAP do
                     let tagS = tbl.TagOff.[ti]
                     let tagL = tbl.TagLen.[ti]
                     let tgtS = tbl.TgtOff.[ti]

@@ -18,8 +18,8 @@ open Clef.Compiler.Service.Baker.MeasureConvertElaborator
 // `Vector<'F, 'U>`, `Transform<'From -> 'To>` and `Multivector<'A, 'P>` types,
 // and Baker elaboration of `Frame.reorient` / `Frame.reflect` before PHG publication.
 //
-// Nominal types are synthetic mono `: struct` records tagged `RecFlag.Geo`; the record's flag
-// word carries the nominal tag (kind, frame / algebra declaration node, second frame or blade
+// Nominal types are synthetic mono `: struct` records tagged `RecFlag.Geo`. A separate
+// column carries the nominal tag (kind, frame / algebra declaration node, second frame or blade
 // dimension), so `.X` / `.Y` / `.Z` reads and record literals lower through Alex unchanged:
 //   * `Vector<F, U>`        -> { X: float<U>; Y: float<U>; Z: float<U> }, tag (VEC, F, 0)
 //   * `Transform<A -> B>`   -> three column vectors `Vector<B, 1>`,          tag (XFORM, A, B)
@@ -58,15 +58,22 @@ prove gf_tag_layout_sound =
 
 // ---- Type tags -----------------------------------------------------------
 
-/// Flag word of a geometric record: struct + mono + geo, kind in bits 4..7, tag A in 8..31, tag B in 32..55.
+/// Packed identity for geometric records. Kind occupies bits 4..7, tag A 8..31 and tag B 32..55.
 let gfPackFlags (kind: int) (a: int) (b: int) : int =
     (int RecFlag.Struct) ||| (int RecFlag.Mono) ||| (int RecFlag.Geo) ||| ((kind &&& 15) <<< 4) ||| ((a &&& GF_TAG_MASK) <<< 8) ||| ((b &&& GF_TAG_MASK) <<< 32)
 
-/// Raw flag word of record type `ty`, or `0` when `ty` is not a record.
+/// Bits 4..55 overlap ordinary record traits, including visibility and noCopy.
+/// Only the three carrier traits belong in the shared record flags column.
+/// @spec-rule: rule.no-copy.no-implicit-copy@0142, rule.accessibility.no-leak@0161, rule.saturation.identity@0239
+let gfStoreKey (sym: SymStore) (ri: int) (key: int) : unit =
+    require (ri >= 0 && ri < SYM_REC_FLAGS_CAP)
+    sym.Core.Rec.GeoKey.[ri] <- key
+    sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- (int RecFlag.Struct) ||| (int RecFlag.Mono) ||| (int RecFlag.Geo)
+
+/// Packed identity of a geometric record, or zero for every other type.
 let gfRecFlags (sym: SymStore) (ty: int) : int =
     if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
-        let ri = ty - (int TypeRange.RecBase)
-        if ri >= 0 && ri < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] else 0
+        gfKeyAt sym (ty - (int TypeRange.RecBase))
     else 0
 
 /// Geometric kind (`GF_KIND_*`) of type `ty`, or `0` for any other type.
@@ -123,7 +130,8 @@ let gfPickFieldToks (src: int array) (tok: TokenSoA) (st: int array) (out: int a
                 c <- c + 1
         k <- k + 1
 
-/// Finds or creates the geometric record with flag word `flags`, `fCnt` fields of type `compTy`; `Unknown` on capacity exhaustion.
+/// Intern the geometric key with `fCnt` fields of type `compTy`. Reserve
+/// the whole field span before publishing a new record.
 let gfInternGeoRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -131,16 +139,17 @@ let gfInternGeoRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: i
     let mutable found = -1
     let mutable i = 0
     while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
-        if sym.Raw.[(symSlot SymRegion.RecFlagsBase) + i] = flags && _sRec.FldCnt.[i] = fCnt && (fCnt = 0 || _sRecFld.Ty.[_sRec.FldStart.[i]] = compTy) then found <- i
+        if gfKeyAt sym i = flags && _sRec.FldCnt.[i] = fCnt && (fCnt = 0 || _sRecFld.Ty.[_sRec.FldStart.[i]] = compTy) then found <- i
         i <- i + 1
+    let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
     if found >= 0 then (int TypeRange.RecBase) + found
-    elif cnt < 0 || cnt >= 1000 || cnt >= SYM_REC_FLAGS_CAP then (int PrimType.Unknown)
+    elif cnt < 0 || cnt >= SYM_REC_CAP || cnt >= SYM_REC_FLAGS_CAP || fCnt < 0 ||
+         fldStart < 0 || fldStart > SYM_REC_FLD_CAP - fCnt then (int PrimType.Unknown)
     else
         let names : int array = Array.zeroCreate 3
         gfPickFieldToks src tok st names
         let ri = cnt
         st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
-        let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
         st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
         _sRec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
         _sRec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
@@ -148,7 +157,7 @@ let gfInternGeoRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: i
         _sRec.FldCnt.[ri] <- fCnt
         _sRec.DeclNode.[ri] <- -1
         _sRec.OwnerMod.[ri] <- 0
-        sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- flags
+        gfStoreKey sym ri flags
         if ri < SYM_REC_INV_CAP then sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- 0
         let mutable f = 0
         while f < fCnt do
@@ -1073,11 +1082,11 @@ let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                     // whose nodes are allocated strictly between the signature node and the module node.
                     let fromOpen = gfFrameOpenAt g frameHide fromId cur ast
                     let toOpen = gfFrameOpenAt g frameHide toId cur ast
-                    if fromOpen then g.FrameAbstract.[fromId] <- 0
-                    if toOpen then g.FrameAbstract.[toId] <- 0
+                    if fromOpen && fromId >= 0 && fromId < g.FrameAbstract.Length then g.FrameAbstract.[fromId] <- 0
+                    if toOpen && toId >= 0 && toId < g.FrameAbstract.Length then g.FrameAbstract.[toId] <- 0
                     let rc = if gfGeoKind sym ast.Ty.[cur].Idx <> GF_KIND_VEC || toFd < 0 then GF_ERR_CAPACITY else gfComputeReorient g fromId toId allowReflect p2 s2 det
-                    if fromOpen then g.FrameAbstract.[fromId] <- 1
-                    if toOpen then g.FrameAbstract.[toId] <- 1
+                    if fromOpen && fromId >= 0 && fromId < g.FrameAbstract.Length then g.FrameAbstract.[fromId] <- 1
+                    if toOpen && toId >= 0 && toId < g.FrameAbstract.Length then g.FrameAbstract.[toId] <- 1
                     if rc = GF_ERR_CAPACITY then
                         // The checker normally rejected this call (unknown target frame or non-vector operand); fail closed if not.
                         if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then

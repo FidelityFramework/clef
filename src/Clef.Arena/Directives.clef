@@ -507,7 +507,7 @@ let dirFindFileIdx (dir: DirState) (off: int) : int =
     let mutable found = 0
     let mutable hit = false
     let mutable i = 0
-    while i < fc && not hit do
+    while not hit && i < fc && i < dir.FileStart.Length && i < dir.FileEnd.Length do
         invariant (0 <= i && i <= fc)
         decreases (fc - i)
         if off >= dir.FileStart.[i] && off < dir.FileEnd.[i] then
@@ -602,7 +602,8 @@ let dirResolveLineAndFile (dir: DirState) (src: int array) (fileIdx: int) (fileS
     let lc = if lc0 <= 0 then 0 elif lc0 <= dir.LineFileIdx.Length && lc0 <= dir.LinePhys.Length && lc0 <= dir.LineLog.Length && lc0 <= dir.LineName.Length then lc0 else 0
     let mutable effLine = physLine
     let mutable k = 0
-    while k < lc do
+    while k < lc && k < dir.LineFileIdx.Length && k < dir.LinePhys.Length &&
+          k < dir.LineLog.Length && k < dir.LineName.Length do
         invariant (0 <= k && k <= lc && effLine >= 1)
         decreases (lc - k)
         if dir.LineFileIdx.[k] = fileIdx && dir.LinePhys.[k] <= physLine then
@@ -623,7 +624,8 @@ let dirIsWarningSuppressed (dir: DirState) (off: int) (diagId: int) : bool =
         let fIdx = dirFindFileIdx dir off
         let mutable hit = false
         let mutable k = 0
-        while k < nc && not hit do
+        while not hit && k < nc && k < dir.NoWarnFileIdx.Length &&
+              k < dir.NoWarnOff.Length && k < dir.NoWarnDiagId.Length do
             invariant (0 <= k && k <= nc)
             decreases (nc - k)
             if dir.NoWarnFileIdx.[k] = fIdx && dir.NoWarnOff.[k] <= off && dir.NoWarnDiagId.[k] = diagId then

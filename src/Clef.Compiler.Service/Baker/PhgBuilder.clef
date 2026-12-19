@@ -18,6 +18,7 @@ open Clef.Compiler.Service.Baker.ReactorIncrementalElaborator
 open Clef.Compiler.Service.Baker.DContAndActorElaborator
 open Clef.Compiler.Service.Baker.TurnFuelInstrumentation
 open Clef.Compiler.Service.Baker.LiveActorLowering
+open Clef.Compiler.Service.Baker.NamedTensorElaborator
 
 // =========================================================================
 // Zone A AST -> Immutable SoA PHG Revision Builder (Clef.Compiler.Service)
@@ -2658,6 +2659,46 @@ let phgFindDefinition (defs: PhgBindingIndex) (key: int) (site: int) (ast: AstSo
                 cursor <- if cursor > 0 then 0 else rows.Previous.[-1 - cursor]
             max 0 found
 
+/// Baker temporaries reuse punctuation tokens in nested blocks. Resolve a read
+/// or assignment to the nearest preceding let, excluding the current RHS.
+/// A shared or detached path cannot establish the binding.
+/// @spec-rule: rule.scope.fixed-where-written@0046, rule.saturation.identity@0239
+let phgScopedDefinition (site: int) (token: int) (key: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    ensure fun r -> r >= 0
+    let mutable child = site
+    let mutable definition = 0
+    let mutable remaining = ast.Kind.Length
+    while child >= 0 && child < ast.Control.Length && definition = 0 && remaining > 0 do
+        invariant (remaining >= 0 && definition >= 0)
+        decreases remaining
+        remaining <- remaining - 1
+        let parent = ast.Control.[child]
+        if parent < 0 || parent >= ast.Kind.Length then child <- -1
+        elif ast.Kind.[parent] <> NodeKind.Block then child <- parent
+        else
+            let start = ast.F1.[parent].Idx
+            let count = ast.F2.[parent].Idx
+            let mutable i = 0
+            let mutable candidate = 0
+            let mutable reached = false
+            while not reached && i < count && start >= 0 && start < ex.Length - i do
+                invariant (i >= 0 && candidate >= 0)
+                decreases (count - i)
+                let stmt = ex.[start + i]
+                if stmt = child then reached <- true
+                elif stmt >= 0 && stmt < ast.Kind.Length && ast.Kind.[stmt] = NodeKind.Let then
+                    let t = ast.F1.[stmt].Idx
+                    // Each specialization has a distinct parameter let for
+                    // the same source binder. Never compare identifier text.
+                    if (key = 0 && t = token) || (key > 0 && t >= 0 && t < tok.Binder.Length && tok.Binder.[t] = key) then
+                        candidate <- stmt + 1
+                i <- i + 1
+            if reached then
+                definition <- candidate
+                child <- parent
+            else child <- -1
+    definition
+
 /// @spec-rule: rule.saturation.authority@0239, rule.saturation.dependencies@0239, rule.saturation.delta@0239
 let phgIndexArithmetic (ast: AstSoA) (site: int) : unit =
     let op = ast.F1.[site].Idx
@@ -3083,6 +3124,26 @@ let phgArgumentValues (site: int) (ast: AstSoA) (ex: int array) (st: int array) 
             writes <- writes ||| (effects >>> STORAGE_WRITE_SHIFT)
         pos <- pos - 1
 
+/// A single direct borrow into a closed, pure procedure ends at the call.
+/// The unit result cannot carry an alias. Shared syntax, foreign targets,
+/// indirect calls and every other use of the address still expose the cell.
+/// @spec-rule: rule.borrow.no-escape@0168, rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
+let phgConfinedBorrow (ast: AstSoA) (ex: int array) (sym: SymStore) (address: int) : bool =
+    let call = ast.Control.[address]
+    if call < 0 || call >= ast.Kind.Length || ast.Kind.[call] <> NodeKind.Call ||
+       ast.F4.[call].Idx <> int CallKind.User || ast.F3.[call].Idx <> 1 ||
+       ast.Ty.[call].Idx <> int PrimType.Unit || not ast.Pure.[call] then false
+    else
+        let arg = ast.F2.[call].Idx
+        let fi = ast.Target.[call]
+        let fn = sym.Core.Fn
+        if arg < 0 || arg >= ex.Length || ex.[arg] <> address || fi < 0 || fi >= fn.DeclNode.Length ||
+           fi <> ast.F5.[call] || fn.ParamCnt.[fi] <> 1 || hasAnyForeignFnFlag fn.Flags.[fi] ||
+           hasFnFlag fn.Flags.[fi] FnFlag.GenericTmpl then false
+        else
+            let decl = fn.DeclNode.[fi]
+            decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.DeclFn && ast.Pure.[decl]
+
 let phgStorageSeed (ast: AstSoA) (site: int) (target: int) (sym: SymStore) : int =
     let kind = ast.Kind.[site]
     if kind = NodeKind.Index || kind = NodeKind.Slice then STORAGE_INDEX
@@ -3478,6 +3539,13 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
             if k = (int NodeKind.DeclRec) || k = (int NodeKind.DeclDu) || k = (int NodeKind.DeclAbbrev) || k = (int NodeKind.DeclTypeExt) || k = (int NodeKind.SigElem) || (k = (int NodeKind.DeclFn) && ast.Ty.[ao].Idx < 0) then
                 (int PrimType.Unknown)
             else ast.Ty.[ao].Idx
+        // Only concrete shapes can lower to a loop. Keep open operators
+        // pending until their template is proved unreachable.
+        // @spec-rule: rule.named-tensor.shared-extent@0178, rule.standing.pending-during-design@0009
+        if (k = int NodeKind.Binop || k = int NodeKind.Call) && naIsTensorTy sym ty &&
+           naTail sym ty ex <> 0 && naIsPendingNode ao src tok ast sym st then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.AxisShape) (int ObligationStatus.Pending) 0 0 0
+            ()
         if nid < phgNodes.Core.Kind.Length && nid < phgNodes.Ana.Esc.Length then
             phgNodes.Core.Kind.[nid] <- toNodeKind (k &&& 255)
             phgNodes.Core.Parent.[nid] <- { Idx = 0 }
@@ -3633,10 +3701,10 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RealRange) (int ObligationStatus.Pending) 0 0 0
             ()
 
-        // @spec-rule: rule.array.operations.supplied@0216, rule.saturation.projection@0239
-        if k = int NodeKind.Call && ast.F3.[ao].Idx > 0 &&
-           (ast.F4.[ao].Idx = int CallKind.ArrZero || ast.F4.[ao].Idx = int CallKind.ArrCreate || ast.F4.[ao].Idx = int CallKind.ArrInit) then
-            let length = ex.[ast.F2.[ao].Idx]
+        // @spec-rule: rule.array.operations.supplied@0216, rule.arena.alloc-capacity-required@0223, rule.saturation.projection@0239
+        let countArg = if k = int NodeKind.Call then allocationCountOperand ast.F4.[ao].Idx else -1
+        if countArg >= 0 && ast.F3.[ao].Idx > countArg then
+            let length = ex.[ast.F2.[ao].Idx + countArg]
             let known = length >= 0 && length < astCnt && ast.Kind.[length] = NodeKind.Int && parseIntVal src tok ast.F1.[length].Idx >= 0
             let status = if known then ObligationStatus.Static else ObligationStatus.Pending
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RangeBounds) (int status) 0 0 length
@@ -3885,7 +3953,12 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
                 if ast.Definition.[site].Idx > 0 then
                     phgNodes.Core.RefTgt.[id] <- ast.Definition.[site]
                 else
-                    let definition = phgFindDefinition defs key site ast
+                    let unique = phgFindDefinition defs key site ast
+                    let definition =
+                        if unique = 0 && (key > 0 || (key = 0 && tokKind tok t <> int TokenKind.Ident)) &&
+                           (kind = NodeKind.AssignVar || ast.F4.[site].Idx = int VarKind.Local) then
+                            phgScopedDefinition site t key tok ast ex
+                        else unique
                     if definition > 0 then
                         ast.Definition.[site] <- nodeIndex definition
                         phgNodes.Core.RefTgt.[id] <- ast.Definition.[site]
@@ -3898,7 +3971,7 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
            (ast.Kind.[target - 1] = NodeKind.Forall || ast.Kind.[target - 1] = NodeKind.Let || ast.Kind.[target - 1] = NodeKind.Param) && ast.Target.[site] < 0 && ast.Definition.[site].Idx = target then
             ast.NextUse.[site] <- ast.FirstUse.[target - 1]
             ast.FirstUse.[target - 1] <- site
-        // A captured or addressed counter cannot be certified by its direct writes.
+        // A captured counter or an escaping address invalidates the direct write set.
         if kind = NodeKind.Var && target > 0 && target <= astCnt && ast.Kind.[target - 1] = NodeKind.Let then
             let p = ast.Control.[site]
             // Only direct element and length operations keep a local array
@@ -3909,7 +3982,8 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
                 not ((ast.Kind.[p] = NodeKind.Index || ast.Kind.[p] = NodeKind.AssignIdx || ast.Kind.[p] = NodeKind.ArrLength) &&
                      ast.F1.[p].Idx = site)
             if sharedArray || ast.Owner.[site] <> ast.Owner.[target - 1] || p < 0 ||
-               (ast.Kind.[p] = NodeKind.Unary && ast.F1.[p].Idx = int TokenKind.Amp) then
+               (ast.Kind.[p] = NodeKind.Unary && ast.F1.[p].Idx = int TokenKind.Amp &&
+                (ast.Ty.[site].Idx <> int PrimType.Int || not (phgConfinedBorrow ast ex sym p))) then
                 ast.Escapes.[target - 1] <- true
         if kind = NodeKind.AssignVar && target > 0 && target <= astCnt && ast.Definition.[site].Idx = target then
             if ast.Owner.[site] <> ast.Owner.[target - 1] || ast.Control.[site] < 0 then

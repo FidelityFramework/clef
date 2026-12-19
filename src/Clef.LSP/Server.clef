@@ -1057,7 +1057,7 @@ let lspTryLoadFnProofFile (fnProofPath: string) (compilerHash: int) (appendMode:
                             if dstCe < 0 then dstCe <- 0
                             let mutable added = 0
                             let mutable i = 0
-                            while i < fnCnt && dstFn < CC_INC_FN_CAP && dstFn < fnCacheMeta.FnKey.Length do
+                            while i < fnCnt && i < rows.Length && dstFn < CC_INC_FN_CAP && dstFn < fnCacheMeta.FnKey.Length do
                                 let fk = words.[keysBase + i]
                                 let existingIdx = if fk <> 0 then ccIncKeyHashFind existHash fnCacheKeys dstFn fk else -1
                                 let mw = metaBase + i * 5
@@ -1084,8 +1084,8 @@ let lspTryLoadFnProofFile (fnProofPath: string) (compilerHash: int) (appendMode:
                                     let obsOk = sObCnt >= 0 && sObsStart >= 0 && sObsStart + sObCnt <= obsCnt && tgtObs + sObCnt <= CC_INC_OBS_CAP
                                     let ctsOk = sCtsCnt >= 0 && sCtsStart >= 0 && sCtsStart + sCtsCnt <= ctsCnt && tgtCts + sCtsCnt <= CC_INC_CTS_CAP && tgtCts + sCtsCnt <= fnCacheCts.Packed.Length
                                     let ceOk = sCeCnt >= 0 && (sCeCnt = 0 || (sCeStart >= 0 && sCeStart + sCeCnt <= ceCnt && dstCe + sCeCnt <= COND_EDGE_CACHE_CAP))
-                                    if obsOk && ctsOk && ceOk then
-                                        let slot = if existingIdx >= 0 then existingIdx else dstFn
+                                    let slot = if existingIdx >= 0 then existingIdx else dstFn
+                                    if slot >= 0 && slot < fnCacheMeta.Inputs.Length && obsOk && ctsOk && ceOk then
                                         fnCacheKeys.[slot] <- fk
                                         fnCacheMeta.Inputs.[slot] <- rows.[i]
                                         fnCacheMeta.FnKey.[slot] <- words.[mw]

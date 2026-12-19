@@ -743,11 +743,11 @@ let ccCondEvalPremiseInCaller (kind: int) (arrArgN: int) (argAN: int) (argBN: in
                     pkAccumLinear argBN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tTerms tMeta (Array.zeroCreate 0) 0
                     pkAddTerm tTerms tMeta lenH (-1)
                     if tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Le) fEnv relEnv fMeta = (int ProofOutcome.Proved) then true
-                    elif tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && tMeta.[ltmSlot LinTermMetaSlot.TermCnt] = 1 && tTerms.Coeffs.[0] = -1 && tTerms.Keys.[0] = lenH && lenIdx >= 0 && (feHasLo fv (lenIdx)) <> 0 && tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <= fv.Lo.[lenIdx] then
+                    elif tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && tMeta.[ltmSlot LinTermMetaSlot.TermCnt] = 1 && tTerms.Keys.Length >= 1 && tTerms.Coeffs.Length >= 1 && tTerms.Coeffs.[0] = -1 && tTerms.Keys.[0] = lenH && lenIdx >= 0 && (feHasLo fv (lenIdx)) <> 0 && tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <= fv.Lo.[lenIdx] then
                         true
-                    elif tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && tMeta.[ltmSlot LinTermMetaSlot.TermCnt] = 2 && tTerms.Coeffs.[0] = 1 && tTerms.Coeffs.[1] = -1 && tTerms.Keys.[1] = lenH then
+                    elif tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && tMeta.[ltmSlot LinTermMetaSlot.TermCnt] = 2 && tTerms.Keys.Length >= 2 && tTerms.Coeffs.Length >= 2 && tTerms.Coeffs.[0] = 1 && tTerms.Coeffs.[1] = -1 && tTerms.Keys.[1] = lenH then
                         feCheckRelLe relEnv fMeta tTerms.Keys.[0] lenH (0 - tMeta.[ltmSlot LinTermMetaSlot.ConstTerm])
-                    elif tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && tMeta.[ltmSlot LinTermMetaSlot.TermCnt] = 2 && tTerms.Coeffs.[1] = 1 && tTerms.Coeffs.[0] = -1 && tTerms.Keys.[0] = lenH then
+                    elif tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && tMeta.[ltmSlot LinTermMetaSlot.TermCnt] = 2 && tTerms.Keys.Length >= 2 && tTerms.Coeffs.Length >= 2 && tTerms.Coeffs.[1] = 1 && tTerms.Coeffs.[0] = -1 && tTerms.Keys.[0] = lenH then
                         feCheckRelLe relEnv fMeta tTerms.Keys.[1] lenH (0 - tMeta.[ltmSlot LinTermMetaSlot.ConstTerm])
                     else false
     else false
@@ -1108,8 +1108,8 @@ let ccExtentReturnedParam (w: ExtentWork) (fi: int) (body: int) (start: int) (co
     w.Returned.[fi]
 
 
-/// A counter update must be the last action of a loop in its declaring
-/// block. This excludes overlapping writes, including a nested loop step.
+/// A counter increment must be the last action of its loop. The caller
+/// separately checks every other write, including nested loop steps.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.closure@0239
 let ccCounterLoop (ast: AstSoA) (ex: int array) (decl: int) (write: int) : int =
     let parent = ast.Control.[write]
@@ -1122,7 +1122,7 @@ let ccCounterLoop (ast: AstSoA) (ex: int array) (decl: int) (write: int) : int =
                 else -1
             else parent
         if loop >= 0 && ast.Kind.[loop] = NodeKind.While && ast.Control.[decl] >= 0 &&
-           ast.Control.[loop] = ast.Control.[decl] && ast.Kind.[ast.Control.[decl]] = NodeKind.Block &&
+           ast.Kind.[ast.Control.[decl]] = NodeKind.Block &&
            ast.F2.[loop].Idx = (if parent = loop then write else parent) then loop
         else -1
 
@@ -1137,16 +1137,24 @@ let ccCounterLimit (ast: AstSoA) (loop: int) : int =
             | TokenKind.Gt | TokenKind.Ge -> ast.F2.[cond].Idx
             | _ -> -1
 
+/// Read both parsed integers and the exact immediates emitted by Baker.
+/// @spec-rule: rule.literal-definition.computed-when-read@0087, rule.saturation.equivalence@0239
+let ccCounterLiteral (ast: AstSoA) (src: int array) (tok: TokenSoA) (node: int) : int =
+    if node < 0 || node >= ast.Kind.Length || ast.Ty.[node].Idx <> int PrimType.Int then -1
+    elif ast.Kind.[node] = NodeKind.Int then parseIntVal src tok ast.F1.[node].Idx
+    elif ast.Kind.[node] = NodeKind.Var && ast.F4.[node].Idx = int VarKind.ConstLit then ast.Aux.[node]
+    else -1
+
 let ccCounterOffset (ast: AstSoA) (src: int array) (tok: TokenSoA) (decl: int) (expr: int) : int =
     let mutable v = expr
     let mutable delta = 0
     if expr >= 0 && ast.Ty.[expr].Idx = int PrimType.Int && ast.Kind.[expr] = NodeKind.Binop && ast.F1.[expr].Idx = int TokenKind.Plus then
         let l = ast.F2.[expr].Idx
         let r = ast.F3.[expr].Idx
-        let leftLiteral = l >= 0 && ast.Kind.[l] = NodeKind.Int
+        let leftLiteral = ccCounterLiteral ast src tok l >= 0
         v <- if leftLiteral then r else l
         let literalN = if leftLiteral then l else r
-        delta <- if literalN >= 0 && ast.Kind.[literalN] = NodeKind.Int then parseIntVal src tok ast.F1.[literalN].Idx else -1
+        delta <- ccCounterLiteral ast src tok literalN
     if v >= 0 && ast.Ty.[v].Idx = int PrimType.Int && ast.Kind.[v] = NodeKind.Var && ast.Definition.[v].Idx = decl + 1 then delta else -1
 
 /// Establish the common induction hypothesis for every write before using
@@ -1155,16 +1163,23 @@ let ccCounterOffset (ast: AstSoA) (src: int array) (tok: TokenSoA) (decl: int) (
 let ccCounterRanges (w: ExtentWork) (ast: AstSoA) (ex: int array) (src: int array) (tok: TokenSoA) (decl: int) : unit =
     let init = ast.F4.[decl].Idx
     let first = ast.FirstWrite.[decl]
-    let initial = if init >= 0 && ast.Kind.[init] = NodeKind.Int then parseIntVal src tok ast.F1.[init].Idx else -1
+    let initial = ccCounterLiteral ast src tok init
     let mutable valid = first >= 0 && not ast.Escapes.[decl] && initial >= 0
+    let mutable increments = 0
+    let mutable nested = false
     let mutable maxEnd = max 0 initial
     let mutable maxOffset = 0
     let mutable write = first
     while write >= 0 && valid do
         let loop = ccCounterLoop ast ex decl write
         let limit = ccCounterLimit ast loop
-        if limit < 0 || ast.Ty.[limit].Idx <> int PrimType.Int then valid <- false
+        // A reset to zero preserves every nonnegative upper bound. A second
+        // increasing loop nested in the first could invalidate its guard.
+        if ccCounterLiteral ast src tok ast.F2.[write].Idx = 0 then ()
+        elif limit < 0 || ast.Ty.[limit].Idx <> int PrimType.Int then valid <- false
         else
+            increments <- increments + 1
+            if ast.Control.[loop] <> ast.Control.[decl] then nested <- true
             let cond = ast.F1.[loop].Idx
             let op = ast.F1.[cond].Idx
             let test = if op = int TokenKind.Lt || op = int TokenKind.Le then ast.F2.[cond].Idx else ast.F3.[cond].Idx
@@ -1173,9 +1188,9 @@ let ccCounterRanges (w: ExtentWork) (ast: AstSoA) (ex: int array) (src: int arra
             let step = ccCounterOffset ast src tok decl ast.F2.[write].Idx
             let d = ast.Definition.[limit].Idx - 1
             let hi =
-                if w.Need.[limit] = 0 && w.Stable.[limit] <> 0 && not w.Minimum.[limit] then w.Size.[limit]
+                if w.Need.[limit] = 0 && w.Stable.[limit] <> 0 && not w.Minimum.[limit] && w.Change.[limit] = -2 then w.Size.[limit]
                 elif ast.Kind.[limit] = NodeKind.Var && d >= 0 && ast.Kind.[d] = NodeKind.Param &&
-                     w.Need.[d] = 0 && w.Stable.[d] <> 0 then w.ParamHi.[d]
+                     w.Need.[d] = 0 && w.Stable.[d] <> 0 && w.Change.[d] = -2 then w.ParamHi.[d]
                 else -1
             if step <= 0 || offset < 0 || hi < offset || (strict && hi = offset) then valid <- false
             else
@@ -1187,7 +1202,7 @@ let ccCounterRanges (w: ExtentWork) (ast: AstSoA) (ex: int array) (src: int arra
                     if offset > maxOffset then maxOffset <- offset
                     w.LoopHi.[loop] <- reachable
         write <- ast.NextWrite.[write]
-    w.LoopHi.[decl] <- if valid && maxEnd <= 9223372036854775807 - maxOffset then maxEnd else -1
+    w.LoopHi.[decl] <- if valid && (not nested || increments = 1) && maxEnd <= 9223372036854775807 - maxOffset then maxEnd else -1
 
 let rec ccIndexUpper (w: ExtentWork) (ast: AstSoA) (node: int) (depth: int) : int =
     if node < 0 || node >= w.Need.Length || depth >= w.Need.Length || ast.Ty.[node].Idx <> int PrimType.Int then -1
@@ -1205,12 +1220,25 @@ let rec ccIndexUpper (w: ExtentWork) (ast: AstSoA) (node: int) (depth: int) : in
                     let mutable write = ast.FirstWrite.[d]
                     while write >= 0 do
                         let p = ast.Control.[write]
-                        if p = parent || p = child then result <- w.LoopHi.[parent]
+                        // A reset in a different counter's loop cannot
+                        // establish a bound before that reset executes.
+                        let rhs = ast.F2.[write].Idx
+                        if (p = parent || p = child) && rhs >= 0 && ast.Kind.[rhs] = NodeKind.Binop then
+                            result <- w.LoopHi.[parent]
                         write <- ast.NextWrite.[write]
                 child <- parent
                 parent <- ast.Control.[child]
                 remaining <- remaining - 1
             result
+    elif ast.Kind.[node] = NodeKind.Binop && ast.F1.[node].Idx = int TokenKind.Star then
+        // A strided offset requires both factors to be nonnegative. Check
+        // the carrier before multiplying even when the result is just a bound.
+        let l = ccIndexUpper w ast ast.F2.[node].Idx (depth + 1)
+        let r = ccIndexUpper w ast ast.F3.[node].Idx (depth + 1)
+        if l < 0 || r < 0 then -1
+        elif l = 0 then 0
+        elif r <= 9223372036854775807 / l then l * r
+        else -1
     elif ast.Kind.[node] = NodeKind.Binop && ast.F1.[node].Idx = int TokenKind.Plus then
         let l = ccIndexUpper w ast ast.F2.[node].Idx (depth + 1)
         let r = ccIndexUpper w ast ast.F3.[node].Idx (depth + 1)
@@ -1251,6 +1279,16 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
     | NodeKind.Int ->
         let n = parseIntVal src tok ast.F1.[node].Idx
         w.Size.[node] <- if n >= 0 then n else -1
+    | NodeKind.Float ->
+        // The exact decimal parser accepts nonzero magnitudes in this
+        // fragment between 10^-18 and 10^15. Leave folded constants to
+        // their own proof path. A positive Signed entry is an exponent
+        // enclosure, never a scalar integer or an allocation length.
+        let parts : int array = Array.zeroCreate 4
+        if ast.F1.[node].Idx >= 0 && isFloatTy ast.Ty.[node].Idx &&
+           ccParseFloatAttoNode node src tok ast parts && (parts.[1] > 0 || parts.[3] <> 0) then
+            w.Signed.[node] <- 64
+            w.Size.[node] <- -3 - node
     | NodeKind.Unary ->
         // Preserve the expression as a tagged origin. Negative values must
         // never alias the "unknown" and "waiting" states of the size lattice.
@@ -1279,7 +1317,13 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
     | NodeKind.ArrLit -> w.Size.[node] <- ast.F2.[node].Idx
     | NodeKind.ArrLength | NodeKind.TyAnnot -> ccExtentLink w node ast.F1.[node].Idx
     | NodeKind.Var ->
-        if ast.F4.[node].Idx = int VarKind.Local then
+        if ast.F4.[node].Idx = int VarKind.ConstLit && ast.Ty.[node].Idx = int PrimType.Int then
+            let value = ast.Aux.[node]
+            if value >= 0 then w.Size.[node] <- value
+            else
+                w.Signed.[node] <- value
+                w.Size.[node] <- -3 - node
+        elif ast.F4.[node].Idx = int VarKind.Local then
             let d = ast.Definition.[node].Idx - 1
             if d >= 0 && d < w.Need.Length && ast.Kind.[d] = NodeKind.LetTup then
                 ccExtentLink w node ast.F3.[d].Idx
@@ -1331,7 +1375,8 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
         ccExtentLink w node (ast.Definition.[node].Idx - 1)
     | NodeKind.Binop ->
         let op = ast.F1.[node].Idx
-        if ast.Ty.[node].Idx = int PrimType.Int && (op = int TokenKind.Plus || op = int TokenKind.Minus || op = int TokenKind.Star || op = int TokenKind.Slash || op = int TokenKind.Mod) then
+        if (ast.Ty.[node].Idx = int PrimType.Int && (op = int TokenKind.Plus || op = int TokenKind.Minus || op = int TokenKind.Star || op = int TokenKind.Slash || op = int TokenKind.Mod)) ||
+           (isFloatTy ast.Ty.[node].Idx && (op = int TokenKind.Star || op = int TokenKind.Slash)) then
             ccExtentLink w node ast.F2.[node].Idx
             ccExtentLink w node ast.F3.[node].Idx
         else
@@ -1395,6 +1440,9 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
         let a = ast.F2.[node].Idx
         let count = ast.F3.[node].Idx
         match toCallKind ast.F4.[node].Idx with
+        | CallKind.FloatConv ->
+            if count = 1 && isFloatTy ast.Ty.[node].Idx && ast.Ty.[ex.[a]].Idx = int PrimType.Int then
+                ccExtentLink w node ex.[a]
         | CallKind.CastInt ->
             if ast.F5.[node] >= 0 then ccExtentLink w node ast.F5.[node]
             if ast.F5.[node] < 0 || ast.F5.[node] >= w.Need.Length || ast.Ty.[ast.F5.[node]].Idx <> int PrimType.Int then w.Stable.[node] <- 0
@@ -1450,6 +1498,17 @@ let ccExtentMember (w: ExtentWork) (dest: int) (tag: int) (src: int array) (tok:
                     memberN <- ex.[ast.F1.[producer].Idx + i]
                 i <- i + 1
         memberN
+    elif ast.Kind.[dest] = NodeKind.Field && ast.F4.[dest].Idx = int FieldKind.RecordField && ast.Kind.[producer] = NodeKind.Tuple then
+        // Geometric records lower to positional tuples. A source field token
+        // cannot identify these slots, which may have no source spelling.
+        let receiver = ast.F1.[dest].Idx
+        let slot = ast.F5.[dest]
+        let start = ast.F1.[producer].Idx
+        let ty = ast.Ty.[producer].Idx
+        if receiver >= 0 && receiver < ast.Ty.Length && ty >= int TypeRange.RecBase && ty < int TypeRange.DuBase &&
+           ast.Ty.[receiver].Idx = ty && slot >= 0 && slot < ast.F2.[producer].Idx &&
+           start >= 0 && start < ex.Length - slot then ex.[start + slot]
+        else -1
     elif ast.Kind.[dest] = NodeKind.Field && ast.Kind.[producer] = NodeKind.Record then
         let token = ast.F2.[dest].Idx
         let mutable record = producer
@@ -1637,6 +1696,20 @@ let ccIntegerOverflows (op: int) (unary: bool) (x: int) (y: int) : bool =
         else false
     else x = lo && y = -1
 
+/// For a binary64 carrier maintain 2^-e <= abs(x) <= 2^e. Multiplication
+/// and division add the two exponents. Keep one bit of rounding headroom
+/// and stop before the lower bound can leave the normal range.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.real-constant.value@0107, rule.division.required@0044, rule.saturation.delta@0239
+let ccFloatEnvelope (w: ExtentWork) (dest: int) (left: int) (right: int) : int =
+    if left > -3 || right > -3 || w.Minimum.[dest] || w.FromElement.[dest] then -1
+    else
+        let x = w.Signed.[-3 - left]
+        let y = w.Signed.[-3 - right]
+        if x <= 0 || y <= 0 || x > 1021 || y > 1021 - x then -1
+        else
+            w.Signed.[dest] <- x + y + 1
+            -3 - dest
+
 /// Fire exactly once, when the last operand is ready. Read operands by role,
 /// independent of the order in which the worklist delivered their facts.
 /// @spec-rule: rule.saturation.delta@0239, rule.saturation.equivalence@0239
@@ -1776,8 +1849,8 @@ let ccRefineBranchExtents (w: ExtentWork) (ast: AstSoA) : unit =
         i <- i + 1
 
 let ccLengthSite (ast: AstSoA) (site: int) : bool =
-    ast.Kind.[site] = NodeKind.Call && ast.F3.[site].Idx > 0 &&
-    (ast.F4.[site].Idx = int CallKind.ArrZero || ast.F4.[site].Idx = int CallKind.ArrCreate || ast.F4.[site].Idx = int CallKind.ArrInit)
+    let arg = allocationCountOperand ast.F4.[site].Idx
+    ast.Kind.[site] = NodeKind.Call && arg >= 0 && ast.F3.[site].Idx > arg
 
 /// Entry and exported parameters can provide an extent without providing
 /// its value. Preserve that dependency through aliases, calls and allocation
@@ -1888,7 +1961,7 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
             ccExtentDemand w ast.F3.[site].Idx
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.RangeBounds &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ccLengthSite ast site then
-            ccExtentDemand w ex.[ast.F2.[site].Idx]
+            ccExtentDemand w ex.[ast.F2.[site].Idx + allocationCountOperand ast.F4.[site].Idx]
         oi <- oi + 1
     let mutable pending = ast.Arithmetic.[0]
     while pending > 0 && pending <= n do
@@ -1952,6 +2025,14 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                     else
                         let scalar = ccExtentScalar w size
                         w.Size.[dest] <- if scalar < 0 then (if scalar < -9223372036854775807 then -1 else -scalar) else scalar
+                elif kind = NodeKind.Call && ast.F4.[dest].Idx = int CallKind.FloatConv then
+                    if ccExtentInteger w size && size <> 0 && not w.Minimum.[dest] && not w.FromElement.[dest] then
+                        w.Signed.[dest] <- 64
+                        w.Size.[dest] <- -3 - dest
+                    else w.Size.[dest] <- -1
+                elif kind = NodeKind.Binop && isFloatTy ast.Ty.[dest].Idx then
+                    if w.Need.[dest] = 1 then
+                        w.Size.[dest] <- ccFloatEnvelope w dest w.Size.[ast.F2.[dest].Idx] w.Size.[ast.F3.[dest].Idx]
                 elif kind = NodeKind.Binop || kind = NodeKind.Unary then
                     if w.Need.[dest] = 1 then w.Size.[dest] <- ccExtentCompute w ast dest
                 elif ast.Kind.[dest] = NodeKind.Call &&
@@ -1959,7 +2040,7 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                     if size < 0 || old = -1 then w.Size.[dest] <- -1
                     elif old = -2 || (if ast.F4.[dest].Idx = int CallKind.Min then size < old else size > old) then
                         w.Size.[dest] <- size
-                elif size <= -3 && (kind = NodeKind.Field || kind = NodeKind.PatVar ||
+                elif size <= -3 && ((kind = NodeKind.Field && node = ast.F1.[dest].Idx) || kind = NodeKind.PatVar ||
                      (kind = NodeKind.Var && ast.Definition.[dest].Idx > 0 && ast.Kind.[ast.Definition.[dest].Idx - 1] = NodeKind.LetTup)) then
                     let memberN = ccExtentMember w dest size src tok ast ex
                     if memberN >= 0 && memberN < n && w.Need.[memberN] >= 0 then
@@ -2002,7 +2083,12 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
     oi <- 0
     while oi < cnt do
         let site = phgObs.Site.[oi].Idx - 1
-        if site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.ArrBounds && phgObs.Status.[oi] = ObligationStatus.Pending &&
+        if site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.AxisShape then
+            let owner = ast.Owner.[site]
+            if owner >= 0 && owner < st.[stSlotIdx StateSlot.FnCnt] && hasFnFlag sym.Core.Fn.Flags.[owner] FnFlag.Unreachable then
+                phgObs.Status.[oi] <- ObligationStatus.Static
+            else phgObs.Status.[oi] <- ObligationStatus.Pending
+        elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.ArrBounds && phgObs.Status.[oi] = ObligationStatus.Pending &&
            (ast.Kind.[site] = NodeKind.Index || ast.Kind.[site] = NodeKind.AssignIdx) then
             let a = ast.F1.[site].Idx
             if a >= 0 && a < n && w.Need.[a] = 0 && w.Size.[a] >= 0 && w.Stable.[a] <> 0 then
@@ -2065,9 +2151,14 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                     phgObs.Status.[oi] <- ObligationStatus.Static
                     let inference = if shift then PhgInference.ShiftDischarge else PhgInference.DivisorDischarge
                     phgRecord sym.Journal inference site d oi value
+            elif phgObs.Kind.[oi] = ObligationKind.DivNonZero && d >= 0 && d < n && isFloatTy ast.Ty.[d].Idx &&
+                 w.Need.[d] = 0 && w.Stable.[d] <> 0 && w.Change.[d] = -2 && not w.FromElement.[d] &&
+                 not w.Minimum.[d] && w.Size.[d] <= -3 && w.Signed.[-3 - w.Size.[d]] > 0 then
+                phgObs.Status.[oi] <- ObligationStatus.Static
+                phgRecord sym.Journal PhgInference.FloatDivisor site d oi w.Signed.[-3 - w.Size.[d]]
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.RangeBounds &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ccLengthSite ast site then
-            let d = ex.[ast.F2.[site].Idx]
+            let d = ex.[ast.F2.[site].Idx + allocationCountOperand ast.F4.[site].Idx]
             if d >= 0 && d < n && w.Need.[d] = 0 && w.Stable.[d] <> 0 && w.Change.[d] = -2 && w.Size.[d] >= 0 then
                 phgObs.Status.[oi] <- ObligationStatus.Static
                 phgRecord sym.Journal PhgInference.LengthDischarge site d oi w.Size.[d]
@@ -2092,6 +2183,8 @@ let ccRejectExtentConflicts (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: i
         if site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.ArrBounds &&
            phgObs.Status.[i] = ObligationStatus.Pending && ast.BoundsConflict.[site] then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: a required array index has an unresolved out-of-bounds input" tok ast site (int DiagKind.ProofUnsettled) PROOF_INDEX_UNSETTLED sym st
+        elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.AxisShape && phgObs.Status.[i] <> ObligationStatus.Static then
+            ccReportDiagAt "CCS8560 [AxisMismatch]: a reachable tensor operation requires a closed row of axes" tok ast site (int DiagKind.AxisMismatch) sym st
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.MatchExhaustive && phgObs.Status.[i] = ObligationStatus.Pending then
             ccReportDiagAtAux "CCS8483 [MatchCoverageUnsettled]: the match may select no arm" tok ast site (int DiagKind.ProofUnsettled) PROOF_MATCH_UNSETTLED sym st
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.DivNonZero &&
@@ -2408,13 +2501,14 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
                                 let mutable singleKey = 0
                                 let mutable singleCoeff = 0
                                 let mutable ti = 0
-                                while ti < lenMeta.[ltmSlot LinTermMetaSlot.TermCnt] do
+                                while ti < lenMeta.[ltmSlot LinTermMetaSlot.TermCnt] && ti < lenTerms.Keys.Length && ti < lenTerms.Coeffs.Length do
                                     let cf = lenTerms.Coeffs.[ti]
                                     if cf <> 0 then
                                         nzCnt <- nzCnt + 1
                                         singleKey <- lenTerms.Keys.[ti]
                                         singleCoeff <- cf
                                     ti <- ti + 1
+                                if ti <> lenMeta.[ltmSlot LinTermMetaSlot.TermCnt] then nzCnt <- -1
                                 let off = lenMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
                                 if nzCnt = 0 && off >= 0 then
                                     feAddLo fEnv fMeta lh off

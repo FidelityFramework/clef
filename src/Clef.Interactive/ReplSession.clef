@@ -417,7 +417,7 @@ let replCheckScriptSrc
         let dfLim = if effFc <= filePaths.Length && effFc <= dirS.FileStart.Length && effFc <= dirS.FileEnd.Length && effFc <= dirS.FilePaths.Length then effFc else 0
         dirS.FileCnt.[0] <- dfLim
         let mutable fi = 0
-        while fi >= 0 && fi < filePaths.Length && fi < dfLim do
+        while fi >= 0 && fi < filePaths.Length && fi < dfLim && fi < dirS.FileStart.Length && fi < dirS.FileEnd.Length && fi < dirS.FilePaths.Length do
             invariant (0 <= fi && fi <= dfLim)
             decreases (dfLim - fi)
             dirS.FileStart.[fi] <- fileSpans.Start.[fi].Pos

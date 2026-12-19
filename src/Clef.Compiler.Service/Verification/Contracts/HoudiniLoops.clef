@@ -678,7 +678,7 @@ let ccApplyForLoopBounds (vh: int) (loN: int) (hiN: int) (loB: int array) (hiB: 
             pkAccumLinear hiN (-1) src tok ast ex sym st fMeta fMeta 0 dH dN dc hTerms hMeta (Array.zeroCreate 0) 0
             let hvc = hMeta.[ltmSlot LinTermMetaSlot.TermCnt]
             let hc0 = hMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
-            if hMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && hvc >= 1 && hvc <= 7 && pkMagnitudeWithin hc0 PK_SAFE_SUM then
+            if hMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && hvc >= 1 && hvc <= 7 && hvc < hTerms.Keys.Length && hvc < hTerms.Coeffs.Length && pkMagnitudeWithin hc0 PK_SAFE_SUM then
                 let mutable hasVh = false
                 let mutable ki = 0
                 while ki < hvc do
@@ -692,7 +692,7 @@ let ccApplyForLoopBounds (vh: int) (loN: int) (hiN: int) (loB: int array) (hiB: 
                     feAddLinLe relEnv fMeta hTerms.Keys hTerms.Coeffs (hvc + 1) (0 - hc0)
                 // If `hiN = a + b - hc0` (i.e. `-hiN = -1*a - 1*b + hc0`), project any active `1*a + 1*b - 1*u <= rhs`
                 // directly to `vh <= u + (rhs - hc0)` in `relEnv.Edge` (proving `i <= buf.Length - 1` in O(1))!
-                if hvc = 2 && hTerms.Coeffs.[0] = -1 && hTerms.Coeffs.[1] = -1 then
+                if hvc = 2 && hTerms.Keys.Length >= 2 && hTerms.Coeffs.Length >= 2 && hTerms.Coeffs.[0] = -1 && hTerms.Coeffs.[1] = -1 then
                     let aH = hTerms.Keys.[0]
                     let bH = hTerms.Keys.[1]
                     let linLim = fmGetClamped fMeta FMetaSlot.LinCnt (feTblCap relEnv.LinTbl / LIN_STRIDE)
@@ -749,7 +749,7 @@ let ccApplyForLoopBounds (vh: int) (loN: int) (hiN: int) (loB: int array) (hiB: 
             pkAccumLinear loN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dc lTerms lMeta (Array.zeroCreate 0) 0
             let lvc = lMeta.[ltmSlot LinTermMetaSlot.TermCnt]
             let lc0 = lMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
-            if lMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && lvc >= 1 && lvc <= 7 && pkMagnitudeWithin lc0 PK_SAFE_SUM then
+            if lMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && lvc >= 1 && lvc <= 7 && lvc < lTerms.Keys.Length && lvc < lTerms.Coeffs.Length && pkMagnitudeWithin lc0 PK_SAFE_SUM then
                 let mutable hasVh = false
                 let mutable ki = 0
                 while ki < lvc do

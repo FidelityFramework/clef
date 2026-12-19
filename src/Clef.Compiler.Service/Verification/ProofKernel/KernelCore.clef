@@ -771,7 +771,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                             calMeta.[1] <- 0
                             calMeta.[2] <- 0
                             pkAccumLinear retExpr 1 src tok ast ex sym st emptyArr emptyArr 0 emptyArr emptyArr 0 calTerms calMeta (pkEnterLinear active fi) (depth + 1)
-                            if calMeta.[0] = 0 then
+                            if calMeta.[0] = 0 || calMeta.[2] < 0 || calMeta.[2] > calTerms.Keys.Length || calMeta.[2] > calTerms.Coeffs.Length then
                                 meta.[0] <- 0
                             else
                                 // Verify every non-zero variable in callee normal form is one of callee's own formal params!
@@ -800,7 +800,8 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                                             let mutable cSum = 0
                                             let mutable ki = 0
                                             while ki < calMeta.[2] do
-                                                if calTerms.Keys.[ki] = calP.[pj] then cSum <- cSum + calTerms.Coeffs.[ki]
+                                                if ki >= calTerms.Keys.Length || ki >= calTerms.Coeffs.Length then meta.[0] <- 0
+                                                elif calTerms.Keys.[ki] = calP.[pj] then cSum <- cSum + calTerms.Coeffs.[ki]
                                                 ki <- ki + 1
                                             if cSum <> 0 then
                                                 if not (pkMagnitudeWithin cSum PK_SAFE_LIM) then meta.[0] <- 0
@@ -859,14 +860,15 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                         dMeta.[1] <- 0
                         dMeta.[2] <- 0
                         pkAccumLinear defNode.[foundDef] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode foundDef dTerms dMeta active (depth + 1)
-                        if dMeta.[0] <> 0 then
+                        if dMeta.[0] <> 0 && dMeta.[2] >= 0 && dMeta.[2] <= dTerms.Keys.Length && dMeta.[2] <= dTerms.Coeffs.Length then
                             let nSum = meta.[1] + dMeta.[1]
                             if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
                             else
                                 meta.[1] <- nSum
                                 let mutable ti = 0
                                 while ti < dMeta.[2] && meta.[0] <> 0 do
-                                    pkAddTerm terms meta dTerms.Keys.[ti] dTerms.Coeffs.[ti]
+                                    if ti >= dTerms.Keys.Length || ti >= dTerms.Coeffs.Length then meta.[0] <- 0
+                                    else pkAddTerm terms meta dTerms.Keys.[ti] dTerms.Coeffs.[ti]
                                     ti <- ti + 1
                         else
                             // Opaque/recursive/branching `let` binding (e.g. `let s = sumTo (n - 1)`): retain `vh` as a constrained linear variable!
@@ -922,7 +924,7 @@ let pkCompareLinearSubst2 (lhsN: int) (lSubP: int array) (lSubA: int array) (lSu
         let mutable anyVar = false
         let mutable i = 0
         while i < meta.[2] do
-            if terms.Coeffs.[i] <> 0 then anyVar <- true
+            if i >= terms.Coeffs.Length || terms.Coeffs.[i] <> 0 then anyVar <- true
             i <- i + 1
         if anyVar then (int ProofOutcome.Unsettled)
         elif meta.[1] = 0 then (int ProofOutcome.Proved)
@@ -946,7 +948,7 @@ let pkCompareLinearExact (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok
         let mutable anyVar = false
         let mutable i = 0
         while i < meta.[2] do
-            if terms.Coeffs.[i] <> 0 then anyVar <- true
+            if i >= terms.Coeffs.Length || terms.Coeffs.[i] <> 0 then anyVar <- true
             i <- i + 1
         if anyVar then
             (int ProofOutcome.Unsettled)
@@ -1022,7 +1024,7 @@ let pkCheckLexStepExact (e1: int) (e2: int) (arity: int) (src: int array) (tok: 
     let mutable anyVar1 = false
     let mutable i = 0
     while i < meta.[2] do
-        if terms.Coeffs.[i] <> 0 then anyVar1 <- true
+        if i >= terms.Coeffs.Length || terms.Coeffs.[i] <> 0 then anyVar1 <- true
         i <- i + 1
     if meta.[0] <> 0 && not anyVar1 then
         if meta.[1] < 0 then
@@ -1041,7 +1043,7 @@ let pkCheckLexStepExact (e1: int) (e2: int) (arity: int) (src: int array) (tok: 
             let mutable anyVar2 = false
             let mutable j = 0
             while j < meta2.[2] do
-                if vTerms2.Coeffs.[j] <> 0 then anyVar2 <- true
+                if j >= vTerms2.Coeffs.Length || vTerms2.Coeffs.[j] <> 0 then anyVar2 <- true
                 j <- j + 1
             if meta2.[0] <> 0 && not anyVar2 then
                 if meta2.[1] < 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)

@@ -352,7 +352,18 @@ let dossierEmitJson
     pos.[0] <- 0
     // stats layout (Diagnostics.clef):
     //   [4]=ctTotal, [5]=ctProved, [6]=ctRefuted, [7]=ctUnsettled,
-    //   [8]=fnCount, [10]=jsExtern, [11]=cExtern, [12]=T2, [13]=T3, [14]=T4, [15]=ctDynamic
+    //   [8]=fnCount, [10]=jsExtern, [11]=cExtern, [12]=T2, [13]=T3, [14]=T4, [15]=fnReadOnly
+    // Count dynamic contracts before truncating the checks section.
+    let rawCtCnt = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
+    let ctCnt = if rawCtCnt <= 0 then 0 elif rawCtCnt <= phgCts.Rows.Owner.Length then rawCtCnt else phgCts.Rows.Owner.Length
+    let mutable dynamicCount = 0
+    let mutable row = 0
+    while row < ctCnt do
+        invariant (0 <= row && row <= ctCnt && 0 <= dynamicCount && dynamicCount <= row)
+        decreases (ctCnt - row)
+        if phgCts.Rows.Packed.[row].Discharge = int ContractDischarge.Dynamic then
+            dynamicCount <- dynamicCount + 1
+        row <- row + 1
     let externCnt = stats.[10] + stats.[11]
     let isEmergencyUnverified = sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <> 0
     let vCode = dossierAdmissionCode st.[(stSlotIdx StateSlot.ErrCnt)] phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] stats.[6] stats.[7] phgHdr.[(phgHdrSlot PhgHdrSlot.ObPending)] externCnt
@@ -408,7 +419,7 @@ let dossierEmitJson
     fdEmitStr outBuf pos ",\"contractsUnsettled\":"
     fdEmitInt outBuf pos stats.[7]
     fdEmitStr outBuf pos ",\"contractsDynamic\":"
-    fdEmitInt outBuf pos stats.[15]
+    fdEmitInt outBuf pos dynamicCount
     fdEmitStr outBuf pos ",\"externAssumptions\":"
 
     // Exact remaining extern budget derived from ACTUAL emitted header `pos.[0]` minus 160 bytes for the
@@ -460,8 +471,6 @@ let dossierEmitJson
     let guarLimit = if bodyLimit - pos.[0] > exactExtLen + 64 then bodyLimit - exactExtLen - 64 else pos.[0]
 
     // Guarantees (all proved contracts; transactional rollback on buffer limit with explicit accounting)
-    let rawCtCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
-    let ctCnt = if rawCtCnt <= 0 then 0 elif rawCtCnt <= phgCts.Rows.Owner.Length then rawCtCnt else phgCts.Rows.Owner.Length
     let mutable gEm = 0
     let mutable gOmit = 0
     let mutable ci = 0
