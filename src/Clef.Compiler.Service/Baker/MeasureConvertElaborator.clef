@@ -254,6 +254,8 @@ let bakeMeasureConverts (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                     else
                         let n = res.[MG_RES_NUM]
                         let d = res.[MG_RES_DEN]
-                        if not (mbElaborate o xN (if isInt then n / d else n) (if isInt then 1 else d) isInt ast ex st) then
+                        if d <= 0 then
+                            reportOblDiagAt "CCS8053 [DisconnectedMeasureScale]: conversion requires a positive denominator" dOff dLen (int DiagKind.DisconnectedMeasureScale) sym st
+                        elif not (mbElaborate o xN (if isInt then n / d else n) (if isInt then 1 else d) isInt ast ex st) then
                             reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating Measure.convert" dOff dLen (int DiagKind.TypeMismatch) sym st
             o <- o - 1

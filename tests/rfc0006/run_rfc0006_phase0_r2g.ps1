@@ -138,10 +138,18 @@ let caller (y: int) (x: int) : int =
 "@ "CCS848[235]"
 
 # P0-09: Post-monomorphization generic impurity in contract (CCS8480)
-Expect-Fail "P0_09_PostMonoGenericImpurity" @"
+Expect-Fail "P0_09a_NominalUnionIsNotAClosedSet" @"
 module M
 type IntOrStr = int | string
 let apply<'T when 'T : IntOrStr> (x: 'T) : int =
+    match 'T with
+    | int -> 1
+    | string -> 0
+"@ "CCS8512"
+
+Expect-Fail "P0_09_PostMonoGenericImpurity" @"
+module M
+let apply<'T when 'T : (int | string)> (x: 'T) : int =
     match 'T with
     | int ->
         Console.writeln "boom"

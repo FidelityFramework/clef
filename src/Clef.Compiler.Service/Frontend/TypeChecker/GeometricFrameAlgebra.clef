@@ -95,7 +95,7 @@ require let gfParitySignSpec (n: int) : int = if n % 2 = 0 then 1 else -1
 require let gfSignMulSpec (a: int) (b: int) : int = if a = b then 1 else -1
 
 /// Bit `i` of a `QF_BV` blade mask (`0` or `1`).
-require let gfBitSpec (mask: int) (i: int) : int = (mask >>> i) &&& 1
+require let gfBitSpec (mask: int) (i: int) : int = if i >= 0 && i < 64 then (mask >>> i) &&& 1 else 0
 
 /// Dimension exponent (one D-coordinate) of a blade over two generators with membership bits `b0`, `b1` and exponents `d0`, `d1`.
 require let gfBladeDim2Spec (b0: int) (b1: int) (d0: int) (d1: int) : int =

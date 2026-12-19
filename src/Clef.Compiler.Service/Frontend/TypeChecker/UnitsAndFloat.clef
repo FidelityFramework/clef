@@ -105,14 +105,13 @@ let literal RAT_EXP_TAG = 1152921504606846976
 let ratAbs64 (x: int) : int = if x < 0 then 0 - x else x
 
 let ratGcd64 (a0: int) (b0: int) : int =
+    ensure fun r -> r > 0
     let mutable a = ratAbs64 a0
     let mutable b = ratAbs64 b0
-    let mutable steps = 0
-    while b <> 0 && steps < 128 do
+    while b <> 0 do
         let t = a % b
         a <- b
         b <- t
-        steps <- steps + 1
     if a <= 0 then 1 else a
 
 /// Pack a rational exponent `num / den` into a canonical `int64` slot (integers store directly as `num`).
@@ -256,8 +255,8 @@ let readSpanExponent (mStart: int) (mCnt: int) (i: int) (src: int array) (tok: T
 
 /// Effective packed rational exponent of each factor, including enclosing quotients and powers.
 let mcFactorPowers (start: int) (cnt: int) (src: int array) (tok: TokenSoA) : int array =
-    let powers : int array = Array.zeroCreate cnt
-    let stack : int array = Array.zeroCreate (cnt + 1)
+    let powers : int array = Array.zeroCreate (max 0 cnt)
+    let stack : int array = Array.zeroCreate (max 0 (cnt + 1))
     let rOut : int array = Array.zeroCreate 3
     let mutable depth = 0
     let mutable i = 0
@@ -335,7 +334,7 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
             info.[MSP_NUM] <- rat.[0]
             info.[MSP_DEN] <- rat.[1]
     let powers = mcFactorPowers mStart mCnt src tok
-    let frames : int array = Array.zeroCreate (3 * mCnt)
+    let frames : int array = Array.zeroCreate (max 0 (3 * mCnt))
     let mutable frame = 0
     let mutable sign = 1
     let mutable i = 0
@@ -809,7 +808,9 @@ let parseExactDecimalRat (src: int array) (off: int) (len: int) (outRat: int arr
         let magF =
             if netExp = 0 then mantF
             elif netExp > 0 then mantF * rcPow10Float netExp
-            else mantF / rcPow10Float (0 - netExp)
+            else
+                let factor = rcPow10Float (0 - netExp)
+                if factor > 0.0 then mantF / factor else 0.0
         let signedF = if neg then 0.0 - magF else magF
         if exactOk && mant = 0 then
             outRat.[0] <- 0
@@ -833,10 +834,16 @@ let parseExactDecimalRat (src: int array) (off: int) (len: int) (outRat: int arr
                 let g = ratGcd64 num den
                 let rn = (if neg then 0 - num else num) / g
                 let rd = den / g
-                outRat.[0] <- rn
-                outRat.[1] <- rd
-                outF.[0] <- float rn / float rd
-                1
+                if rd <= 0 then
+                    outRat.[0] <- 0
+                    outRat.[1] <- 1
+                    outF.[0] <- signedF
+                    2
+                else
+                    outRat.[0] <- rn
+                    outRat.[1] <- rd
+                    outF.[0] <- float rn / float rd
+                    1
             else
                 outRat.[0] <- 0
                 outRat.[1] <- 1
@@ -963,7 +970,8 @@ let rcFloatWithPi (num: int) (den: int) (piPow: int) : float =
         let mutable k = 0
         let lim = 0 - piPow
         while k < lim do
-            r <- r / RC_PI_VAL
+            let pi = RC_PI_VAL
+            if pi > 0.0 then r <- r / pi
             k <- k + 1
     r
 
@@ -1140,6 +1148,7 @@ let rec evalRealConstExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                             outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- lF.[0] * rF.[0]
                     else
                         // Division: exact zero divisor check (`CLEF4036`, Set 0134)
+                        let divisor = rF.[0]
                         let rhsIsZero =
                             (rInfo.[4] <> -999 && rInfo.[2] = 0) || (rInfo.[4] = -999 && rF.[0] = 0.0)
                         if rhsIsZero then
@@ -1168,10 +1177,12 @@ let rec evalRealConstExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                                     outInfo.[0] <- if pp = 0 then 1 else 2
                                     outInfo.[2] <- nOut; outInfo.[3] <- dOut; outInfo.[4] <- pp
                                     outF.[0] <- rcFloatWithPi nOut dOut pp
+                            elif divisor = 0.0 then outInfo.[0] <- -1
                             else
-                                outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- lF.[0] / rF.[0]
+                                outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- lF.[0] / divisor
+                        elif divisor = 0.0 then outInfo.[0] <- -1
                         else
-                            outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- lF.[0] / rF.[0]
+                            outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- lF.[0] / divisor
         | _ -> ()
 
 /// Format a single-rounded real constant into `strBuf` (17-digit IEEE-754 round-trip exact) and intern it, returning `sid`.
@@ -1503,7 +1514,7 @@ let foldOneRealConst (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
 /// @spec-rule: rule.real-constant.value@0107, rule.real-constant.must-have-value@0134
 /// @spec-diag: CLEF4036@0185
 let rec foldMaximalRealConsts (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (depth: int) : unit =
-    if nid >= 0 && nid < ast.Kind.Length && depth < 96 then
+    if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length then
         let o = nid
         let k = int ast.Kind.[o]
         let ty = ast.Ty.[o].Idx
@@ -1530,7 +1541,10 @@ let rec foldMaximalRealConsts (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                 foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
             | NodeKind.AssignField | NodeKind.AssignIdx ->
                 foldMaximalRealConsts ast.F1.[o].Idx src tok ast ex sym strBuf st (depth + 1)
-                foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                // Field stores carry a name token in F2. Only index stores
+                // carry an expression there.
+                if ast.Kind.[o] = NodeKind.AssignIdx then
+                    foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
                 foldMaximalRealConsts ast.F3.[o].Idx src tok ast ex sym strBuf st (depth + 1)
             | NodeKind.Binop ->
                 foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
@@ -1547,7 +1561,9 @@ let rec foldMaximalRealConsts (nid: int) (src: int array) (tok: TokenSoA) (ast: 
             | NodeKind.For ->
                 foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
                 foldMaximalRealConsts ast.F3.[o].Idx src tok ast ex sym strBuf st (depth + 1)
-                foldMaximalRealConsts ast.F4.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                if forLoopMode ast.F4.[o].Idx = ForLoopMode.RangeStepped then
+                    foldMaximalRealConsts (forLoopStepNode ast.F4.[o].Idx) src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F5.[o] src tok ast ex sym strBuf st (depth + 1)
             | NodeKind.Call ->
                 let aS = ast.F2.[o].Idx
                 let aC = ast.F3.[o].Idx

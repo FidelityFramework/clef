@@ -31,20 +31,19 @@ let pkVerifyAbsBound (innerN: int) (boundN: int) (isStrict: bool) (src: int arra
     // Check 1: inner <= bound  (inner - bound <= 0)
     let v1 = pkCompareLinearExact innerN boundN op src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt
     // Check 2: -inner <= bound  (0 <= inner + bound, i.e. (-1)*inner - bound <= 0)
-    let vHash : int array = Array.zeroCreate PK_MAX_TERMS
-    let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
+    let terms = pkNewLinear ()
     let meta : int array = Array.zeroCreate 4
     meta.[0] <- 1
     meta.[1] <- 0
     meta.[2] <- 0
-    pkAccumLinear innerN (-1) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta 2 0
-    pkAccumLinear boundN (-1) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta 2 0
+    pkAccumLinear innerN (-1) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
+    pkAccumLinear boundN (-1) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
     let mutable v2 = (int ProofOutcome.Unsettled)
     if meta.[0] <> 0 then
         let mutable anyVar = false
         let mutable i = 0
         while i < meta.[2] do
-            if vCoeff.[i] <> 0 then anyVar <- true
+            if terms.Coeffs.[i] <> 0 then anyVar <- true
             i <- i + 1
         if not anyVar then
             let d = meta.[1]
@@ -55,7 +54,143 @@ let pkVerifyAbsBound (innerN: int) (boundN: int) (isStrict: bool) (src: int arra
     elif v1 = (int ProofOutcome.Refuted) || v2 = (int ProofOutcome.Refuted) then (int ProofOutcome.Refuted)
     else (int ProofOutcome.Unsettled)
 
-/// Syntactic equality of two argument expressions (used to distinguish public vs secret parameters in `Trace.of`).
+/// Local keys are PHG declaration offsets plus one. Negative keys are globals.
+/// @spec-rule: rule.saturation.identity@0239
+let pkCtBinder (tok: TokenSoA) (ti: int) : int =
+    if ti < 0 || ti >= tok.Binder.Length then 0
+    elif tok.Binder.[ti] > 0 then tok.Binder.[ti]
+    else tokStart tok ti + 1
+
+type PkCtRoots : struct =
+    { Keys: int array }
+
+let pkCtRoots () : PkCtRoots array =
+    Array.create 1 { Keys = Array.zeroCreate 8 }
+
+let pkCtRemember (roots: PkCtRoots array) (count: int array) (key: int) : bool =
+    let keys = roots.[0].Keys
+    let n = count.[0]
+    let mutable i = 0
+    while i < n && keys.[i] <> key do i <- i + 1
+    if i < n then false
+    else
+        if n = keys.Length then
+            let more : int array = Array.zeroCreate (n * 2)
+            Array.blit keys 0 more 0 n
+            roots.[0] <- { Keys = more }
+        roots.[0].Keys.[n] <- key
+        count.[0] <- n + 1
+        true
+
+let pkCtRootAdd (roots: PkCtRoots array) (count: int array) (key: int) : unit =
+    let added = pkCtRemember roots count key
+    ()
+
+/// Each alias class is a weighted union tree and a circular member list.
+/// tCnt records taint count, change epoch, key count and incomplete analysis.
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.unbounded@0239
+type PkStorage : struct =
+    { Keys: int array
+      Parent: int array
+      Next: int array
+      Weight: int array
+      Marked: bool array
+      Tainted: int array
+      Target: int array }
+
+let pkStorageCreate (slots: int) : PkStorage =
+    let n = max 0 slots
+    { Keys = Array.zeroCreate n
+      Parent = Array.zeroCreate n
+      Next = Array.zeroCreate n
+      Weight = Array.zeroCreate n
+      Marked = Array.zeroCreate n
+      Tainted = Array.zeroCreate n
+      Target = Array.create n (-1) }
+
+let pkStorage () : PkStorage array =
+    Array.create 1 (pkStorageCreate 8)
+
+let pkStorageFind (s: PkStorage) (n: int) (key: int) : int =
+    let mutable i = 0
+    while i < n && s.Keys.[i] <> key do i <- i + 1
+    if i < n then i else -1
+
+let pkStorageIntern (box: PkStorage array) (counts: int array) (key: int) : int =
+    let n = counts.[2]
+    let old = box.[0]
+    let idx = pkStorageFind old n key
+    if idx >= 0 then idx
+    else
+        if n = old.Keys.Length then
+            let more = pkStorageCreate (n * 2)
+            Array.blit old.Keys 0 more.Keys 0 n
+            Array.blit old.Parent 0 more.Parent 0 n
+            Array.blit old.Next 0 more.Next 0 n
+            Array.blit old.Weight 0 more.Weight 0 n
+            Array.blit old.Marked 0 more.Marked 0 n
+            Array.blit old.Tainted 0 more.Tainted 0 counts.[0]
+            Array.blit old.Target 0 more.Target 0 n
+            box.[0] <- more
+        let s = box.[0]
+        s.Keys.[n] <- key
+        s.Parent.[n] <- n
+        s.Next.[n] <- n
+        s.Weight.[n] <- 1
+        counts.[2] <- n + 1
+        n
+
+let pkStorageRoot (s: PkStorage) (idx: int) : int =
+    let mutable i = idx
+    while s.Parent.[i] <> i do i <- s.Parent.[i]
+    i
+
+let pkTaintHas (tArr: PkStorage array) (tCnt: int array) (h: int) : bool =
+    let i = pkStorageFind tArr.[0] tCnt.[2] h
+    i >= 0 && tArr.[0].Marked.[i]
+
+let pkMarkClass (s: PkStorage) (counts: int array) (idx: int) : unit =
+    let mutable i = idx
+    while not s.Marked.[i] do
+        s.Marked.[i] <- true
+        s.Tainted.[counts.[0]] <- s.Keys.[i]
+        counts.[0] <- counts.[0] + 1
+        i <- s.Next.[i]
+
+let pkTaintAdd (tArr: PkStorage array) (tCnt: int array) (h: int) : unit =
+    if h <> 0 then
+        let idx = pkStorageIntern tArr tCnt h
+        pkMarkClass tArr.[0] tCnt idx
+
+let pkAliasAdd (tArr: PkStorage array) (tCnt: int array) (h1: int) (h2: int) : unit =
+    if h1 <> 0 && h2 <> 0 && h1 <> h2 then
+        let i = pkStorageIntern tArr tCnt h1
+        let j = pkStorageIntern tArr tCnt h2
+        let s = tArr.[0]
+        let a = pkStorageRoot s i
+        let b = pkStorageRoot s j
+        if a <> b then
+            if s.Marked.[a] then pkMarkClass s tCnt b
+            elif s.Marked.[b] then pkMarkClass s tCnt a
+            let big = if s.Weight.[a] >= s.Weight.[b] then a else b
+            let small = if big = a then b else a
+            s.Parent.[small] <- big
+            s.Weight.[big] <- s.Weight.[big] + s.Weight.[small]
+            let tail = s.Next.[a]
+            s.Next.[a] <- s.Next.[b]
+            s.Next.[b] <- tail
+            tCnt.[1] <- tCnt.[1] + 1
+
+let pkVarsAliased (tArr: PkStorage array) (tCnt: int array) (h1: int) (h2: int) : bool =
+    if h1 = 0 || h2 = 0 then false
+    elif h1 = h2 then true
+    else
+        let s = tArr.[0]
+        let i = pkStorageFind s tCnt.[2] h1
+        let j = pkStorageFind s tCnt.[2] h2
+        i >= 0 && j >= 0 && pkStorageRoot s i = pkStorageRoot s j
+
+/// Public trace inputs require equal typed literals or the same resolved binding.
 let rec pkArgsIdentical (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) : bool =
     if aN < 0 || bN < 0 || aN >= ast.Kind.Length || bN >= ast.Kind.Length || depth > ast.Kind.Length then false
     elif aN = bN then true
@@ -63,34 +198,20 @@ let rec pkArgsIdentical (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (as
         let oa = aN
         let ob = bN
         let ka = (int ast.Kind.[oa])
-        if ka <> (int ast.Kind.[ob]) then false
+        if ast.Ty.[oa].Idx <> ast.Ty.[ob].Idx || ka <> (int ast.Kind.[ob]) then false
         elif ka = (int NodeKind.Int) then
             parseIntVal src tok ast.F1.[oa].Idx = parseIntVal src tok ast.F1.[ob].Idx
         elif ka = (int NodeKind.Var) then
             let ta = ast.F1.[oa].Idx
             let tb = ast.F1.[ob].Idx
-            pkHashSlice src (tokStart tok ta) (tokLen tok ta) = pkHashSlice src (tokStart tok tb) (tokLen tok tb)
+            ta >= 0 && tb >= 0 && tok.Binder.[ta] > 0 && tok.Binder.[ta] = tok.Binder.[tb]
         elif ka = (int NodeKind.Field) || ka = (int NodeKind.ArrLength) then
+            let fa = ast.F2.[oa].Idx
+            let fb = ast.F2.[ob].Idx
             pkArgsIdentical ast.F1.[oa].Idx ast.F1.[ob].Idx src tok ast (depth + 1) &&
-            (ka = (int NodeKind.ArrLength) || pkHashSlice src (tokStart tok ast.F2.[oa].Idx) (tokLen tok ast.F2.[oa].Idx) = pkHashSlice src (tokStart tok ast.F2.[ob].Idx) (tokLen tok ast.F2.[ob].Idx))
+            (ka = (int NodeKind.ArrLength) || (fa >= 0 && fb >= 0 && bytesEq src (tokStart tok fa) (tokLen tok fa) src (tokStart tok fb) (tokLen tok fb)))
         else false
 
-let pkTaintHas (tArr: int array) (tCnt: int array) (h: int) : bool =
-    let mutable i = 0
-    let mutable found = false
-    while i < tCnt.[0] && not found do
-        if tArr.[i] = h then found <- true
-        i <- i + 1
-    found
-
-/// Strictly positive (`> 0`) local/parameter taint key so local identifiers and negative global keys (`-(gFi + 1)`) are disjoint.
-let pkCtLocalHash (src: int array) (off: int) (len: int) : int =
-    let h = (pkHashSlice src off len) &&& 0x3FFFFFFFFFFFFFFF
-    if h = 0 then 1 else h
-
-/// Canonical taint/alias key for a variable or module-qualified global node:
-/// module-level 0-arg globals (`VarKind.ZeroArgFn` or `FieldKind.ModZeroArgFn`) map to `-(gFi + 1) < 0`;
-/// locals/parameters map to `pkCtLocalHash > 0`.
 let pkCtVarNodeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
     if nid < 0 || nid >= ast.Kind.Length then 0
     else
@@ -100,202 +221,128 @@ let pkCtVarNodeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : i
                 -(ast.F5.[nid] + 1)
             else
                 let vt = ast.F1.[nid].Idx
-                if vt >= 0 then pkCtLocalHash src (tokStart tok vt) (tokLen tok vt) else 0
+                if vt >= 0 then pkCtBinder tok vt else 0
         elif k = (int NodeKind.Field) && ast.F4.[nid].Idx = (int FieldKind.ModZeroArgFn) && ast.F5.[nid] >= 0 then
             -(ast.F5.[nid] + 1)
         else 0
 
-let pkTaintAdd (tArr: int array) (tCnt: int array) (h: int) : unit =
-    if h <> 0 && not (pkTaintHas tArr tCnt h) then
-        if tCnt.[0] < 64 then
-            tArr.[tCnt.[0]] <- h
-            tCnt.[0] <- tCnt.[0] + 1
-        elif tCnt.Length > 3 then
-            tCnt.[3] <- 1
-
-type PkPairSoA : struct(alignment = CacheLine) =
-    { A: View<int>
-      B: View<int> }
-    invariant (B.Length = A.Length && View.disjoint A B)
-
-let pkAliasSoaOfTaint (tArr: int array) : PkPairSoA =
-    if tArr.Length >= 128 then
-        let c0 = View.slice 64 95 tArr
-        let c1 = View.slice 96 127 tArr
-        { A = c0; B = c1 }
-    else
-        let a = Arena.create 24
-        let c0 = Arena.alloc a 1
-        let c1 = Arena.alloc a 1
-        { A = c0; B = c1 }
-
-let pkFnBindSoaOfTaint (tArr: int array) : PkPairSoA =
-    if tArr.Length >= 160 then
-        let c0 = View.slice 128 143 tArr
-        let c1 = View.slice 144 159 tArr
-        { A = c0; B = c1 }
-    else
-        let a = Arena.create 24
-        let c0 = Arena.alloc a 1
-        let c1 = Arena.alloc a 1
-        { A = c0; B = c1 }
-
-let pkTaintAddWithAliases (tArr: int array) (tCnt: int array) (h: int) : unit =
-    if h <> 0 && not (pkTaintHas tArr tCnt h) && tCnt.[0] >= 64 && tCnt.Length > 3 then
-        tCnt.[3] <- 1
-    pkTaintAdd tArr tCnt h
-    let al = pkAliasSoaOfTaint tArr
-    let mutable changed = true
-    let mutable iter = 0
-    while changed && iter < 32 do
-        let prev = tCnt.[0]
-        let mutable i = 0
-        while i < tCnt.[1] do
-            let a = al.A.[i]
-            let b = al.B.[i]
-            if pkTaintHas tArr tCnt a && not (pkTaintHas tArr tCnt b) then
-                if tCnt.[0] >= 64 && tCnt.Length > 3 then tCnt.[3] <- 1
-                pkTaintAdd tArr tCnt b
-            elif pkTaintHas tArr tCnt b && not (pkTaintHas tArr tCnt a) then
-                if tCnt.[0] >= 64 && tCnt.Length > 3 then tCnt.[3] <- 1
-                pkTaintAdd tArr tCnt a
-            i <- i + 1
-        changed <- tCnt.[0] > prev
-        iter <- iter + 1
-
-let pkAliasAdd (tArr: int array) (tCnt: int array) (h1: int) (h2: int) : unit =
-    if h1 <> 0 && h2 <> 0 && h1 <> h2 then
-        let al = pkAliasSoaOfTaint tArr
-        let mutable dup = false
-        let mutable k = 0
-        while k < tCnt.[1] && not dup do
-            if (al.A.[k] = h1 && al.B.[k] = h2) || (al.A.[k] = h2 && al.B.[k] = h1) then
-                dup <- true
-            k <- k + 1
-        if not dup then
-            if tCnt.[1] < 32 then
-                let idx = tCnt.[1]
-                al.A.[idx] <- h1
-                al.B.[idx] <- h2
-                tCnt.[1] <- idx + 1
-            elif tCnt.Length > 3 then
-                tCnt.[3] <- 1
-        if pkTaintHas tArr tCnt h1 && not (pkTaintHas tArr tCnt h2) then
-            pkTaintAddWithAliases tArr tCnt h2
-        elif pkTaintHas tArr tCnt h2 && not (pkTaintHas tArr tCnt h1) then
-            pkTaintAddWithAliases tArr tCnt h1
-
-/// Collect global storage keys (`< 0`) reachable from a callee expression/body (following nested
-/// user/lambda calls up to `callDepth <= 6` and AST nesting up to `astDepth <= 64`). Fails closed via `tCnt.[3] <- 1` on depth or capacity overflow.
-let rec pkCollectExprGlobals (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outRoots: int array) (outCnt: int array) (tCnt: int array) (callDepth: int) (astDepth: int) : unit =
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.closure@0239
+/// Visit each direct callee once per global reachability query.
+let rec pkCollectExprGlobals (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outRoots: PkCtRoots array) (outCnt: int array) (tCnt: int array) (seen: PkCtRoots array) (visits: int array) (astDepth: int) : unit =
     if nid < 0 || nid >= ast.Kind.Length then ()
-    elif callDepth > 6 || astDepth > 64 then
+    elif astDepth > ast.Kind.Length then
         if tCnt.Length > 3 then tCnt.[3] <- 1
     else
         let oo = nid
         let gk = pkCtVarNodeKey oo src tok ast
         if gk < 0 then
-            let mutable dup = false
-            let mutable k = 0
-            while k < outCnt.[0] && not dup do
-                if outRoots.[k] = gk then dup <- true
-                k <- k + 1
-            if not dup then
-                if outCnt.[0] < outRoots.Length then
-                    outRoots.[outCnt.[0]] <- gk
-                    outCnt.[0] <- outCnt.[0] + 1
-                elif tCnt.Length > 3 then
-                    tCnt.[3] <- 1
+            pkCtRootAdd outRoots outCnt gk
         else
             match toNodeKind ((int ast.Kind.[oo])) with
-            | NodeKind.Field | NodeKind.Index | NodeKind.Slice | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.Eager | NodeKind.EnumCast ->
-                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+            | NodeKind.Index ->
+                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+            | NodeKind.EnumCast ->
+                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+            | NodeKind.Field | NodeKind.Slice | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.Eager ->
+                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.Unary ->
-                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.Binop ->
-                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.Record ->
                 if ast.F1.[oo].Idx >= 0 then
-                    pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                    pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
                 let fStart = ast.F2.[oo].Idx
                 let fCnt = ast.F3.[oo].Idx
                 let mutable i = 0
                 while i < fCnt do
-                    pkCollectExprGlobals ex.[fStart + i * 2 + 1] src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                    pkCollectExprGlobals ex.[fStart + i * 2 + 1] src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
                     i <- i + 1
             | NodeKind.Tuple | NodeKind.ArrLit ->
                 let eStart = ast.F1.[oo].Idx
                 let eCnt = ast.F2.[oo].Idx
                 let mutable i = 0
                 while i < eCnt do
-                    pkCollectExprGlobals ex.[eStart + i] src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                    pkCollectExprGlobals ex.[eStart + i] src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
                     i <- i + 1
             | NodeKind.If ->
-                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.Match ->
-                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
                 let aStart = ast.F2.[oo].Idx
                 let aCnt = ast.F3.[oo].Idx
                 let mutable i = 0
                 while i < aCnt do
                     let armN = ex.[aStart + i]
                     if armN >= 0 then
-                        pkCollectExprGlobals ast.F2.[armN].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                        pkCollectExprGlobals ast.F3.[armN].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                        pkCollectExprGlobals ast.F2.[armN].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                        pkCollectExprGlobals ast.F3.[armN].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
                     i <- i + 1
             | NodeKind.Block ->
                 let bStart = ast.F1.[oo].Idx
                 let bCnt = ast.F2.[oo].Idx
                 let mutable i = 0
                 while i < bCnt do
-                    pkCollectExprGlobals ex.[bStart + i] src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                    pkCollectExprGlobals ex.[bStart + i] src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
                     i <- i + 1
             | NodeKind.Let ->
-                pkCollectExprGlobals ast.F4.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F4.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.LetTup ->
-                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.AssignVar ->
-                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.AssignField ->
-                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.AssignIdx ->
-                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.While ->
-                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.For ->
-                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F5.[oo] src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                let stepN = forLoopStepNode ast.F4.[oo].Idx
+                if stepN >= 0 then pkCollectExprGlobals stepN src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F5.[oo] src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.Check ->
-                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
-                pkCollectExprGlobals ast.F4.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F2.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
+                pkCollectExprGlobals ast.F4.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.Lambda ->
-                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                pkCollectExprGlobals ast.F3.[oo].Idx src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
             | NodeKind.Call ->
                 let ck = ast.F4.[oo].Idx
                 let aStart = ast.F2.[oo].Idx
                 let aCnt = ast.F3.[oo].Idx
                 let mutable ai = 0
                 while ai < aCnt do
-                    pkCollectExprGlobals ex.[aStart + ai] src tok ast ex sym outRoots outCnt tCnt callDepth (astDepth + 1)
+                    pkCollectExprGlobals ex.[aStart + ai] src tok ast ex sym outRoots outCnt tCnt seen visits (astDepth + 1)
                     ai <- ai + 1
                 if ck = (int CallKind.User) || ck = (int CallKind.FnLambda) then
                     let cfi = ast.F5.[oo]
                     if cfi >= 0 && cfi < sym.Core.Fn.DeclNode.Length then
                         let cdn = sym.Core.Fn.DeclNode.[cfi]
                         let cBody = if cdn < 0 then -1 elif (int ast.Kind.[cdn]) = (int NodeKind.Lambda) then ast.F3.[cdn].Idx else ast.F5.[cdn]
-                        if cBody >= 0 then
-                            pkCollectExprGlobals cBody src tok ast ex sym outRoots outCnt tCnt (callDepth + 1) 0
+                        if cBody >= 0 && pkCtRemember seen visits cfi then
+                            pkCollectExprGlobals cBody src tok ast ex sym outRoots outCnt tCnt seen visits 0
                 elif ck = (int CallKind.FnIndirect) then
-                    if tCnt.Length > 3 then tCnt.[3] <- 1
+                    // A callback may reach any global. Use the full PHG set
+                    // here. The trace transfer still requires a known target.
+                    let count = sym.Writes.GlobalCount
+                    if count < 0 || count > sym.Writes.GlobalRoots.Length then
+                        if tCnt.Length > 3 then tCnt.[3] <- 1
+                    else
+                        let mutable g = 0
+                        while g < count do
+                            pkCtRootAdd outRoots outCnt sym.Writes.GlobalRoots.[g]
+                            g <- g + 1
             | NodeKind.None | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Float | NodeKind.Var | NodeKind.Qname | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases | NodeKind.Forall | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
                 ()
             | _ ->
@@ -322,11 +369,11 @@ let pkArrHasScalarElem (sym: SymStore) (ty: int) : bool =
 /// Record sound bidirectional storage aliases from binding `targetH` to any underlying storage root
 /// referenced inside `exprN` (direct vars, globals, record literals/copies, field projections, tuples, `fst`/`snd`,
 /// array literals/initializers/copies, slices, view/arena wrappers, match/block results, and user/lambda calls).
-/// Fails closed via `tCnt.[3] <- 1` on depth > 16 or unresolved mutable-returning calls/comprehensions.
-let rec pkAddAliasRoots (targetH: int) (exprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: int array) (tCnt: int array) (depth: int) : unit =
+/// Fails closed via `tCnt.[3] <- 1` on depth > ast.Kind.Length or unresolved mutable-returning calls/comprehensions.
+let rec pkAddAliasRoots (targetH: int) (exprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: PkStorage array) (tCnt: int array) (depth: int) : unit =
     if targetH = 0 || exprN < 0 || exprN >= ast.Kind.Length then ()
     elif not (pkTyIsMutContainer sym ast.Ty.[exprN].Idx) then ()
-    elif depth > 16 then
+    elif depth > ast.Kind.Length then
         if tCnt.Length > 3 then tCnt.[3] <- 1
     else
         let eo = exprN
@@ -384,12 +431,12 @@ let rec pkAddAliasRoots (targetH: int) (exprN: int) (src: int array) (tok: Token
                     if sk = (int NodeKind.Let) then
                         let vt = ast.F1.[stN].Idx
                         if vt >= 0 then
-                            let vh = pkCtLocalHash src (tokStart tok vt) (tokLen tok vt)
+                            let vh = pkCtBinder tok vt
                             pkAddAliasRoots vh ast.F4.[stN].Idx src tok ast ex sym tArr tCnt (depth + 1)
                     elif sk = (int NodeKind.AssignVar) then
                         let vt = ast.F1.[stN].Idx
                         if vt >= 0 then
-                            let vh = pkCtLocalHash src (tokStart tok vt) (tokLen tok vt)
+                            let vh = pkCtBinder tok vt
                             pkAddAliasRoots vh ast.F2.[stN].Idx src tok ast ex sym tArr tCnt (depth + 1)
                     elif sk = (int NodeKind.LetTup) then
                         let nStart = ast.F1.[stN].Idx
@@ -399,7 +446,7 @@ let rec pkAddAliasRoots (targetH: int) (exprN: int) (src: int array) (tok: Token
                         while ti < arity do
                             let vt = ex.[nStart + ti]
                             if vt >= 0 then
-                                let vh = pkCtLocalHash src (tokStart tok vt) (tokLen tok vt)
+                                let vh = pkCtBinder tok vt
                                 pkAddAliasRoots vh rhsN src tok ast ex sym tArr tCnt (depth + 1)
                             ti <- ti + 1
                 i <- i + 1
@@ -450,12 +497,12 @@ let rec pkAddAliasRoots (targetH: int) (exprN: int) (src: int array) (tok: Token
                     let cdn = sym.Core.Fn.DeclNode.[cfi]
                     let cBody = if cdn < 0 then -1 elif (int ast.Kind.[cdn]) = (int NodeKind.Lambda) then ast.F3.[cdn].Idx else ast.F5.[cdn]
                     if cBody >= 0 then
-                        let gRoots : int array = Array.zeroCreate 16
+                        let gRoots = pkCtRoots ()
                         let gCnt : int array = Array.zeroCreate 1
-                        pkCollectExprGlobals cBody src tok ast ex sym gRoots gCnt tCnt 0 0
+                        pkCollectExprGlobals cBody src tok ast ex sym gRoots gCnt tCnt (pkCtRoots ()) (Array.zeroCreate 1) 0
                         let mutable gi = 0
                         while gi < gCnt.[0] do
-                            pkAliasAdd tArr tCnt targetH gRoots.[gi]
+                            pkAliasAdd tArr tCnt targetH gRoots.[0].Keys.[gi]
                             gi <- gi + 1
                     if ck = (int CallKind.FnLambda) then
                         let lamId = sym.Core.Fn.Aux.[cfi]
@@ -465,7 +512,7 @@ let rec pkAddAliasRoots (targetH: int) (exprN: int) (src: int array) (tok: Token
                             let mutable ci = 0
                             while ci < capCnt do
                                 let co = capStart + ci
-                                let ch = pkCtLocalHash src sym.Ext.Cap.Off.[co] sym.Ext.Cap.Len.[co]
+                                let ch = sym.Ext.Cap.Off.[co] + 1
                                 pkAliasAdd tArr tCnt targetH ch
                                 ci <- ci + 1
                 elif retIsMut then
@@ -482,10 +529,10 @@ let rec pkAddAliasRoots (targetH: int) (exprN: int) (src: int array) (tok: Token
         | _ -> ()
 
 /// Transfer storage alias roots (and scrutinee taint) from `scrutN` into every pattern-bound variable
-/// inside `patN`. Fails closed via `tCnt.[3] <- 1` on depth > 16 or unsupported pattern kinds.
-let rec pkAddPatAliasRoots (patN: int) (scrutN: int) (scrutTainted: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: int array) (tCnt: int array) (depth: int) : unit =
+/// inside `patN`. Fails closed via `tCnt.[3] <- 1` on depth > ast.Kind.Length or unsupported pattern kinds.
+let rec pkAddPatAliasRoots (patN: int) (scrutN: int) (scrutTainted: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: PkStorage array) (tCnt: int array) (depth: int) : unit =
     if patN < 0 then ()
-    elif patN >= ast.Kind.Length || depth > 16 then
+    elif patN >= ast.Kind.Length || depth > ast.Kind.Length then
         if tCnt.Length > 3 then tCnt.[3] <- 1
     else
         let po = patN
@@ -494,7 +541,7 @@ let rec pkAddPatAliasRoots (patN: int) (scrutN: int) (scrutTainted: bool) (src: 
             if toPatVarKind ast.F4.[po].Idx = PatVarKind.Bind then
                 let vt = ast.F1.[po].Idx
                 if vt >= 0 then
-                    let vh = pkCtLocalHash src (tokStart tok vt) (tokLen tok vt)
+                    let vh = pkCtBinder tok vt
                     pkAddAliasRoots vh scrutN src tok ast ex sym tArr tCnt 0
                     if scrutTainted then pkTaintAdd tArr tCnt vh
         | NodeKind.PatWild | NodeKind.PatInt | NodeKind.PatBool | NodeKind.PatStr | NodeKind.PatQual | NodeKind.Unit ->
@@ -519,12 +566,11 @@ let rec pkAddPatAliasRoots (patN: int) (scrutN: int) (scrutTainted: bool) (src: 
         | _ ->
             if tCnt.Length > 3 then tCnt.[3] <- 1
 
-/// Collect all storage variable root hashes reachable from `nid` into `outRoots.[0..outCnt.[0]-1]` (cap 16).
-/// Fails closed via `tCnt.[3] <- 1` on depth > 16 or root overflow.
-let rec pkCollectRoots (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outRoots: int array) (outCnt: int array) (tCnt: int array) (depth: int) : unit =
+/// Collect distinct storage declarations reachable from this value.
+let rec pkCollectRoots (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outRoots: PkCtRoots array) (outCnt: int array) (tCnt: int array) (depth: int) : unit =
     if nid < 0 || nid >= ast.Kind.Length then ()
     elif not (pkTyIsMutContainer sym ast.Ty.[nid].Idx) then ()
-    elif depth > 16 then
+    elif depth > ast.Kind.Length then
         if tCnt.Length > 3 then tCnt.[3] <- 1
     else
         let oo = nid
@@ -532,31 +578,11 @@ let rec pkCollectRoots (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
         | NodeKind.Var ->
             let vh = pkCtVarNodeKey oo src tok ast
             if vh <> 0 then
-                let mutable dup = false
-                let mutable k = 0
-                while k < outCnt.[0] && not dup do
-                    if outRoots.[k] = vh then dup <- true
-                    k <- k + 1
-                if not dup then
-                    if outCnt.[0] < outRoots.Length then
-                        outRoots.[outCnt.[0]] <- vh
-                        outCnt.[0] <- outCnt.[0] + 1
-                    elif tCnt.Length > 3 then
-                        tCnt.[3] <- 1
+                pkCtRootAdd outRoots outCnt vh
         | NodeKind.Field ->
             let gh = pkCtVarNodeKey oo src tok ast
             if gh <> 0 then
-                let mutable dup = false
-                let mutable k = 0
-                while k < outCnt.[0] && not dup do
-                    if outRoots.[k] = gh then dup <- true
-                    k <- k + 1
-                if not dup then
-                    if outCnt.[0] < outRoots.Length then
-                        outRoots.[outCnt.[0]] <- gh
-                        outCnt.[0] <- outCnt.[0] + 1
-                    elif tCnt.Length > 3 then
-                        tCnt.[3] <- 1
+                pkCtRootAdd outRoots outCnt gh
             else
                 pkCollectRoots ast.F1.[oo].Idx src tok ast ex sym outRoots outCnt tCnt (depth + 1)
         | NodeKind.Index | NodeKind.Slice | NodeKind.TyAnnot | NodeKind.Eager ->
@@ -637,7 +663,7 @@ let rec pkCollectRoots (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         let cdn = sym.Core.Fn.DeclNode.[cfi]
                         let cBody = if cdn < 0 then -1 elif (int ast.Kind.[cdn]) = (int NodeKind.Lambda) then ast.F3.[cdn].Idx else ast.F5.[cdn]
                         if cBody >= 0 then
-                            pkCollectExprGlobals cBody src tok ast ex sym outRoots outCnt tCnt 0 0
+                            pkCollectExprGlobals cBody src tok ast ex sym outRoots outCnt tCnt (pkCtRoots ()) (Array.zeroCreate 1) 0
                         if ck = (int CallKind.FnLambda) then
                             let lamId = sym.Core.Fn.Aux.[cfi]
                             if lamId >= 0 && lamId < SYM_LAM_META_CAP then
@@ -646,18 +672,8 @@ let rec pkCollectRoots (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                                 let mutable ci = 0
                                 while ci < capCnt do
                                     let co = capStart + ci
-                                    let ch = pkCtLocalHash src sym.Ext.Cap.Off.[co] sym.Ext.Cap.Len.[co]
-                                    let mutable dupC = false
-                                    let mutable kc = 0
-                                    while kc < outCnt.[0] && not dupC do
-                                        if outRoots.[kc] = ch then dupC <- true
-                                        kc <- kc + 1
-                                    if not dupC then
-                                        if outCnt.[0] < outRoots.Length then
-                                            outRoots.[outCnt.[0]] <- ch
-                                            outCnt.[0] <- outCnt.[0] + 1
-                                        elif tCnt.Length > 3 then
-                                            tCnt.[3] <- 1
+                                    let ch = sym.Ext.Cap.Off.[co] + 1
+                                    pkCtRootAdd outRoots outCnt ch
                                     ci <- ci + 1
                 elif ck = (int CallKind.FnIndirect) then
                     if pkTyIsMutContainer sym retTy then
@@ -673,78 +689,32 @@ let rec pkCollectRoots (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 if tCnt.Length > 3 then tCnt.[3] <- 1
         | _ -> ()
 
-/// Returns `true` iff two variable hashes `h1` and `h2` are equal or connected in `(tArr, tCnt)` alias closure.
-let pkVarsAliased (tArr: int array) (tCnt: int array) (h1: int) (h2: int) : bool =
-    if h1 = 0 || h2 = 0 then false
-    elif h1 = h2 then true
-    elif tCnt.[1] <= 0 then false
-    else
-        let reach : int array = Array.zeroCreate 64
-        reach.[0] <- h1
-        let mutable rCnt = 1
-        let mutable found = false
-        let al = pkAliasSoaOfTaint tArr
-        let mutable changed = true
-        let mutable iter = 0
-        while changed && not found && iter < 32 do
-            changed <- false
-            let mutable i = 0
-            while i < tCnt.[1] && not found do
-                let a = al.A.[i]
-                let b = al.B.[i]
-                let mutable hasA = false
-                let mutable hasB = false
-                let mutable k = 0
-                while k < rCnt do
-                    if reach.[k] = a then hasA <- true
-                    if reach.[k] = b then hasB <- true
-                    k <- k + 1
-                if hasA && not hasB then
-                    if b = h2 then found <- true
-                    elif rCnt < 64 then
-                        reach.[rCnt] <- b
-                        rCnt <- rCnt + 1
-                        changed <- true
-                elif hasB && not hasA then
-                    if a = h2 then found <- true
-                    elif rCnt < 64 then
-                        reach.[rCnt] <- a
-                        rCnt <- rCnt + 1
-                        changed <- true
-                i <- i + 1
-            iter <- iter + 1
-        found
-
 /// Returns `true` iff any module-level global (`h < 0`) is currently tainted in `(tArr, tCnt)`.
-let pkHasTaintedGlobal (tArr: int array) (tCnt: int array) : bool =
+let pkHasTaintedGlobal (tArr: PkStorage array) (tCnt: int array) : bool =
     let mutable i = 0
     let mutable hit = false
     while i < tCnt.[0] && not hit do
-        if tArr.[i] < 0 then hit <- true
+        if tArr.[0].Tainted.[i] < 0 then hit <- true
         i <- i + 1
     hit
 
 /// Establish formal-to-global aliases in callee `(cTArr, cTCnt)` for any global key (`< 0`) equal to or
 /// reachable from caller storage root `rootH` in caller `(tArr, tCnt)`.
-let pkAliasReachableGlobals (tArr: int array) (tCnt: int array) (rootH: int) (cTArr: int array) (cTCnt: int array) (formalH: int) : unit =
+let pkAliasReachableGlobals (tArr: PkStorage array) (tCnt: int array) (rootH: int) (cTArr: PkStorage array) (cTCnt: int array) (formalH: int) : unit =
     if rootH < 0 then
         pkAliasAdd cTArr cTCnt formalH rootH
-    if tCnt.[1] > 0 then
-        let al = pkAliasSoaOfTaint tArr
-        let mutable k = 0
-        while k < tCnt.[1] do
-            let ha = al.A.[k]
-            let hb = al.B.[k]
-            if ha < 0 && pkVarsAliased tArr tCnt rootH ha then
-                pkAliasAdd cTArr cTCnt formalH ha
-            if hb < 0 && pkVarsAliased tArr tCnt rootH hb then
-                pkAliasAdd cTArr cTCnt formalH hb
-            k <- k + 1
+    let s = tArr.[0]
+    let idx = pkStorageFind s tCnt.[2] rootH
+    if idx >= 0 then
+        let mutable k = s.Next.[idx]
+        while k <> idx do
+            if s.Keys.[k] < 0 then pkAliasAdd cTArr cTCnt formalH s.Keys.[k]
+            k <- s.Next.[k]
 
 /// Transfer pairwise actual-to-formal AND formal-to-global alias relationships from caller `(tArr, tCnt)` into callee `(cTArr, cTCnt)`.
-let pkTransferCallAliases (aStart: int) (pStart: int) (pCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: int array) (tCnt: int array) (cTArr: int array) (cTCnt: int array) : unit =
-    let r1 : int array = Array.zeroCreate 16
-    let r2 : int array = Array.zeroCreate 16
+let pkTransferCallAliases (aStart: int) (pStart: int) (pCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: PkStorage array) (tCnt: int array) (cTArr: PkStorage array) (cTCnt: int array) : unit =
+    let r1 = pkCtRoots ()
+    let r2 = pkCtRoots ()
     let c1 : int array = Array.zeroCreate 1
     let c2 : int array = Array.zeroCreate 1
     let mutable i = 0
@@ -754,10 +724,10 @@ let pkTransferCallAliases (aStart: int) (pStart: int) (pCnt: int) (src: int arra
             c1.[0] <- 0
             pkCollectRoots ex.[aStart + i] src tok ast ex sym r1 c1 cTCnt 0
             if c1.[0] > 0 then
-                let ph1 = pkCtLocalHash src (tokStart tok pnt1) (tokLen tok pnt1)
+                let ph1 = pkCtBinder tok pnt1
                 let mutable ga = 0
                 while ga < c1.[0] do
-                    pkAliasReachableGlobals tArr tCnt r1.[ga] cTArr cTCnt ph1
+                    pkAliasReachableGlobals tArr tCnt r1.[0].Keys.[ga] cTArr cTCnt ph1
                     ga <- ga + 1
                 let mutable j = i + 1
                 while j < pCnt do
@@ -770,11 +740,11 @@ let pkTransferCallAliases (aStart: int) (pStart: int) (pCnt: int) (src: int arra
                         while a < c1.[0] && not hit do
                             let mutable b = 0
                             while b < c2.[0] && not hit do
-                                if pkVarsAliased tArr tCnt r1.[a] r2.[b] then hit <- true
+                                if pkVarsAliased tArr tCnt r1.[0].Keys.[a] r2.[0].Keys.[b] then hit <- true
                                 b <- b + 1
                             a <- a + 1
                         if hit then
-                            let ph2 = pkCtLocalHash src (tokStart tok pnt2) (tokLen tok pnt2)
+                            let ph2 = pkCtBinder tok pnt2
                             pkAliasAdd cTArr cTCnt ph1 ph2
                     j <- j + 1
         i <- i + 1
@@ -783,24 +753,24 @@ let pkTransferCallAliases (aStart: int) (pStart: int) (pCnt: int) (src: int arra
 ///   1. formal <-> capture (when an explicit argument's storage root aliases a captured outer variable),
 ///   2. capture <-> capture (when two captured outer variables alias in caller), and
 ///   3. capture <-> global (when a captured outer variable aliases any module global).
-let pkTransferCaptureAliases (lamId: int) (aStart: int) (pStart: int) (pCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: int array) (tCnt: int array) (cTArr: int array) (cTCnt: int array) : unit =
+let pkTransferCaptureAliases (lamId: int) (aStart: int) (pStart: int) (pCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: PkStorage array) (tCnt: int array) (cTArr: PkStorage array) (cTCnt: int array) : unit =
     if lamId >= 0 && lamId < SYM_LAM_META_CAP then
         let _sLamMeta = sym.Ext.LamMeta
         let _sCap = sym.Ext.Cap
         let capStart = _sLamMeta.CapStart.[lamId]
         let capCnt = _sLamMeta.CapCnt.[lamId]
-        let r1 : int array = Array.zeroCreate 16
+        let r1 = pkCtRoots ()
         let c1 : int array = Array.zeroCreate 1
         // 1. capture <-> capture and capture <-> global
         let mutable ci = 0
         while ci < capCnt do
             let co1 = capStart + ci
-            let ch1 = pkCtLocalHash src _sCap.Off.[co1] _sCap.Len.[co1]
+            let ch1 = _sCap.Off.[co1] + 1
             pkAliasReachableGlobals tArr tCnt ch1 cTArr cTCnt ch1
             let mutable cj = ci + 1
             while cj < capCnt do
                 let co2 = capStart + cj
-                let ch2 = pkCtLocalHash src _sCap.Off.[co2] _sCap.Len.[co2]
+                let ch2 = _sCap.Off.[co2] + 1
                 if pkVarsAliased tArr tCnt ch1 ch2 then
                     pkAliasAdd cTArr cTCnt ch1 ch2
                 cj <- cj + 1
@@ -813,15 +783,15 @@ let pkTransferCaptureAliases (lamId: int) (aStart: int) (pStart: int) (pCnt: int
                 c1.[0] <- 0
                 pkCollectRoots ex.[aStart + pi] src tok ast ex sym r1 c1 cTCnt 0
                 if c1.[0] > 0 then
-                    let ph = pkCtLocalHash src (tokStart tok pnt) (tokLen tok pnt)
+                    let ph = pkCtBinder tok pnt
                     let mutable ck = 0
                     while ck < capCnt do
                         let co = capStart + ck
-                        let ch = pkCtLocalHash src _sCap.Off.[co] _sCap.Len.[co]
+                        let ch = _sCap.Off.[co] + 1
                         let mutable a = 0
                         let mutable hit = false
                         while a < c1.[0] && not hit do
-                            if pkVarsAliased tArr tCnt r1.[a] ch then hit <- true
+                            if pkVarsAliased tArr tCnt r1.[0].Keys.[a] ch then hit <- true
                             a <- a + 1
                         if hit then
                             pkAliasAdd cTArr cTCnt ph ch
@@ -831,8 +801,8 @@ let pkTransferCaptureAliases (lamId: int) (aStart: int) (pStart: int) (pCnt: int
 /// Soundly taint the storage root(s) and aliases of a mutated destination expression (`Var`, `r.Data`,
 /// `a.[i]`, `a.[lo..hi]`, `View.*`, or `If`). Returns `false` if the destination cannot be resolved
 /// soundly or if the taint/alias table saturated (caller fails closed with `ProofOutcome.Unsettled`).
-let rec pkTaintMutatedDst (dstN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (tArr: int array) (tCnt: int array) (depth: int) : bool =
-    if dstN < 0 || dstN >= ast.Kind.Length || depth > 16 then false
+let rec pkTaintMutatedDst (dstN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (tArr: PkStorage array) (tCnt: int array) (depth: int) : bool =
+    if dstN < 0 || dstN >= ast.Kind.Length || depth > ast.Kind.Length then false
     elif tCnt.Length > 3 && tCnt.[3] <> 0 then false
     else
         let oo = dstN
@@ -841,12 +811,12 @@ let rec pkTaintMutatedDst (dstN: int) (src: int array) (tok: TokenSoA) (ast: Ast
             let vk = pkCtVarNodeKey oo src tok ast
             if vk = 0 then false
             else
-                pkTaintAddWithAliases tArr tCnt vk
+                pkTaintAdd tArr tCnt vk
                 not (tCnt.Length > 3 && tCnt.[3] <> 0)
         | NodeKind.Field ->
             let gk = pkCtVarNodeKey oo src tok ast
             if gk <> 0 then
-                pkTaintAddWithAliases tArr tCnt gk
+                pkTaintAdd tArr tCnt gk
                 not (tCnt.Length > 3 && tCnt.[3] <> 0)
             else
                 pkTaintMutatedDst ast.F1.[oo].Idx src tok ast ex tArr tCnt (depth + 1)
@@ -894,12 +864,12 @@ let pkFnBodyNode (fi: int) (ast: AstSoA) (sym: SymStore) : int =
     elif (int ast.Kind.[dn]) = (int NodeKind.Lambda) then ast.F3.[dn].Idx
     else ast.F5.[dn]
 
-/// Returns `true` iff executing `nid` (including nested `User`/`FnLambda` calls up to `callDepth <= 6`)
+/// Whether this body or any reachable callee may create an alias
 /// may create a new storage alias by storing a mutable container into a field, array element, or variable,
 /// or invokes an unresolved indirect call / non-scalar blit. Fails closed (`true`) on depth overflow or unknown nodes.
-let rec pkCalleeMayCreateAlias (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (callDepth: int) (astDepth: int) : bool =
+let rec pkCalleeMayCreateAlias (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (seen: PkCtRoots array) (visits: int array) (astDepth: int) : bool =
     if nid < 0 || nid >= ast.Kind.Length then false
-    elif callDepth > 6 || astDepth > 64 then true
+    elif astDepth > ast.Kind.Length then true
     else
         let oo = nid
         match toNodeKind ((int ast.Kind.[oo])) with
@@ -907,33 +877,33 @@ let rec pkCalleeMayCreateAlias (nid: int) (ast: AstSoA) (ex: int array) (sym: Sy
             let rhsN = ast.F3.[oo].Idx
             let rhsMut = rhsN < 0 || pkTyIsMutContainer sym ast.Ty.[rhsN].Idx
             rhsMut ||
-            pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias rhsN ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias rhsN ast ex sym seen visits (astDepth + 1)
         | NodeKind.AssignIdx ->
             let rhsN = ast.F3.[oo].Idx
             let rhsMut = rhsN < 0 || pkTyIsMutContainer sym ast.Ty.[rhsN].Idx
             rhsMut ||
-            pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias rhsN ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias rhsN ast ex sym seen visits (astDepth + 1)
         | NodeKind.AssignVar ->
             let rhsN = ast.F2.[oo].Idx
             let rhsMut = rhsN < 0 || pkTyIsMutContainer sym ast.Ty.[rhsN].Idx
-            rhsMut || pkCalleeMayCreateAlias rhsN ast ex sym callDepth (astDepth + 1)
+            rhsMut || pkCalleeMayCreateAlias rhsN ast ex sym seen visits (astDepth + 1)
         | NodeKind.Field | NodeKind.Index | NodeKind.Slice | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.Eager | NodeKind.EnumCast ->
-            pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym seen visits (astDepth + 1)
         | NodeKind.Unary ->
-            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym seen visits (astDepth + 1)
         | NodeKind.Binop ->
-            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias ast.F3.[oo].Idx ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias ast.F3.[oo].Idx ast ex sym seen visits (astDepth + 1)
         | NodeKind.Record ->
-            let mutable hit = ast.F1.[oo].Idx >= 0 && pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym callDepth (astDepth + 1)
+            let mutable hit = ast.F1.[oo].Idx >= 0 && pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym seen visits (astDepth + 1)
             let fStart = ast.F2.[oo].Idx
             let fCnt = ast.F3.[oo].Idx
             let mutable i = 0
             while i < fCnt && not hit do
-                if pkCalleeMayCreateAlias ex.[fStart + i * 2 + 1] ast ex sym callDepth (astDepth + 1) then hit <- true
+                if pkCalleeMayCreateAlias ex.[fStart + i * 2 + 1] ast ex sym seen visits (astDepth + 1) then hit <- true
                 i <- i + 1
             hit
         | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.Block ->
@@ -942,41 +912,41 @@ let rec pkCalleeMayCreateAlias (nid: int) (ast: AstSoA) (ex: int array) (sym: Sy
             let mutable hit = false
             let mutable i = 0
             while i < eCnt && not hit do
-                if pkCalleeMayCreateAlias ex.[eStart + i] ast ex sym callDepth (astDepth + 1) then hit <- true
+                if pkCalleeMayCreateAlias ex.[eStart + i] ast ex sym seen visits (astDepth + 1) then hit <- true
                 i <- i + 1
             hit
         | NodeKind.If ->
-            pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias ast.F3.[oo].Idx ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias ast.F3.[oo].Idx ast ex sym seen visits (astDepth + 1)
         | NodeKind.Match ->
-            let mutable hit = pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym callDepth (astDepth + 1)
+            let mutable hit = pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym seen visits (astDepth + 1)
             let aStart = ast.F2.[oo].Idx
             let aCnt = ast.F3.[oo].Idx
             let mutable i = 0
             while i < aCnt && not hit do
                 let armN = ex.[aStart + i]
                 if armN >= 0 then
-                    if pkCalleeMayCreateAlias ast.F2.[armN].Idx ast ex sym callDepth (astDepth + 1) ||
-                       pkCalleeMayCreateAlias ast.F3.[armN].Idx ast ex sym callDepth (astDepth + 1) then
+                    if pkCalleeMayCreateAlias ast.F2.[armN].Idx ast ex sym seen visits (astDepth + 1) ||
+                       pkCalleeMayCreateAlias ast.F3.[armN].Idx ast ex sym seen visits (astDepth + 1) then
                         hit <- true
                 i <- i + 1
             hit
         | NodeKind.Let ->
-            pkCalleeMayCreateAlias ast.F4.[oo].Idx ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F4.[oo].Idx ast ex sym seen visits (astDepth + 1)
         | NodeKind.LetTup ->
-            pkCalleeMayCreateAlias ast.F3.[oo].Idx ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F3.[oo].Idx ast ex sym seen visits (astDepth + 1)
         | NodeKind.While ->
-            pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F1.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym seen visits (astDepth + 1)
         | NodeKind.For ->
-            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias ast.F3.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias ast.F5.[oo] ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias ast.F3.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias ast.F5.[oo] ast ex sym seen visits (astDepth + 1)
         | NodeKind.Check ->
-            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias ast.F3.[oo].Idx ast ex sym callDepth (astDepth + 1) ||
-            pkCalleeMayCreateAlias ast.F4.[oo].Idx ast ex sym callDepth (astDepth + 1)
+            pkCalleeMayCreateAlias ast.F2.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias ast.F3.[oo].Idx ast ex sym seen visits (astDepth + 1) ||
+            pkCalleeMayCreateAlias ast.F4.[oo].Idx ast ex sym seen visits (astDepth + 1)
         | NodeKind.Lambda ->
             false
         | NodeKind.Call ->
@@ -986,15 +956,15 @@ let rec pkCalleeMayCreateAlias (nid: int) (ast: AstSoA) (ex: int array) (sym: Sy
             let mutable hit = false
             let mutable ai = 0
             while ai < aCnt && not hit do
-                if pkCalleeMayCreateAlias ex.[aStart + ai] ast ex sym callDepth (astDepth + 1) then hit <- true
+                if pkCalleeMayCreateAlias ex.[aStart + ai] ast ex sym seen visits (astDepth + 1) then hit <- true
                 ai <- ai + 1
             if not hit then
                 if ck = (int CallKind.User) || ck = (int CallKind.FnLambda) then
                     let cfi = ast.F5.[oo]
                     if cfi >= 0 && cfi < sym.Core.Fn.DeclNode.Length then
                         let cBody = pkFnBodyNode cfi ast sym
-                        if cBody >= 0 then
-                            hit <- pkCalleeMayCreateAlias cBody ast ex sym (callDepth + 1) 0
+                        if cBody >= 0 && pkCtRemember seen visits cfi then
+                            hit <- pkCalleeMayCreateAlias cBody ast ex sym seen visits 0
                 elif ck = (int CallKind.FnIndirect) then
                     hit <- true
                 elif ck = (int CallKind.ArrBlit) then
@@ -1008,7 +978,7 @@ let rec pkCalleeMayCreateAlias (nid: int) (ast: AstSoA) (ex: int array) (sym: Sy
 /// Apply conservative interprocedural alias effects of a callee (`cfi`, optional `lamId`) back to the
 /// caller's `(tArr, tCnt)` whenever the callee may create new storage aliases (regardless of whether
 /// the call arguments were public or secret at the call site).
-let pkApplyCalleeAliasEffects (cfi: int) (lamId: int) (aStart: int) (aCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: int array) (tCnt: int array) : unit =
+let pkApplyCalleeAliasEffects (cfi: int) (lamId: int) (aStart: int) (aCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: PkStorage array) (tCnt: int array) : unit =
     if cfi < 0 then
         // Unresolved indirect call: fail closed if any mutable container argument is passed.
         let mutable ai = 0
@@ -1019,8 +989,8 @@ let pkApplyCalleeAliasEffects (cfi: int) (lamId: int) (aStart: int) (aCnt: int) 
         if anyMut && tCnt.Length > 3 then tCnt.[3] <- 1
     elif cfi < sym.Core.Fn.DeclNode.Length then
         let cBody = pkFnBodyNode cfi ast sym
-        if cBody >= 0 && pkCalleeMayCreateAlias cBody ast ex sym 0 0 then
-            let mRoots : int array = Array.zeroCreate 32
+        if cBody >= 0 && pkCalleeMayCreateAlias cBody ast ex sym (pkCtRoots ()) (Array.zeroCreate 1) 0 then
+            let mRoots = pkCtRoots ()
             let mCnt : int array = Array.zeroCreate 1
             let mutable ai = 0
             while ai < aCnt do
@@ -1034,31 +1004,18 @@ let pkApplyCalleeAliasEffects (cfi: int) (lamId: int) (aStart: int) (aCnt: int) 
                 let mutable ci = 0
                 while ci < capCnt do
                     let co = capStart + ci
-                    let ch = pkCtLocalHash src sym.Ext.Cap.Off.[co] sym.Ext.Cap.Len.[co]
-                    let mutable dup = false
-                    let mutable k = 0
-                    while k < mCnt.[0] && not dup do
-                        if mRoots.[k] = ch then dup <- true
-                        k <- k + 1
-                    if not dup then
-                        if mCnt.[0] < mRoots.Length then
-                            mRoots.[mCnt.[0]] <- ch
-                            mCnt.[0] <- mCnt.[0] + 1
-                        elif tCnt.Length > 3 then
-                            tCnt.[3] <- 1
+                    let ch = sym.Ext.Cap.Off.[co] + 1
+                    pkCtRootAdd mRoots mCnt ch
                     ci <- ci + 1
-            pkCollectExprGlobals cBody src tok ast ex sym mRoots mCnt tCnt 0 0
-            let mutable i = 0
+            pkCollectExprGlobals cBody src tok ast ex sym mRoots mCnt tCnt (pkCtRoots ()) (Array.zeroCreate 1) 0
+            let mutable i = 1
             while i < mCnt.[0] do
-                let mutable j = i + 1
-                while j < mCnt.[0] do
-                    pkAliasAdd tArr tCnt mRoots.[i] mRoots.[j]
-                    j <- j + 1
+                pkAliasAdd tArr tCnt mRoots.[0].Keys.[0] mRoots.[0].Keys.[i]
                 i <- i + 1
 
 /// Sound fail-closed secret-taint abstract interpreter over an expression subtree (`ct_public_obs_noninterfering`).
 /// Returns `true` if `nid` depends on any secret-tainted variable in `tArr` (or if depth/construct is unknown).
-let rec pkExprTainted (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (tArr: int array) (tCnt: int array) (depth: int) : bool =
+let rec pkExprTainted (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (tArr: PkStorage array) (tCnt: int array) (depth: int) : bool =
     if nid < 0 then false
     elif nid >= ast.Kind.Length || depth > ast.Kind.Length then true
     else
@@ -1140,45 +1097,23 @@ let rec pkExprTainted (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
             pkExprTainted ast.F4.[o].Idx src tok ast ex tArr tCnt (depth + 1)
         | _ -> true
 
-/// Closure-binding map in `tArr.[128..159]` (columnar `PkPairSoA` 16 entries, count at `tCnt.[2]`) for constant-time HOF propagation.
-let pkFnBindAdd (tArr: int array) (tCnt: int array) (vh: int) (fi: int) : unit =
-    if tArr.Length >= 160 && tCnt.Length >= 4 && vh <> 0 && fi >= 0 then
-        let fb = pkFnBindSoaOfTaint tArr
-        let rawC = tCnt.[2]
-        let c = if rawC < 0 then 0 elif rawC > 16 then 16 else rawC
-        let mutable i = 0
-        let mutable found = -1
-        while i < c && found < 0 do
-            invariant (0 <= i && i <= c && found >= -1 && found < 16)
-            if fb.A.[i] = vh then found <- i
-            i <- i + 1
-        if found >= 0 then
-            fb.B.[found] <- fi
-        elif c < 16 then
-            fb.A.[c] <- vh
-            fb.B.[c] <- fi
-            tCnt.[2] <- c + 1
+/// A second possible target cannot overwrite the first and certify a trace.
+let pkFnBindAdd (tArr: PkStorage array) (tCnt: int array) (vh: int) (fi: int) : unit =
+    if vh <> 0 && fi >= 0 then
+        let slot = pkStorageIntern tArr tCnt vh
+        let target = tArr.[0].Target.[slot]
+        if target < 0 then
+            tArr.[0].Target.[slot] <- fi
+            tCnt.[1] <- tCnt.[1] + 1
+        elif target <> fi then tCnt.[3] <- 1
 
-let pkFnBindFind (tArr: int array) (tCnt: int array) (vh: int) : int =
+let pkFnBindFind (tArr: PkStorage array) (tCnt: int array) (vh: int) : int =
     ensure fun r -> r >= -1
-    if tArr.Length < 160 || tCnt.Length < 4 || vh = 0 then -1
-    else
-        let fb = pkFnBindSoaOfTaint tArr
-        let rawC = tCnt.[2]
-        if rawC <= 0 then -1
-        else
-            let lim = if rawC <= 16 then rawC else 16
-            let mutable i = 0
-            let mutable found = -1
-            while i < lim && found < 0 do
-                invariant (0 <= i && i <= lim && found >= -1)
-                if fb.A.[i] = vh then
-                    let v = fb.B.[i]
-                    if v >= 0 then found <- v
-                i <- i + 1
-            found
+    let slot = pkStorageFind tArr.[0] tCnt.[2] vh
+    let fi = if slot < 0 then -1 else tArr.[0].Target.[slot]
+    if fi >= 0 then fi else -1
 
-let pkResolveCtFnArg (argN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (tArr: int array) (tCnt: int array) : int =
+let pkResolveCtFnArg (argN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (tArr: PkStorage array) (tCnt: int array) : int =
     ensure fun r -> r >= -1
     if argN < 0 then -1
     else
@@ -1194,7 +1129,7 @@ let pkResolveCtFnArg (argN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
             elif f7 > 0 then f7 - 1
             elif ast.F1.[argN].Idx >= 0 then
                 let vt = ast.F1.[argN].Idx
-                pkFnBindFind tArr tCnt (pkCtLocalHash src (tokStart tok vt) (tokLen tok vt))
+                pkFnBindFind tArr tCnt (pkCtBinder tok vt)
             else -1
         else -1
 
@@ -1215,7 +1150,8 @@ let pkCtCalleeActive (active: int array) (callDepth: int) (fi: int) : bool =
 ///   checkMode = 1 -> `Trace.ensureSameBranches` (forbids secret-tainted `if`/`while`/`for`/`match`/`&&`/`||`/`/`/`%` & callee leaks)
 ///   checkMode = 2 -> `Trace.ensureSameMemoryAddresses` (forbids secret-tainted `arr.[idx]` index & callee leaks)
 /// Returns `PK_PROVED` iff zero leaks found, `PK_REFUTED` iff a secret-dependent observation is detected, `PK_UNSETTLED` if opaque/deep.
-let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: int array) (tCnt: int array) (active: int array) (callDepth: int) (depth: int) : int =
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.projection@0239
+let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: PkStorage array) (tCnt: int array) (active: int array) (callDepth: int) (depth: int) : int =
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
@@ -1239,7 +1175,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             let rhsN = ast.F4.[o].Idx
             let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
             if v = (int ProofOutcome.Proved) && vTok >= 0 then
-                let vh = pkCtLocalHash src (tokStart tok vTok) (tokLen tok vTok)
+                let vh = pkCtBinder tok vTok
                 pkAddAliasRoots vh rhsN src tok ast ex sym tArr tCnt 0
                 let rhsFi = pkResolveCtFnArg rhsN src tok ast tArr tCnt
                 if rhsFi >= 0 then pkFnBindAdd tArr tCnt vh rhsFi
@@ -1257,7 +1193,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                 while ti < arity do
                     let vTok = ex.[nStart + ti]
                     if vTok >= 0 then
-                        let vh = pkCtLocalHash src (tokStart tok vTok) (tokLen tok vTok)
+                        let vh = pkCtBinder tok vTok
                         pkAddAliasRoots vh rhsN src tok ast ex sym tArr tCnt 0
                         if rhsTainted then pkTaintAdd tArr tCnt vh
                     ti <- ti + 1
@@ -1267,8 +1203,12 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             let rhsN = ast.F2.[o].Idx
             let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
             if v = (int ProofOutcome.Proved) && vTok >= 0 then
-                let vh = pkCtLocalHash src (tokStart tok vTok) (tokLen tok vTok)
+                let vh = pkCtBinder tok vTok
                 pkAddAliasRoots vh rhsN src tok ast ex sym tArr tCnt 0
+                if pkFnBindFind tArr tCnt vh >= 0 then
+                    let assigned = pkResolveCtFnArg rhsN src tok ast tArr tCnt
+                    if assigned < 0 then tCnt.[3] <- 1
+                    else pkFnBindAdd tArr tCnt vh assigned
                 if pkExprTainted rhsN src tok ast ex tArr tCnt 0 then
                     pkTaintAdd tArr tCnt vh
             v
@@ -1281,7 +1221,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                 let v2 = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v2 = (int ProofOutcome.Proved) then
                     // Mutable field replacement (`r.Data <- b`) introduces storage aliases between `r`'s roots and `rhsN`'s roots!
-                    let recRoots : int array = Array.zeroCreate 16
+                    let recRoots = pkCtRoots ()
                     let recRCnt : int array = Array.zeroCreate 1
                     pkCollectRoots recN src tok ast ex sym recRoots recRCnt tCnt 0
                     if recRCnt.[0] <= 0 then
@@ -1289,7 +1229,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                     else
                         let mutable ri = 0
                         while ri < recRCnt.[0] do
-                            pkAddAliasRoots recRoots.[ri] rhsN src tok ast ex sym tArr tCnt 0
+                            pkAddAliasRoots recRoots.[0].Keys.[ri] rhsN src tok ast ex sym tArr tCnt 0
                             ri <- ri + 1
                     if pkExprTainted rhsN src tok ast ex tArr tCnt 0 then
                         if not (pkTaintMutatedDst recN src tok ast ex tArr tCnt 0) then (int ProofOutcome.Unsettled)
@@ -1298,9 +1238,10 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                     else v2
                 else v2
         | NodeKind.If ->
+            // Divergent control also prevents matching the memory traces of the two paths.
             let condN = ast.F1.[o].Idx
-            if checkMode = 1 && pkExprTainted condN src tok ast ex tArr tCnt 0 then
-                (int ProofOutcome.Refuted)
+            if pkExprTainted condN src tok ast ex tArr tCnt 0 then
+                (if checkMode = 1 then int ProofOutcome.Refuted else int ProofOutcome.Unsettled)
             else
                 let v1 = pkCheckConstTimeBody condN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v1 <> (int ProofOutcome.Proved) then v1
@@ -1310,51 +1251,51 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                     else pkCheckConstTimeBody ast.F3.[o].Idx checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
         | NodeKind.While ->
             let condN = ast.F1.[o].Idx
-            if checkMode = 1 && pkExprTainted condN src tok ast ex tArr tCnt 0 then
-                (int ProofOutcome.Refuted)
+            if pkExprTainted condN src tok ast ex tArr tCnt 0 then
+                (if checkMode = 1 then int ProofOutcome.Refuted else int ProofOutcome.Unsettled)
             else
                 let v1 = pkCheckConstTimeBody condN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v1 <> (int ProofOutcome.Proved) then v1
                 else
-                    // Least-fixpoint loop taint propagation (runs until taint set stabilizes, <= 64 rounds)!
+                    // Both the alias and taint sets must be stable before commitment.
                     let mutable v = (int ProofOutcome.Proved)
                     let mutable changed = true
-                    let mutable iter = 0
-                    while changed && v = (int ProofOutcome.Proved) && iter < 64 do
+                    while changed && v = (int ProofOutcome.Proved) do
                         let prevT = tCnt.[0]
                         let prevA = tCnt.[1]
                         v <- pkCheckConstTimeBody ast.F2.[o].Idx checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
-                        if v = (int ProofOutcome.Proved) && checkMode = 1 && pkExprTainted condN src tok ast ex tArr tCnt 0 then
-                            v <- (int ProofOutcome.Refuted)
+                        if v = (int ProofOutcome.Proved) && pkExprTainted condN src tok ast ex tArr tCnt 0 then
+                            v <- (if checkMode = 1 then int ProofOutcome.Refuted else int ProofOutcome.Unsettled)
                         changed <- tCnt.[0] > prevT || tCnt.[1] > prevA
-                        iter <- iter + 1
+                        if changed && v = int ProofOutcome.Proved then
+                            v <- pkCheckConstTimeBody condN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                     v
         | NodeKind.For ->
             let loN = ast.F2.[o].Idx
             let hiN = ast.F3.[o].Idx
-            if checkMode = 1 && (pkExprTainted loN src tok ast ex tArr tCnt 0 || pkExprTainted hiN src tok ast ex tArr tCnt 0) then
-                (int ProofOutcome.Refuted)
+            let stepN = forLoopStepNode ast.F4.[o].Idx
+            if (pkExprTainted loN src tok ast ex tArr tCnt 0 || pkExprTainted hiN src tok ast ex tArr tCnt 0 || pkExprTainted stepN src tok ast ex tArr tCnt 0) then
+                (if checkMode = 1 then int ProofOutcome.Refuted else int ProofOutcome.Unsettled)
             else
                 let v1 = pkCheckConstTimeBody loN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v1 <> (int ProofOutcome.Proved) then v1
                 else
-                    let v2 = pkCheckConstTimeBody hiN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
+                    let stepResult = pkCheckConstTimeBody stepN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
+                    let v2 = if stepResult <> int ProofOutcome.Proved then stepResult else pkCheckConstTimeBody hiN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                     if v2 <> (int ProofOutcome.Proved) then v2
                     else
                         let mutable v = (int ProofOutcome.Proved)
                         let mutable changed = true
-                        let mutable iter = 0
-                        while changed && v = (int ProofOutcome.Proved) && iter < 64 do
+                        while changed && v = (int ProofOutcome.Proved) do
                             let prevT = tCnt.[0]
                             let prevA = tCnt.[1]
                             v <- pkCheckConstTimeBody ast.F5.[o] checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                             changed <- tCnt.[0] > prevT || tCnt.[1] > prevA
-                            iter <- iter + 1
                         v
         | NodeKind.Match ->
             let scrutN = ast.F1.[o].Idx
-            if checkMode = 1 && pkExprTainted scrutN src tok ast ex tArr tCnt 0 then
-                (int ProofOutcome.Refuted)
+            if pkExprTainted scrutN src tok ast ex tArr tCnt 0 then
+                (if checkMode = 1 then int ProofOutcome.Refuted else int ProofOutcome.Unsettled)
             else
                 let v0 = pkCheckConstTimeBody scrutN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v0 <> (int ProofOutcome.Proved) then v0
@@ -1368,8 +1309,8 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                         let armN = ex.[aStart + i]
                         pkAddPatAliasRoots ast.F1.[armN].Idx scrutN scrutTainted src tok ast ex sym tArr tCnt 0
                         let gN = ast.F2.[armN].Idx
-                        if gN >= 0 && checkMode = 1 && pkExprTainted gN src tok ast ex tArr tCnt 0 then
-                            v <- (int ProofOutcome.Refuted)
+                        if gN >= 0 && pkExprTainted gN src tok ast ex tArr tCnt 0 then
+                            v <- (if checkMode = 1 then int ProofOutcome.Refuted else int ProofOutcome.Unsettled)
                         else
                             if gN >= 0 then v <- pkCheckConstTimeBody gN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                             if v = (int ProofOutcome.Proved) then
@@ -1393,7 +1334,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                         if v3 = (int ProofOutcome.Proved) then
                             // Mutable-element store (`slots.[0] <- b`) introduces storage aliases between `slots`'s roots and `rhsN`'s roots!
                             if rhsN < 0 || pkTyIsMutContainer sym ast.Ty.[rhsN].Idx then
-                                let arrRoots : int array = Array.zeroCreate 16
+                                let arrRoots = pkCtRoots ()
                                 let arrRCnt : int array = Array.zeroCreate 1
                                 pkCollectRoots arrN src tok ast ex sym arrRoots arrRCnt tCnt 0
                                 if arrRCnt.[0] <= 0 then
@@ -1401,7 +1342,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                 else
                                     let mutable ri = 0
                                     while ri < arrRCnt.[0] do
-                                        pkAddAliasRoots arrRoots.[ri] rhsN src tok ast ex sym tArr tCnt 0
+                                        pkAddAliasRoots arrRoots.[0].Keys.[ri] rhsN src tok ast ex sym tArr tCnt 0
                                         ri <- ri + 1
                             if pkExprTainted rhsN src tok ast ex tArr tCnt 0 || pkExprTainted idxN src tok ast ex tArr tCnt 0 then
                                 if not (pkTaintMutatedDst arrN src tok ast ex tArr tCnt 0) then (int ProofOutcome.Unsettled)
@@ -1413,39 +1354,33 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             let op = ast.F1.[o].Idx
             let lN = ast.F2.[o].Idx
             let rN = ast.F3.[o].Idx
-            if checkMode = 1 && (op = (int TokenKind.And) || op = (int TokenKind.Or)) && pkExprTainted lN src tok ast ex tArr tCnt 0 then
-                (int ProofOutcome.Refuted)
+            if (op = (int TokenKind.And) || op = (int TokenKind.Or)) && pkExprTainted lN src tok ast ex tArr tCnt 0 then
+                (if checkMode = 1 then int ProofOutcome.Refuted else int ProofOutcome.Unsettled)
             elif checkMode = 1 && (op = (int TokenKind.Slash) || op = (int TokenKind.Mod)) && (pkExprTainted lN src tok ast ex tArr tCnt 0 || pkExprTainted rN src tok ast ex tArr tCnt 0) then
                 (int ProofOutcome.Refuted)
             else
                 let v1 = pkCheckConstTimeBody lN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v1 <> (int ProofOutcome.Proved) then v1
                 else pkCheckConstTimeBody rN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
-        | NodeKind.Unary ->
-            pkCheckConstTimeBody ast.F2.[o].Idx checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
-        | NodeKind.Tuple | NodeKind.ArrLit ->
-            let eStart = ast.F1.[o].Idx
-            let eCnt = ast.F2.[o].Idx
+        | NodeKind.Field ->
+            pkCheckConstTimeBody ast.F1.[o].Idx checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
+        | NodeKind.Unary | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.Record | NodeKind.ArrLength ->
+            let count = phgValueOperandCount ast o
             let mutable v = (int ProofOutcome.Proved)
             let mutable i = 0
-            while i < eCnt && v = (int ProofOutcome.Proved) do
-                v <- pkCheckConstTimeBody ex.[eStart + i] checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
-                i <- i + 1
-            v
-        | NodeKind.Record ->
-            let baseE = ast.F1.[o].Idx
-            let mutable v = if baseE >= 0 then pkCheckConstTimeBody baseE checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1) else (int ProofOutcome.Proved)
-            let fStart = ast.F2.[o].Idx
-            let fCnt = ast.F3.[o].Idx
-            let mutable i = 0
-            while i < fCnt && v = (int ProofOutcome.Proved) do
-                v <- pkCheckConstTimeBody ex.[fStart + i * 2 + 1] checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
+            while i < count && v = (int ProofOutcome.Proved) do
+                let child = phgValueOperand ast ex o i
+                v <- pkCheckConstTimeBody child checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 i <- i + 1
             v
         | NodeKind.Call ->
-            let aStart = ast.F2.[o].Idx
+            let aStart = phgValueArgs ast o
             let aCnt = ast.F3.[o].Idx
             let mutable v = (int ProofOutcome.Proved)
+            if ast.F4.[o].Idx = int CallKind.FnIndirect then
+                let callee = ast.F1.[o].Idx
+                if callee < 0 || pkExprTainted callee src tok ast ex tArr tCnt 0 then v <- int ProofOutcome.Unsettled
+                else v <- pkCheckConstTimeBody callee checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
             let mutable i = 0
             while i < aCnt && v = (int ProofOutcome.Proved) do
                 v <- pkCheckConstTimeBody ex.[aStart + i] checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
@@ -1467,21 +1402,21 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                     if anySec then v <- (int ProofOutcome.Unsettled)
                 elif cdn >= 0 && cpCnt = aCnt then
                     let cBodyN = pkFnBodyNode cfi ast sym
-                    let cTArr : int array = Array.zeroCreate 160
+                    let cTArr = pkStorage ()
                     let cTCnt : int array = Array.zeroCreate 4
                     cTCnt.[0] <- 0
                     cTCnt.[1] <- 0
                     cTCnt.[2] <- 0
-                    let mutable preTaintMask = 0
+                    let preTaint : bool array = Array.zeroCreate (max 0 cpCnt)
                     let mutable pi = 0
                     while pi < cpCnt do
                         let argN = ex.[aStart + pi]
                         let pnt = ast.F1.[ex.[cpStart + pi]].Idx
                         if pnt >= 0 then
-                            let ph = pkCtLocalHash src (tokStart tok pnt) (tokLen tok pnt)
+                            let ph = pkCtBinder tok pnt
                             if pkExprTainted argN src tok ast ex tArr tCnt 0 then
                                 pkTaintAdd cTArr cTCnt ph
-                                if pi < 62 then preTaintMask <- preTaintMask ||| (1 <<< pi)
+                                preTaint.[pi] <- true
                             let argFi = pkResolveCtFnArg argN src tok ast tArr tCnt
                             if argFi >= 0 then
                                 pkFnBindAdd cTArr cTCnt ph argFi
@@ -1489,8 +1424,8 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                     // Seed any already-tainted module globals (`h < 0`) into callee taint state!
                     let mutable giIn = 0
                     while giIn < tCnt.[0] do
-                        if tArr.[giIn] < 0 then
-                            pkTaintAdd cTArr cTCnt tArr.[giIn]
+                        if tArr.[0].Tainted.[giIn] < 0 then
+                            pkTaintAdd cTArr cTCnt tArr.[0].Tainted.[giIn]
                         giIn <- giIn + 1
                     // Transfer actual-to-formal alias relationships between pairs of aliased arguments!
                     pkTransferCallAliases aStart cpStart cpCnt src tok ast ex sym tArr tCnt cTArr cTCnt
@@ -1503,7 +1438,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                         let mutable ci = 0
                         while ci < capCnt do
                             let co = capStart + ci
-                            let ch = pkCtLocalHash src _sCap.Off.[co] _sCap.Len.[co]
+                            let ch = _sCap.Off.[co] + 1
                             if pkTaintHas tArr tCnt ch then
                                 pkTaintAdd cTArr cTCnt ch
                             ci <- ci + 1
@@ -1523,9 +1458,9 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                             while bi < cpCnt && v = (int ProofOutcome.Proved) do
                                 let pnt = ast.F1.[ex.[cpStart + bi]].Idx
                                 let argN = ex.[aStart + bi]
-                                let wasPreTainted = bi < 62 && ((preTaintMask >>> bi) &&& 1) <> 0
+                                let wasPreTainted = preTaint.[bi]
                                 if pnt >= 0 && not wasPreTainted then
-                                    let ph = pkCtLocalHash src (tokStart tok pnt) (tokLen tok pnt)
+                                    let ph = pkCtBinder tok pnt
                                     if pkTaintHas cTArr cTCnt ph then
                                         if not (pkTaintMutatedDst argN src tok ast ex tArr tCnt 0) then
                                             v <- (int ProofOutcome.Unsettled)
@@ -1537,15 +1472,15 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                 let mutable ci = 0
                                 while ci < capCnt do
                                     let co = capStart + ci
-                                    let ch = pkCtLocalHash src _sCap.Off.[co] _sCap.Len.[co]
+                                    let ch = _sCap.Off.[co] + 1
                                     if pkTaintHas cTArr cTCnt ch then
-                                        pkTaintAddWithAliases tArr tCnt ch
+                                        pkTaintAdd tArr tCnt ch
                                     ci <- ci + 1
                             if v = (int ProofOutcome.Proved) then
                                 let mutable giOut = 0
                                 while giOut < cTCnt.[0] do
-                                    if cTArr.[giOut] < 0 then
-                                        pkTaintAddWithAliases tArr tCnt cTArr.[giOut]
+                                    if cTArr.[0].Tainted.[giOut] < 0 then
+                                        pkTaintAdd tArr tCnt cTArr.[0].Tainted.[giOut]
                                     giOut <- giOut + 1
                                 if tCnt.Length > 3 && tCnt.[3] <> 0 then
                                     v <- (int ProofOutcome.Unsettled)
@@ -1553,6 +1488,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                         pkApplyCalleeAliasEffects cfi lamId aStart aCnt src tok ast ex sym tArr tCnt
                         if tCnt.Length > 3 && tCnt.[3] <> 0 then
                             v <- (int ProofOutcome.Unsettled)
+                else v <- int ProofOutcome.Unsettled
             elif v = (int ProofOutcome.Proved) && ast.F4.[o].Idx <> (int CallKind.User) && ast.F4.[o].Idx <> (int CallKind.FnLambda) then
                 let ckind = ast.F4.[o].Idx
                 if checkMode = 1 && (ckind = (int CallKind.BitsDivU) || ckind = (int CallKind.BitsRemU)) && aCnt >= 2 &&
@@ -1617,32 +1553,32 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                 else
                     // Indirect closure / function-value call: resolve known bound closure first, else fail-closed (`PK_UNSETTLED`) if tainted!
                     let calleeN = ast.F1.[o].Idx
-                    let resFi = pkResolveCtFnArg calleeN src tok ast tArr tCnt
+                    let resFi = if ckind = int CallKind.FnIndirect then pkResolveCtFnArg calleeN src tok ast tArr tCnt else -1
                     if resFi >= 0 then
                         let rfo = resFi
                         let rpStart = _sFn.ParamStart.[rfo]
                         let rpCnt = _sFn.ParamCnt.[rfo]
                         let rBodyN = pkFnBodyNode resFi ast sym
                         if rpCnt = aCnt && rBodyN >= 0 then
-                            let rTArr : int array = Array.zeroCreate 160
+                            let rTArr = pkStorage ()
                             let rTCnt : int array = Array.zeroCreate 4
-                            let mutable preTaintMaskR = 0
+                            let preTaintR : bool array = Array.zeroCreate (max 0 rpCnt)
                             let mutable rpi = 0
                             while rpi < rpCnt do
                                 let argN = ex.[aStart + rpi]
                                 let pnt = ast.F1.[ex.[rpStart + rpi]].Idx
                                 if pnt >= 0 then
-                                    let ph = pkCtLocalHash src (tokStart tok pnt) (tokLen tok pnt)
+                                    let ph = pkCtBinder tok pnt
                                     if pkExprTainted argN src tok ast ex tArr tCnt 0 then
                                         pkTaintAdd rTArr rTCnt ph
-                                        if rpi < 62 then preTaintMaskR <- preTaintMaskR ||| (1 <<< rpi)
+                                        preTaintR.[rpi] <- true
                                     let subFi = pkResolveCtFnArg argN src tok ast tArr tCnt
                                     if subFi >= 0 then pkFnBindAdd rTArr rTCnt ph subFi
                                 rpi <- rpi + 1
                             let mutable giInR = 0
                             while giInR < tCnt.[0] do
-                                if tArr.[giInR] < 0 then
-                                    pkTaintAdd rTArr rTCnt tArr.[giInR]
+                                if tArr.[0].Tainted.[giInR] < 0 then
+                                    pkTaintAdd rTArr rTCnt tArr.[0].Tainted.[giInR]
                                 giInR <- giInR + 1
                             pkTransferCallAliases aStart rpStart rpCnt src tok ast ex sym tArr tCnt rTArr rTCnt
                             let lamIdR = _sFn.Aux.[rfo]
@@ -1653,7 +1589,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                 let mutable ciR = 0
                                 while ciR < cCntR do
                                     let coR = cStartR + ciR
-                                    let chR = pkCtLocalHash src _sCap.Off.[coR] _sCap.Len.[coR]
+                                    let chR = _sCap.Off.[coR] + 1
                                     if pkTaintHas tArr tCnt chR then pkTaintAdd rTArr rTCnt chR
                                     ciR <- ciR + 1
                                 pkTransferCaptureAliases lamIdR aStart rpStart rpCnt src tok ast ex sym tArr tCnt rTArr rTCnt
@@ -1670,9 +1606,9 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                         while rbi < rpCnt && v = (int ProofOutcome.Proved) do
                                             let pnt = ast.F1.[ex.[rpStart + rbi]].Idx
                                             let argN = ex.[aStart + rbi]
-                                            let wasPre = rbi < 62 && ((preTaintMaskR >>> rbi) &&& 1) <> 0
+                                            let wasPre = preTaintR.[rbi]
                                             if pnt >= 0 && not wasPre then
-                                                let ph = pkCtLocalHash src (tokStart tok pnt) (tokLen tok pnt)
+                                                let ph = pkCtBinder tok pnt
                                                 if pkTaintHas rTArr rTCnt ph then
                                                     if not (pkTaintMutatedDst argN src tok ast ex tArr tCnt 0) then
                                                         v <- (int ProofOutcome.Unsettled)
@@ -1684,15 +1620,15 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                             let mutable ciOutR = 0
                                             while ciOutR < cCntR do
                                                 let coOutR = cStartR + ciOutR
-                                                let chOutR = pkCtLocalHash src _sCap.Off.[coOutR] _sCap.Len.[coOutR]
+                                                let chOutR = _sCap.Off.[coOutR] + 1
                                                 if pkTaintHas rTArr rTCnt chOutR then
-                                                    pkTaintAddWithAliases tArr tCnt chOutR
+                                                    pkTaintAdd tArr tCnt chOutR
                                                 ciOutR <- ciOutR + 1
                                         if v = (int ProofOutcome.Proved) then
                                             let mutable giOutR = 0
                                             while giOutR < rTCnt.[0] do
-                                                if rTArr.[giOutR] < 0 then
-                                                    pkTaintAddWithAliases tArr tCnt rTArr.[giOutR]
+                                                if rTArr.[0].Tainted.[giOutR] < 0 then
+                                                    pkTaintAdd tArr tCnt rTArr.[0].Tainted.[giOutR]
                                                 giOutR <- giOutR + 1
                                             if tCnt.Length > 3 && tCnt.[3] <> 0 then
                                                 v <- (int ProofOutcome.Unsettled)
@@ -1711,21 +1647,16 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                             ai <- ai + 1
                         if anySec then v <- (int ProofOutcome.Unsettled)
                         elif ckind = (int CallKind.FnIndirect) then
-                            pkApplyCalleeAliasEffects (-1) (-1) aStart aCnt src tok ast ex sym tArr tCnt
-                            if tCnt.Length > 3 && tCnt.[3] <> 0 then
-                                v <- (int ProofOutcome.Unsettled)
+                            v <- (int ProofOutcome.Unsettled)
                         elif ckind = (int CallKind.ArrBlit) && aCnt >= 3 then
                             if not (pkArrHasScalarElem sym ast.Ty.[ex.[aStart + 2]].Idx) then
-                                let bRoots : int array = Array.zeroCreate 32
+                                let bRoots = pkCtRoots ()
                                 let bCnt : int array = Array.zeroCreate 1
                                 pkCollectRoots ex.[aStart] src tok ast ex sym bRoots bCnt tCnt 0
                                 pkCollectRoots ex.[aStart + 2] src tok ast ex sym bRoots bCnt tCnt 0
-                                let mutable bi = 0
+                                let mutable bi = 1
                                 while bi < bCnt.[0] do
-                                    let mutable bj = bi + 1
-                                    while bj < bCnt.[0] do
-                                        pkAliasAdd tArr tCnt bRoots.[bi] bRoots.[bj]
-                                        bj <- bj + 1
+                                    pkAliasAdd tArr tCnt bRoots.[0].Keys.[0] bRoots.[0].Keys.[bi]
                                     bi <- bi + 1
                                 if tCnt.Length > 3 && tCnt.[3] <> 0 then
                                     v <- (int ProofOutcome.Unsettled)
@@ -1734,7 +1665,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             // Check lambda body against ONLY tainted captured outer variables (avoiding false taint on formal params shadowing outer names)!
             let lfi = ast.F5.[o]
             let lamId = if lfi >= 0 then _sFn.Aux.[lfi] else -1
-            let lTArr : int array = Array.zeroCreate 160
+            let lTArr = pkStorage ()
             let lTCnt : int array = Array.zeroCreate 4
             lTCnt.[0] <- 0
             lTCnt.[1] <- 0
@@ -1745,21 +1676,21 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                 let mutable ci = 0
                 while ci < capCnt do
                     let co = capStart + ci
-                    let ch = pkCtLocalHash src _sCap.Off.[co] _sCap.Len.[co]
+                    let ch = _sCap.Off.[co] + 1
                     if pkTaintHas tArr tCnt ch then
                         pkTaintAdd lTArr lTCnt ch
                     ci <- ci + 1
             let mutable giLam = 0
             while giLam < tCnt.[0] do
-                if tArr.[giLam] < 0 then
-                    pkTaintAdd lTArr lTCnt tArr.[giLam]
+                if tArr.[0].Tainted.[giLam] < 0 then
+                    pkTaintAdd lTArr lTCnt tArr.[0].Tainted.[giLam]
                 giLam <- giLam + 1
             if lTCnt.[0] > 0 then
                 let lv = pkCheckConstTimeBody ast.F3.[o].Idx checkMode src tok ast ex sym lTArr lTCnt active callDepth (depth + 1)
                 if lTCnt.[3] <> 0 && lv = (int ProofOutcome.Proved) then (int ProofOutcome.Unsettled) else lv
             else
                 (int ProofOutcome.Proved)
-        | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Var | NodeKind.Field | NodeKind.ArrLength | NodeKind.Qname | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
+        | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Var | NodeKind.Qname | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
             (int ProofOutcome.Proved)
         | _ ->
             (int ProofOutcome.Unsettled)
@@ -1792,29 +1723,29 @@ let pkExtractLinearSensitivity (fi: int) (src: int array) (tok: TokenSoA) (ast: 
         let retExpr = pkBodyExprNode ast.F5.[dn] ast ex
         let p0Tok = ast.F1.[ex.[pStart]].Idx
         if retExpr >= 0 && p0Tok >= 0 then
-            let p0H = pkHashSlice src (tokStart tok p0Tok) (tokLen tok p0Tok)
-            let vHash : int array = Array.zeroCreate PK_MAX_TERMS
-            let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
+            let p0H = pkTokenKey src tok p0Tok
+            let terms = pkNewLinear ()
             let meta : int array = Array.zeroCreate 4
             let emptyD : int array = Array.zeroCreate 1
             meta.[0] <- 1
             meta.[1] <- 0
             meta.[2] <- 0
-            pkAccumLinear retExpr 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 1 0
+            pkAccumLinear retExpr 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 terms meta (Array.zeroCreate 0) 0
             if meta.[0] <> 0 then
                 let mutable c0 = 0
                 let mutable i = 0
                 while i < meta.[2] do
-                    if vHash.[i] = p0H then c0 <- c0 + vCoeff.[i]
+                    if terms.Keys.[i] = p0H then c0 <- c0 + terms.Coeffs.[i]
                     i <- i + 1
                 let absC = if c0 < 0 then 0 - c0 else c0
                 outSens.[0] <- 1
                 outSens.[1] <- absC
 
 /// Extract constant-index linear array query terms `c_0 * xs.[i_0] + ...` from function `fi` (param 0 = array `xs`).
-/// Populates `outIdx.[0..cnt-1]` (element indices), `outCoeff.[0..cnt-1]` (|coeff|), `outCnt.[0] = cnt` (up to 16).
+/// Populates `outIdx.[0..cnt-1]` (element indices), `outCoeff.[0..cnt-1]` (signed coefficients), `outCnt.[0] = cnt`.
+/// @spec-rule: rule.saturation.unbounded@0239
 let rec pkCollectArrQueryExpr (nid: int) (arrH: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (outIdx: int array) (outCoeff: int array) (outCnt: int array) (depth: int) : bool =
-    require (depth >= 0 && outIdx.Length >= 16 && outCoeff.Length >= 16 && outCnt.Length >= 1)
+    require (depth >= 0 && outIdx.Length >= ast.Kind.Length && outCoeff.Length >= ast.Kind.Length && outCnt.Length >= 1)
     if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then false
     else
         let o = nid
@@ -1825,44 +1756,47 @@ let rec pkCollectArrQueryExpr (nid: int) (arrH: int) (scale: int) (src: int arra
             pkCollectArrQueryExpr ast.F3.[o].Idx arrH rScale src tok ast sym st outIdx outCoeff outCnt (depth + 1)
         elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Star) then
             let lv = evalConstInt ast.F2.[o].Idx src tok ast sym st
-            if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && pkAbs lv <= 1000 && pkAbs scale <= 1000 then
+            if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && pkMagnitudeWithin lv 1000 && pkMagnitudeWithin scale 1000 then
                 pkCollectArrQueryExpr ast.F3.[o].Idx arrH (scale * lv) src tok ast sym st outIdx outCoeff outCnt (depth + 1)
             else
                 let rv = evalConstInt ast.F3.[o].Idx src tok ast sym st
-                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && pkAbs rv <= 1000 && pkAbs scale <= 1000 then
+                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && pkMagnitudeWithin rv 1000 && pkMagnitudeWithin scale 1000 then
                     pkCollectArrQueryExpr ast.F2.[o].Idx arrH (scale * rv) src tok ast sym st outIdx outCoeff outCnt (depth + 1)
                 else false
         elif k = (int NodeKind.Index) then
             let aN = ast.F1.[o].Idx
             let iN = ast.F2.[o].Idx
             if aN >= 0 && (int ast.Kind.[aN]) = (int NodeKind.Var) && ast.F1.[aN].Idx >= 0 then
-                let ah = pkHashSlice src (tokStart tok ast.F1.[aN].Idx) (tokLen tok ast.F1.[aN].Idx)
+                let ah = pkTokenKey src tok ast.F1.[aN].Idx
                 if ah = arrH then
                     let iv = evalConstInt iN src tok ast sym st
-                    if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && iv >= 0 && iv < 64 then
+                    if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && iv >= 0 then
                         let cnt = outCnt.[0]
                         let mutable hit = -1
                         let mutable j = 0
-                        while j < cnt && j < 16 && hit < 0 do
+                        while j < cnt && j < outIdx.Length && hit < 0 do
                             if outIdx.[j] = iv then hit <- j
                             j <- j + 1
-                        if hit >= 0 then
-                            outCoeff.[hit] <- outCoeff.[hit] + scale
-                            true
-                        elif cnt >= 0 && cnt < 16 then
+                        if hit >= 0 && hit < outCoeff.Length then
+                            let combined = outCoeff.[hit] + scale
+                            if not (pkMagnitudeWithin combined PK_SAFE_SUM) then false
+                            else
+                                outCoeff.[hit] <- combined
+                                true
+                        elif cnt >= 0 && cnt < outIdx.Length && cnt < outCoeff.Length then
                             outIdx.[cnt] <- iv
                             outCoeff.[cnt] <- scale
                             outCnt.[0] <- cnt + 1
                             true
                         else false
                     else false
-                else true
+                else false
             else false
         elif k = (int NodeKind.Int) || k = (int NodeKind.Var) then true
         else false
 
 let pkExtractArrayQueryTerms (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (outIdx: int array) (outCoeff: int array) (outCnt: int array) : bool =
-    require (outIdx.Length >= 16 && outCoeff.Length >= 16 && outCnt.Length >= 1)
+    require (outIdx.Length >= ast.Kind.Length && outCoeff.Length >= ast.Kind.Length && outCnt.Length >= 1)
     let _sFn = sym.Core.Fn
     outCnt.[0] <- 0
     if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] then false
@@ -1878,7 +1812,7 @@ let pkExtractArrayQueryTerms (fi: int) (src: int array) (tok: TokenSoA) (ast: As
             let p0Tok = ast.F1.[ex.[pStart]].Idx
             if retExpr < 0 || p0Tok < 0 then false
             else
-                let arrH = pkHashSlice src (tokStart tok p0Tok) (tokLen tok p0Tok)
+                let arrH = pkTokenKey src tok p0Tok
                 let ok = pkCollectArrQueryExpr retExpr arrH 1 src tok ast sym st outIdx outCoeff outCnt 0
                 ok && outCnt.[0] > 0
 
@@ -1908,21 +1842,20 @@ let pkExtractGaussianBody (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                 let p0Tok = ast.F1.[ex.[pStart]].Idx
                 if p0Tok < 0 then false
                 else
-                    let p0H = pkHashSlice src (tokStart tok p0Tok) (tokLen tok p0Tok)
-                    let vHash : int array = Array.zeroCreate PK_MAX_TERMS
-                    let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
+                    let p0H = pkTokenKey src tok p0Tok
+                    let terms = pkNewLinear ()
                     let meta : int array = Array.zeroCreate 4
                     let emptyD : int array = Array.zeroCreate 1
                     meta.[0] <- 1
                     meta.[1] <- 0
                     meta.[2] <- 0
-                    pkAccumLinear valArg 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 1 0
+                    pkAccumLinear valArg 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 terms meta (Array.zeroCreate 0) 0
                     if meta.[0] = 0 then false
                     else
                         let mutable c0 = 0
                         let mutable i = 0
                         while i < meta.[2] do
-                            if vHash.[i] = p0H then c0 <- c0 + vCoeff.[i]
+                            if terms.Keys.[i] = p0H then c0 <- c0 + terms.Coeffs.[i]
                             i <- i + 1
                         outInfo.[0] <- if c0 < 0 then 0 - c0 else c0
                         let sigPIdx = pkFindFormalParamIdx sigArg pStart pCnt src tok ast ex
@@ -1944,13 +1877,13 @@ let pkAssignConstDelta (stmtN: int) (varH: int) (src: int array) (tok: TokenSoA)
     else
         let vt = ast.F1.[stmtN].Idx
         let rhsN = ast.F2.[stmtN].Idx
-        if vt >= 0 && pkHashSlice src (tokStart tok vt) (tokLen tok vt) = varH && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && ast.F1.[rhsN].Idx = (int TokenKind.Plus) then
+        if vt >= 0 && pkTokenKey src tok vt = varH && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && ast.F1.[rhsN].Idx = (int TokenKind.Plus) then
             let lN = ast.F2.[rhsN].Idx
             let rN = ast.F3.[rhsN].Idx
-            if lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Var) && pkHashSlice src (tokStart tok ast.F1.[lN].Idx) (tokLen tok ast.F1.[lN].Idx) = varH then
+            if lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Var) && pkTokenKey src tok ast.F1.[lN].Idx = varH then
                 let cv = evalConstInt rN src tok ast sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && cv > 0 then cv else 0
-            elif rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Var) && pkHashSlice src (tokStart tok ast.F1.[rN].Idx) (tokLen tok ast.F1.[rN].Idx) = varH then
+            elif rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Var) && pkTokenKey src tok ast.F1.[rN].Idx = varH then
                 let cv = evalConstInt lN src tok ast sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && cv > 0 then cv else 0
             else 0
@@ -1960,12 +1893,12 @@ let pkFindFormalParamIdx (varN: int) (pStart: int) (pCnt: int) (src: int array) 
     if varN < 0 || (int ast.Kind.[varN]) <> (int NodeKind.Var) then -1
     else
         let vt = ast.F1.[varN].Idx
-        let vh = pkHashSlice src (tokStart tok vt) (tokLen tok vt)
+        let vh = pkTokenKey src tok vt
         let mutable found = -1
         let mutable pi = 0
         while pi < pCnt && found < 0 do
             let pnt = ast.F1.[ex.[pStart + pi]].Idx
-            if pnt >= 0 && pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) = vh then
+            if pnt >= 0 && pkTokenKey src tok pnt = vh then
                 found <- pi
             pi <- pi + 1
         found
@@ -1978,14 +1911,14 @@ let pkMatchIvPlusConst (exprN: int) (ivH: int) (src: int array) (tok: TokenSoA) 
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Var) then
             let vt = ast.F1.[o].Idx
-            if vt >= 0 && pkHashSlice src (tokStart tok vt) (tokLen tok vt) = ivH then 0 else -1
+            if vt >= 0 && pkTokenKey src tok vt = ivH then 0 else -1
         elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Plus) then
             let lN = ast.F2.[o].Idx
             let rN = ast.F3.[o].Idx
-            if lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Var) && pkHashSlice src (tokStart tok ast.F1.[lN].Idx) (tokLen tok ast.F1.[lN].Idx) = ivH then
+            if lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Var) && pkTokenKey src tok ast.F1.[lN].Idx = ivH then
                 let cv = evalConstInt rN src tok ast sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && cv >= 0 && cv < 32 then cv else -1
-            elif rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Var) && pkHashSlice src (tokStart tok ast.F1.[rN].Idx) (tokLen tok ast.F1.[rN].Idx) = ivH then
+            elif rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Var) && pkTokenKey src tok ast.F1.[rN].Idx = ivH then
                 let cv = evalConstInt lN src tok ast sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && cv >= 0 && cv < 32 then cv else -1
             else -1
@@ -2005,7 +1938,7 @@ let rec pkCollectArrSumTerms (nid: int) (ivH: int) (retH: int) (pStart: int) (pC
             pkCollectArrSumTerms ast.F3.[o].Idx ivH retH pStart pCnt src tok ast ex sym st arrSumSt (depth + 1)
         elif k = (int NodeKind.Var) then
             let vt = ast.F1.[o].Idx
-            if vt >= 0 && pkHashSlice src (tokStart tok vt) (tokLen tok vt) = retH then
+            if vt >= 0 && pkTokenKey src tok vt = retH then
                 arrSumSt.[1] <- arrSumSt.[1] + 1
             else
                 arrSumSt.[0] <- 0
@@ -2084,7 +2017,7 @@ let pkInspectLoopBodyStmtEx (stmtN: int) (ivH: int) (retH: int) (pStart: int) (p
     if sk = (int NodeKind.Let) && ast.F2.[stmtN].Idx = 0 then
         let vt = ast.F1.[stmtN].Idx
         let rhsN = ast.F4.[stmtN].Idx
-        let vh = if vt >= 0 then pkHashSlice src (tokStart tok vt) (tokLen tok vt) else 0
+        let vh = if vt >= 0 then pkTokenKey src tok vt else 0
         let mOut : int array = Array.zeroCreate 3
         pkMatchEqCountIf rhsN ivH pStart pCnt src tok ast ex sym st mOut
         if mOut.[0] <> 0 && vh <> 0 then
@@ -2103,7 +2036,7 @@ let pkInspectLoopBodyStmtEx (stmtN: int) (ivH: int) (retH: int) (pStart: int) (p
                 accSt.[4] <- 0
     elif sk = (int NodeKind.AssignVar) then
         let vt = ast.F1.[stmtN].Idx
-        let vh = if vt >= 0 then pkHashSlice src (tokStart tok vt) (tokLen tok vt) else 0
+        let vh = if vt >= 0 then pkTokenKey src tok vt else 0
         if vh = ivH then
             let d = pkAssignConstDelta stmtN ivH src tok ast sym st
             if d > 0 then
@@ -2136,12 +2069,12 @@ let pkInspectLoopBodyStmtEx (stmtN: int) (ivH: int) (retH: int) (pStart: int) (p
                     // Try eq-count reduction: `acc + hit`, `acc + (if arr.[i]=needle then 1 else 0)`, `acc + Bits.popcount m`
                     let lN = ast.F2.[rhsN].Idx
                     let rN = ast.F3.[rhsN].Idx
-                    let lIsAcc = lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Var) && pkHashSlice src (tokStart tok ast.F1.[lN].Idx) (tokLen tok ast.F1.[lN].Idx) = retH
-                    let rIsAcc = rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Var) && pkHashSlice src (tokStart tok ast.F1.[rN].Idx) (tokLen tok ast.F1.[rN].Idx) = retH
+                    let lIsAcc = lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Var) && pkTokenKey src tok ast.F1.[lN].Idx = retH
+                    let rIsAcc = rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Var) && pkTokenKey src tok ast.F1.[rN].Idx = retH
                     let deltaN = if lIsAcc then rN elif rIsAcc then lN else -1
                     if deltaN >= 0 then
                         if (int ast.Kind.[deltaN]) = (int NodeKind.Var) && accSt.[11] = 1 &&
-                           pkHashSlice src (tokStart tok ast.F1.[deltaN].Idx) (tokLen tok ast.F1.[deltaN].Idx) = accSt.[10] then
+                           pkTokenKey src tok ast.F1.[deltaN].Idx = accSt.[10] then
                             accSt.[3] <- accSt.[3] + 1
                             accSt.[5] <- 2
                             accSt.[8] <- 1
@@ -2149,7 +2082,7 @@ let pkInspectLoopBodyStmtEx (stmtN: int) (ivH: int) (retH: int) (pStart: int) (p
                         elif (int ast.Kind.[deltaN]) = (int NodeKind.Call) && ast.F4.[deltaN].Idx = (int CallKind.BitsPopcount) && ast.F3.[deltaN].Idx >= 1 then
                             let pArg = ex.[ast.F2.[deltaN].Idx]
                             if pArg >= 0 && (int ast.Kind.[pArg]) = (int NodeKind.Var) && accSt.[11] = 2 &&
-                               pkHashSlice src (tokStart tok ast.F1.[pArg].Idx) (tokLen tok ast.F1.[pArg].Idx) = accSt.[10] then
+                               pkTokenKey src tok ast.F1.[pArg].Idx = accSt.[10] then
                                 accSt.[3] <- accSt.[3] + 1
                                 accSt.[5] <- 2
                                 accSt.[8] <- 15
@@ -2198,7 +2131,7 @@ let pkExtractWhileGuard (condN: int) (pStart: int) (pCnt: int) (src: int array) 
         let mutable ivH = 0
         let mutable pad = -1
         if op = (int TokenKind.Lt) && lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Var) then
-            ivH <- pkHashSlice src (tokStart tok ast.F1.[lN].Idx) (tokLen tok ast.F1.[lN].Idx)
+            ivH <- pkTokenKey src tok ast.F1.[lN].Idx
             pad <- 0
         elif op = (int TokenKind.Le) && lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Binop) && ast.F1.[lN].Idx = (int TokenKind.Plus) then
             let ll = ast.F2.[lN].Idx
@@ -2206,12 +2139,12 @@ let pkExtractWhileGuard (condN: int) (pStart: int) (pCnt: int) (src: int array) 
             if ll >= 0 && (int ast.Kind.[ll]) = (int NodeKind.Var) then
                 let cv = evalConstInt lr src tok ast sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && cv > 0 then
-                    ivH <- pkHashSlice src (tokStart tok ast.F1.[ll].Idx) (tokLen tok ast.F1.[ll].Idx)
+                    ivH <- pkTokenKey src tok ast.F1.[ll].Idx
                     pad <- cv
             elif lr >= 0 && (int ast.Kind.[lr]) = (int NodeKind.Var) then
                 let cv = evalConstInt ll src tok ast sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && cv > 0 then
-                    ivH <- pkHashSlice src (tokStart tok ast.F1.[lr].Idx) (tokLen tok ast.F1.[lr].Idx)
+                    ivH <- pkTokenKey src tok ast.F1.[lr].Idx
                     pad <- cv
         if ivH <> 0 && pad >= 0 && rN >= 0 then
             let rk = (int ast.Kind.[rN])
@@ -2291,7 +2224,7 @@ let pkExtractLoopDesc (dn: int) (pStart: int) (pCnt: int) (src: int array) (tok:
                     let lastN = ex.[bStart + bCnt - 1]
                     let retH =
                         if lastN >= 0 && (int ast.Kind.[lastN]) = (int NodeKind.Var) then
-                            pkHashSlice src (tokStart tok ast.F1.[lastN].Idx) (tokLen tok ast.F1.[lastN].Idx)
+                            pkTokenKey src tok ast.F1.[lastN].Idx
                         else 0
                     let mutable initOk = true
                     let mutable j = 0
@@ -2300,7 +2233,7 @@ let pkExtractLoopDesc (dn: int) (pStart: int) (pCnt: int) (src: int array) (tok:
                         let sk = (int ast.Kind.[sn])
                         if sk = (int NodeKind.Let) then
                             let vt = ast.F1.[sn].Idx
-                            let vh = if vt >= 0 then pkHashSlice src (tokStart tok vt) (tokLen tok vt) else 0
+                            let vh = if vt >= 0 then pkTokenKey src tok vt else 0
                             let cv = evalConstInt ast.F4.[sn].Idx src tok ast sym st
                             let cok = st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0
                             if vh = ivH then
@@ -2354,10 +2287,10 @@ let pkExtractLoopDesc (dn: int) (pStart: int) (pCnt: int) (src: int array) (tok:
                                 let cInitV = evalConstInt ast.F4.[s0].Idx src tok ast sym st
                                 let cInitOk = st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && cInitV = 0
                                 if gIn.[0] <> 0 && gIn.[4] = 0 && gIn.[2] = 1 && cTok >= 0 && cInitOk then
-                                    let cH = pkHashSlice src (tokStart tok cTok) (tokLen tok cTok)
+                                    let cH = pkTokenKey src tok cTok
                                     let colsPIdx = gIn.[3]
                                     let colsTok = ast.F1.[ex.[pStart + colsPIdx]].Idx
-                                    let colsH = if colsTok >= 0 then pkHashSlice src (tokStart tok colsTok) (tokLen tok colsTok) else 0
+                                    let colsH = if colsTok >= 0 then pkTokenKey src tok colsTok else 0
                                     let inBody = ast.F2.[s1].Idx
                                     if cH = gIn.[1] && colsH <> 0 && inBody >= 0 && (int ast.Kind.[inBody]) = (int NodeKind.Block) && ast.F2.[inBody].Idx = 2 then
                                         let ibS = ast.F1.[inBody].Idx
@@ -2365,14 +2298,14 @@ let pkExtractLoopDesc (dn: int) (pStart: int) (pCnt: int) (src: int array) (tok:
                                         let ib1 = ex.[ibS + 1]
                                         let inStep = pkAssignConstDelta ib1 cH src tok ast sym st
                                         if inStep = 1 && (int ast.Kind.[ib0]) = (int NodeKind.AssignVar) && ast.F1.[ib0].Idx >= 0 then
-                                            let aH = pkHashSlice src (tokStart tok ast.F1.[ib0].Idx) (tokLen tok ast.F1.[ib0].Idx)
+                                            let aH = pkTokenKey src tok ast.F1.[ib0].Idx
                                             let aRhs = ast.F2.[ib0].Idx
                                             if aH = retH && aRhs >= 0 && (int ast.Kind.[aRhs]) = (int NodeKind.Binop) && ast.F1.[aRhs].Idx = (int TokenKind.Plus) then
                                                 let rl = ast.F2.[aRhs].Idx
                                                 let rr = ast.F3.[aRhs].Idx
                                                 let idxExpr =
-                                                    if rl >= 0 && (int ast.Kind.[rl]) = (int NodeKind.Var) && pkHashSlice src (tokStart tok ast.F1.[rl].Idx) (tokLen tok ast.F1.[rl].Idx) = retH && rr >= 0 && (int ast.Kind.[rr]) = (int NodeKind.Index) then rr
-                                                    elif rr >= 0 && (int ast.Kind.[rr]) = (int NodeKind.Var) && pkHashSlice src (tokStart tok ast.F1.[rr].Idx) (tokLen tok ast.F1.[rr].Idx) = retH && rl >= 0 && (int ast.Kind.[rl]) = (int NodeKind.Index) then rl
+                                                    if rl >= 0 && (int ast.Kind.[rl]) = (int NodeKind.Var) && pkTokenKey src tok ast.F1.[rl].Idx = retH && rr >= 0 && (int ast.Kind.[rr]) = (int NodeKind.Index) then rr
+                                                    elif rr >= 0 && (int ast.Kind.[rr]) = (int NodeKind.Var) && pkTokenKey src tok ast.F1.[rr].Idx = retH && rl >= 0 && (int ast.Kind.[rl]) = (int NodeKind.Index) then rl
                                                     else -1
                                                 if idxExpr >= 0 then
                                                     let matPIdx = pkFindFormalParamIdx ast.F1.[idxExpr].Idx pStart pCnt src tok ast ex
@@ -2382,15 +2315,15 @@ let pkExtractLoopDesc (dn: int) (pStart: int) (pCnt: int) (src: int array) (tok:
                                                         let il = ast.F2.[ixN].Idx
                                                         let ir = ast.F3.[ixN].Idx
                                                         let mulN =
-                                                            if ir >= 0 && (int ast.Kind.[ir]) = (int NodeKind.Var) && pkHashSlice src (tokStart tok ast.F1.[ir].Idx) (tokLen tok ast.F1.[ir].Idx) = cH then il
-                                                            elif il >= 0 && (int ast.Kind.[il]) = (int NodeKind.Var) && pkHashSlice src (tokStart tok ast.F1.[il].Idx) (tokLen tok ast.F1.[il].Idx) = cH then ir
+                                                            if ir >= 0 && (int ast.Kind.[ir]) = (int NodeKind.Var) && pkTokenKey src tok ast.F1.[ir].Idx = cH then il
+                                                            elif il >= 0 && (int ast.Kind.[il]) = (int NodeKind.Var) && pkTokenKey src tok ast.F1.[il].Idx = cH then ir
                                                             else -1
                                                         if mulN >= 0 && (int ast.Kind.[mulN]) = (int NodeKind.Binop) && ast.F1.[mulN].Idx = (int TokenKind.Star) then
                                                             let ml = ast.F2.[mulN].Idx
                                                             let mr = ast.F3.[mulN].Idx
                                                             if ml >= 0 && mr >= 0 && (int ast.Kind.[ml]) = (int NodeKind.Var) && (int ast.Kind.[mr]) = (int NodeKind.Var) then
-                                                                let mlH = pkHashSlice src (tokStart tok ast.F1.[ml].Idx) (tokLen tok ast.F1.[ml].Idx)
-                                                                let mrH = pkHashSlice src (tokStart tok ast.F1.[mr].Idx) (tokLen tok ast.F1.[mr].Idx)
+                                                                let mlH = pkTokenKey src tok ast.F1.[ml].Idx
+                                                                let mrH = pkTokenKey src tok ast.F1.[mr].Idx
                                                                 if (mlH = ivH && mrH = colsH) || (mlH = colsH && mrH = ivH) then
                                                                     outD.[0] <- 1
                                                                     outD.[5] <- 1
@@ -2443,7 +2376,7 @@ let pkClassifyAlignTerm (nid: int) (hA: int) (hB: int) (src: int array) (tok: To
         let o = nid
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Var) then
-            let vh = pkHashSlice src (tokStart tok ast.F1.[o].Idx) (tokLen tok ast.F1.[o].Idx)
+            let vh = pkTokenKey src tok ast.F1.[o].Idx
             if vh = hA then 1
             elif vh = hB then 2
             else 0
@@ -2451,7 +2384,7 @@ let pkClassifyAlignTerm (nid: int) (hA: int) (hB: int) (src: int array) (tok: To
             let lhsN = ast.F1.[o].Idx
             let fTok = ast.F2.[o].Idx
             if lhsN >= 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Var) then
-                let bh = pkHashSlice src (tokStart tok ast.F1.[lhsN].Idx) (tokLen tok ast.F1.[lhsN].Idx)
+                let bh = pkTokenKey src tok ast.F1.[lhsN].Idx
                 let isIdx = tokEqLit src tok fTok "index"
                 let isAcc = tokEqLit src tok fTok "laneSum" || tokEqLit src tok fTok "total" || tokEqLit src tok fTok "acc" || tokEqLit src tok fTok "count"
                 if bh = hA then
@@ -2552,22 +2485,23 @@ let pkResolveTraceDef (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
     if nid < 0 || defCnt <= 0 then nid
     else
         let mutable cur = nid
-        let mutable hops = 0
+        let mutable endOfScope = min defCnt (min defHash.Length defNode.Length)
         let mutable progress = true
-        while progress && hops < 6 && cur >= 0 && (int ast.Kind.[cur]) = (int NodeKind.Var) do
+        while progress && endOfScope > 0 && cur >= 0 && cur < ast.Kind.Length && (int ast.Kind.[cur]) = (int NodeKind.Var) do
             progress <- false
             let nt = ast.F1.[cur].Idx
             if nt >= 0 then
-                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
-                let mutable di = defCnt - 1
+                let vh = pkTokenKey src tok nt
+                let mutable di = endOfScope - 1
                 let mutable found = -1
                 while di >= 0 && found < 0 do
-                    if defHash.[di] = vh then found <- defNode.[di]
+                    if defHash.[di] = vh then
+                        found <- defNode.[di]
+                        endOfScope <- di
                     di <- di - 1
                 if found >= 0 && found <> cur then
                     cur <- found
                     progress <- true
-            hops <- hops + 1
         cur
 
 /// Verify non-lockstep `Trace.alignLoops (sA, sB) (fun iA iB -> relInv)` (`stride_alignment_sound` + `bikat_unroll_and_remainder_sound`).
@@ -2642,8 +2576,8 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
                                 let tB = ast.F1.[ex.[lpStart + 1]].Idx
                                 if tA < 0 || tB < 0 then (int ProofOutcome.Unsettled)
                                 else
-                                    let hA = pkHashSlice src (tokStart tok tA) (tokLen tok tA)
-                                    let hB = pkHashSlice src (tokStart tok tB) (tokLen tok tB)
+                                    let hA = pkTokenKey src tok tA
+                                    let hB = pkTokenKey src tok tB
                                     pkVerifyAlignInvBody invBody hA hB sA sB dA dB callA callB src tok ast ex sym st 0
 
 /// Column count of the FactEnv variable table (`Hash`, `Flags`, `Lo`, `Hi`, `EqBase`, `EqOff`).
@@ -2651,7 +2585,7 @@ let literal FE_STRIDE = 6
 
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.contracts.erased-clauses-proof-only@0038
-let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (vHash: View<int>) (vFlags: View<int>) (vLo: View<int>) (vHi: View<int>) (vCnt: int) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
+let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (vHash: View<int>) (vFlags: View<int>) (vLo: View<int>) (vHi: View<int>) (vBase: View<int>) (vMod: View<int>) (vCnt: int) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
     require (defCnt >= 0 && vCnt >= 0)
     let _sFn = sym.Core.Fn
     if ck = (int CallKind.TraceSameResult) && pairArgN >= 0 && (int ast.Kind.[pairArgN]) = (int NodeKind.Call) && ast.F4.[pairArgN].Idx = (int CallKind.TraceAlignLoops) && ast.Aux.[pairArgN] <> 0 then
@@ -2703,7 +2637,8 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                         // Non-lockstep without tail epilogue: bound MUST be divisible by `blockSpan = sA * stepA`!
                         let blockSpan = sA * dA.[0]
                         let mutable divVerdict = (int ProofOutcome.Unsettled)
-                        if dA.[2] = 2 then
+                        if blockSpan <= 0 then ()
+                        elif dA.[2] = 2 then
                             let bv = dA.[3]
                             divVerdict <- if bv <= 0 || (bv % blockSpan) = 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
                         elif (dA.[2] = 1 || dA.[2] = 3) && dA.[3] < ast.F3.[callA].Idx then
@@ -2719,7 +2654,6 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                     elif dA.[2] = 3 then pkHashAppendLit baseH ".Length"
                                     else baseH
                                 if bh <> 0 then
-                                    let dk = pkHashDivKey bh blockSpan
                                     let cnt = fMeta.[0]
                                     let lim0 = if cnt <= 0 then 0 elif cnt <= vCnt then cnt else vCnt
                                     let lim1 = if lim0 <= vHash.Length then lim0 else vHash.Length
@@ -2727,7 +2661,8 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                     let lim3 = if lim2 <= vLo.Length then lim2 else vLo.Length
                                     let limCnt = if lim3 <= vHi.Length then lim3 else vHi.Length
                                     let mutable fi = 0
-                                    let mutable foundDiv = false
+                                    let fact = pkDivFact vHash vFlags vBase vMod limCnt bh blockSpan
+                                    let foundDiv = fact >= 0 && ((vFlags.[fact] >>> 4) &&& 3) = 2
                                     let mutable knownConst = false
                                     let mutable knownVal = 0
                                     while fi < limCnt do
@@ -2739,8 +2674,6 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                         let loV = vLo.[fi]
                                         let hHi = (fl >>> 2) &&& 3
                                         let hiV = vHi.[fi]
-                                        if kh = dk && hLo <> 0 && loV = 0 && hHi <> 0 && hiV = 0 then
-                                            foundDiv <- true
                                         if kh = bh && hLo <> 0 && hHi <> 0 && loV = hiV then
                                             knownConst <- true
                                             knownVal <- loV
@@ -2790,7 +2723,7 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                         if dn < 0 || aCntA <> pCnt || aCntB <> pCnt then
                             (int ProofOutcome.Unsettled)
                         else
-                            let tArr : int array = Array.zeroCreate 160
+                            let tArr = pkStorage ()
                             let tCnt : int array = Array.zeroCreate 4
                             tCnt.[0] <- 0
                             tCnt.[1] <- 0
@@ -2802,12 +2735,12 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                 if not (pkArgsIdentical argA argB src tok ast 0) then
                                     let pnt = ast.F1.[ex.[pStart + pi]].Idx
                                     if pnt >= 0 then
-                                        pkTaintAdd tArr tCnt (pkCtLocalHash src (tokStart tok pnt) (tokLen tok pnt))
+                                        pkTaintAdd tArr tCnt (pkCtBinder tok pnt)
                                 pi <- pi + 1
                             // Establish actual-to-formal alias relationships at trace entry (both trace calls),
                             // and conservatively may-alias mutable container parameters with each other AND with
                             // module-level globals reachable from the trace target unless provably disjoint!
-                            let emptyT : int array = Array.zeroCreate 160
+                            let emptyT = pkStorage ()
                             let emptyTC : int array = Array.zeroCreate 4
                             pkTransferCallAliases aStartA pStart pCnt src tok ast ex sym emptyT emptyTC tArr tCnt
                             pkTransferCallAliases aStartB pStart pCnt src tok ast ex sym emptyT emptyTC tArr tCnt
@@ -2819,10 +2752,10 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                 if isAnyArrTy ptC || isViewTy ptC || (ptC >= (int TypeRange.RecBase) && ptC < (int TypeRange.FnBase) && not (isTagOnlyDuTy sym ptC)) then
                                     hasMutFormal <- true
                                 miCheck <- miCheck + 1
-                            let entryGRoots : int array = Array.zeroCreate 32
+                            let entryGRoots = pkCtRoots ()
                             let entryGCnt : int array = Array.zeroCreate 1
                             if hasMutFormal then
-                                pkCollectExprGlobals ast.F5.[dn] src tok ast ex sym entryGRoots entryGCnt tCnt 0 0
+                                pkCollectExprGlobals ast.F5.[dn] src tok ast ex sym entryGRoots entryGCnt tCnt (pkCtRoots ()) (Array.zeroCreate 1) 0
                             let mutable mi = 0
                             while mi < pCnt do
                                 let pn1 = ex.[pStart + mi]
@@ -2831,10 +2764,10 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                 if p1Mut then
                                     let ptTok1 = ast.F1.[pn1].Idx
                                     if ptTok1 >= 0 then
-                                        let ph1 = pkCtLocalHash src (tokStart tok ptTok1) (tokLen tok ptTok1)
+                                        let ph1 = pkCtBinder tok ptTok1
                                         let mutable gi = 0
                                         while gi < entryGCnt.[0] do
-                                            pkAliasAdd tArr tCnt ph1 entryGRoots.[gi]
+                                            pkAliasAdd tArr tCnt ph1 entryGRoots.[0].Keys.[gi]
                                             gi <- gi + 1
                                         let mutable mj = mi + 1
                                         while mj < pCnt do
@@ -2844,7 +2777,7 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                             if p2Mut then
                                                 let ptTok2 = ast.F1.[pn2].Idx
                                                 if ptTok2 >= 0 then
-                                                    let ph2 = pkCtLocalHash src (tokStart tok ptTok2) (tokLen tok ptTok2)
+                                                    let ph2 = pkCtBinder tok ptTok2
                                                     pkAliasAdd tArr tCnt ph1 ph2
                                             mj <- mj + 1
                                 mi <- mi + 1

@@ -42,8 +42,8 @@ let ccExprSame (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
     if aN < 0 || bN < 0 then false
     elif aN = bN then true
     else
-        let ha = ccSymKeyHash aN src tok ast ex subParamH subArgNode subCnt 0
-        let hb = ccSymKeyHash bN src tok ast ex subParamH subArgNode subCnt 0
+        let ha = ccSymbolicValue aN src tok ast ex subParamH subArgNode subCnt 0
+        let hb = ccSymbolicValue bN src tok ast ex subParamH subArgNode subCnt 0
         ha <> 0 && ha = hb
 
 /// @spec-rule: rule.contract.partial-proved@0032, rule.division.required@0044, rule.partial.obligation@0032
@@ -52,7 +52,7 @@ let rec ccAllDivisorsNonZero (nid: int) (src: int array) (tok: TokenSoA) (ast: A
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0 && depth >= 0)
     if nid < 0 then true
-    elif depth > 64 then false
+    elif depth > ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -111,26 +111,44 @@ let rec ccAllDivisorsNonZero (nid: int) (src: int array) (tok: TokenSoA) (ast: A
             ok
         | _ -> true
 
-// Degree <= 3 polynomial ring accumulator: stride 4 per term (coeff, h1, h2, h3 with 0 <= h1 <= h2 <= h3).
-let literal CC_POLY_MAX = 48
+/// Zero pads the left of a monomial. Compare the full signed key for
+/// each actual factor so binders and Skolems remain distinct.
+/// @spec-rule: rule.saturation.identity@0239
+let ccFactorAfter (a: int) (b: int) : bool =
+    a <> 0 && (b = 0 || a > b)
+/// Each live term has one coefficient and three ordered factors. Capacity
+/// grows independently for each intermediate polynomial.
+/// @spec-rule: rule.saturation.unbounded@0239
+type CcPolynomial = { mutable Words: int array }
 
-let ccPolyAddTerm (terms: int array) (cntBox: int array) (coeff: int) (rawH1: int) (rawH2: int) (rawH3: int) : bool =
-    if coeff = 0 then true
-    elif pkAbs coeff > PK_SAFE_SUM then false
+let ccPolyCreate () : CcPolynomial =
+    { Words = Array.zeroCreate 16 }
+
+let ccPolyGrow (words: int array) (needed: int) : int array =
+    if needed <= words.Length then words
     else
-        // 3-element sorting network: guarantees 0 <= h1 <= h2 <= h3
+        let size = max needed (words.Length * 2)
+        let grown : int array = Array.zeroCreate (max 0 size)
+        Array.blit words 0 grown 0 words.Length
+        grown
+
+let ccPolyAddTerm (terms: CcPolynomial) (cntBox: int array) (coeff: int) (rawH1: int) (rawH2: int) (rawH3: int) : bool =
+    if coeff = 0 then true
+    elif not (pkMagnitudeWithin coeff PK_SAFE_SUM) then false
+    else
+        // Zero padding precedes the sorted nonzero factors.
         let mutable h1 = rawH1
         let mutable h2 = rawH2
         let mutable h3 = rawH3
-        if h1 > h2 then
+        if ccFactorAfter h1 h2 then
             let t = h1
             h1 <- h2
             h2 <- t
-        if h2 > h3 then
+        if ccFactorAfter h2 h3 then
             let t = h2
             h2 <- h3
             h3 <- t
-        if h1 > h2 then
+        if ccFactorAfter h1 h2 then
             let t = h1
             h1 <- h2
             h2 <- t
@@ -139,29 +157,55 @@ let ccPolyAddTerm (terms: int array) (cntBox: int array) (coeff: int) (rawH1: in
         let mutable found = -1
         while i < cnt && found < 0 do
             let toff = i * 4
-            if terms.[toff + 1] = h1 && terms.[toff + 2] = h2 && terms.[toff + 3] = h3 then found <- i
+            if terms.Words.[toff + 1] = h1 && terms.Words.[toff + 2] = h2 && terms.Words.[toff + 3] = h3 then found <- i
             i <- i + 1
         if found >= 0 then
             let toff = found * 4
-            let s = terms.[toff] + coeff
-            if pkAbs s > PK_SAFE_SUM then false
+            if toff < 0 || toff + 3 >= terms.Words.Length then false
             else
-                terms.[toff] <- s
-                true
-        elif cnt < CC_POLY_MAX then
+                let s = terms.Words.[toff] + coeff
+                if not (pkMagnitudeWithin s PK_SAFE_SUM) then false
+                else
+                    terms.Words.[toff] <- s
+                    true
+        elif cnt >= 0 && cnt < 9223372036854775807 / 4 then
             let toff = cnt * 4
-            terms.[toff] <- coeff
-            terms.[toff + 1] <- h1
-            terms.[toff + 2] <- h2
-            terms.[toff + 3] <- h3
-            cntBox.[0] <- cnt + 1
-            true
+            terms.Words <- ccPolyGrow terms.Words (toff + 4)
+            if toff < 0 || toff + 3 >= terms.Words.Length then false
+            else
+                terms.Words.[toff] <- coeff
+                terms.Words.[toff + 1] <- h1
+                terms.Words.[toff + 2] <- h2
+                terms.Words.[toff + 3] <- h3
+                cntBox.[0] <- cnt + 1
+                true
         else false
 
-let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (terms: int array) (cntBox: int array) (depth: int) : bool =
+/// Multiply two monomials in the kernel's cubic representation. Decline a
+/// product that cannot be represented before touching the destination.
+let ccPolyAddProduct (terms: CcPolynomial) (count: int array) (coeff: int) (lhs: int array) (lo: int) (rhs: int array) (ro: int) : bool =
+    let mutable first = 0
+    let mutable second = 0
+    let mutable third = 0
+    let mutable fits = lo >= 0 && lo <= lhs.Length - 4 && ro >= 0 && ro <= rhs.Length - 4
+    let mutable i = 1
+    while fits && i <= 6 do
+        let side = if i <= 3 then lhs else rhs
+        let idx = if i <= 3 then lo + i else ro + i - 3
+        if idx < 0 || idx >= side.Length then fits <- false
+        let h = if idx >= 0 && idx < side.Length then side.[idx] else 0
+        if h <> 0 then
+            if first = 0 then first <- h
+            elif second = 0 then second <- h
+            elif third = 0 then third <- h
+            else fits <- false
+        i <- i + 1
+    fits && ccPolyAddTerm terms count coeff first second third
+
+let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (terms: CcPolynomial) (cntBox: int array) (depth: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0 && depth >= 0)
-    if nid < 0 || depth > 14 then false
+    if nid < 0 || depth > ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -169,7 +213,7 @@ let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             let v = parseIntVal src tok ast.F1.[o].Idx
             ccPolyAddTerm terms cntBox v 0 0 0
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
-            let subT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let subT = ccPolyCreate ()
             let subC : int array = Array.zeroCreate 1
             if not (ccPolyBuild ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt subT subC (depth + 1)) then false
             else
@@ -177,14 +221,16 @@ let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                 let mutable i = 0
                 while i < subC.[0] && ok do
                     let so = i * 4
-                    ok <- ccPolyAddTerm terms cntBox (0 - subT.[so]) subT.[so + 1] subT.[so + 2] subT.[so + 3]
+                    if so < 0 || so + 3 >= subT.Words.Length then ok <- false
+                    else
+                        ok <- ccPolyAddTerm terms cntBox (0 - subT.Words.[so]) subT.Words.[so + 1] subT.Words.[so + 2] subT.Words.[so + 3]
                     i <- i + 1
                 ok
         elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus)) then
             let isSub = ast.F1.[o].Idx = (int TokenKind.Minus)
             if not (ccPolyBuild ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt terms cntBox (depth + 1)) then false
             else
-                let rhsT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+                let rhsT = ccPolyCreate ()
                 let rhsC : int array = Array.zeroCreate 1
                 if not (ccPolyBuild ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rhsT rhsC (depth + 1)) then false
                 else
@@ -192,14 +238,16 @@ let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     let mutable i = 0
                     while i < rhsC.[0] && ok do
                         let ro = i * 4
-                        let c = if isSub then 0 - rhsT.[ro] else rhsT.[ro]
-                        ok <- ccPolyAddTerm terms cntBox c rhsT.[ro + 1] rhsT.[ro + 2] rhsT.[ro + 3]
+                        if ro < 0 || ro + 3 >= rhsT.Words.Length then ok <- false
+                        else
+                            let c = if isSub then 0 - rhsT.Words.[ro] else rhsT.Words.[ro]
+                            ok <- ccPolyAddTerm terms cntBox c rhsT.Words.[ro + 1] rhsT.Words.[ro + 2] rhsT.Words.[ro + 3]
                         i <- i + 1
                     ok
         elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Star) then
-            let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let lT = ccPolyCreate ()
             let lC : int array = Array.zeroCreate 1
-            let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let rT = ccPolyCreate ()
             let rC : int array = Array.zeroCreate 1
             if not (ccPolyBuild ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lT lC (depth + 1)) then false
             elif not (ccPolyBuild ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rT rC (depth + 1)) then false
@@ -208,48 +256,20 @@ let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                 let mutable i = 0
                 while i < lC.[0] && ok do
                     let lo = i * 4
-                    let lc = lT.[lo]
-                    let lh1 = lT.[lo + 1]
-                    let lh2 = lT.[lo + 2]
-                    let lh3 = lT.[lo + 3]
-                    let mutable j = 0
-                    while j < rC.[0] && ok do
-                        let ro = j * 4
-                        let rc = rT.[ro]
-                        let rh1 = rT.[ro + 1]
-                        let rh2 = rT.[ro + 2]
-                        let rh3 = rT.[ro + 3]
-                        if lc <> 0 && rc <> 0 then
-                            if pkAbs lc > PK_SAFE_LIM || pkAbs rc > PK_SAFE_LIM then ok <- false
+                    if lo < 0 || lo + 3 >= lT.Words.Length then ok <- false
+                    else
+                        let lc = lT.Words.[lo]
+                        let mutable j = 0
+                        while j < rC.[0] && ok do
+                            let ro = j * 4
+                            if ro < 0 || ro + 3 >= rT.Words.Length then ok <- false
                             else
-                                let degL = (if lh1 <> 0 then 1 else 0) + (if lh2 <> 0 then 1 else 0) + (if lh3 <> 0 then 1 else 0)
-                                let degR = (if rh1 <> 0 then 1 else 0) + (if rh2 <> 0 then 1 else 0) + (if rh3 <> 0 then 1 else 0)
-                                if degL + degR > 3 then
-                                    ok <- false
-                                else
-                                    // Collect up to 3 non-zero variable factors (stored right-aligned in lh1..lh3 and rh1..rh3)
-                                    let fBuf : int array = Array.zeroCreate 4
-                                    let mutable fc = 0
-                                    if lh1 <> 0 then
-                                        fBuf.[fc] <- lh1
-                                        fc <- fc + 1
-                                    if lh2 <> 0 then
-                                        fBuf.[fc] <- lh2
-                                        fc <- fc + 1
-                                    if lh3 <> 0 then
-                                        fBuf.[fc] <- lh3
-                                        fc <- fc + 1
-                                    if rh1 <> 0 then
-                                        fBuf.[fc] <- rh1
-                                        fc <- fc + 1
-                                    if rh2 <> 0 then
-                                        fBuf.[fc] <- rh2
-                                        fc <- fc + 1
-                                    if rh3 <> 0 then
-                                        fBuf.[fc] <- rh3
-                                        fc <- fc + 1
-                                    ok <- ccPolyAddTerm terms cntBox (lc * rc) fBuf.[0] fBuf.[1] fBuf.[2]
-                        j <- j + 1
+                                let rc = rT.Words.[ro]
+                                if lc <> 0 && rc <> 0 then
+                                    if not (pkMagnitudeWithin lc PK_SAFE_LIM) || not (pkMagnitudeWithin rc PK_SAFE_LIM) then ok <- false
+                                    else
+                                        ok <- ccPolyAddProduct terms cntBox (lc * rc) lT.Words lo rT.Words ro
+                            j <- j + 1
                     i <- i + 1
                 ok
         else
@@ -258,18 +278,17 @@ let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             if bnd.[0] <> 0 && bnd.[2] <> 0 && bnd.[1] = bnd.[3] then
                 ccPolyAddTerm terms cntBox bnd.[1] 0 0 0
             else
-                let hRaw = ccSymKeyHash nid src tok ast ex subParamH subArgNode subCnt 0
+                let hRaw = ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0
                 if hRaw <> 0 then
-                    let hPos = hRaw &&& 4611686018427387903
-                    let h = if hPos = 0 then 1 else hPos
-                    ccPolyAddTerm terms cntBox 1 0 0 h
+                    ccPolyAddTerm terms cntBox 1 0 0 hRaw
                 else false
 
 let ccPolyEqual (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    require (subCnt >= 0)
+    let lT = ccPolyCreate ()
     let lC : int array = Array.zeroCreate 1
-    let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let rT = ccPolyCreate ()
     let rC : int array = Array.zeroCreate 1
     if not (ccPolyBuild lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt lT lC 0) then false
     elif not (ccPolyBuild rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rT rC 0) then false
@@ -278,14 +297,16 @@ let ccPolyEqual (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSo
         let mutable j = 0
         while j < rC.[0] && ok do
             let ro = j * 4
-            ok <- ccPolyAddTerm lT lC (0 - rT.[ro]) rT.[ro + 1] rT.[ro + 2] rT.[ro + 3]
+            if ro < 0 || ro + 3 >= rT.Words.Length then ok <- false
+            else
+                ok <- ccPolyAddTerm lT lC (0 - rT.Words.[ro]) rT.Words.[ro + 1] rT.Words.[ro + 2] rT.Words.[ro + 3]
             j <- j + 1
         if not ok then false
         else
             let mutable allZero = true
             let mutable i = 0
             while i < lC.[0] && allZero do
-                if lT.[i * 4] <> 0 then allZero <- false
+                if i * 4 < 0 || i * 4 >= lT.Words.Length || lT.Words.[i * 4] <> 0 then allZero <- false
                 i <- i + 1
             allZero
 

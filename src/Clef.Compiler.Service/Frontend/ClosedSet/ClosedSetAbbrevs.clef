@@ -3088,8 +3088,6 @@ let csCollectEffectiveMembers (ownerKind: CsOwnerKind) (ownerId: int) (tpIdx: in
     let bCur : int array = Array.zeroCreate 4
     let bNew : int array = Array.zeroCreate 4
     let bDst : int array = Array.zeroCreate 4
-    let keptIdx : int array = Array.zeroCreate 64
-    let tmpM : int array = Array.zeroCreate 64
     let mutable foundAny = false
     let mutable curCnt = 0
     let mutable ci = 0
@@ -3142,21 +3140,18 @@ let csCollectEffectiveMembers (ownerKind: CsOwnerKind) (ownerId: int) (tpIdx: in
                     csRecordDiag errOff errLen (int DiagKind.CsEmptyMeet) sym st
                     curCnt <- 0
                 else
-                    let kCnt = if curCnt > 0 then phgBitsetCollectSet bDst 4 curCnt keptIdx else 0
-                    let kLim = if kCnt < 0 then 0 elif kCnt > 64 then 64 else kCnt
+                    // Compact in ascending order. The write cursor cannot overtake
+                    // the current member, so every source slot is still intact.
+                    let mutable kept = 0
                     let mutable ki = 0
-                    while ki < kLim do
-                        invariant (0 <= ki)
-                        decreases (kLim - ki)
-                        tmpM.[ki] <- outMems.[keptIdx.[ki]]
+                    while ki < curCnt do
+                        invariant (0 <= kept && kept <= 64 && kept <= ki && ki <= curCnt && curCnt <= 64)
+                        decreases (curCnt - ki)
+                        if phgBitsetTest bDst ki <> 0 then
+                            outMems.[kept] <- outMems.[ki]
+                            kept <- kept + 1
                         ki <- ki + 1
-                    ki <- 0
-                    while ki < kLim do
-                        invariant (0 <= ki)
-                        decreases (kLim - ki)
-                        outMems.[ki] <- tmpM.[ki]
-                        ki <- ki + 1
-                    curCnt <- kLim
+                    curCnt <- kept
         ci <- ci + 1
     if not foundAny then -1 else curCnt
 
@@ -3429,7 +3424,7 @@ let rec csPromoteAbbrevInTypeAst (tyN: int) (ownerKind: CsOwnerKind) (ownerId: i
                                                 while li < cLawCnt do
                                                     invariant (0 <= li)
                                                     decreases (cLawCnt - li)
-                                                    if not (csOwnerCarriesLaw ownerKind ownerId ownIdx ex.[cLawStart + li] src tok ast ex sym) then
+                                                    if sym.Raw.Length <= (int SymRegion.CsConstrCnt) || not (csOwnerCarriesLaw ownerKind ownerId ownIdx ex.[cLawStart + li] src tok ast ex sym) then
                                                         csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsLawFailed) sym st
                                                     li <- li + 1
                                     elif bareT < 0 && mode <> CsPromoteMode.HeaderPhase1Bare && not instArgAnon then
@@ -3445,7 +3440,7 @@ let rec csPromoteAbbrevInTypeAst (tyN: int) (ownerKind: CsOwnerKind) (ownerId: i
                                                 let oco = oiC
                                                 if toCsOwnerKind _sCsConstr.C0.[oco] = ownerKind && _sCsConstr.C1.[oco] = ownerId then
                                                     let oti = _sCsConstr.C2.[oco]
-                                                    if oti >= 0 && oti < tpCnt then ownCMask <- ownCMask ||| (1 <<< oti)
+                                                    if oti >= 0 && oti < tpCnt && oti < 64 then ownCMask <- ownCMask ||| (1 <<< oti)
                                                 oiC <- oiC + 1
                                         let deferMask = if ownerKind <> CsOwnerKind.None then ownCMask else (-1)
                                         let argCMask = csCollectTpMask instArg tpStart tpCnt src tok ast ex sym 0 &&& deferMask
@@ -3670,12 +3665,13 @@ let csExpandCoupledStep (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (
                 let coP = ciP
                 if toCsOwnerKind _sCsConstr.C0.[coP] = ownerKind && _sCsConstr.C1.[coP] = ownerId && _sCsConstr.C2.[coP] = vti then
                     let msP = _sCsConstr.C4.[coP]
-                    let mcP = _sCsConstr.C5.[coP]
+                    let countP = _sCsConstr.C5.[coP]
+                    let mcP = if countP < 0 then 0 else countP
                     let isRelP = _sCsConstr.C3.[coP]
                     let mutable miP = 0
-                    while miP < mcP && miP < 64 do
-                        invariant (0 <= miP && miP <= 64)
-                        decreases (64 - miP)
+                    while miP < mcP do
+                        invariant (0 <= miP && miP <= mcP)
+                        decreases (mcP - miP)
                         let rawP = _sCsMem.C0.[msP + miP]
                         let expP = csExpandAbbrevTypeNode rawP src tok ast ex sym st 0
                         let btP = csBareTyparTok expP src tok ast
@@ -3687,13 +3683,13 @@ let csExpandCoupledStep (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (
                         miP <- miP + 1
                     if isRelP = 0 then
                         let mutable p1 = 0
-                        while p1 < mcP && p1 < 64 && badFlag.[0] = 0 do
-                            invariant (0 <= p1 && p1 <= 64)
-                            decreases (64 - p1)
+                        while p1 < mcP && badFlag.[0] = 0 do
+                            invariant (0 <= p1 && p1 <= mcP)
+                            decreases (mcP - p1)
                             let mutable p2 = p1 + 1
-                            while p2 < mcP && p2 < 64 && badFlag.[0] = 0 do
-                                invariant (0 <= p2 && p2 <= 64)
-                                decreases (64 - p2)
+                            while p2 < mcP && badFlag.[0] = 0 do
+                                invariant (0 <= p2 && p2 <= mcP)
+                                decreases (mcP - p2)
                                 if csTyAstCanUnifyOuter vExpInst.[p1] vExpInst.[p2] unconstrainedMask tpStart tpCnt src tok ast ex sym 0 then
                                     csRecordDiag errOff errLen (int DiagKind.CsInvalidMember) sym st
                                     badFlag.[0] <- 1
@@ -3703,13 +3699,13 @@ let csExpandCoupledStep (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (
                         // §3.2.2: Relational outer-parametric invariance — members may coincide identically (`csTyAstEq`),
                         // but two non-equal instantiated members MUST NOT unify under any outer substitution θ!
                         let mutable p1 = 0
-                        while p1 < mcP && p1 < 64 && badFlag.[0] = 0 do
-                            invariant (0 <= p1 && p1 <= 64)
-                            decreases (64 - p1)
+                        while p1 < mcP && badFlag.[0] = 0 do
+                            invariant (0 <= p1 && p1 <= mcP)
+                            decreases (mcP - p1)
                             let mutable p2 = p1 + 1
-                            while p2 < mcP && p2 < 64 && badFlag.[0] = 0 do
-                                invariant (0 <= p2 && p2 <= 64)
-                                decreases (64 - p2)
+                            while p2 < mcP && badFlag.[0] = 0 do
+                                invariant (0 <= p2 && p2 <= mcP)
+                                decreases (mcP - p2)
                                 if not (csTyAstEq vExpInst.[p1] vExpInst.[p2] src tok ast ex 0) &&
                                    csTyAstCanUnifyOuter vExpInst.[p1] vExpInst.[p2] unconstrainedMask tpStart tpCnt src tok ast ex sym 0 then
                                     csRecordDiag errOff errLen (int DiagKind.CsInvalidMember) sym st
@@ -3748,7 +3744,7 @@ let csExpandCoupledStep (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (
                         if csTyAstEq vRel.[dk] instR src tok ast ex 0 then dupR <- true
                         dk <- dk + 1
                     if not dupR then
-                        if rCnt >= 64 then stepOk <- false
+                        if rCnt < 0 || rCnt >= vRel.Length then stepOk <- false
                         else
                             vRel.[rCnt] <- instR
                             rCnt <- rCnt + 1
@@ -3756,12 +3752,7 @@ let csExpandCoupledStep (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (
                 if stepOk then
                     if not hasBaseV then
                         hasBaseV <- true
-                        let mutable cpR = 0
-                        while cpR < rCnt do
-                            invariant (0 <= cpR)
-                            decreases (rCnt - cpR)
-                            vCands.[cpR] <- vRel.[cpR]
-                            cpR <- cpR + 1
+                        Array.blit vRel 0 vCands 0 rCnt
                         vcCnt <- rCnt
                     else
                         // §2.1.3 & §3.2.2: Cross-constraint outer-parametric invariance — non-equal members across conjoined
@@ -3908,7 +3899,7 @@ let csValidateDeclConstraints (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: 
                                     dep.[tIdx] <- dep.[tIdx] ||| (1 <<< bIdx)
                         else
                             let mMask = csCollectTpMask expM tpStart tpCnt src tok ast ex sym 0
-                            if (mMask &&& ((1 <<< 29) ||| (1 <<< 30))) <> 0 || (tIdx >= 0 && (mMask &&& (1 <<< tIdx)) <> 0) then
+                            if (mMask &&& ((1 <<< 29) ||| (1 <<< 30))) <> 0 || (tIdx >= 0 && tIdx < 64 && (mMask &&& (1 <<< tIdx)) <> 0) then
                                 csRecordDiag errOff errLen (int DiagKind.CsInvalidMember) sym st
                                 hasCycleOrBad <- true
                             elif tIdx >= 0 && tIdx < CS_MAX_TP then
@@ -3979,11 +3970,11 @@ let csValidateDeclConstraints (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: 
                         else
                             // Check cross-constraint outer-parametric invariance across conjoined unary constraints on `ti` (§2.1.3)
                             if unconstrainedMask <> 0 && not hasCycleOrBad then
-                                let prevMems : int array = Array.zeroCreate 64
+                                let prevMems : int array = Array.zeroCreate (max 0 sym.Raw.[(symSlot SymRegion.CsMemCnt)])
                                 let mutable prevCnt = 0
                                 let mutable ciU = 0
                                 while ciU < cCnt && not hasCycleOrBad do
-                                    invariant (0 <= ciU && 0 <= prevCnt && prevCnt <= 64)
+                                    invariant (0 <= ciU && 0 <= prevCnt && prevCnt <= prevMems.Length)
                                     decreases (cCnt - ciU)
                                     let coU = ciU
                                     if toCsOwnerKind _sCsConstr.C0.[coU] = ownerKind && _sCsConstr.C1.[coU] = ownerId && _sCsConstr.C2.[coU] = ti && _sCsConstr.C3.[coU] = 0 then
@@ -3991,7 +3982,7 @@ let csValidateDeclConstraints (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: 
                                         let mcU = _sCsConstr.C5.[coU]
                                         let mutable miU = 0
                                         while miU < mcU && not hasCycleOrBad do
-                                            invariant (0 <= miU && 0 <= prevCnt && prevCnt <= 64)
+                                            invariant (0 <= miU && 0 <= prevCnt && prevCnt <= prevMems.Length)
                                             decreases (mcU - miU)
                                             let expU = csExpandAbbrevTypeNode _sCsMem.C0.[msU + miU] src tok ast ex sym st 0
                                             let mutable piU = 0
@@ -4003,9 +3994,12 @@ let csValidateDeclConstraints (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: 
                                                     csRecordDiag errOff errLen (int DiagKind.CsInvalidMember) sym st
                                                     hasCycleOrBad <- true
                                                 piU <- piU + 1
-                                            if prevCnt < 64 then
+                                            if prevCnt < prevMems.Length then
                                                 prevMems.[prevCnt] <- expU
                                                 prevCnt <- prevCnt + 1
+                                            else
+                                                csRecordDiag errOff errLen (int DiagKind.CsInvalidMember) sym st
+                                                hasCycleOrBad <- true
                                             miU <- miU + 1
                                     ciU <- ciU + 1
                             let cntT = csCollectEffectiveMembers ownerKind ownerId ti errOff errLen src tok ast ex sym st tmpMems
@@ -4052,9 +4046,10 @@ let csValidateDeclConstraints (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: 
                     let vRows : int array = Array.create (CS_MAX_ROWS * CS_MAX_TP) (-1)
                     let vNext : int array = Array.create (CS_MAX_ROWS * CS_MAX_TP) (-1)
                     let vSlice : int array = Array.create CS_MAX_TP (-1)
-                    let vCands : int array = Array.zeroCreate 64
-                    let vRel : int array = Array.zeroCreate 64
-                    let vExpInst : int array = Array.zeroCreate 64
+                    let memberCount = max 0 sym.Raw.[symSlot SymRegion.CsMemCnt]
+                    let vCands : int array = Array.zeroCreate memberCount
+                    let vRel : int array = Array.zeroCreate memberCount
+                    let vExpInst : int array = Array.zeroCreate memberCount
                     let mutable vt0 = 0
                     while vt0 < tpCnt do
                         invariant (0 <= vt0)

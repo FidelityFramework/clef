@@ -51,7 +51,7 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":{\"engine\":\"clef-lsp-selfhost\",\"schemaVersion\":2,\"projects\":["
     let mutable pi = 0
-    while pi < projCnt && rpos.[0] < 245000 do
+    while pi >= 0 && pi < wsProjNames.Length && pi < wsProjPaths.Length && pi < wsProjDirs.Length && pi < projCnt && rpos.[0] < 245000 do
         let po = pi
         let fStart = wsProjs.FileStart.[po].Idx
         let fCnt = wsProjs.FileCnt.[po].Idx
@@ -66,8 +66,8 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
         bufEmitJsonEscStr resp rpos (if isWindowsHost () then hostToWinPath wsProjDirs.[pi] else wsProjDirs.[pi])
         bufEmitStr resp rpos "\",\"files\":["
         let mutable fi = 0
-        while fi < fCnt && rpos.[0] < 248000 do
-            let idx = fStart + fi
+        let mutable idx = fStart
+        while fi < fCnt && rpos.[0] < 248000 && idx >= 0 && idx < wsFileUris.Length && idx < wsFilePaths.Length && idx < wsFileNames.Length && idx < wsFiles.ErrCnt.Length && idx < wsFiles.WarnCnt.Length && idx < wsFiles.ObCnt.Length && idx < wsFiles.ViolCnt.Length do
             let fo = idx
             if fi > 0 then bufEmitStr resp rpos ","
             bufEmitStr resp rpos "{\"uri\":\""
@@ -86,6 +86,7 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
             bufEmitInt resp rpos wsFiles.ViolCnt.[fo].Idx
             bufEmitStr resp rpos "}"
             fi <- fi + 1
+            idx <- idx + 1
         bufEmitStr resp rpos "],\"cacheStatus\":\"fresh\",\"cachePath\":\"\",\"cacheBytes\":0,\"nodeCount\":"
         bufEmitInt resp rpos wsProjs.NodeCnt.[po].Idx
         bufEmitStr resp rpos ",\"checkMs\":0,\"checkCount\":"
@@ -94,12 +95,14 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
         bufEmitStr resp rpos (phgHex64 (if pi < wsProjIfaceDigests.Length then wsProjIfaceDigests.[pi] else 0))
         bufEmitStr resp rpos "\",\"dependencies\":["
         let mutable di = 0
-        while di < dCnt do
+        let mutable dep = dStart
+        while di < dCnt && dep >= 0 && dep < wsDepNames.Length do
             if di > 0 then bufEmitStr resp rpos ","
             bufEmitStr resp rpos "\""
-            bufEmitJsonEscStr resp rpos wsDepNames.[dStart + di]
+            bufEmitJsonEscStr resp rpos wsDepNames.[dep]
             bufEmitStr resp rpos "\""
             di <- di + 1
+            dep <- dep + 1
         bufEmitStr resp rpos "]}"
         pi <- pi + 1
     bufEmitStr resp rpos "],\"cacheHits\":0,\"cacheMisses\":"
@@ -434,7 +437,7 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
     // Precompute byte range `[lineStartOff, lineEndOff)` of `targetLine` ONCE so obligation/contract scans are O(1) per item!
     let lineStartOff = lspOffsetInFile workBuf activeStart activeEnd targetLine 0
     let mutable lineEndOff = lineStartOff
-    while lineEndOff < activeEnd && lineEndOff < workBuf.Length && workBuf.[lineEndOff] <> 10 do
+    while lineEndOff >= 0 && lineEndOff < workBuf.Length && lineEndOff < activeEnd && lineEndOff < workBuf.Length && workBuf.[lineEndOff] <> 10 do
         lineEndOff <- lineEndOff + 1
     // Matching obligations on this node or hovered line (binary-search `phgObs` to active file range!)
     let obCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
@@ -700,7 +703,7 @@ let lspBuildUserFnSig (sigBuf: int array) (spos: int array) (dispFi: int) (workB
                 tpi <- tpi + 1
             bufEmitStr sigBuf spos ">"
     let mutable pi = 0
-    while pi < pCnt && pi < 16 do
+    while pi < pCnt && pStart + pi >= 0 && pStart + pi < ex.Length do
         let pn = ex.[pStart + pi]
         let pnt = ast.F1.[pn].Idx
         let pty = ast.Ty.[pn].Idx
@@ -1363,10 +1366,11 @@ let lspHandleDefinition (coreIdx: LspCoreIndex) (idRaw: string) (uri: string) (r
         let mutable defFileStart = activeStart
         let mutable fk = 0
         let mutable foundFile = false
-        while fk < dagFileCnt && not foundFile do
+        while fk >= 0 && fk < dagFiles.Length && fk < dagFileCnt && not foundFile do
             if defOff >= fileSpans.Start.[fk].Pos && defOff <= fileSpans.End.[fk].Pos then
                 defFileStart <- fileSpans.Start.[fk].Pos
-                if dagFiles.[fk].Length > 0 then defUri <- lspPathToUri dagFiles.[fk]
+                let pathAt = dagFiles.[fk]
+                if pathAt.Length > 0 then defUri <- lspPathToUri pathAt
                 foundFile <- true
             fk <- fk + 1
         let ln = lspLineInFile workBuf defFileStart defOff
@@ -1418,33 +1422,33 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
     let targetChar = jsonGetInt reqBuf reqLen "character"
     let targetOff = lspOffsetInFile workBuf activeStart activeEnd targetLine targetChar
     let mutable scan = targetOff
-    while scan > activeStart && isIdentCont workBuf.[scan - 1] do
+    while scan > activeStart && isIdentCont (docByteAt workBuf (scan - 1)) do
         scan <- scan - 1
     let mutable attrScan = scan
-    while attrScan > activeStart && (workBuf.[attrScan - 1] = 32 || workBuf.[attrScan - 1] = 9) do
+    while attrScan > activeStart && ((docByteAt workBuf (attrScan - 1)) = 32 || (docByteAt workBuf (attrScan - 1)) = 9) do
         attrScan <- attrScan - 1
     let isAttrComp =
-        (attrScan >= activeStart + 2 && workBuf.[attrScan - 2] = 91 && workBuf.[attrScan - 1] = 60)
-    let isDotAccess = not isAttrComp && scan > activeStart && workBuf.[scan - 1] = 46
+        (attrScan >= activeStart + 2 && (docByteAt workBuf (attrScan - 2)) = 91 && (docByteAt workBuf (attrScan - 1)) = 60)
+    let isDotAccess = not isAttrComp && scan > activeStart && (docByteAt workBuf (scan - 1)) = 46
     if isAttrComp then
         let _ = lspCoreEmitAttrCompletions resp rpos cntRef coreIdx
         ()
     elif isDotAccess then
-        let segStarts : int array = Array.zeroCreate 8
-        let segLens : int array = Array.zeroCreate 8
+        let segStarts : int array = Array.zeroCreate (max 0 (scan - activeStart + 1))
+        let segLens : int array = Array.zeroCreate (max 0 (scan - activeStart + 1))
         let mutable segCnt = 0
         let mutable curEnd = scan - 1
         let mutable keepChain = true
-        while keepChain && segCnt < 8 do
+        while keepChain && curEnd > activeStart do
             let mutable segStart = curEnd
-            while segStart > activeStart && isIdentCont workBuf.[segStart - 1] do
+            while segStart > activeStart && isIdentCont (docByteAt workBuf (segStart - 1)) do
                 segStart <- segStart - 1
             let segLen = curEnd - segStart
             if segLen > 0 then
                 segStarts.[segCnt] <- segStart
                 segLens.[segCnt] <- segLen
                 segCnt <- segCnt + 1
-                if segStart > activeStart && workBuf.[segStart - 1] = 46 then
+                if segStart > activeStart && (docByteAt workBuf (segStart - 1)) = 46 then
                     curEnd <- segStart - 1
                 else
                     keepChain <- false
@@ -1770,12 +1774,12 @@ let lspEmitUserFnSignatureHelp (resp: int array) (rpos: int array) (fi: int) (ac
     let rawDocPos : int array = Array.zeroCreate 1
     let _ = docExtractRawAboveDecl workBuf srcLen _sFn.NameOff.[fi] rawDocBuf rawDocPos
     let tbl = docParseTags rawDocBuf 0 rawDocPos.[0]
-    let pNameOff : int array = Array.zeroCreate 16
-    let pNameLen : int array = Array.zeroCreate 16
-    let pTyOff : int array = Array.zeroCreate 16
-    let pTyLen : int array = Array.zeroCreate 16
-    let pSpanOff : int array = Array.zeroCreate 16
-    let pSpanLen : int array = Array.zeroCreate 16
+    let pNameOff : int array = Array.zeroCreate (max 0 spos.[0])
+    let pNameLen : int array = Array.zeroCreate (max 0 spos.[0])
+    let pTyOff : int array = Array.zeroCreate (max 0 spos.[0])
+    let pTyLen : int array = Array.zeroCreate (max 0 spos.[0])
+    let pSpanOff : int array = Array.zeroCreate (max 0 spos.[0])
+    let pSpanLen : int array = Array.zeroCreate (max 0 spos.[0])
     let pCnt = docExtractSigParams sigBuf 0 spos.[0] pNameOff pNameLen pTyOff pTyLen pSpanOff pSpanLen
     let clampedActive =
         if pCnt <= 0 then 0
@@ -1832,7 +1836,7 @@ let lspHandleSignatureHelp (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int 
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
     let mutable lineStart = targetOff
-    while lineStart > activeStart && workBuf.[lineStart - 1] <> 10 do
+    while lineStart > activeStart && (docByteAt workBuf (lineStart - 1)) <> 10 do
         lineStart <- lineStart - 1
     // Backward scan on the current line to locate innermost unmatched `(` or expression boundary
     let mutable pDepth = 0
@@ -1845,9 +1849,9 @@ let lspHandleSignatureHelp (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int 
     let mutable pos = targetOff - 1
     let mutable scanning = true
     while pos >= lineStart && scanning do
-        let ch = workBuf.[pos]
+        let ch = (docByteAt workBuf (pos))
         if inStr then
-            if ch = 34 && (pos = lineStart || workBuf.[pos - 1] <> 92) then inStr <- false
+            if ch = 34 && (pos = lineStart || (docByteAt workBuf (pos - 1)) <> 92) then inStr <- false
         elif ch = 34 then
             inStr <- true
         elif ch = 41 then pDepth <- pDepth + 1
@@ -1856,7 +1860,7 @@ let lspHandleSignatureHelp (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int 
         elif ch = 40 then
             if pDepth > 0 then pDepth <- pDepth - 1
             else
-                if pos > lineStart && isIdentCont workBuf.[pos - 1] then
+                if pos > lineStart && isIdentCont (docByteAt workBuf (pos - 1)) then
                     isParenCall <- true
                     parenPos <- pos
                 else
@@ -1877,15 +1881,15 @@ let lspHandleSignatureHelp (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int 
                 sliceStart <- pos + 1
                 scanning <- false
             elif ch = 61 then
-                let prevC = if pos > lineStart then workBuf.[pos - 1] else 0
-                let nextC = if pos + 1 < targetOff then workBuf.[pos + 1] else 0
+                let prevC = if pos > lineStart then (docByteAt workBuf (pos - 1)) else 0
+                let nextC = if pos + 1 < targetOff then (docByteAt workBuf (pos + 1)) else 0
                 if prevC <> 60 && prevC <> 62 && prevC <> 61 && prevC <> 33 && nextC <> 61 then
                     sliceStart <- pos + 1
                     scanning <- false
-            elif ch = 62 && pos > lineStart && (workBuf.[pos - 1] = 124 || workBuf.[pos - 1] = 45) then
+            elif ch = 62 && pos > lineStart && ((docByteAt workBuf (pos - 1)) = 124 || (docByteAt workBuf (pos - 1)) = 45) then
                 sliceStart <- pos + 1
                 scanning <- false
-            elif ch = 45 && pos > lineStart && workBuf.[pos - 1] = 60 then
+            elif ch = 45 && pos > lineStart && (docByteAt workBuf (pos - 1)) = 60 then
                 sliceStart <- pos + 1
                 scanning <- false
         pos <- pos - 1
@@ -1894,15 +1898,15 @@ let lspHandleSignatureHelp (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int 
         // Extract callee ending at `parenPos`
         let nameE = parenPos
         let mutable nameS = nameE
-        while nameS > lineStart && isIdentCont workBuf.[nameS - 1] do
+        while nameS > lineStart && isIdentCont (docByteAt workBuf (nameS - 1)) do
             nameS <- nameS - 1
         let nameL = nameE - nameS
         let mutable modS = 0
         let mutable modL = 0
-        if nameS > lineStart + 1 && workBuf.[nameS - 1] = 46 then
+        if nameS > lineStart + 1 && (docByteAt workBuf (nameS - 1)) = 46 then
             let modE = nameS - 1
             let mutable ms = modE
-            while ms > lineStart && isIdentCont workBuf.[ms - 1] do
+            while ms > lineStart && isIdentCont (docByteAt workBuf (ms - 1)) do
                 ms <- ms - 1
             modS <- ms
             modL <- modE - ms
@@ -1912,7 +1916,7 @@ let lspHandleSignatureHelp (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int 
         let mutable cInStr = false
         let mutable k = parenPos + 1
         while k < targetOff do
-            let c = workBuf.[k]
+            let c = (docByteAt workBuf (k))
             if cInStr then
                 if c = 92 && k + 1 < targetOff then k <- k + 1
                 elif c = 34 then cInStr <- false
@@ -1923,9 +1927,9 @@ let lspHandleSignatureHelp (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int 
             k <- k + 1
         // Check attribute syntax `[<AttrName(`
         let mutable attrScan = if modL > 0 then modS else nameS
-        while attrScan > lineStart && (workBuf.[attrScan - 1] = 32 || workBuf.[attrScan - 1] = 9) do
+        while attrScan > lineStart && ((docByteAt workBuf (attrScan - 1)) = 32 || (docByteAt workBuf (attrScan - 1)) = 9) do
             attrScan <- attrScan - 1
-        let isAttrP = attrScan >= lineStart + 2 && workBuf.[attrScan - 2] = 91 && workBuf.[attrScan - 1] = 60
+        let isAttrP = attrScan >= lineStart + 2 && (docByteAt workBuf (attrScan - 2)) = 91 && (docByteAt workBuf (attrScan - 1)) = 60
         if nameL > 0 then
             if isAttrP then
                 let ai = lspCoreFindAttr coreIdx workBuf nameS nameL
@@ -1952,52 +1956,52 @@ let lspHandleSignatureHelp (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int 
         let mutable p = sliceStart
         let mutable skipKw = true
         while p < targetOff && skipKw do
-            while p < targetOff && (workBuf.[p] = 32 || workBuf.[p] = 9) do p <- p + 1
-            if p < targetOff && isIdentStart workBuf.[p] then
+            while p < targetOff && ((docByteAt workBuf (p)) = 32 || (docByteAt workBuf (p)) = 9) do p <- p + 1
+            if p < targetOff && isIdentStart (docByteAt workBuf (p)) then
                 let ws = p
                 let mutable we = p
-                while we < targetOff && isIdentCont workBuf.[we] do we <- we + 1
-                if we < targetOff && (workBuf.[we] = 32 || workBuf.[we] = 9) && lspIsSigSkipKeyword workBuf ws (we - ws) then
+                while we < targetOff && isIdentCont (docByteAt workBuf (we)) do we <- we + 1
+                if we < targetOff && ((docByteAt workBuf (we)) = 32 || (docByteAt workBuf (we)) = 9) && lspIsSigSkipKeyword workBuf ws (we - ws) then
                     p <- we
                 else
                     skipKw <- false
             else
                 skipKw <- false
-        if p < targetOff && isIdentStart workBuf.[p] then
+        if p < targetOff && isIdentStart (docByteAt workBuf (p)) then
             let id0S = p
-            while p < targetOff && isIdentCont workBuf.[p] do p <- p + 1
+            while p < targetOff && isIdentCont (docByteAt workBuf (p)) do p <- p + 1
             let id0L = p - id0S
             let mutable modS = 0
             let mutable modL = 0
             let mutable fnS = id0S
             let mutable fnL = id0L
-            if p + 1 < targetOff && workBuf.[p] = 46 && isIdentStart workBuf.[p + 1] then
+            if p + 1 < targetOff && (docByteAt workBuf (p)) = 46 && isIdentStart (docByteAt workBuf (p + 1)) then
                 modS <- id0S
                 modL <- id0L
                 p <- p + 1
                 fnS <- p
-                while p < targetOff && isIdentCont workBuf.[p] do p <- p + 1
+                while p < targetOff && isIdentCont (docByteAt workBuf (p)) do p <- p + 1
                 fnL <- p - fnS
             // Require whitespace after callee head so we know we're inside its argument list
-            if p < targetOff && (workBuf.[p] = 32 || workBuf.[p] = 9) then
+            if p < targetOff && ((docByteAt workBuf (p)) = 32 || (docByteAt workBuf (p)) = 9) then
                 let mutable argCnt = 0
                 let mutable trailingSpace = false
                 while p < targetOff do
                     let mutable sawWs = false
-                    while p < targetOff && (workBuf.[p] = 32 || workBuf.[p] = 9) do
+                    while p < targetOff && ((docByteAt workBuf (p)) = 32 || (docByteAt workBuf (p)) = 9) do
                         sawWs <- true
                         p <- p + 1
                     if p >= targetOff then
                         if sawWs then trailingSpace <- true
                     else
                         trailingSpace <- false
-                        let c = workBuf.[p]
+                        let c = (docByteAt workBuf (p))
                         if c = 40 || c = 91 || c = 123 then
                             let mutable d = 1
                             let mutable sIn = false
                             p <- p + 1
                             while p < targetOff && d > 0 do
-                                let cc = workBuf.[p]
+                                let cc = (docByteAt workBuf (p))
                                 if sIn then
                                     if cc = 92 && p + 1 < targetOff then p <- p + 2
                                     elif cc = 34 then sIn <- false; p <- p + 1
@@ -2010,11 +2014,11 @@ let lspHandleSignatureHelp (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int 
                             p <- p + 1
                             let mutable sClosed = false
                             while p < targetOff && not sClosed do
-                                if workBuf.[p] = 92 && p + 1 < targetOff then p <- p + 2
-                                elif workBuf.[p] = 34 then sClosed <- true; p <- p + 1
+                                if (docByteAt workBuf (p)) = 92 && p + 1 < targetOff then p <- p + 2
+                                elif (docByteAt workBuf (p)) = 34 then sClosed <- true; p <- p + 1
                                 else p <- p + 1
                         else
-                            while p < targetOff && workBuf.[p] <> 32 && workBuf.[p] <> 9 do
+                            while p < targetOff && (docByteAt workBuf (p)) <> 32 && (docByteAt workBuf (p)) <> 9 do
                                 p <- p + 1
                         argCnt <- argCnt + 1
                 let activeParam =
@@ -2048,7 +2052,7 @@ let lspSemAdvanceCursor (buf: int array) (targetOff: int) (cur: int array) : uni
     let mutable col = cur.[2]
     let lim = if targetOff > buf.Length then buf.Length else targetOff
     while o < lim do
-        let b = buf.[o]
+        let b = (docByteAt buf (o))
         if b = 10 then
             ln <- ln + 1
             col <- 0
@@ -2090,62 +2094,62 @@ let lspSemEmitSpan (buf: int array) (spanStart: int) (spanEnd: int) (semType: in
     let mutable p = spanStart
     while p < spanEnd && rpos.[0] < resp.Length - 64 do
         let mutable e = p
-        while e < spanEnd && buf.[e] <> 10 && buf.[e] <> 13 do
+        while e < spanEnd && (docByteAt buf (e)) <> 10 && (docByteAt buf (e)) <> 13 do
             e <- e + 1
         if e > p then
             lspSemAdvanceCursor buf p cur
             let u16Len = lspUtf16Len buf p (e - p)
             lspSemEmitTuple resp rpos enc cur.[1] cur.[2] u16Len semType semMod
-        if e < spanEnd && buf.[e] = 13 then e <- e + 1
-        if e < spanEnd && buf.[e] = 10 then e <- e + 1
+        if e < spanEnd && (docByteAt buf (e)) = 13 then e <- e + 1
+        if e < spanEnd && (docByteAt buf (e)) = 10 then e <- e + 1
         p <- e
 
 let lspFindNextComment (buf: int array) (startPos: int) (endPos: int) (outSpan: int array) : bool =
     let mutable i = startPos
     let mutable found = false
     while i < endPos && not found do
-        let c = buf.[i]
+        let c = (docByteAt buf (i))
         if c = 34 then
             i <- i + 1
-            while i < endPos && buf.[i] <> 34 do
-                if buf.[i] = 92 && i + 1 < endPos then i <- i + 2
+            while i < endPos && (docByteAt buf (i)) <> 34 do
+                if (docByteAt buf (i)) = 92 && i + 1 < endPos then i <- i + 2
                 else i <- i + 1
             if i < endPos then i <- i + 1
-        elif c = 39 && i + 2 < endPos && (buf.[i + 1] = 92 || buf.[i + 2] = 39) then
-            if buf.[i + 1] = 92 && i + 3 < endPos && buf.[i + 3] = 39 then i <- i + 4
-            elif buf.[i + 2] = 39 then i <- i + 3
+        elif c = 39 && i + 2 < endPos && ((docByteAt buf (i + 1)) = 92 || (docByteAt buf (i + 2)) = 39) then
+            if (docByteAt buf (i + 1)) = 92 && i + 3 < endPos && (docByteAt buf (i + 3)) = 39 then i <- i + 4
+            elif (docByteAt buf (i + 2)) = 39 then i <- i + 3
             else i <- i + 1
-        elif c = 47 && i + 1 < endPos && buf.[i + 1] = 47 then
+        elif c = 47 && i + 1 < endPos && (docByteAt buf (i + 1)) = 47 then
             let s = i
-            if i + 3 < endPos && buf.[i + 2] = 47 && buf.[i + 3] = 123 then
+            if i + 3 < endPos && (docByteAt buf (i + 2)) = 47 && (docByteAt buf (i + 3)) = 123 then
                 i <- i + 4
                 let mutable depth = 1
                 while i < endPos && depth > 0 do
-                    if buf.[i] = 47 && i + 3 < endPos && buf.[i + 1] = 47 && buf.[i + 2] = 47 && buf.[i + 3] = 123 then
+                    if (docByteAt buf (i)) = 47 && i + 3 < endPos && (docByteAt buf (i + 1)) = 47 && (docByteAt buf (i + 2)) = 47 && (docByteAt buf (i + 3)) = 123 then
                         depth <- depth + 1; i <- i + 4
-                    elif buf.[i] = 47 && i + 2 < endPos && buf.[i + 1] = 47 && buf.[i + 2] = 123 then
+                    elif (docByteAt buf (i)) = 47 && i + 2 < endPos && (docByteAt buf (i + 1)) = 47 && (docByteAt buf (i + 2)) = 123 then
                         depth <- depth + 1; i <- i + 3
-                    elif buf.[i] = 125 && i + 3 < endPos && buf.[i + 1] = 47 && buf.[i + 2] = 47 && buf.[i + 3] = 47 then
+                    elif (docByteAt buf (i)) = 125 && i + 3 < endPos && (docByteAt buf (i + 1)) = 47 && (docByteAt buf (i + 2)) = 47 && (docByteAt buf (i + 3)) = 47 then
                         depth <- depth - 1; i <- i + 4
-                    elif buf.[i] = 125 && i + 2 < endPos && buf.[i + 1] = 47 && buf.[i + 2] = 47 then
+                    elif (docByteAt buf (i)) = 125 && i + 2 < endPos && (docByteAt buf (i + 1)) = 47 && (docByteAt buf (i + 2)) = 47 then
                         depth <- depth - 1; i <- i + 3
                     else i <- i + 1
-            elif i + 2 < endPos && buf.[i + 2] = 123 then
+            elif i + 2 < endPos && (docByteAt buf (i + 2)) = 123 then
                 i <- i + 3
                 let mutable depth = 1
                 while i < endPos && depth > 0 do
-                    if buf.[i] = 47 && i + 3 < endPos && buf.[i + 1] = 47 && buf.[i + 2] = 47 && buf.[i + 3] = 123 then
+                    if (docByteAt buf (i)) = 47 && i + 3 < endPos && (docByteAt buf (i + 1)) = 47 && (docByteAt buf (i + 2)) = 47 && (docByteAt buf (i + 3)) = 123 then
                         depth <- depth + 1; i <- i + 4
-                    elif buf.[i] = 47 && i + 2 < endPos && buf.[i + 1] = 47 && buf.[i + 2] = 123 then
+                    elif (docByteAt buf (i)) = 47 && i + 2 < endPos && (docByteAt buf (i + 1)) = 47 && (docByteAt buf (i + 2)) = 123 then
                         depth <- depth + 1; i <- i + 3
-                    elif buf.[i] = 125 && i + 3 < endPos && buf.[i + 1] = 47 && buf.[i + 2] = 47 && buf.[i + 3] = 47 then
+                    elif (docByteAt buf (i)) = 125 && i + 3 < endPos && (docByteAt buf (i + 1)) = 47 && (docByteAt buf (i + 2)) = 47 && (docByteAt buf (i + 3)) = 47 then
                         depth <- depth - 1; i <- i + 4
-                    elif buf.[i] = 125 && i + 2 < endPos && buf.[i + 1] = 47 && buf.[i + 2] = 47 then
+                    elif (docByteAt buf (i)) = 125 && i + 2 < endPos && (docByteAt buf (i + 1)) = 47 && (docByteAt buf (i + 2)) = 47 then
                         depth <- depth - 1; i <- i + 3
                     else i <- i + 1
             else
                 i <- i + 2
-                while i < endPos && buf.[i] <> 10 && buf.[i] <> 13 do
+                while i < endPos && (docByteAt buf (i)) <> 10 && (docByteAt buf (i)) <> 13 do
                     i <- i + 1
             outSpan.[0] <- s
             outSpan.[1] <- i
@@ -2570,7 +2574,7 @@ let lspEmitParamName (fi: int) (pIdx: int) (workBuf: int array) (tok: TokenSoA) 
         let fo = fi
         let pStart = _sFn.ParamStart.[fo]
         let pCnt = _sFn.ParamCnt.[fo]
-        if pIdx < pCnt && pStart + pIdx < ex.Length then
+        if pIdx < pCnt && pStart + pIdx >= 0 && pStart + pIdx < ex.Length then
             let pn = ex.[pStart + pIdx]
             if pn >= 0 && pn < ast.Kind.Length then
                 let pnt = ast.F1.[pn].Idx
@@ -2579,8 +2583,8 @@ let lspEmitParamName (fi: int) (pIdx: int) (workBuf: int array) (tok: TokenSoA) 
 
 let lspEmitCondPremiseOne (fi: int) (pIdx: int) (ccPool: CcPoolStore) (workBuf: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (dst: int array) (pos: int array) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && pos.Length >= 1)
-    let cPrem = ccPool.CondPrem
-    if pIdx >= 0 && pIdx < COND_PREM_TOT then
+    let cPrem = ccPool.Conditions.[0].Rows.[fi]
+    if pIdx >= 0 && pIdx < cPrem.Kind.Length then
         let pk = cPrem.Kind.[pIdx]
         let arrP = cPrem.ArrParam.[pIdx]
         let pA = cPrem.ParamA.[pIdx]
@@ -2626,13 +2630,13 @@ let lspEmitCondPremiseOne (fi: int) (pIdx: int) (ccPool: CcPoolStore) (workBuf: 
 
 let lspEmitCondPremiseList (fi: int) (ccPool: CcPoolStore) (workBuf: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (dst: int array) (pos: int array) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && pos.Length >= 1)
-    if fi >= 0 && fi < COND_FN_CAP then
-        let cMeta = ccPool.CondFnMeta
+    if fi >= 0 && fi < ccPool.Conditions.[0].Meta.PremCnt.Length then
+        let cMeta = ccPool.Conditions.[0].Meta
         let pCnt = cMeta.PremCnt.[fi]
         let mutable pi = 0
-        while pi < pCnt && pi < COND_PREM_PER_FN do
+        while pi < pCnt do
             if pi > 0 then bufEmitStr dst pos " && "
-            lspEmitCondPremiseOne fi (fi * COND_PREM_PER_FN + pi) ccPool workBuf tok ast ex sym dst pos
+            lspEmitCondPremiseOne fi pi ccPool workBuf tok ast ex sym dst pos
             pi <- pi + 1
 
 let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) : unit =
@@ -2684,7 +2688,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                     bufEmitStr resp rpos "\"}]}}}"
                     emitted <- emitted + 1
                 elif cid = (int DiagKind.WidthNamedType) then
-                    let isFl = len >= 5 && (workBuf.[off] = 102 || workBuf.[off] = 70)
+                    let isFl = len >= 5 && ((docByteAt workBuf (off)) = 102 || (docByteAt workBuf (off)) = 70)
                     let repl = if isFl then "float" else "int"
                     if emitted > 0 then bufEmitStr resp rpos ","
                     bufEmitStr resp rpos "{\"title\":\"Replace with Pure-NTU '"
@@ -2737,12 +2741,12 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                 elif cid = (int DiagKind.NonUnitDiscarded) then
                     let mutable eol = off
                     let mutable stopEol = false
-                    while eol < activeEnd && workBuf.[eol] <> 10 && workBuf.[eol] <> 13 && not stopEol do
-                        if workBuf.[eol] = 47 && eol + 1 < activeEnd && workBuf.[eol + 1] = 47 then
+                    while eol < activeEnd && (docByteAt workBuf (eol)) <> 10 && (docByteAt workBuf (eol)) <> 13 && not stopEol do
+                        if (docByteAt workBuf (eol)) = 47 && eol + 1 < activeEnd && (docByteAt workBuf (eol + 1)) = 47 then
                             stopEol <- true
                         else
                             eol <- eol + 1
-                    while eol > off && (workBuf.[eol - 1] = 32 || workBuf.[eol - 1] = 9) do
+                    while eol > off && ((docByteAt workBuf (eol - 1)) = 32 || (docByteAt workBuf (eol - 1)) = 9) do
                         eol <- eol - 1
                     let eolCol = lspColInFile workBuf activeStart eol
                     if emitted > 0 then bufEmitStr resp rpos ","
@@ -2780,14 +2784,14 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                                 let totFldsR = _sRec.FldCnt.[recIdR]
                                 let fStR = ast.F2.[recAid].Idx
                                 let fCtR = ast.F3.[recAid].Idx
-                                let missFlds : int array = Array.zeroCreate 16
+                                let missFlds : int array = Array.zeroCreate (max 0 totFldsR)
                                 let mutable missCnt = 0
                                 let mutable dfiR = 0
-                                while dfiR < totFldsR && rfStartR + dfiR < _sRecFld.NameOff.Length && missCnt < 16 do
+                                while dfiR < totFldsR && rfStartR + dfiR < _sRecFld.NameOff.Length do
                                     let dfoR = rfStartR + dfiR
                                     let mutable presentR = false
                                     let mutable sfiR = 0
-                                    while sfiR < fCtR && fStR + sfiR * 2 < ex.Length && not presentR do
+                                    while sfiR < fCtR && fStR + sfiR * 2 >= 0 && fStR + sfiR * 2 < ex.Length && not presentR do
                                         let sTokR = ex.[fStR + sfiR * 2]
                                         if sTokR >= 0 && bytesEq workBuf (tokStart tok sTokR) (tokLen tok sTokR) workBuf _sRecFld.NameOff.[dfoR] _sRecFld.NameLen.[dfoR] then
                                             presentR <- true
@@ -2810,7 +2814,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                                         tiB <- tiB + 1
                                 if missCnt > 0 && rbOff >= activeStart && rbOff <= activeEnd then
                                     let mutable insOff = rbOff
-                                    if insOff > off + 1 && workBuf.[insOff - 1] = 32 then
+                                    if insOff > off + 1 && (docByteAt workBuf (insOff - 1)) = 32 then
                                         insOff <- insOff - 1
                                     let insLn = lspLineInFile workBuf activeStart insOff
                                     let insCol = lspColInFile workBuf activeStart insOff
@@ -2867,8 +2871,8 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
         oi <- oi + 1
     // 2b. Conditional bounds mode-shift quick-fixes (hoist synthesized `require (...)` onto function header)
     let fnCntCa = st.[(stSlotIdx StateSlot.FnCnt)]
-    let fLimCa = if fnCntCa < 0 then 0 elif fnCntCa > COND_FN_CAP then COND_FN_CAP else fnCntCa
-    let cMetaCa = ccPool.CondFnMeta
+    let fLimCa = if fnCntCa < 0 then 0 elif fnCntCa > ccPool.Conditions.[0].Meta.PremCnt.Length then ccPool.Conditions.[0].Meta.PremCnt.Length else fnCntCa
+    let cMetaCa = ccPool.Conditions.[0].Meta
     let mutable cfi = 0
     while cfi < fLimCa && emitted < 10 && rpos.[0] < resp.Length - 1024 do
         let pCntC = cMetaCa.PremCnt.[cfi]
@@ -2880,11 +2884,17 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
             if fnOff >= activeStart && fnOff < activeEnd then
                 let fnLn = lspLineInFile workBuf activeStart fnOff
                 let mutable lineHit = targetLine < 0 || targetLine = fnLn
+                // Include a blank insertion line immediately above the declaration.
+                if targetLine >= 0 && targetLine = fnLn - 1 then
+                    let mutable pos = lspOffsetInFile workBuf activeStart activeEnd targetLine 0
+                    while pos >= 0 && pos < workBuf.Length && pos < fnOff && (workBuf.[pos] = 32 || workBuf.[pos] = 13) do
+                        pos <- pos + 1
+                    lineHit <- pos >= 0 && pos < workBuf.Length && pos < fnOff && workBuf.[pos] = 10
                 if not lineHit then
-                    let obLimCa = if obLim < 0 then 0 elif obLim > COND_OB_CAP then COND_OB_CAP else obLim
+                    let obLimCa = if obLim < 0 then 0 elif obLim > ccPool.Conditions.[0].Links.Length then ccPool.Conditions.[0].Links.Length else obLim
                     let mutable lo = 0
                     while lo < obLimCa && not lineHit do
-                        if ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + lo] = cfi + 1 && phgObs.Status.[lo] = ObligationStatus.Pending then
+                        if ccPool.Conditions.[0].Links.[lo] = cfi + 1 && phgObs.Status.[lo] = ObligationStatus.Pending then
                             let lOff = lspAstOff tok ast (phgObs.Site.[lo].Idx - 1)
                             if lOff >= activeStart && lOff < activeEnd && lspLineInFile workBuf activeStart lOff = targetLine then
                                 lineHit <- true
@@ -3032,10 +3042,10 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
             let mutable hasCondMeta = false
             let mutable condFiM = -1
             let mutable condMsM = (int ModeShiftState.None)
-            if i < COND_OB_CAP && ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + i] > 0 then
-                let cfi = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + i] - 1
-                if cfi >= 0 && cfi < COND_FN_CAP && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
-                    let cMetaO = ccPool.CondFnMeta
+            if i < ccPool.Conditions.[0].Links.Length && ccPool.Conditions.[0].Links.[i] > 0 then
+                let cfi = ccPool.Conditions.[0].Links.[i] - 1
+                if cfi >= 0 && cfi < ccPool.Conditions.[0].Meta.PremCnt.Length && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                    let cMetaO = ccPool.Conditions.[0].Meta
                     if cMetaO.PremCnt.[cfi] > 0 && cMetaO.ModeShift.[cfi] <> (int ModeShiftState.None) then
                         hasCondMeta <- true
                         condFiM <- cfi
@@ -3086,8 +3096,8 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
     bufEmitStr resp rpos ",\"markers\":["
     let cnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
     let obLim = if cnt < phgObs.Site.Length then cnt else phgObs.Site.Length
-    let seenLine : int array = Array.zeroCreate 2048
-    let seenKey : int array = Array.zeroCreate 2048
+    let seenLine : int array = Array.zeroCreate (max 0 obLim)
+    let seenKey : int array = Array.zeroCreate (max 0 obLim)
     let mutable seenCnt = 0
     let mutable emitted = 0
     let mutable i = 0
@@ -3096,10 +3106,10 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
         let kind = int phgObs.Kind.[i]
         let status = int phgObs.Status.[i]
         let mutable suppressRollupLeaf = false
-        if kind = (int ObligationKind.ArrBounds) && status = (int ObligationStatus.Pending) && i < COND_OB_CAP && ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + i] > 0 then
-            let cfi = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + i] - 1
-            if cfi >= 0 && cfi < COND_FN_CAP then
-                let cMetaG0 = ccPool.CondFnMeta
+        if kind = (int ObligationKind.ArrBounds) && status = (int ObligationStatus.Pending) && i < ccPool.Conditions.[0].Links.Length && ccPool.Conditions.[0].Links.[i] > 0 then
+            let cfi = ccPool.Conditions.[0].Links.[i] - 1
+            if cfi >= 0 && cfi < ccPool.Conditions.[0].Meta.PremCnt.Length then
+                let cMetaG0 = ccPool.Conditions.[0].Meta
                 if cMetaG0.PremCnt.[cfi] > 0 && (cMetaG0.ModeShift.[cfi] = (int ModeShiftState.OpenPending) || cMetaG0.ModeShift.[cfi] = (int ModeShiftState.ClosedBlocked)) then
                     suppressRollupLeaf <- true
         let off = lspAstOff tok ast (siteN - 1)
@@ -3114,7 +3124,7 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
                 if seenLine.[si] = ln && seenKey.[si] = hintKey then
                     dupHint <- true
                 si <- si + 1
-            if not dupHint && seenCnt < 2048 then
+            if not dupHint then
                 seenLine.[seenCnt] <- ln
                 seenKey.[seenCnt] <- hintKey
                 seenCnt <- seenCnt + 1
@@ -3137,8 +3147,8 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
         i <- i + 1
     // Emit signature-level conditional bounds mode-shift rollup markers & caller root-blocker markers!
     let fnCntG = st.[(stSlotIdx StateSlot.FnCnt)]
-    let fLimG = if fnCntG < 0 then 0 elif fnCntG > COND_FN_CAP then COND_FN_CAP else fnCntG
-    let cMetaG = ccPool.CondFnMeta
+    let fLimG = if fnCntG < 0 then 0 elif fnCntG > ccPool.Conditions.[0].Meta.PremCnt.Length then ccPool.Conditions.[0].Meta.PremCnt.Length else fnCntG
+    let cMetaG = ccPool.Conditions.[0].Meta
     let mutable gfi = 0
     while gfi < fLimG && rpos.[0] < 116000 do
         let pCntG = cMetaG.PremCnt.[gfi]
@@ -3355,7 +3365,7 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
     let mutable emitted = 0
     let mutable i = 0
-    while i < dCnt && emitted < 256 && rpos.[0] < 220000 do
+    while i < dCnt && dStart + i >= 0 && dStart + i < ex.Length && emitted < 256 && rpos.[0] < 220000 do
         let dn = ex.[dStart + i]
         let dk = (int ast.Kind.[dn])
         let mutable nt = -1
@@ -3499,7 +3509,7 @@ let lspHandleClefDossier (idRaw: string) (docUri: string) (gen: int) (workBuf: i
     let dBufCap = dossierRecommendedBufSize phgHdr st workBuf.Length
     let dBuf : int array = Array.zeroCreate dBufCap
     let dLen = dossierEmitJson pkgName "0.0.0" workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool stats ifaceDigest dBuf
-    let resp : int array = Array.zeroCreate (dLen + 512)
+    let resp : int array = Array.zeroCreate (max 0 (dLen + 512))
     let rpos : int array = Array.zeroCreate 1
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw

@@ -126,6 +126,8 @@ let pushTok (tok: TokenSoA) (st: int array) (kind: int) (s: int) (l: int) (col: 
     if idx >= 0 && idx < tok.Kind.Length then
         st.[(stSlotIdx StateSlot.TokCnt)] <- idx + 1
         tok.Kind.[idx] <- toTokenKind kind
+        tok.Binder.[idx] <- 0
+        tok.Shadowed.[idx] <- 0
         tok.Start.[idx] <- sourceOffset s
         tok.Len.[idx] <- sourceOffset l
         tok.Meta.[idx] <- { LineStart = lineStart <> 0; Col = col &&& TOK_COL_MASK }

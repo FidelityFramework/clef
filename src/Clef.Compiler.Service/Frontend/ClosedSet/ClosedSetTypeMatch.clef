@@ -141,7 +141,7 @@ let rec csValidateTypePat (patN: int) (ownerKind: CsOwnerKind) (ownerId: int) (s
                     let bt = csBareTyparTok expPat src tok ast
                     if bt >= 0 then
                         let aIdx = csFindTpIdx tpStart tpCnt src sym (tokStart tok bt) (tokLen tok bt)
-                        if aIdx < 0 || (constrainedMask &&& (1 <<< aIdx)) = 0 then
+                        if aIdx < 0 || aIdx >= 64 || (constrainedMask &&& (1 <<< aIdx)) = 0 then
                             // §4.1.2: bare unconstrained `'U` or unbound typar forbidden -> CCS8511
                             csRecordDiag (tokStart tok bt) (tokLen tok bt) (int DiagKind.CsInvalidMember) sym st
                             false
@@ -346,7 +346,7 @@ let rec csCollectExprMatchTpMask (nid: int) (tpStart: int) (tpCnt: int) (src: in
                 invariant (0 <= si)
                 decreases (sc - si)
                 let sIdx = csFindTpIdx tpStart tpCnt src sym (tokStart tok ex.[ss + si]) (tokLen tok ex.[ss + si])
-                if sIdx >= 0 && sIdx < tpCnt then m <- m ||| (1 <<< sIdx)
+                if sIdx >= 0 && sIdx < tpCnt && sIdx < 64 then m <- m ||| (1 <<< sIdx)
                 si <- si + 1
             let aStart = ast.F3.[o].Idx
             let aCnt = ast.F4.[o].Idx
@@ -834,7 +834,7 @@ let rec csPushPatVars (pid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
         | NodeKind.PatVar ->
             let vt = ast.F1.[po].Idx
             if vt >= 0 && not (tokEqLit src tok vt "None") && not (tokEqLit src tok vt "Empty") then
-                pushLocal sym st (tokStart tok vt) (tokLen tok vt) (int PrimType.Int) 0
+                pushLocalToken tok sym st vt (int PrimType.Int) 0
         | NodeKind.PatTup | NodeKind.PatArr ->
             let ps = ast.F1.[po].Idx
             let pc = ast.F2.[po].Idx
@@ -1385,8 +1385,9 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                     // Expand rows inductively in topological order, intersecting ALL constraints (unary + relational) per row!
                     let nextRows : int array = Array.zeroCreate (CS_MAX_ROWS * CS_MAX_TP)
                     let curRowSlice : int array = Array.zeroCreate CS_MAX_TP
-                    let relCands : int array = Array.zeroCreate 64
-                    let relSet : int array = Array.zeroCreate 64
+                    let memberCount = max 0 sym.Raw.[symSlot SymRegion.CsMemCnt]
+                    let relCands : int array = Array.zeroCreate memberCount
+                    let relSet : int array = Array.zeroCreate memberCount
                     let mutable budgetExceeded = false
                     let mutable ti = 0
                     while ti < topoCnt && not budgetExceeded do
@@ -1436,7 +1437,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                                                 if csTyAstEq relSet.[dk] instM src tok ast ex 0 then dup <- true
                                                 dk <- dk + 1
                                             if not dup then
-                                                if relCnt >= 64 then budgetExceeded <- true
+                                                if relCnt < 0 || relCnt >= relSet.Length then budgetExceeded <- true
                                                 else
                                                     relSet.[relCnt] <- instM
                                                     relCnt <- relCnt + 1
@@ -1444,12 +1445,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                                     if not budgetExceeded then
                                         if not hasBase then
                                             hasBase <- true
-                                            let mutable cp2 = 0
-                                            while cp2 < relCnt do
-                                                invariant (0 <= cp2)
-                                                decreases (relCnt - cp2)
-                                                relCands.[cp2] <- relSet.[cp2]
-                                                cp2 <- cp2 + 1
+                                            Array.blit relSet 0 relCands 0 relCnt
                                             rc <- relCnt
                                         else
                                             let mutable wr = 0
@@ -1557,7 +1553,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         let armTok = ast.F4.[armN].Idx
                         let aOff = if armTok >= 0 then tokStart tok armTok else mOff
                         let aLen = if armTok >= 0 then tokLen tok armTok else mLen
-                        if not (csValidateTypePat patN ownerKind ownerId firstScrutIdx scrutStart scrutCnt constrainedMask unconstrainedMask tpStart tpCnt rowTys rowCnt rIn src tok ast ex sym st 0) then
+                        if tpCnt < 0 || tpCnt > CS_MAX_TP || rowCnt < 0 || rowTys.Length < rowCnt * CS_MAX_TP || not (csValidateTypePat patN ownerKind ownerId firstScrutIdx scrutStart scrutCnt constrainedMask unconstrainedMask tpStart tpCnt rowTys rowCnt rIn src tok ast ex sym st 0) then
                             allPatsOk <- false
                         let mutable guardOk = true
                         if guardN >= 0 && not (csGuardIsStatic guardN src tok ast ex sym st 0) then
@@ -1813,7 +1809,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                                 let curK = qKind.[qTop]
                                 let curV = qStack.[qTop]
                                 if curK = 1 then
-                                    if curV >= 0 then pushLocal sym st (tokStart tok curV) (tokLen tok curV) (int PrimType.Int) 0
+                                    if curV >= 0 then pushLocalToken tok sym st curV (int PrimType.Int) 0
                                 elif curK = 2 then
                                     st.[(stSlotIdx StateSlot.LocCnt)] <- curV
                                 elif curK = 3 then
@@ -2484,7 +2480,7 @@ let rec csScanBodyInteractMask (nid: int) (tpStart: int) (tpCnt: int) (constrain
                 decreases (sc - si)
                 let sTok = ex.[ss + si]
                 let sIdx = csFindTpIdx tpStart tpCnt src sym (tokStart tok sTok) (tokLen tok sTok)
-                if sIdx >= 0 && sIdx < tpCnt then
+                if sIdx >= 0 && sIdx < tpCnt && sIdx < 64 then
                     scrutM <- scrutM ||| ((1 <<< sIdx) &&& constrainedMask)
                 si <- si + 1
             let s = ast.F3.[o].Idx
@@ -3121,7 +3117,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                 | NodeKind.Let ->
                     csScanTypeMatchesInBody ast.F4.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     let vt = ast.F1.[o].Idx
-                    if vt >= 0 then pushLocal sym st (tokStart tok vt) (tokLen tok vt) (int PrimType.Int) 0
+                    if vt >= 0 then pushLocalToken tok sym st vt (int PrimType.Int) 0
                 | NodeKind.LetTup ->
                     csScanTypeMatchesInBody ast.F3.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     let ns = ast.F1.[o].Idx
@@ -3131,12 +3127,12 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                         invariant (0 <= ti)
                         decreases (nc - ti)
                         let vt = ex.[ns + ti]
-                        if vt >= 0 then pushLocal sym st (tokStart tok vt) (tokLen tok vt) (int PrimType.Int) 0
+                        if vt >= 0 then pushLocalToken tok sym st vt (int PrimType.Int) 0
                         ti <- ti + 1
                 | NodeKind.ProveLet | NodeKind.RequireLet ->
                     csScanTypeMatchesInBody ast.F3.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     let vt = ast.F1.[o].Idx
-                    if vt >= 0 then pushLocal sym st (tokStart tok vt) (tokLen tok vt) (int PrimType.Int) 0
+                    if vt >= 0 then pushLocalToken tok sym st vt (int PrimType.Int) 0
                 | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
                     csScanTypeMatchesInBody ast.F3.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     let ns = ast.F1.[o].Idx
@@ -3146,7 +3142,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                         invariant (0 <= ti)
                         decreases (nc - ti)
                         let vt = ex.[ns + ti]
-                        if vt >= 0 then pushLocal sym st (tokStart tok vt) (tokLen tok vt) (int PrimType.Int) 0
+                        if vt >= 0 then pushLocalToken tok sym st vt (int PrimType.Int) 0
                         ti <- ti + 1
                 | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
                     csScanTypeMatchesInBody ast.F5.[o] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
@@ -3163,7 +3159,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                         let pn = ex.[pS + pi]
                         if pn >= 0 && ast.F1.[pn].Idx >= 0 then
                             let pt = ast.F1.[pn].Idx
-                            pushLocal sym st (tokStart tok pt) (tokLen tok pt) (int PrimType.Int) 0
+                            pushLocalToken tok sym st pt (int PrimType.Int) 0
                         pi <- pi + 1
                     csScanTypeMatchesInBody ast.F3.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocL
@@ -3180,7 +3176,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                         let savedLocC3 = st.[(stSlotIdx StateSlot.LocCnt)]
                         csScanTypeMatchesInBody ex.[s] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                         let cvt = ast.F4.[o].Idx
-                        if cvt >= 0 then pushLocal sym st (tokStart tok cvt) (tokLen tok cvt) (int PrimType.Int) 0
+                        if cvt >= 0 then pushLocalToken tok sym st cvt (int PrimType.Int) 0
                         csScanTypeMatchesInBody ex.[s + 1] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                         csScanTypeMatchesInBody ex.[s + 2] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                         st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocC3
@@ -3189,7 +3185,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                         csScanTypeMatchesInBody ex.[s] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                         csScanTypeMatchesInBody ex.[s + 1] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                         let cvt = ast.F4.[o].Idx
-                        if cvt >= 0 then pushLocal sym st (tokStart tok cvt) (tokLen tok cvt) (int PrimType.Int) 0
+                        if cvt >= 0 then pushLocalToken tok sym st cvt (int PrimType.Int) 0
                         csScanTypeMatchesInBody ex.[s + 2] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                         csScanTypeMatchesInBody ex.[s + 3] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                         st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocC4
@@ -3223,7 +3219,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                     csScanTypeMatchesInBody ast.F2.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     csScanTypeMatchesInBody ast.F3.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     let qvt = ast.F1.[o].Idx
-                    if qvt >= 0 then pushLocal sym st (tokStart tok qvt) (tokLen tok qvt) (int PrimType.Int) 0
+                    if qvt >= 0 then pushLocalToken tok sym st qvt (int PrimType.Int) 0
                     csScanTypeMatchesInBody ast.F4.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocFA
                 | NodeKind.Call ->
@@ -3279,7 +3275,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                 | NodeKind.CeUse ->
                     csScanTypeMatchesInBody ast.F2.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     let uvt = ast.F1.[o].Idx
-                    if uvt >= 0 then pushLocal sym st (tokStart tok uvt) (tokLen tok uvt) (int PrimType.Int) 0
+                    if uvt >= 0 then pushLocalToken tok sym st uvt (int PrimType.Int) 0
                 | NodeKind.CeDoBang | NodeKind.CeReturn | NodeKind.CeYield ->
                     csScanTypeMatchesInBody ast.F1.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                 | NodeKind.CeLetBang ->
@@ -3288,7 +3284,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                     if c <= 0 then
                         csScanTypeMatchesInBody ast.F2.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                         let lvt = ast.F1.[o].Idx
-                        if lvt >= 0 then pushLocal sym st (tokStart tok lvt) (tokLen tok lvt) (int PrimType.Int) 0
+                        if lvt >= 0 then pushLocalToken tok sym st lvt (int PrimType.Int) 0
                     else
                         let mutable i = 0
                         while i < c do
@@ -3301,7 +3297,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                             invariant (0 <= j)
                             decreases (c - j)
                             let lvt = ex.[s + j * 2]
-                            if lvt >= 0 then pushLocal sym st (tokStart tok lvt) (tokLen tok lvt) (int PrimType.Int) 0
+                            if lvt >= 0 then pushLocalToken tok sym st lvt (int PrimType.Int) 0
                             j <- j + 1
                 | NodeKind.CeSeqFor ->
                     let savedLocSF = st.[(stSlotIdx StateSlot.LocCnt)]
@@ -3309,7 +3305,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                     csScanTypeMatchesInBody ast.F4.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     csScanTypeMatchesInBody ast.F5.[o] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     let svt = ast.F2.[o].Idx
-                    if svt >= 0 then pushLocal sym st (tokStart tok svt) (tokLen tok svt) (int PrimType.Int) 0
+                    if svt >= 0 then pushLocalToken tok sym st svt (int PrimType.Int) 0
                     csScanTypeMatchesInBody ast.Aux.[o] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocSF
                 | NodeKind.CeAsyncAll ->
@@ -3328,7 +3324,7 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
                     csScanTypeMatchesInBody ast.F2.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     csScanTypeMatchesInBody ast.F3.[o].Idx ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     let fvt = ast.F1.[o].Idx
-                    if fvt >= 0 then pushLocal sym st (tokStart tok fvt) (tokLen tok fvt) (int PrimType.Int) 0
+                    if fvt >= 0 then pushLocalToken tok sym st fvt (int PrimType.Int) 0
                     csScanTypeMatchesInBody ast.F5.[o] ownerKind ownerId tpStart tpCnt src tok ast ex sym st (depth + 1)
                     st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocF
                 | _ -> ()
@@ -4555,19 +4551,21 @@ let csCheckOwnerWidening (sigKind: CsOwnerKind) (sigId: int) (sigTpStart: int) (
                                                             modMatch && bytesEq src (tokStart tok sLawTok) (tokLen tok sLawTok) src (tokStart tok iLawTok) (tokLen tok iLawTok)
                                                     if lawIdMatch then
                                                         let iParsedW = csParseLawWitnesses (ast.F2.[iLawN].Idx) (ast.F3.[iLawN].Idx) tok iWKinds iWOps iWMods
-                                                        if iParsedW = sParsedW then
+                                                        if iParsedW = sParsedW && sParsedW >= 0 && sParsedW <= sWOps.Length && iParsedW <= iWOps.Length then
                                                             let mutable witMatch = true
                                                             let mutable wj = 0
                                                             while wj < sParsedW && witMatch do
                                                                 invariant (0 <= wj && wj <= sParsedW)
                                                                 decreases (sParsedW - wj)
+                                                                let sigOp = sWOps.[wj]
+                                                                let implOp = iWOps.[wj]
                                                                 if sWKinds.[wj] <> iWKinds.[wj] then
                                                                     witMatch <- false
                                                                 elif sWKinds.[wj] = 1 then
-                                                                    if sWOps.[wj] <> iWOps.[wj] then witMatch <- false
+                                                                    if sigOp <> implOp then witMatch <- false
                                                                 else
-                                                                    let sWFi = csResolveLawOrWitFi sigScW sigOwnerModW sWMods.[wj] sWOps.[wj] src tok sym st
-                                                                    let iWFi = csResolveLawOrWitFi implScW implOwnerModW iWMods.[wj] iWOps.[wj] src tok sym st
+                                                                    let sWFi = csResolveLawOrWitFi sigScW sigOwnerModW sWMods.[wj] sigOp src tok sym st
+                                                                    let iWFi = csResolveLawOrWitFi implScW implOwnerModW iWMods.[wj] implOp src tok sym st
                                                                     if sWFi = -2 || iWFi = -2 then
                                                                         witMatch <- false
                                                                     elif sWFi >= 0 || iWFi >= 0 then
@@ -4577,7 +4575,7 @@ let csCheckOwnerWidening (sigKind: CsOwnerKind) (sigId: int) (sigTpStart: int) (
                                                                             if sWMods.[wj] < 0 && iWMods.[wj] < 0 then true
                                                                             elif sWMods.[wj] >= 0 && iWMods.[wj] >= 0 then bytesEq src (tokStart tok sWMods.[wj]) (tokLen tok sWMods.[wj]) src (tokStart tok iWMods.[wj]) (tokLen tok iWMods.[wj])
                                                                             else false
-                                                                        if not wmMatch || not (bytesEq src (tokStart tok sWOps.[wj]) (tokLen tok sWOps.[wj]) src (tokStart tok iWOps.[wj]) (tokLen tok iWOps.[wj])) then
+                                                                        if not wmMatch || not (bytesEq src (tokStart tok sigOp) (tokLen tok sigOp) src (tokStart tok implOp) (tokLen tok implOp)) then
                                                                             witMatch <- false
                                                                 wj <- wj + 1
                                                             if witMatch then lawFound <- true

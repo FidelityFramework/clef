@@ -1614,7 +1614,7 @@ let findGenericRecTemplateByAllFields (src: int array) (tok: TokenSoA) (ast: Ast
         findGenericRecTemplateByField src tok ast ex sym (tokStart tok firstFTok) (tokLen tok firstFTok)
     else -1
 
-/// @spec-rule: rule.constant-expression.names-literal-definition@0088
+/// @spec-rule: rule.constant-expression.names-literal-definition@0088, rule.literal-definition.computed-when-read@0087
 let rec evalConstIntScoped (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let _sConst = sym.Core.Const
     let _sLoc = sym.Core.Loc
@@ -1688,12 +1688,12 @@ let rec evalConstIntScoped (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                     | TokenKind.Minus -> lv - rv
                     | TokenKind.Star -> lv * rv
                     | TokenKind.Slash -> if rv <> 0 then lv / rv else (st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0; 0)
-                    | TK_PERCENT -> if rv <> 0 then lv % rv else (st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0; 0)
+                    | TokenKind.Mod -> if rv <> 0 then lv % rv else (st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0; 0)
                     | TokenKind.Band -> lv &&& rv
                     | TokenKind.Bor -> lv ||| rv
                     | TokenKind.Bxor -> lv ^^^ rv
-                    | TokenKind.Shl -> if rv >= 0 && rv <= 62 then lv <<< rv else (st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0; 0)
-                    | TokenKind.Shr -> if rv >= 0 && rv <= 62 then lv >>> rv else (st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0; 0)
+                    | TokenKind.Shl -> if rv >= 0 && rv < 64 then lv <<< rv else (st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0; 0)
+                    | TokenKind.Shr -> if rv >= 0 && rv < 64 then lv >>> rv else (st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0; 0)
                     | _ ->
                         st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0
                         0
@@ -1818,9 +1818,10 @@ let rec evalConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
 /// Compiler-derived `ZeroInhabited('T)` structural predicate memoized in `ZiSettledBase`/`ZiValBase` (RFC 0007 Â§4.2).
 /// Checks logical zero inhabitance across primitives, closed enums (0 enumerator or `flags`), records, tuples, and DUs.
 /// @spec-rule: rule.arena.alloc-zero-inhabited@0167, rule.array.zero-create.zero-inhabited@0216
-let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
-    require (0 <= depth && depth <= 16)
-    decreases (16 - depth)
+/// A repeated active type is a by-value cycle, never a settled premise.
+/// @spec-rule: rule.saturation.closure@0239, rule.saturation.unbounded@0239
+let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (active: int array) : bool =
+    require (active.Length >= SYM_ZI_WORDS)
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     let _sDu = sym.Core.Du
@@ -1829,11 +1830,15 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
     let _sTup = sym.Core.Tup
     let _sEnum = sym.Ext.Enum
     let _sEnumCase = sym.Ext.EnumCase
-    if ty < 0 || depth >= 16 then false
+    if ty < 0 || ty >= SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD then false
     elif ty < SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD && (symSlot SymRegion.ZiValBase) + SYM_ZI_WORDS <= sym.Raw.Length &&
          (sym.Raw.[(symSlot SymRegion.ZiSettledBase) + ziWordIdx ty] &&& ziBitMask ty) <> 0 then
         (sym.Raw.[(symSlot SymRegion.ZiValBase) + ziWordIdx ty] &&& ziBitMask ty) <> 0
+    elif (active.[ziWordIdx ty] &&& ziBitMask ty) <> 0 then false
     else
+        let slot = ziWordIdx ty
+        let mask = ziBitMask ty
+        active.[slot] <- active.[slot] ||| mask
         let rty = phgRepTy sym ty
         let res =
             if isCHandleTy rty || isFnPtrTy rty then
@@ -1869,8 +1874,8 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
                         invariant (0 <= fi && fi <= fCnt)
                         decreases (fCnt - fi)
                         let fo = fStart + fi
-                        if fo < _sRecFld.NameOff.Length && _sRecFld.Ty.[fo] <> ty && _sRecFld.Ty.[fo] <> rty then
-                            if not (tcComputeZeroInhabited _sRecFld.Ty.[fo] sym (depth + 1)) then ok <- false
+                        if fo < 0 || fo >= _sRecFld.NameOff.Length then ok <- false
+                        elif not (tcComputeZeroInhabited _sRecFld.Ty.[fo] sym active) then ok <- false
                         fi <- fi + 1
                     ok
             elif classifyType rty = TypeKind.Union then
@@ -1888,16 +1893,17 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
                 let toff = ti
                 if ti < 0 || toff >= _sTup.Arity.Length then false
                 else
-                    let cnt = if _sTup.Arity.[toff] > 64 then 64 elif _sTup.Arity.[toff] < 0 then 0 else _sTup.Arity.[toff]
+                    let cnt = if _sTup.Arity.[toff] < 0 then 0 else _sTup.Arity.[toff]
                     let mutable ok = true
                     let mutable i = 0
                     while i < cnt && ok do
                         invariant (0 <= i && i <= cnt)
                         decreases (cnt - i)
-                        if not (tcComputeZeroInhabited (phgTupElemTy sym toff i) sym (depth + 1)) then ok <- false
+                        if not (tcComputeZeroInhabited (phgTupElemTy sym toff i) sym active) then ok <- false
                         i <- i + 1
                     ok
             else true
+        active.[slot] <- active.[slot] &&& (~~~mask)
         if ty >= 0 && ty < SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD && (symSlot SymRegion.ZiValBase) + SYM_ZI_WORDS <= sym.Raw.Length then
             let wi = ziWordIdx ty
             let bm = ziBitMask ty
@@ -1907,6 +1913,14 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
             else
                 sym.Raw.[(symSlot SymRegion.ZiValBase) + wi] <- sym.Raw.[(symSlot SymRegion.ZiValBase) + wi] &&& (~~~bm)
         res
+
+let tcZeroInhabited (ty: int) (sym: SymStore) : bool =
+    if ty < 0 || ty >= SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD then false
+    elif (sym.Raw.[(symSlot SymRegion.ZiSettledBase) + ziWordIdx ty] &&& ziBitMask ty) <> 0 then
+        (sym.Raw.[(symSlot SymRegion.ZiValBase) + ziWordIdx ty] &&& ziBitMask ty) <> 0
+    else
+        let active : int array = Array.zeroCreate SYM_ZI_WORDS
+        tcComputeZeroInhabited ty sym active
 
 let isCollHofCall (bi: int) : bool =
     bi = (int CallKind.ArrInit) || bi = (int CallKind.ArrMap) || bi = (int CallKind.ArrFilter) || bi = (int CallKind.ArrExists) || bi = (int CallKind.ListMap) || bi = (int CallKind.ListFilter) || bi = (int CallKind.ListExists) || bi = (int CallKind.ProofEqualsPointwise) || bi = (int CallKind.ArenaArray) || bi = (int CallKind.ArenaAllocInit) || bi = (int CallKind.ArenaTryAllocInit)
@@ -2236,278 +2250,11 @@ let tcFindSigOwnerMod (sigIdx: int) (sym: SymStore) (st: int array) : int =
         om <- om + 1
     if ownerMod >= 0 then ownerMod else -1
 
-/// Bounded AST impurity scanner (`erasable-contracts.md` Â§3.1 `CCS8480`): rejects calling runtime
-/// user helpers that mutate state, loop, perform Console/Array.blit/Simd/JS/Async I/O, or invoke extern FFI inside contracts.
-/// Fail-closed lattice top `âŠ¤`: exceeding `depth > 12`, `budget.[0] <= 0`, or unknown node conservatively returns `true` (impure).
-let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) (budget: int array) : bool =
-    require (depth >= 0)
-    let _sFn = sym.Core.Fn
-    if nid < 0 then false
-    elif depth > 12 || budget.[0] <= 0 then true
-    else
-        budget.[0] <- budget.[0] - 1
-        let o = nid
-        match toNodeKind ((int ast.Kind.[o])) with
-        | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Float | NodeKind.Qname | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases -> false
-        | NodeKind.Forall ->
-            tcExprIsImpure ast.F2.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-            tcExprIsImpure ast.F3.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-            tcExprIsImpure ast.F4.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.LetTup ->
-            tcExprIsImpure ast.F3.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
-            tcExprIsImpure ast.F5.[o] rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.Lambda ->
-            tcExprIsImpure ast.F3.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.Var ->
-            if toVarKind ast.F4.[o].Idx = VarKind.ZeroArgFn then
-                let cfi = ast.F5.[o]
-                if cfi >= 0 && cfi <> rootFi then
-                    let cfo = cfi
-                    let cflags = _sFn.Flags.[cfo]
-                    if hasAnyForeignFnFlag cflags then true
-                    elif hasFnFlag cflags FnFlag.Erased then false
-                    else
-                        let cdn = _sFn.DeclNode.[cfo]
-                        cdn >= 0 && tcExprIsImpure (if (int ast.Kind.[cdn]) = (int NodeKind.Lambda) then ast.F3.[cdn].Idx else ast.F5.[cdn]) cfi src tok ast ex sym st (depth + 1) budget
-                else false
-            else false
-        | NodeKind.AssignVar | NodeKind.AssignField | NodeKind.AssignIdx | NodeKind.While | NodeKind.For | NodeKind.CeAsyncAll | NodeKind.CeSeqFor -> true
-        | NodeKind.Let ->
-            ast.F2.[o].Idx <> 0 || tcExprIsImpure ast.F4.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.Binop ->
-            tcExprIsImpure ast.F2.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-            tcExprIsImpure ast.F3.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.Unary ->
-            tcExprIsImpure ast.F2.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.ArrLength | NodeKind.Eager | NodeKind.TyAnnot ->
-            tcExprIsImpure ast.F1.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.Field ->
-            if toFieldKind ast.F4.[o].Idx = FieldKind.ModZeroArgFn then
-                let cfi = ast.F5.[o]
-                if cfi >= 0 && cfi <> rootFi then
-                    let cfo = cfi
-                    let cflags = _sFn.Flags.[cfo]
-                    if hasAnyForeignFnFlag cflags then true
-                    elif hasFnFlag cflags FnFlag.Erased then false
-                    else
-                        let cdn = _sFn.DeclNode.[cfo]
-                        cdn >= 0 && tcExprIsImpure (if (int ast.Kind.[cdn]) = (int NodeKind.Lambda) then ast.F3.[cdn].Idx else ast.F5.[cdn]) cfi src tok ast ex sym st (depth + 1) budget
-                else false
-            else
-                tcExprIsImpure ast.F1.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.Index ->
-            tcExprIsImpure ast.F1.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-            tcExprIsImpure ast.F2.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.If ->
-            tcExprIsImpure ast.F1.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-            tcExprIsImpure ast.F2.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-            tcExprIsImpure ast.F3.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.Check ->
-            tcExprIsImpure ast.F2.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-            tcExprIsImpure ast.F3.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-            tcExprIsImpure ast.F4.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.Block ->
-            let bStart = ast.F1.[o].Idx
-            let bCnt = ast.F2.[o].Idx
-            let mutable i = 0
-            let mutable bad = false
-            while i < bCnt && not bad do
-                if tcExprIsImpure ex.[bStart + i] rootFi src tok ast ex sym st (depth + 1) budget then
-                    bad <- true
-                i <- i + 1
-            bad
-        | NodeKind.Match | NodeKind.TypeMatch ->
-            let isTm = (int ast.Kind.[o]) = (int NodeKind.TypeMatch)
-            if not isTm && tcExprIsImpure ast.F1.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget then true
-            else
-                let aStart = if isTm then ast.F3.[o].Idx else ast.F2.[o].Idx
-                let aCnt = if isTm then ast.F4.[o].Idx else ast.F3.[o].Idx
-                let mutable i = 0
-                let mutable bad = false
-                while i < aCnt && not bad do
-                    let armN = ex.[aStart + i]
-                    if isTm then
-                        if tcExprIsImpure ast.F3.[armN].Idx rootFi src tok ast ex sym st (depth + 1) budget then
-                            bad <- true
-                    elif tcExprIsImpure ast.F2.[armN].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-                         tcExprIsImpure ast.F3.[armN].Idx rootFi src tok ast ex sym st (depth + 1) budget then
-                        bad <- true
-                    i <- i + 1
-                bad
-        | NodeKind.InterpStr ->
-            let pStart = ast.F1.[o].Idx
-            let pCnt = ast.F2.[o].Idx
-            let mutable i = 0
-            let mutable bad = false
-            while i < pCnt && not bad do
-                let holeN = ex.[pStart + i]
-                if holeN >= 0 && tcExprIsImpure holeN rootFi src tok ast ex sym st (depth + 1) budget then
-                    bad <- true
-                i <- i + 1
-            bad
-        | NodeKind.Tuple | NodeKind.ArrLit ->
-            if (int ast.Kind.[o]) = (int NodeKind.ArrLit) && (ast.Aux.[o] &&& 1) <> 0 then true
-            else
-                let eStart = ast.F1.[o].Idx
-                let eCnt = ast.F2.[o].Idx
-                let mutable i = 0
-                let mutable bad = false
-                while i < eCnt && not bad do
-                    if tcExprIsImpure ex.[eStart + i] rootFi src tok ast ex sym st (depth + 1) budget then
-                        bad <- true
-                    i <- i + 1
-                bad
-        | NodeKind.Slice ->
-            tcExprIsImpure ast.F1.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-            tcExprIsImpure ast.F2.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget ||
-            tcExprIsImpure ast.F3.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.ArrComp ->
-            if (ast.F3.[o].Idx &&& 1) <> 0 then true
-            elif tcExprIsImpure ast.F5.[o] rootFi src tok ast ex sym st (depth + 1) budget then true
-            else
-                let eStart = ast.F1.[o].Idx
-                let eCnt = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
-                let mutable i = 0
-                let mutable bad = false
-                while i < eCnt && not bad do
-                    if tcExprIsImpure ex.[eStart + i] rootFi src tok ast ex sym st (depth + 1) budget then
-                        bad <- true
-                    i <- i + 1
-                bad
-        | NodeKind.EnumCast ->
-            tcExprIsImpure ast.F3.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget
-        | NodeKind.Record ->
-            if tcExprIsImpure ast.F1.[o].Idx rootFi src tok ast ex sym st (depth + 1) budget then true
-            else
-                let fStart = ast.F2.[o].Idx
-                let fCnt = ast.F3.[o].Idx
-                let mutable i = 0
-                let mutable bad = false
-                while i < fCnt && not bad do
-                    if tcExprIsImpure ex.[fStart + i * 2 + 1] rootFi src tok ast ex sym st (depth + 1) budget then
-                        bad <- true
-                    i <- i + 1
-                bad
-        | NodeKind.Call ->
-            let ck = ast.F4.[o].Idx
-            let isRes = tcCallIsResolved nid ast
-            let calleeN = ast.F1.[o].Idx
-            let argStart = ast.F2.[o].Idx
-            let argCnt = ast.F3.[o].Idx
-            let isImpureCk =
-                match toCallKind (ck) with
-                | CallKind.ArrBlit | CallKind.ConWriteln | CallKind.ConWrite | CallKind.ConEwriteln | CallKind.ConEwrite | CallKind.FnIndirect | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 | CallKind.JsNowMs | CallKind.PromiseAwait | CallKind.PromiseAwaitResult | CallKind.PromiseResolve | CallKind.CeAsyncAll -> true
-                | _ -> false
-            let mutable bad = false
-            if isRes && isImpureCk then
-                bad <- true
-            elif isRes && ck = (int CallKind.FnLambda) then
-                let cfi = ast.F5.[o]
-                if cfi >= 0 && cfi <> rootFi then
-                    let cfo = cfi
-                    let cdn = _sFn.DeclNode.[cfo]
-                    if cdn >= 0 then
-                        let bodyL = if (int ast.Kind.[cdn]) = (int NodeKind.Lambda) then ast.F3.[cdn].Idx else ast.F5.[cdn]
-                        if tcExprIsImpure bodyL cfi src tok ast ex sym st (depth + 1) budget then bad <- true
-            elif isRes && ck = (int CallKind.User) then
-                let cfi = ast.F5.[o]
-                if cfi >= 0 && cfi <> rootFi then
-                    let cfo = cfi
-                    let cflags = _sFn.Flags.[cfo]
-                    if hasAnyForeignFnFlag cflags then bad <- true
-                    elif not (hasFnFlag cflags FnFlag.Erased) then
-                        let cdn = _sFn.DeclNode.[cfo]
-                        if cdn >= 0 && tcExprIsImpure (if (int ast.Kind.[cdn]) = (int NodeKind.Lambda) then ast.F3.[cdn].Idx else ast.F5.[cdn]) cfi src tok ast ex sym st (depth + 1) budget then
-                            bad <- true
-            elif calleeN >= 0 then
-                let calK = (int ast.Kind.[calleeN])
-                if calK = (int NodeKind.Field) then
-                    let rcv = ast.F1.[calleeN].Idx
-                    let memT = ast.F2.[calleeN].Idx
-                    if rcv >= 0 && (int ast.Kind.[rcv]) = (int NodeKind.Var) && ast.F1.[rcv].Idx >= 0 && memT >= 0 then
-                        let mt = ast.F1.[rcv].Idx
-                        if tokEqLit src tok mt "Console" then bad <- true
-                        elif tokEqLit src tok mt "Array" && tokEqLit src tok memT "blit" then bad <- true
-                        elif tokEqLit src tok mt "Simd" && (tokEqLit src tok memT "or4" || tokEqLit src tok memT "and4" || tokEqLit src tok memT "barrettButterflyFwd4" || tokEqLit src tok memT "barrettButterflyInv4" || tokEqLit src tok memT "barrettScale4" || tokEqLit src tok memT "barrettMac4" || tokEqLit src tok memT "barrettMulVec4") then bad <- true
-                        elif tokEqLit src tok mt "Js" && tokEqLit src tok memT "nowMs" then bad <- true
-                        elif tokEqLit src tok mt "Promise" && (tokEqLit src tok memT "await" || tokEqLit src tok memT "awaitResult" || tokEqLit src tok memT "resolve") then bad <- true
-                        else
-                            let mId = findMod src sym st (tokStart tok mt) (tokLen tok mt)
-                            if mId >= 0 then
-                                let mfi = findFnInMod src sym st mId (tokStart tok memT) (tokLen tok memT)
-                                if mfi >= 0 && mfi <> rootFi then
-                                    let cfo = mfi
-                                    let cflags = _sFn.Flags.[cfo]
-                                    if hasAnyForeignFnFlag cflags then bad <- true
-                                    elif not (hasFnFlag cflags FnFlag.Erased) then
-                                        let cdn = _sFn.DeclNode.[cfo]
-                                        if cdn >= 0 && tcExprIsImpure ast.F5.[cdn] mfi src tok ast ex sym st (depth + 1) budget then
-                                            bad <- true
-                elif calK = (int NodeKind.Var) && ast.F1.[calleeN].Idx >= 0 then
-                    let ct = ast.F1.[calleeN].Idx
-                    let cfi = findFn src sym st (tokStart tok ct) (tokLen tok ct)
-                    if cfi >= 0 && cfi <> rootFi then
-                        let cfo = cfi
-                        let cflags = _sFn.Flags.[cfo]
-                        if hasAnyForeignFnFlag cflags then bad <- true
-                        elif not (hasFnFlag cflags FnFlag.Erased) then
-                            let cdn = _sFn.DeclNode.[cfo]
-                            if cdn >= 0 && tcExprIsImpure ast.F5.[cdn] cfi src tok ast ex sym st (depth + 1) budget then
-                                bad <- true
-            if not bad && isRes && (ck = (int CallKind.ArrInit) || ck = (int CallKind.ArrMap) || ck = (int CallKind.ArrFilter) || ck = (int CallKind.ArrExists) || ck = (int CallKind.ListMap) || ck = (int CallKind.ListFilter) || ck = (int CallKind.ListExists)) then
-                let cbIdx = if ck = (int CallKind.ArrInit) then 1 else 0
-                if argCnt <= cbIdx then bad <- true
-                else
-                    let cbN = ex.[argStart + cbIdx]
-                    if cbN < 0 then bad <- true
-                    else
-                        let cbK = (int ast.Kind.[cbN])
-                        if cbK = (int NodeKind.Lambda) then
-                            if tcExprIsImpure ast.F3.[cbN].Idx rootFi src tok ast ex sym st (depth + 1) budget then bad <- true
-                        elif cbK = (int NodeKind.Var) && toVarKind ast.F4.[cbN].Idx = VarKind.FnRef then
-                            let cfi = ast.F5.[cbN]
-                            if cfi >= 0 && cfi <> rootFi then
-                                let cfo = cfi
-                                let cfl = _sFn.Flags.[cfo]
-                                if hasAnyForeignFnFlag cfl then bad <- true
-                                elif not (hasFnFlag cfl FnFlag.Erased) then
-                                    let cdn = _sFn.DeclNode.[cfo]
-                                    if cdn < 0 || tcExprIsImpure ast.F5.[cdn] cfi src tok ast ex sym st (depth + 1) budget then bad <- true
-                        elif cbK = (int NodeKind.Field) && toFieldKind ast.F4.[cbN].Idx = FieldKind.ModFnRef then
-                            let cfi = ast.F5.[cbN]
-                            if cfi >= 0 && cfi <> rootFi then
-                                let cfo = cfi
-                                let cfl = _sFn.Flags.[cfo]
-                                if hasAnyForeignFnFlag cfl then bad <- true
-                                elif not (hasFnFlag cfl FnFlag.Erased) then
-                                    let cdn = _sFn.DeclNode.[cfo]
-                                    if cdn < 0 || tcExprIsImpure ast.F5.[cdn] cfi src tok ast ex sym st (depth + 1) budget then bad <- true
-                        else bad <- true
-            let mutable ai = 0
-            while ai < argCnt && not bad do
-                if tcExprIsImpure ex.[argStart + ai] rootFi src tok ast ex sym st (depth + 1) budget then
-                    bad <- true
-                ai <- ai + 1
-            bad
-        | _ -> true
-
-let tcFnIsImpure (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    let _sFn = sym.Core.Fn
-    if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] then false
-    else
-        let fo = fi
-        let flags = _sFn.Flags.[fo]
-        if hasAnyForeignFnFlag flags then true
-        elif hasFnFlag flags FnFlag.Erased then false
-        else
-            let dn = _sFn.DeclNode.[fo]
-            if dn < 0 then false
-            else
-                let budget : int array = Array.zeroCreate 1
-                budget.[0] <- 512
-                let bodyN = if (int ast.Kind.[dn]) = (int NodeKind.Lambda) then ast.F3.[dn].Idx else ast.F5.[dn]
-                tcExprIsImpure bodyN fi src tok ast ex sym st 0 budget
+/// The type checker records demand. The PHG settles it after all forward
+/// references, captures and callback targets have been resolved.
+/// @spec-rule: rule.saturation.authority@0239, rule.contract.pure@0031
+let tcRequirePure (fi: int) (off: int) (len: int) (sym: SymStore) : unit =
+    phgRequestPurity sym.PurityRequests PhgPurityUse.ContractCall fi off len
 
 /// Check if a local lambda/nested function captures any mutable outer local.
 let tcLamCapturesMutable (lfi: int) (sym: SymStore) : bool =
@@ -2546,14 +2293,16 @@ let tcCheckHofCallbackInContract (cbN: int) (errOff: int) (errLen: int) (src: in
                 else
                     let lfi = ast.F5.[cbN]
                     if lfi >= 0 && lfi < st.[(stSlotIdx StateSlot.FnCnt)] then
-                        if tcFnIsImpure lfi src tok ast ex sym st || tcLamCapturesMutable lfi sym then
+                        tcRequirePure lfi errOff errLen sym
+                        if tcLamCapturesMutable lfi sym then
                             reportOblDiagAt "CCS8480 [ContractImpureExpression]: impure lambda callback is forbidden inside erased contracts" errOff errLen (int DiagKind.ContractImpure) sym st
             elif cbK = (int NodeKind.Var) && toVarKind ast.F4.[cbN].Idx = VarKind.FnRef then
                 let cfi = ast.F5.[cbN]
                 let cfo = cfi
                 let cfl = _sFn.Flags.[cfo]
                 let cdn = _sFn.DeclNode.[cfo]
-                if hasAnyForeignFnFlag cfl || (not (hasFnFlag cfl FnFlag.Erased) && tcFnIsImpure cfi src tok ast ex sym st) then
+                tcRequirePure cfi errOff errLen sym
+                if hasAnyForeignFnFlag cfl then
                     reportOblDiagAt "CCS8480 [ContractImpureExpression]: impure or foreign callback is forbidden inside erased contracts" errOff errLen (int DiagKind.ContractImpure) sym st
                 elif not (hasFnFlag cfl FnFlag.Erased) && hasFnFlag cfl FnFlag.Rec && cdn >= 0 && not (tcBodyHasDecreases ast.F5.[cdn] ast ex) then
                     reportOblDiagAt "CCS8486 [LemmaNotTotal]: recursive callback inside contract must declare a decreases measure" errOff errLen (int DiagKind.LemmaTotal) sym st
@@ -2562,7 +2311,8 @@ let tcCheckHofCallbackInContract (cbN: int) (errOff: int) (errLen: int) (src: in
                 let cfo = cfi
                 let cfl = _sFn.Flags.[cfo]
                 let cdn = _sFn.DeclNode.[cfo]
-                if hasAnyForeignFnFlag cfl || (not (hasFnFlag cfl FnFlag.Erased) && tcFnIsImpure cfi src tok ast ex sym st) then
+                tcRequirePure cfi errOff errLen sym
+                if hasAnyForeignFnFlag cfl then
                     reportOblDiagAt "CCS8480 [ContractImpureExpression]: impure or foreign callback is forbidden inside erased contracts" errOff errLen (int DiagKind.ContractImpure) sym st
                 elif not (hasFnFlag cfl FnFlag.Erased) && hasFnFlag cfl FnFlag.Rec && cdn >= 0 && not (tcBodyHasDecreases ast.F5.[cdn] ast ex) then
                     reportOblDiagAt "CCS8486 [LemmaNotTotal]: recursive callback inside contract must declare a decreases measure" errOff errLen (int DiagKind.LemmaTotal) sym st
@@ -2574,7 +2324,8 @@ let tcCheckHofCallbackInContract (cbN: int) (errOff: int) (errLen: int) (src: in
                     let lfo = lfi
                     let lfl = _sFn.Flags.[lfo]
                     let ldn = _sFn.DeclNode.[lfo]
-                    if tcFnIsImpure lfi src tok ast ex sym st || tcLamCapturesMutable lfi sym then
+                    tcRequirePure lfi errOff errLen sym
+                    if tcLamCapturesMutable lfi sym then
                         reportOblDiagAt "CCS8480 [ContractImpureExpression]: impure local function callback is forbidden inside erased contracts" errOff errLen (int DiagKind.ContractImpure) sym st
                     elif not (hasFnFlag lfl FnFlag.Erased) && ldn >= 0 && (int ast.Kind.[ldn]) = (int NodeKind.Lambda) && (ast.Aux.[ldn] &&& 1) <> 0 && not (tcBodyHasDecreases ast.F3.[ldn].Idx ast ex) then
                         reportOblDiagAt "CCS8486 [LemmaNotTotal]: recursive local function callback inside contract must declare a decreases measure" errOff errLen (int DiagKind.LemmaTotal) sym st
@@ -2718,7 +2469,7 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                         ast.F5.[o] <- _sConst.Val.[lci]
                     else
                         ast.F4.[o] <- nodeIndex (int PatVarKind.Bind)
-                        pushLocal sym st (tokStart tok nt) (tokLen tok nt) scrutTy 0
+                        pushLocalToken tok sym st nt scrutTy 0
         | NodeKind.PatQual ->
             let qualT = ast.F1.[o].Idx
             let memT = ast.F2.[o].Idx

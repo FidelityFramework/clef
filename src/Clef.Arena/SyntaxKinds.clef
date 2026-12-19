@@ -14,14 +14,30 @@ let bufEmitOctet (buf: int array) (pos: int array) (b: int) : unit =
         buf.[p] <- b &&& 255
         pos.[0] <- p + 1
 
+/// Emit a UTF-8 snapshot. Scalar indexing corresponds to byte indexing only
+/// for ASCII, where we can avoid allocating a temporary byte array.
+/// @spec-rule: rule.string.length-semantics@0219, rule.string.byte-conversions.snapshot@0219
 let bufEmitStr (buf: int array) (pos: int array) (s: string) : unit =
-    let n = s.Length
     let p = pos.[0]
-    let mutable i = 0
-    while i < n && p + i < buf.Length do
-        buf.[p + i] <- int s.[i]
-        i <- i + 1
-    pos.[0] <- p + i
+    let n = String.byteLength s
+    if p >= 0 && p <= buf.Length then
+        let space = buf.Length - p
+        let count = String.charLength s
+        if n = count then
+            let mutable i = 0
+            while i < count && i < space do
+                buf.[p + i] <- int s.[i]
+                i <- i + 1
+            pos.[0] <- p + i
+        else
+            let bytes = String.toBytes s
+            // Truncate only at a scalar boundary, even for a short buffer.
+            let mutable take = if bytes.Length < space then bytes.Length else space
+            while take > 0 && take < bytes.Length && (bytes.[take] &&& 192) = 128 do
+                take <- take - 1
+            if take > 0 then
+                Array.blit bytes 0 buf p take
+                pos.[0] <- p + take
 
 let bufEmitSlice (buf: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
     let p = pos.[0]
@@ -185,6 +201,7 @@ let allocAst (ast: AstSoA) (st: int array) (kind: int) (a: int) (b: int) (c: int
         ast.F5.[o] <- e
         ast.Ty.[o] <- nodeIndex ((int PrimType.Unknown))
         ast.Aux.[o] <- 0
+        ast.Definition.[o] <- nodeIndex 0
         id
     else
         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1

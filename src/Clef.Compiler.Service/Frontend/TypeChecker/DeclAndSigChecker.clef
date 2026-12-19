@@ -1236,6 +1236,7 @@ let tcRegisterSigElems (sigNode: int) (sigIdx: int) (src: int array) (tok: Token
         let el = ex.[seStart + si]
         if el >= 0 && (int ast.Kind.[el]) = (int NodeKind.SigElem) then
             ast.Ty.[el] <- nodeIndex (sigNode)
+            ast.Owner.[el] <- -1
             let ek = toSigElemKind ast.F1.[el].Idx
             let eTok = ast.F2.[el].Idx
             let ei = st.[(stSlotIdx StateSlot.SigElemCnt)]
@@ -1754,7 +1755,8 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
                     let expPCnt = _sFnSig.ParamCnt.[expSigO]
                     let expRet = _sFnSig.RetTy.[expSigO]
                     if wKinds.[piW] = 1 then
-                        if expPCnt <> 2 || not (tcWitnessBinOpMatchesSig wOps.[piW] _sFnSig.P0.[expSigO] _sFnSig.P1.[expSigO] expRet sym) then
+                        let opW = wOps.[piW]
+                        if expPCnt <> 2 || not (tcWitnessBinOpMatchesSig opW _sFnSig.P0.[expSigO] _sFnSig.P1.[expSigO] expRet sym) then
                             witTypeOk <- false
                     elif wKinds.[piW] = 2 then
                         let wTok = wOps.[piW]
@@ -1908,7 +1910,7 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
                     let cpN = allocAst ast st (int NodeKind.Param) pnt pTyN (ast.F3.[opN].Idx ||| accessParamFlags pty) 0 0
                     ast.Ty.[cpN] <- nodeIndex (pty)
                     ex.[newPStart + ri] <- cpN
-                    if pnt >= 0 then pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                    if pnt >= 0 then pushLocalToken tok sym st pnt pty 0
                     ri <- ri + 1
                 let rawClonedBody = tcCloneAstSubtree ast.F5.[lawDn] ast ex st 0
                 let rewrittenBody = tcRewriteLawWitnessCalls rawClonedBody pOffs pLens wKinds wOps wFis parsedW src tok ast ex st 0
@@ -2182,7 +2184,7 @@ let tcCheckLawSchemaWitness (pfi: int) (pdn: int) (pflags: int) (src: int array)
             let cpS = allocAst ast st (int NodeKind.Param) pntS pTyNodeS (ast.F3.[pnS].Idx ||| accessParamFlags ptyS) 0 0
             ast.Ty.[cpS] <- nodeIndex (ptyS)
             ex.[cPStartS + piS] <- cpS
-            if pntS >= 0 then pushLocal sym st (tokStart tok pntS) (tokLen tok pntS) ptyS 0
+            if pntS >= 0 then pushLocalToken tok sym st pntS ptyS 0
             piS <- piS + 1
         let cBodyS = tcCloneAstSubtree ast.F5.[pdn] ast ex st 0
         let cFlagsS = (pflags &&& (~~~(int FnFlag.GenericTmpl))) ||| 32 ||| (int FnFlag.LawSchema)

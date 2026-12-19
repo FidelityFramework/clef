@@ -70,7 +70,7 @@ let tcDemoteLocalFn (fi: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore)
 /// @spec-rule: rule.closure.escape-lattice@0217
 let rec tcMarkEscapeExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     let _sFnSig = sym.Core.FnSig
-    if nid < 0 || depth > 48 || st.[(stSlotIdx StateSlot.InContract)] <> (int ContractTier.Runtime) then ()
+    if nid < 0 || depth > ast.Kind.Length || st.[(stSlotIdx StateSlot.InContract)] <> (int ContractTier.Runtime) then ()
     else
         let o = nid
         let ty = ast.Ty.[o].Idx
@@ -79,7 +79,10 @@ let rec tcMarkEscapeExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore
             tcDemoteLocalFn ast.F5.[o] true ast sym st
         | NodeKind.Var ->
             let fi1 = ast.Aux.[o]
-            if fi1 > 0 then
+            let decl = ast.Definition.[o].Idx - 1
+            if decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Let then
+                tcMarkEscapeExpr ast.F4.[decl].Idx ast ex sym st (depth + 1)
+            elif fi1 > 0 then
                 tcDemoteLocalFn (fi1 - 1) true ast sym st
             elif toVarKind ast.F4.[o].Idx = VarKind.FnRef then
                 // Top-level function value escaping — mark its signature used and flag heap descriptor
@@ -152,28 +155,24 @@ let rec tcMarkEscapeExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore
                 ai <- ai + 1
         | _ -> ()
 
-let tcFindOuterLocByName (src: int array) (sym: SymStore) (outerLocLim: int) (ns: int) (nl: int) : int =
+let tcFindOuterBinding (sym: SymStore) (outerLocLim: int) (ns: int) (nl: int) : int =
     let _sLoc = sym.Core.Loc
     let mutable i = outerLocLim - 1
     let mutable found = -1
     while i >= 0 && found < 0 do
         let lo = i
-        if nl = 0 && ns <= -2 then
-            if _sLoc.NameLen.[lo] = 0 && _sLoc.NameOff.[lo] = ns then found <- i
-        elif bytesEq src _sLoc.NameOff.[lo] _sLoc.NameLen.[lo] src ns nl then found <- i
+        if _sLoc.NameLen.[lo] = nl && _sLoc.NameOff.[lo] = ns then found <- i
         i <- i - 1
     found
 
-let tcAddCapDedup (src: int array) (sym: SymStore) (capStart: int) (capCntRef: int array) (off: int) (len: int) (ty: int) (capFlags: int) : unit =
+let tcAddCapDedup (sym: SymStore) (capStart: int) (capCntRef: int array) (off: int) (len: int) (ty: int) (capFlags: int) : unit =
     let _sCap = sym.Ext.Cap
     let curCnt = capCntRef.[0]
     let mutable dup = false
     let mutable i = 0
     while i < curCnt && not dup do
         let co = capStart + i
-        if len = 0 && off <= -2 then
-            if _sCap.Len.[co] = 0 && _sCap.Off.[co] = off then dup <- true
-        elif bytesEq src _sCap.Off.[co] _sCap.Len.[co] src off len then dup <- true
+        if _sCap.Len.[co] = len && _sCap.Off.[co] = off then dup <- true
         i <- i + 1
     if not dup && (capStart + curCnt) < SYM_CAP_CAP then
         let co = capStart + curCnt
@@ -192,7 +191,7 @@ let tcAddOuterLocCap (li: int) (src: int array) (sym: SymStore) (capStart: int) 
             let isMut = _sLoc.SlotInfo.[lo] &&& 1
             let letN = if isMut <> 0 && toLocKind _sLoc.Kind.[lo] = LocKind.MutLocal then _sLoc.AuxVal.[lo] else -1
             let capFlags = (if isMut <> 0 then 1 else 0) ||| (if letN >= 0 then ((letN + 1) <<< 1) else 0)
-            tcAddCapDedup src sym capStart capCntRef _sLoc.NameOff.[lo] _sLoc.NameLen.[lo] _sLoc.Ty.[lo] capFlags
+            tcAddCapDedup sym capStart capCntRef _sLoc.NameOff.[lo] _sLoc.NameLen.[lo] _sLoc.Ty.[lo] capFlags
 
 /// @spec-rule: rule.closure.flat-and-non-null@0217, rule.closure.immutable-and-ref-capture@0217, rule.closure.mutable-capture@0217
 let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (capStart: int) (capCntRef: int array) (depth: int) : unit =
@@ -200,7 +199,7 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
     let _sLoc = sym.Core.Loc
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
-    if nid < 0 || depth > 96 then ()
+    if nid < 0 || depth > ast.Kind.Length then ()
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -244,7 +243,7 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
                     let mutable ci = 0
                     while ci < icCnt do
                         let ico = icStart + ci
-                        let outerLi = tcFindOuterLocByName src sym outerLocLim _sCap.Off.[ico] _sCap.Len.[ico]
+                        let outerLi = tcFindOuterBinding sym outerLocLim _sCap.Off.[ico] _sCap.Len.[ico]
                         if outerLi >= 0 then
                             tcAddOuterLocCap outerLi src sym capStart capCntRef
                         ci <- ci + 1
@@ -263,7 +262,7 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
                             let mutable ci = 0
                             while ci < ccCnt do
                                 let cco = ccStart + ci
-                                let outerLi = tcFindOuterLocByName src sym outerLocLim _sCap.Off.[cco] _sCap.Len.[cco]
+                                let outerLi = tcFindOuterBinding sym outerLocLim _sCap.Off.[cco] _sCap.Len.[cco]
                                 if outerLi >= 0 then
                                     tcAddOuterLocCap outerLi src sym capStart capCntRef
                                 ci <- ci + 1
@@ -1711,17 +1710,19 @@ let rec tcAmpLvalueWritable (nid: int) (isProjected: bool) (ast: AstSoA) (sym: S
             else 0
         | _ -> 0
 
+/// @spec-rule: rule.use.no-escape@0144, rule.saturation.identity@0239
 /// True iff AST expression `nid` references local variable `(uOff, uLen)` anywhere inside it (for closure capture escape checks).
 let rec tcExprMentionsName (nid: int) (uOff: int) (uLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 32)
-    decreases (32 - depth)
-    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length then false
+    elif depth >= ast.Kind.Length then true
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Var ->
             let nt = ast.F1.[o].Idx
-            nt >= 0 && bytesEq src (tokStart tok nt) (tokLen tok nt) src uOff uLen
+            nt >= 0 && (if tok.Binder.[nt] > 0 then tok.Binder.[nt] = uOff + 1 else bytesEq src (tokStart tok nt) (tokLen tok nt) src uOff uLen)
         | NodeKind.Unary | NodeKind.Eager ->
             tcExprMentionsName ast.F2.[o].Idx uOff uLen src tok ast ex (depth + 1)
         | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot ->
@@ -1790,15 +1791,16 @@ let rec tcExprMentionsName (nid: int) (uOff: int) (uLen: int) (src: int array) (
 /// @spec-rule: rule.use.no-escape@0144, rule.use.derived-borrow-no-escape@0224
 /// @spec-diag: CLEF4016@0224
 let rec tcExprEscapesUseLocal (nid: int) (uOff: int) (uLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 32)
-    decreases (32 - depth)
-    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length then false
+    elif depth >= ast.Kind.Length then true
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Var ->
             let nt = ast.F1.[o].Idx
-            nt >= 0 && bytesEq src (tokStart tok nt) (tokLen tok nt) src uOff uLen
+            nt >= 0 && (if tok.Binder.[nt] > 0 then tok.Binder.[nt] = uOff + 1 else bytesEq src (tokStart tok nt) (tokLen tok nt) src uOff uLen)
         | NodeKind.Unary ->
             ast.F1.[o].Idx = (int TokenKind.Amp) && tcExprMentionsName ast.F2.[o].Idx uOff uLen src tok ast ex (depth + 1)
         | NodeKind.Lambda ->

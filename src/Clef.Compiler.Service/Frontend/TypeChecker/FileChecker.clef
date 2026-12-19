@@ -504,6 +504,11 @@ let tcScanDeclDocTags (dStart: int) (dCnt: int) (srcLen: int) (src: int array) (
 /// @spec-diag: CLEF3049@0183, CLEF3050@0132, CLEF4002@0150, CLEF4018@0163, CLEF5002@0159, CLEF5006@0159, CLEF6012@0162
 let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (pfx.Length >= 10)
+    sym.PurityRequests.Count.[0] <- 0
+    let mutable typeSlot = 0
+    while typeSlot < sym.InvariantReach.Length do
+        sym.InvariantReach.[typeSlot] <- 0
+        typeSlot <- typeSlot + 1
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
@@ -536,6 +541,13 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     let abSkip = if isSuffix && pfx.[9] > 0 then pfx.[9] else 0
     if not isSuffix then
         clearSymHashTables sym
+        // Dense type ids are reusable after a full recheck. A suffix check
+        // inherits the retained prefix's settled layout bits from its snapshot.
+        let mutable ziWord = 0
+        while ziWord < sym.Zi.Settled.Length do
+            sym.Zi.Settled.[ziWord] <- 0
+            sym.Zi.Values.[ziWord] <- 0
+            ziWord <- ziWord + 1
         openModInitAll sym
         sym.Raw.[(symSlot SymRegion.JsRefCnt)] <- 0
         sym.Raw.[(symSlot SymRegion.CHandleCnt)] <- 0
@@ -1199,16 +1211,16 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             st.[(stSlotIdx StateSlot.LocCnt)] <- 0
             st.[(stSlotIdx StateSlot.LocFloor)] <- 0
             if pName0 >= 0 then
-                pushLocal sym st (tokStart tok pName0) (tokLen tok pName0) p0 0
+                pushLocalToken tok sym st pName0 p0 0
             if pName1 >= 0 then
-                pushLocal sym st (tokStart tok pName1) (tokLen tok pName1) p1 0
+                pushLocalToken tok sym st pName1 p1 0
             if reqPredN >= 0 then
                 let rTyR = checkExpr reqPredN (int PrimType.Bool) src tok ast ex sym strBuf st
                 let rtokR = tcAstTok ast reqPredN 0
                 checkForeignCompat (int PrimType.Bool) rTyR (if rtokR >= 0 then tokStart tok rtokR else 0) (if rtokR >= 0 then tokLen tok rtokR else 1) sym st
             if ensPredN >= 0 then
                 if ensRetTok >= 0 then
-                    pushLocal sym st (tokStart tok ensRetTok) (tokLen tok ensRetTok) rTy 0
+                    pushLocalToken tok sym st ensRetTok rTy 0
                 let eTyR = checkExpr ensPredN (int PrimType.Bool) src tok ast ex sym strBuf st
                 let etokR = tcAstTok ast ensPredN 0
                 checkForeignCompat (int PrimType.Bool) eTyR (if etokR >= 0 then tokStart tok etokR else 0) (if etokR >= 0 then tokLen tok etokR else 1) sym st
@@ -1250,9 +1262,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     let pty = ast.Ty.[pn].Idx
                     if pnt >= 0 then
                         if ast.F2.[pn].Idx < 0 then
-                            pushLocalEx sym st (tokStart tok pnt) (tokLen tok pnt) pty 0 (int LocKind.UnannotatedParam) 0
+                            pushLocalTokenEx tok sym st pnt pty 0 (int LocKind.UnannotatedParam) 0
                         else
-                            pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                            pushLocalToken tok sym st pnt pty 0
                     pi <- pi + 1
                 let bodyNode = ast.F5.[dn]
                 if pCnt = 0 && bodyNode >= 0 then
@@ -1347,8 +1359,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     if isFloatTy retTy && isFloatTy bodyTy && retTy <> bodyTy then
                         reportOblDiagAt "CCS8710 [UnitMismatch]: function return unit of measure does not match annotation" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.UnitMismatch) sym st
                 if hasFnFlag flags FnFlag.ActivePat then
-                    if tcFnIsImpure fi src tok ast ex sym st then
-                        reportOblDiagAt "CLEF4042 [ActivePatternNotPure]: active pattern body must be pure" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.ActivePatNotPure) sym st
+                    phgRequestPurity sym.PurityRequests PhgPurityUse.ActivePattern fi _sFn.NameOff.[fo] _sFn.NameLen.[fo]
                 if pCnt = 0 then
                     noteBoxNeed sym _sFn.RetTy.[fo] st
                 st.[(stSlotIdx StateSlot.InContract)] <- prevInC
@@ -1475,9 +1486,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         let pty = ast.Ty.[pn].Idx
                         if pnt >= 0 then
                             if ast.F2.[pn].Idx < 0 then
-                                pushLocalEx sym st (tokStart tok pnt) (tokLen tok pnt) pty 0 (int LocKind.UnannotatedParam) 0
+                                pushLocalTokenEx tok sym st pnt pty 0 (int LocKind.UnannotatedParam) 0
                             else
-                                pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                                pushLocalToken tok sym st pnt pty 0
                         pi <- pi + 1
                     let ctBlk = sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] - 1
                     let prevInC = st.[(stSlotIdx StateSlot.InContract)]
@@ -1516,6 +1527,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     else -1
                 let revExprN = if int ek >= (int SigElemKind.RequirePred) then sigErasedRevExpr ast.Aux.[elN] else -1
                 let hasCheckBody = ctBlk >= 0 || revExprN >= 0
+                // The sealed member owns these erased roots even though its body is elsewhere.
+                if hasCheckBody && implFi2 >= 0 then ast.Owner.[elN] <- implFi2
                 let sigCheckTier =
                     if ek = SigElemKind.RequireLet then (int ContractTier.Check)
                     else (int ContractTier.Proof)
@@ -1531,7 +1544,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             let pnTm = ex.[spStart + spiTm]
                             if pnTm >= 0 && ast.F1.[pnTm].Idx >= 0 then
                                 let ptTm = ast.F1.[pnTm].Idx
-                                pushLocal sym st (tokStart tok ptTm) (tokLen tok ptTm) (int PrimType.Int) 0
+                                pushLocalToken tok sym st ptTm (int PrimType.Int) 0
                             spiTm <- spiTm + 1
                         if ctBlk >= 0 then
                             csScanTypeMatchesInBody ctBlk CsOwnerKind.SigElem sei2 sTpStart2 sTpCnt2 src tok ast ex sym st 0
@@ -1604,7 +1617,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 let pnt = ast.F1.[pn].Idx
                                 let ptyNode = ast.F2.[pn].Idx
                                 let pty = if ptyNode = -2 then (int PrimType.Unit) elif ptyNode >= 0 then resolveTypeNode ptyNode src tok ast ex sym st else (int PrimType.Int)
-                                if hasCheckBody && pnt >= 0 then pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                                if hasCheckBody && pnt >= 0 then pushLocalToken tok sym st pnt pty 0
                                 spi <- spi + 1
                             if hasCheckBody then
                                 let prevInC = st.[(stSlotIdx StateSlot.InContract)]
@@ -1682,7 +1695,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             else rawPty
                         ast.Ty.[pn] <- nodeIndex (pty)
                         if hasCheckBody && pnt >= 0 then
-                            pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                            pushLocalToken tok sym st pnt pty 0
                         spi <- spi + 1
                     if hasCheckBody then
                         let prevInC = st.[(stSlotIdx StateSlot.InContract)]
@@ -1753,7 +1766,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         let pnTm = ex.[fpS + fpiTm]
                         if pnTm >= 0 && ast.F1.[pnTm].Idx >= 0 then
                             let ptTm = ast.F1.[pnTm].Idx
-                            pushLocal sym st (tokStart tok ptTm) (tokLen tok ptTm) (int PrimType.Int) 0
+                            pushLocalToken tok sym st ptTm (int PrimType.Int) 0
                         fpiTm <- fpiTm + 1
                     csScanTypeMatchesInBody pBodyN CsOwnerKind.Fn pfi tpStartW tpCntW src tok ast ex sym st 0
                     csCheckUntouchableOuterEmptyContainers pBodyN src tok ast ex sym st 0
@@ -1878,7 +1891,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                         let cpAlt = allocAst ast st (int NodeKind.Param) pntAlt pTyNodeAlt 0 0 0
                                         ast.Ty.[cpAlt] <- nodeIndex (ptyAlt)
                                         ex.[cPStartAlt + piAlt] <- cpAlt
-                                        if pntAlt >= 0 then pushLocal sym st (tokStart tok pntAlt) (tokLen tok pntAlt) ptyAlt 0
+                                        if pntAlt >= 0 then pushLocalToken tok sym st pntAlt ptyAlt 0
                                         piAlt <- piAlt + 1
                                     let initRetAlt =
                                         let rNAlt = ast.F4.[pdn].Idx
@@ -2264,6 +2277,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             st.[(stSlotIdx StateSlot.LocCnt)] <- 0
             st.[(stSlotIdx StateSlot.LocFloor)] <- 0
             st.[(stSlotIdx StateSlot.CurMod)] <- -1
+            // A module assertion has no enclosing function.
+            st.[stSlotIdx StateSlot.CurFn] <- -1
             let prevInC2 = st.[(stSlotIdx StateSlot.InContract)]
             st.[(stSlotIdx StateSlot.InContract)] <- 1
             let pTy2 = checkExpr ast.F2.[dn2].Idx (int PrimType.Bool) src tok ast ex sym strBuf st

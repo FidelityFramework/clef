@@ -29,12 +29,10 @@ open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
 let pkGcd (a0: int) (b0: int) : int =
     let mutable a = if a0 < 0 then 0 - a0 else a0
     let mutable b = if b0 < 0 then 0 - b0 else b0
-    let mutable guard = 0
-    while b > 0 && guard < 128 do
+    while b > 0 do
         let t = a % b
         a <- b
         b <- t
-        guard <- guard + 1
     a
 
 /// Exact mathematical floor division `floor(a / b)` for `b > 0` (sound for negative `a`!).
@@ -171,9 +169,9 @@ let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array
                                 let a = cp
                                 let b = 0 - cn
                                 let g = pkGcd a b
-                                let mp = b / g
-                                let mn = a / g
-                                if mp <= PK_SAFE_LIM && mn <= PK_SAFE_LIM then
+                                let mp = if g > 0 then b / g else 0
+                                let mn = if g > 0 then a / g else 0
+                                if mp > 0 && mn > 0 && mp <= PK_SAFE_LIM && mn <= PK_SAFE_LIM then
                                     let dstO = nxtRowsOff + nxtCnt * 8
                                     let pO = curRowsOff + rp * 8
                                     let nO = curRowsOff + rn * 8
@@ -186,11 +184,11 @@ let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array
                                         else
                                             let c1 = scratch.[pO + k]
                                             let c2 = scratch.[nO + k]
-                                            if pkAbs c1 > PK_SAFE_LIM || pkAbs c2 > PK_SAFE_LIM then
+                                            if not (pkMagnitudeWithin c1 PK_SAFE_LIM) || not (pkMagnitudeWithin c2 PK_SAFE_LIM) then
                                                 ok <- false
                                             else
                                                 let s = mp * c1 + mn * c2
-                                                if pkAbs s > PK_SAFE_LIM then ok <- false
+                                                if not (pkMagnitudeWithin s PK_SAFE_LIM) then ok <- false
                                                 else
                                                     scratch.[dstO + k] <- s
                                                     if s <> 0 then
@@ -341,8 +339,11 @@ type FeRegion =
     | SatMask = 7
     | EgEnabled = 8
     | OrCnt = 9
+    | BoundSeq = 10
+    | ClosedBoundSeq = 11
+    | ClosedRelSeq = 12
 
-/// Length of the compact `FEnvStore.Raw` scalar header (slots `10..15` reserved, zero).
+/// Length of the compact `FEnvStore.Raw` scalar header (slots `13..15` reserved, zero).
 let literal CC_POOL_FENV_LEN = 16
 
 let feSlot (r: FeRegion) : int =
@@ -588,6 +589,7 @@ type FEnvStore : struct =
       Def: FeDefSoA
       MutTbl: VmSoaTable
       Mut: View<int>
+      Captured: View<int>
       FldTbl: VmSoaTable
       FldTrk: FieldTrackSoA
       BmEqTbl: VmSoaTable
@@ -618,7 +620,9 @@ let fEnvStoreCreate (cap: int) : FEnvStore =
     fm.[1] <- 0
     let varTbl = vmTableCreate FE_STRIDE FE_VAR_VSPACE FE_WARM_ELEMS
     let defTbl = vmTableCreate 2 FE_DEF_VSPACE FE_WARM_ELEMS
-    let mutTbl = vmTableCreate 1 FE_MUT_VSPACE FE_WARM_ELEMS
+    let mutTbl = vmTableCreate 2 FE_MUT_VSPACE FE_WARM_ELEMS
+    let hasMut = mutTbl.ColCnt = 2 && mutTbl.Backing.Length = 2 * FE_MUT_VSPACE
+    let emptyMut : int array = Array.zeroCreate 0
     let fldTbl = vmTableCreate 2 FE_FLD_VSPACE FE_WARM_ELEMS
     let bmEqTbl = vmTableCreate FE_BMEQ_STRIDE FE_BMEQ_VSPACE FE_WARM_ELEMS
     let freshTbl = vmTableCreate 1 FE_FRESH_VSPACE FE_WARM_ELEMS
@@ -632,7 +636,8 @@ let fEnvStoreCreate (cap: int) : FEnvStore =
       DefTbl = defTbl
       Def = feDefSoaOfTbl defTbl
       MutTbl = mutTbl
-      Mut = feTblSoleCol mutTbl FE_MUT_VSPACE
+      Mut = if hasMut then View.slice 0 (FE_MUT_VSPACE - 1) mutTbl.Backing else View.ofArray emptyMut
+      Captured = if hasMut then View.slice FE_MUT_VSPACE (2 * FE_MUT_VSPACE - 1) mutTbl.Backing else View.ofArray emptyMut
       FldTbl = fldTbl
       FldTrk = feFieldTrackSoaOfTbl fldTbl
       BmEqTbl = bmEqTbl
@@ -833,7 +838,7 @@ let rec pkTnumEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                 { Val = ast.Aux.[o]; Mask = 0 }
             else
                 let nt = ast.F1.[o].Idx
-                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let vh = pkTokenKey src tok nt
                 let mutable subIdx = -1
                 let mutable si = 0
                 while si < subCnt && subIdx < 0 do
@@ -931,31 +936,31 @@ let rec pkTnumEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                     else { Val = 0; Mask = -1 }
                 else { Val = 0; Mask = -1 }
             | CallKind.User ->
-                if depth < 12 then
-                    let fi = ast.F5.[o]
+                if ast.Target.[o] >= 0 && ast.Target.[o] < st.[stSlotIdx StateSlot.FnCnt] then
+                    let fi = ast.Target.[o]
                     let fo = fi
                     let flags = _sFn.Flags.[fo]
                     let dn = _sFn.DeclNode.[fo]
                     let pStart = _sFn.ParamStart.[fo]
                     let pCnt = _sFn.ParamCnt.[fo]
-                    let aStart = ast.F2.[o].Idx
+                    let aStart = phgValueArgs ast o
                     let aCnt = ast.F3.[o].Idx
-                    if not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.Rec) && not (hasFnFlag flags FnFlag.Lambda) && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) && pCnt = aCnt && pCnt <= 8 then
+                    if not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.Rec) && not (hasFnFlag flags FnFlag.Lambda) && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) && pCnt = aCnt && pCnt >= 0 then
                         let retExpr = pkBodyExprNode ast.F5.[dn] ast ex
                         if retExpr >= 0 then
-                            let calSubP : int array = Array.zeroCreate 8
-                            let calSubA : int array = Array.zeroCreate 8
+                            let calSubP : int array = Array.zeroCreate pCnt
+                            let calSubA : int array = Array.zeroCreate pCnt
                             let mutable okSub = true
                             let mutable pi = 0
                             while pi < pCnt && okSub do
                                 let pnt = ast.F1.[ex.[pStart + pi]].Idx
-                                calSubP.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                                calSubP.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
                                 let rawA = ex.[aStart + pi]
                                 if subCnt = 0 then
                                     calSubA.[pi] <- rawA
                                 elif rawA >= 0 && (int ast.Kind.[rawA]) = (int NodeKind.Var) then
                                     let rt = ast.F1.[rawA].Idx
-                                    let rh = pkHashSlice src (tokStart tok rt) (tokLen tok rt)
+                                    let rh = pkTokenKey src tok rt
                                     let mutable mapped = rawA
                                     let mutable oi = 0
                                     while oi < subCnt do
@@ -1006,7 +1011,7 @@ let rec pkBvSliceVarHash (nid: int) (srcMask: int) (shiftR: int) (src: int array
                 if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then 0
                 else
                     let nt = ast.F1.[o].Idx
-                    let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                    let vh = pkTokenKey src tok nt
                     let mutable subIdx = -1
                     let mutable si = 0
                     while si < subCnt && subIdx < 0 do
@@ -1079,8 +1084,8 @@ let rec pkBvSliceVarHash (nid: int) (srcMask: int) (shiftR: int) (src: int array
                 | TokenKind.Shr ->
                     let rT : int array = Array.zeroCreate 2
                     pkTnumEval rN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt rT 0
-                    if rT.[tnumSlot TnumSlot.Mask] = 0 && rT.[tnumSlot TnumSlot.Val] >= 0 && shiftR + rT.[tnumSlot TnumSlot.Val] < 63 then
-                        let r = rT.[tnumSlot TnumSlot.Val]
+                    let r = rT.[tnumSlot TnumSlot.Val]
+                    if rT.[tnumSlot TnumSlot.Mask] = 0 && r >= 0 && r < 63 && shiftR < 63 - r then
                         // Sound only if `srcMask` is non-negative and `srcMask <<< r` fits without wrapping sign bit
                         let shiftedM = srcMask <<< r
                         if srcMask >= 0 && shiftedM >= 0 && (Bits.shrUnsigned shiftedM r) = srcMask then
@@ -1093,31 +1098,31 @@ let rec pkBvSliceVarHash (nid: int) (srcMask: int) (shiftR: int) (src: int array
             | NodeKind.Call ->
                 if ast.F4.[o].Idx = (int CallKind.CastInt) && ast.F5.[o] >= 0 then
                     pkBvSliceVarHash ast.F5.[o] srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
-                elif ast.F4.[o].Idx = (int CallKind.User) && depth < 12 then
-                    let fi = ast.F5.[o]
+                elif ast.F4.[o].Idx = (int CallKind.User) && ast.Target.[o] >= 0 && ast.Target.[o] < st.[stSlotIdx StateSlot.FnCnt] then
+                    let fi = ast.Target.[o]
                     let fo = fi
                     let flags = _sFn.Flags.[fo]
                     let dn = _sFn.DeclNode.[fo]
                     let pStart = _sFn.ParamStart.[fo]
                     let pCnt = _sFn.ParamCnt.[fo]
-                    let aStart = ast.F2.[o].Idx
+                    let aStart = phgValueArgs ast o
                     let aCnt = ast.F3.[o].Idx
-                    if not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.Rec) && not (hasFnFlag flags FnFlag.Lambda) && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) && pCnt = aCnt && pCnt <= 8 then
+                    if not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.Rec) && not (hasFnFlag flags FnFlag.Lambda) && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) && pCnt = aCnt && pCnt >= 0 then
                         let retExpr = pkBodyExprNode ast.F5.[dn] ast ex
                         if retExpr >= 0 then
-                            let calSubP : int array = Array.zeroCreate 8
-                            let calSubA : int array = Array.zeroCreate 8
+                            let calSubP : int array = Array.zeroCreate pCnt
+                            let calSubA : int array = Array.zeroCreate pCnt
                             let mutable okSub = true
                             let mutable pi = 0
                             while pi < pCnt && okSub do
                                 let pnt = ast.F1.[ex.[pStart + pi]].Idx
-                                calSubP.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                                calSubP.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
                                 let rawA = ex.[aStart + pi]
                                 if subCnt = 0 then
                                     calSubA.[pi] <- rawA
                                 elif rawA >= 0 && (int ast.Kind.[rawA]) = (int NodeKind.Var) then
                                     let rt = ast.F1.[rawA].Idx
-                                    let rh = pkHashSlice src (tokStart tok rt) (tokLen tok rt)
+                                    let rh = pkTokenKey src tok rt
                                     let mutable mapped = rawA
                                     let mutable oi = 0
                                     while oi < subCnt do

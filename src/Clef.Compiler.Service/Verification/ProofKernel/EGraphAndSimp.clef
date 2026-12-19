@@ -95,7 +95,7 @@ prove rel_graph_layout_valid =
             EG_TOTAL_LEN = REL_ENV_LEN && int RelRegion.LiaBaseRows = REL_ENV_LEN &&
             int RelRegion.LiaFmScratch + 1160 <= REL_LIA_ALLOC_LEN)
 
-/// RFC 0007 Dogfooding (T09): Tier-2 Inferred `StructOfArrays` for bounded E-Graph `simp` rewrite rules (10 cols = 6 Head + 4 Params).
+/// E-graph rewrite heads use the same six columns in the initial pool and each larger index.
 type EgRewriteHeadSoA : struct(alignment = CacheLine) = {
     LhsN  : View<int>
     RhsN  : View<int>
@@ -128,6 +128,14 @@ type EgRewriteSoA : struct = {
     Params : EgRewriteParamSoA
 }
 
+/// Per-rule binders are independent of the arity of a single e-node.
+/// @spec-rule: rule.saturation.unbounded@0239
+type EgRuleVars : struct = { Hashes: int array }
+
+type EgRewriteIndex : struct =
+    { Head: EgRewriteHeadSoA
+      Keys: EgRuleVars array }
+
 type EgNodeKind =
     | None = 0
     | Var = 1
@@ -144,9 +152,12 @@ type EgNodeKind =
     | RecUpd = 12
     | Store = 13
     | AppInd = 14
+    | StorageVersion = 15
+    | Lambda = 16
+    | Fresh = 17
 
 let toEgNodeKind (raw: int) : EgNodeKind =
-    if raw >= 1 && raw <= 14 then enum<EgNodeKind>(raw)
+    if raw >= 1 && raw <= int EgNodeKind.Fresh then enum<EgNodeKind>(raw)
     else EgNodeKind.None
 
 type EgPatHeadSlot =
@@ -284,12 +295,15 @@ let makeVProvColumns (t: VmSoaTable) : RelVProvSoA =
         let e5 : int array = Array.zeroCreate 0
         { KeyH = View.ofArray e0; RootId = View.ofArray e1; AllocSeq = View.ofArray e2; SliceBaseH = View.ofArray e3; SliceOffN = View.ofArray e4; SliceLenN = View.ofArray e5 }
 
+/// @spec-rule: rule.saturation.dependencies@0239
 type RelGraphNodeSoA : struct(alignment = CacheLine) = {
     NodeHash: View<int>
     OutHead: View<int>
+    InHead: View<int>
     Pi: View<int>
     PiStrict: View<int>
 } invariant (
+    InHead.Length = NodeHash.Length && View.disjoint InHead NodeHash && View.disjoint InHead OutHead && View.disjoint InHead Pi && View.disjoint InHead PiStrict &&
     OutHead.Length = NodeHash.Length && Pi.Length = NodeHash.Length && PiStrict.Length = NodeHash.Length &&
     View.disjoint NodeHash OutHead && View.disjoint NodeHash Pi && View.disjoint NodeHash PiStrict &&
     View.disjoint OutHead Pi && View.disjoint OutHead PiStrict &&
@@ -297,18 +311,20 @@ type RelGraphNodeSoA : struct(alignment = CacheLine) = {
 )
 
 let makeRgNodeColumns (t: VmSoaTable) : RelGraphNodeSoA =
-    if t.ColVSpaceElems = REL_ROW_VSPACE && t.Backing.Length = 4 * REL_ROW_VSPACE then
+    if t.ColVSpaceElems = REL_ROW_VSPACE && t.Backing.Length = 5 * REL_ROW_VSPACE then
         let c0 = View.slice (0 * REL_ROW_VSPACE) (1 * REL_ROW_VSPACE - 1) t.Backing
         let c1 = View.slice (1 * REL_ROW_VSPACE) (2 * REL_ROW_VSPACE - 1) t.Backing
         let c2 = View.slice (2 * REL_ROW_VSPACE) (3 * REL_ROW_VSPACE - 1) t.Backing
         let c3 = View.slice (3 * REL_ROW_VSPACE) (4 * REL_ROW_VSPACE - 1) t.Backing
-        { NodeHash = c0; OutHead = c1; Pi = c2; PiStrict = c3 }
+        let c4 = View.slice (4 * REL_ROW_VSPACE) (5 * REL_ROW_VSPACE - 1) t.Backing
+        { NodeHash = c0; OutHead = c1; Pi = c2; PiStrict = c3; InHead = c4 }
     else
         let e0 : int array = Array.zeroCreate 0
         let e1 : int array = Array.zeroCreate 0
         let e2 : int array = Array.zeroCreate 0
         let e3 : int array = Array.zeroCreate 0
-        { NodeHash = View.ofArray e0; OutHead = View.ofArray e1; Pi = View.ofArray e2; PiStrict = View.ofArray e3 }
+        let e4 : int array = Array.zeroCreate 0
+        { NodeHash = View.ofArray e0; OutHead = View.ofArray e1; Pi = View.ofArray e2; PiStrict = View.ofArray e3; InHead = View.ofArray e4 }
 
 type RelGraphWorkSoA : struct(alignment = CacheLine) = {
     Dist: View<int>
@@ -349,7 +365,12 @@ type RelGraphEdgeSoA : struct(alignment = CacheLine) = {
     EdgeDstV: View<int>
     EdgeW: View<int>
     EdgeTag: View<int>
+    EdgePrev: View<int>
+    EdgeSrcV: View<int>
 } invariant (
+    EdgePrev.Length = EdgeNext.Length && EdgeSrcV.Length = EdgeNext.Length && View.disjoint EdgePrev EdgeSrcV &&
+    View.disjoint EdgePrev EdgeNext && View.disjoint EdgePrev EdgeDstV && View.disjoint EdgePrev EdgeW && View.disjoint EdgePrev EdgeTag &&
+    View.disjoint EdgeSrcV EdgeNext && View.disjoint EdgeSrcV EdgeDstV && View.disjoint EdgeSrcV EdgeW && View.disjoint EdgeSrcV EdgeTag &&
     EdgeDstV.Length = EdgeNext.Length && EdgeW.Length = EdgeNext.Length && EdgeTag.Length = EdgeNext.Length &&
     View.disjoint EdgeNext EdgeDstV && View.disjoint EdgeNext EdgeW && View.disjoint EdgeNext EdgeTag &&
     View.disjoint EdgeDstV EdgeW && View.disjoint EdgeDstV EdgeTag &&
@@ -357,18 +378,22 @@ type RelGraphEdgeSoA : struct(alignment = CacheLine) = {
 )
 
 let makeRgEdgeColumns (t: VmSoaTable) : RelGraphEdgeSoA =
-    if t.ColVSpaceElems = REL_LARGE_INDEX_VSPACE && t.Backing.Length = 4 * REL_LARGE_INDEX_VSPACE then
+    if t.ColVSpaceElems = REL_LARGE_INDEX_VSPACE && t.Backing.Length = 6 * REL_LARGE_INDEX_VSPACE then
         let c0 = View.slice (0 * REL_LARGE_INDEX_VSPACE) (1 * REL_LARGE_INDEX_VSPACE - 1) t.Backing
         let c1 = View.slice (1 * REL_LARGE_INDEX_VSPACE) (2 * REL_LARGE_INDEX_VSPACE - 1) t.Backing
         let c2 = View.slice (2 * REL_LARGE_INDEX_VSPACE) (3 * REL_LARGE_INDEX_VSPACE - 1) t.Backing
         let c3 = View.slice (3 * REL_LARGE_INDEX_VSPACE) (4 * REL_LARGE_INDEX_VSPACE - 1) t.Backing
-        { EdgeNext = c0; EdgeDstV = c1; EdgeW = c2; EdgeTag = c3 }
+        let c4 = View.slice (4 * REL_LARGE_INDEX_VSPACE) (5 * REL_LARGE_INDEX_VSPACE - 1) t.Backing
+        let c5 = View.slice (5 * REL_LARGE_INDEX_VSPACE) (6 * REL_LARGE_INDEX_VSPACE - 1) t.Backing
+        { EdgeNext = c0; EdgeDstV = c1; EdgeW = c2; EdgeTag = c3; EdgePrev = c4; EdgeSrcV = c5 }
     else
         let e0 : int array = Array.zeroCreate 0
         let e1 : int array = Array.zeroCreate 0
         let e2 : int array = Array.zeroCreate 0
         let e3 : int array = Array.zeroCreate 0
-        { EdgeNext = View.ofArray e0; EdgeDstV = View.ofArray e1; EdgeW = View.ofArray e2; EdgeTag = View.ofArray e3 }
+        let e4 : int array = Array.zeroCreate 0
+        let e5 : int array = Array.zeroCreate 0
+        { EdgeNext = View.ofArray e0; EdgeDstV = View.ofArray e1; EdgeW = View.ofArray e2; EdgeTag = View.ofArray e3; EdgePrev = View.ofArray e4; EdgeSrcV = View.ofArray e5 }
 
 type EgNodeCoreSoA : struct(alignment = CacheLine) = {
     Kind: View<int>
@@ -391,15 +416,16 @@ type EgNodeCoreSoA : struct(alignment = CacheLine) = {
 )
 
 let makeEgCoreColumns (t: VmSoaTable) : EgNodeCoreSoA =
-    if t.ColVSpaceElems = REL_ROW_VSPACE && t.Backing.Length = 8 * REL_ROW_VSPACE then
-        let c0 = View.slice (0 * REL_ROW_VSPACE) (1 * REL_ROW_VSPACE - 1) t.Backing
-        let c1 = View.slice (1 * REL_ROW_VSPACE) (2 * REL_ROW_VSPACE - 1) t.Backing
-        let c2 = View.slice (2 * REL_ROW_VSPACE) (3 * REL_ROW_VSPACE - 1) t.Backing
-        let c3 = View.slice (3 * REL_ROW_VSPACE) (4 * REL_ROW_VSPACE - 1) t.Backing
-        let c4 = View.slice (4 * REL_ROW_VSPACE) (5 * REL_ROW_VSPACE - 1) t.Backing
-        let c5 = View.slice (5 * REL_ROW_VSPACE) (6 * REL_ROW_VSPACE - 1) t.Backing
-        let c6 = View.slice (6 * REL_ROW_VSPACE) (7 * REL_ROW_VSPACE - 1) t.Backing
-        let c7 = View.slice (7 * REL_ROW_VSPACE) (8 * REL_ROW_VSPACE - 1) t.Backing
+    let v = t.ColVSpaceElems
+    if v >= 1 && v <= VM_VSPACE_MAX && t.Backing.Length = 8 * v then
+        let c0 = View.slice (0 * v) (1 * v - 1) t.Backing
+        let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
+        let c2 = View.slice (2 * v) (3 * v - 1) t.Backing
+        let c3 = View.slice (3 * v) (4 * v - 1) t.Backing
+        let c4 = View.slice (4 * v) (5 * v - 1) t.Backing
+        let c5 = View.slice (5 * v) (6 * v - 1) t.Backing
+        let c6 = View.slice (6 * v) (7 * v - 1) t.Backing
+        let c7 = View.slice (7 * v) (8 * v - 1) t.Backing
         { Kind = c0; Sym = c1; Arity = c2; Arg0 = c3; Arg1 = c4; Arg2 = c5; Arg3 = c6; Hash = c7 }
     else
         let e0 : int array = Array.zeroCreate 0
@@ -433,15 +459,16 @@ type EgNodeUnionSoA : struct(alignment = CacheLine) = {
 )
 
 let makeEgUColumns (t: VmSoaTable) : EgNodeUnionSoA =
-    if t.ColVSpaceElems = REL_ROW_VSPACE && t.Backing.Length = 8 * REL_ROW_VSPACE then
-        let c0 = View.slice (0 * REL_ROW_VSPACE) (1 * REL_ROW_VSPACE - 1) t.Backing
-        let c1 = View.slice (1 * REL_ROW_VSPACE) (2 * REL_ROW_VSPACE - 1) t.Backing
-        let c2 = View.slice (2 * REL_ROW_VSPACE) (3 * REL_ROW_VSPACE - 1) t.Backing
-        let c3 = View.slice (3 * REL_ROW_VSPACE) (4 * REL_ROW_VSPACE - 1) t.Backing
-        let c4 = View.slice (4 * REL_ROW_VSPACE) (5 * REL_ROW_VSPACE - 1) t.Backing
-        let c5 = View.slice (5 * REL_ROW_VSPACE) (6 * REL_ROW_VSPACE - 1) t.Backing
-        let c6 = View.slice (6 * REL_ROW_VSPACE) (7 * REL_ROW_VSPACE - 1) t.Backing
-        let c7 = View.slice (7 * REL_ROW_VSPACE) (8 * REL_ROW_VSPACE - 1) t.Backing
+    let v = t.ColVSpaceElems
+    if v >= 1 && v <= VM_VSPACE_MAX && t.Backing.Length = 8 * v then
+        let c0 = View.slice (0 * v) (1 * v - 1) t.Backing
+        let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
+        let c2 = View.slice (2 * v) (3 * v - 1) t.Backing
+        let c3 = View.slice (3 * v) (4 * v - 1) t.Backing
+        let c4 = View.slice (4 * v) (5 * v - 1) t.Backing
+        let c5 = View.slice (5 * v) (6 * v - 1) t.Backing
+        let c6 = View.slice (6 * v) (7 * v - 1) t.Backing
+        let c7 = View.slice (7 * v) (8 * v - 1) t.Backing
         { Parent = c0; Rank = c1; CtorTag = c2; CtorNode = c3; BoolVal = c4; IntHas = c5; IntVal = c6; Ast = c7 }
     else
         let e0 : int array = Array.zeroCreate 0
@@ -469,12 +496,13 @@ type EgIdxSoA : struct(alignment = CacheLine) = {
 )
 
 let makeEgIdxColumns (t: VmSoaTable) : EgIdxSoA =
-    if t.ColVSpaceElems = REL_ROW_VSPACE && t.Backing.Length = 5 * REL_ROW_VSPACE then
-        let c0 = View.slice (0 * REL_ROW_VSPACE) (1 * REL_ROW_VSPACE - 1) t.Backing
-        let c1 = View.slice (1 * REL_ROW_VSPACE) (2 * REL_ROW_VSPACE - 1) t.Backing
-        let c2 = View.slice (2 * REL_ROW_VSPACE) (3 * REL_ROW_VSPACE - 1) t.Backing
-        let c3 = View.slice (3 * REL_ROW_VSPACE) (4 * REL_ROW_VSPACE - 1) t.Backing
-        let c4 = View.slice (4 * REL_ROW_VSPACE) (5 * REL_ROW_VSPACE - 1) t.Backing
+    let v = t.ColVSpaceElems
+    if v >= 1 && v <= VM_VSPACE_MAX && t.Backing.Length = 5 * v then
+        let c0 = View.slice (0 * v) (1 * v - 1) t.Backing
+        let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
+        let c2 = View.slice (2 * v) (3 * v - 1) t.Backing
+        let c3 = View.slice (3 * v) (4 * v - 1) t.Backing
+        let c4 = View.slice (4 * v) (5 * v - 1) t.Backing
         { UseHead = c0; ClassNext = c1; ClassSize = c2; DirtySnap = c3; HashSlot = c4 }
     else
         let e0 : int array = Array.zeroCreate 0
@@ -495,10 +523,11 @@ type EgProofSoA : struct(alignment = CacheLine) = {
 )
 
 let makeEgPfColumns (t: VmSoaTable) : EgProofSoA =
-    if t.ColVSpaceElems = REL_ROW_VSPACE && t.Backing.Length = 3 * REL_ROW_VSPACE then
-        let c0 = View.slice (0 * REL_ROW_VSPACE) (1 * REL_ROW_VSPACE - 1) t.Backing
-        let c1 = View.slice (1 * REL_ROW_VSPACE) (2 * REL_ROW_VSPACE - 1) t.Backing
-        let c2 = View.slice (2 * REL_ROW_VSPACE) (3 * REL_ROW_VSPACE - 1) t.Backing
+    let v = t.ColVSpaceElems
+    if v >= 1 && v <= VM_VSPACE_MAX && t.Backing.Length = 3 * v then
+        let c0 = View.slice (0 * v) (1 * v - 1) t.Backing
+        let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
+        let c2 = View.slice (2 * v) (3 * v - 1) t.Backing
         { PfSrc = c0; PfDst = c1; PfKind = c2 }
     else
         let e0 : int array = Array.zeroCreate 0
@@ -515,9 +544,10 @@ type EgTrailSoA : struct(alignment = CacheLine) = {
 )
 
 let makeEgTrColumns (t: VmSoaTable) : EgTrailSoA =
-    if t.ColVSpaceElems = REL_INDEX_VSPACE && t.Backing.Length = 2 * REL_INDEX_VSPACE then
-        let c0 = View.slice (0 * REL_INDEX_VSPACE) (1 * REL_INDEX_VSPACE - 1) t.Backing
-        let c1 = View.slice (1 * REL_INDEX_VSPACE) (2 * REL_INDEX_VSPACE - 1) t.Backing
+    let v = t.ColVSpaceElems
+    if v >= 1 && v <= VM_VSPACE_MAX && t.Backing.Length = 2 * v then
+        let c0 = View.slice (0 * v) (1 * v - 1) t.Backing
+        let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
         { Slot = c0; OldVal = c1 }
     else
         let e0 : int array = Array.zeroCreate 0
@@ -533,9 +563,10 @@ type EgWlSoA : struct(alignment = CacheLine) = {
 )
 
 let makeEgWlColumns (t: VmSoaTable) : EgWlSoA =
-    if t.ColVSpaceElems = REL_ROW_VSPACE && t.Backing.Length = 2 * REL_ROW_VSPACE then
-        let c0 = View.slice (0 * REL_ROW_VSPACE) (1 * REL_ROW_VSPACE - 1) t.Backing
-        let c1 = View.slice (1 * REL_ROW_VSPACE) (2 * REL_ROW_VSPACE - 1) t.Backing
+    let v = t.ColVSpaceElems
+    if v >= 1 && v <= VM_VSPACE_MAX && t.Backing.Length = 2 * v then
+        let c0 = View.slice (0 * v) (1 * v - 1) t.Backing
+        let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
         { U = c0; V = c1 }
     else
         let e0 : int array = Array.zeroCreate 0
@@ -551,9 +582,10 @@ type EgVarGenSoA : struct(alignment = CacheLine) = {
 )
 
 let makeEgVarGenColumns (t: VmSoaTable) : EgVarGenSoA =
-    if t.ColVSpaceElems = REL_SMALL_VSPACE && t.Backing.Length = 2 * REL_SMALL_VSPACE then
-        let c0 = View.slice (0 * REL_SMALL_VSPACE) (1 * REL_SMALL_VSPACE - 1) t.Backing
-        let c1 = View.slice (1 * REL_SMALL_VSPACE) (2 * REL_SMALL_VSPACE - 1) t.Backing
+    let v = t.ColVSpaceElems
+    if v >= 1 && v <= VM_VSPACE_MAX && t.Backing.Length = 2 * v then
+        let c0 = View.slice (0 * v) (1 * v - 1) t.Backing
+        let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
         { Key = c0; Val = c1 }
     else
         let e0 : int array = Array.zeroCreate 0
@@ -569,9 +601,10 @@ type EgHashSoA : struct(alignment = CacheLine) = {
 )
 
 let makeEgHashColumns (t: VmSoaTable) : EgHashSoA =
-    if t.ColVSpaceElems = REL_LARGE_INDEX_VSPACE && t.Backing.Length = 2 * REL_LARGE_INDEX_VSPACE then
-        let c0 = View.slice (0 * REL_LARGE_INDEX_VSPACE) (1 * REL_LARGE_INDEX_VSPACE - 1) t.Backing
-        let c1 = View.slice (1 * REL_LARGE_INDEX_VSPACE) (2 * REL_LARGE_INDEX_VSPACE - 1) t.Backing
+    let v = t.ColVSpaceElems
+    if v >= 1 && v <= VM_VSPACE_MAX && t.Backing.Length = 2 * v then
+        let c0 = View.slice (0 * v) (1 * v - 1) t.Backing
+        let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
         { HashKey = c0; HashNode = c1 }
     else
         let e0 : int array = Array.zeroCreate 0
@@ -587,17 +620,19 @@ type EgUseSoA : struct(alignment = CacheLine) = {
 )
 
 let makeEgUseColumns (t: VmSoaTable) : EgUseSoA =
-    if t.ColVSpaceElems = VM_VSPACE_LARGE && t.Backing.Length = 2 * VM_VSPACE_LARGE then
-        let c0 = View.slice (0 * VM_VSPACE_LARGE) (1 * VM_VSPACE_LARGE - 1) t.Backing
-        let c1 = View.slice (1 * VM_VSPACE_LARGE) (2 * VM_VSPACE_LARGE - 1) t.Backing
+    let v = t.ColVSpaceElems
+    if v >= 1 && v <= VM_VSPACE_MAX && t.Backing.Length = 2 * v then
+        let c0 = View.slice (0 * v) (1 * v - 1) t.Backing
+        let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
         { EgUseNode = c0; EgUseNext = c1 }
     else
         let e0 : int array = Array.zeroCreate 0
         let e1 : int array = Array.zeroCreate 0
         { EgUseNode = View.ofArray e0; EgUseNext = View.ofArray e1 }
 
-type RelEnvStore : struct =
+type RelEnvStore =
     { Raw: int array
+      Paths: PhgDistanceClosure
       EdgeTbl: VmSoaTable
       Edge: RelEdgeSoA
       SubTbl: VmSoaTable
@@ -620,35 +655,35 @@ type RelEnvStore : struct =
       RgEdge: RelGraphEdgeSoA
       RgHtTbl: VmSoaTable
       RgHt: View<int>
-      EgCoreTbl: VmSoaTable
-      EgCore: EgNodeCoreSoA
-      EgUTbl: VmSoaTable
-      EgU: EgNodeUnionSoA
-      EgIdxTbl: VmSoaTable
-      EgIdx: EgIdxSoA
-      EgPfTbl: VmSoaTable
-      EgPf: EgProofSoA
-      EgTrTbl: VmSoaTable
-      EgTr: EgTrailSoA
-      EgWlTbl: VmSoaTable
-      EgWl: EgWlSoA
-      EgVarGenTbl: VmSoaTable
-      EgVarGen: EgVarGenSoA
-      EgHypTbl: VmSoaTable
-      EgHyp: View<int>
-      EgDirtyTbl: VmSoaTable
-      EgDirty: View<int>
-      EgHashTbl: VmSoaTable
-      EgHash: EgHashSoA
-      EgUseTbl: VmSoaTable
-      EgUseNode: View<int>
-      EgUseNext: View<int>
+      mutable EgCoreTbl: VmSoaTable
+      mutable EgCore: EgNodeCoreSoA
+      mutable EgUTbl: VmSoaTable
+      mutable EgU: EgNodeUnionSoA
+      mutable EgIdxTbl: VmSoaTable
+      mutable EgIdx: EgIdxSoA
+      mutable EgPfTbl: VmSoaTable
+      mutable EgPf: EgProofSoA
+      mutable EgTrTbl: VmSoaTable
+      mutable EgTr: EgTrailSoA
+      mutable EgWlTbl: VmSoaTable
+      mutable EgWl: EgWlSoA
+      mutable EgVarGenTbl: VmSoaTable
+      mutable EgVarGen: EgVarGenSoA
+      mutable EgHypTbl: VmSoaTable
+      mutable EgHyp: View<int>
+      mutable EgDirtyTbl: VmSoaTable
+      mutable EgDirty: View<int>
+      mutable EgHashTbl: VmSoaTable
+      mutable EgHash: EgHashSoA
+      mutable EgUseTbl: VmSoaTable
+      mutable EgUseNode: View<int>
+      mutable EgUseNext: View<int>
       CutSatBase: CutSatStore
       CutSatWork: CutSatStore
       CutSatSplit0: CutSatStore
       CutSatSplit1: CutSatStore }
 
-let relEnvStoreCreate (_cap: int) : RelEnvStore =
+let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
     ensure fun r -> r.Raw.Length >= REL_LIA_ALLOC_LEN
     let raw : int array = Array.zeroCreate REL_LIA_ALLOC_LEN
     let edgeTbl = vmTableCreate 4 REL_ROW_VSPACE 1024
@@ -658,9 +693,9 @@ let relEnvStoreCreate (_cap: int) : RelEnvStore =
     let vProvTbl = vmTableCreate 6 REL_SMALL_VSPACE 512
     let linTbl = vmTableCreate 1 VM_VSPACE_LARGE 5120
     let qfTbl = vmTableCreate 1 VM_VSPACE_STD 1024
-    let rgNodeTbl = vmTableCreate 4 REL_ROW_VSPACE 512
+    let rgNodeTbl = vmTableCreate 5 REL_ROW_VSPACE 512
     let rgWorkTbl = vmTableCreate 6 REL_ROW_VSPACE 512
-    let rgEdgeTbl = vmTableCreate 4 REL_LARGE_INDEX_VSPACE 2048
+    let rgEdgeTbl = vmTableCreate 6 REL_LARGE_INDEX_VSPACE 2048
     let rgHtTbl = vmTableCreate 1 REL_INDEX_VSPACE 1024
     let egCoreTbl = vmTableCreate 8 REL_ROW_VSPACE 2048
     let egUTbl = vmTableCreate 8 REL_ROW_VSPACE 2048
@@ -685,6 +720,7 @@ let relEnvStoreCreate (_cap: int) : RelEnvStore =
     if feTblEnsure egHashTbl 4096 then raw.[egHdrIdx EgHeaderSlot.HashCap] <- 4096
     let useCols = makeEgUseColumns egUseTbl
     { Raw = raw
+      Paths = phgDistances journal
       EdgeTbl = edgeTbl
       Edge = makeEdgeColumns edgeTbl
       SubTbl = subTbl
@@ -734,6 +770,11 @@ let relEnvStoreCreate (_cap: int) : RelEnvStore =
       CutSatWork = pkCutSatStoreCreate ()
       CutSatSplit0 = pkCutSatStoreCreate ()
       CutSatSplit1 = pkCutSatStoreCreate () }
+
+/// Independent proof witnesses have no enclosing compiler revision.
+let relEnvStoreCreate (cap: int) : RelEnvStore =
+    ensure fun r -> r.Raw.Length >= REL_LIA_ALLOC_LEN
+    relEnvStoreWithJournal (phgNewJournal ()) cap
 
 /// Between functions, after retiring the fact counts, discard rows and restore the warm indexes.
 let relEnvStoreTrim (r: RelEnvStore) : unit =
@@ -816,10 +857,144 @@ let relEnvStoreRelease (r: RelEnvStore) : unit =
     pkCutSatStoreRelease r.CutSatSplit0
     pkCutSatStoreRelease r.CutSatSplit1
 
+/// Ensure a 1-column E-graph table has at least `rows` committed elements, reallocating past its initial virtual stride if needed.
+/// @spec-rule: rule.saturation.unbounded@0239
+let egGrowTableIfNeeded (t: VmSoaTable) (rows: int) (liveRows: int) : VmSoaTable =
+    if rows <= 0 || feTblEnsure t rows then t
+    elif t.Meta.Length >= VM_META_LEN && liveRows >= 0 then vmTableRealloc t rows liveRows
+    else t
+
+let egSoleColView (t: VmSoaTable) : View<int> =
+    if t.ColVSpaceElems >= 1 then feTblSoleCol t t.ColVSpaceElems
+    else View.ofArray (Array.zeroCreate 0)
+
+/// @spec-rule: rule.saturation.unbounded@0239
 let egEnsureNodeRows (eg: RelEnvStore) (rows: int) : bool =
-    feTblEnsure eg.EgCoreTbl rows && feTblEnsure eg.EgUTbl rows &&
-    feTblEnsure eg.EgIdxTbl rows && feTblEnsure eg.EgPfTbl rows &&
-    feTblEnsure eg.EgDirtyTbl ((rows + 63) >>> 6)
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    if rows < 0 then false
+    else
+        let liveCnt = max 0 eg.Raw.[egHdrIdx EgHeaderSlot.Cnt]
+        let dirtyNeed = (rows + 63) >>> 6
+        let dirtyLive = (liveCnt + 63) >>> 6
+        if not (feTblEnsure eg.EgCoreTbl rows) then
+            let next = egGrowTableIfNeeded eg.EgCoreTbl rows liveCnt
+            if feTblCap next >= rows then
+                eg.EgCoreTbl <- next
+                eg.EgCore <- makeEgCoreColumns next
+        if not (feTblEnsure eg.EgUTbl rows) then
+            let next = egGrowTableIfNeeded eg.EgUTbl rows liveCnt
+            if feTblCap next >= rows then
+                eg.EgUTbl <- next
+                eg.EgU <- makeEgUColumns next
+        if not (feTblEnsure eg.EgIdxTbl rows) then
+            let next = egGrowTableIfNeeded eg.EgIdxTbl rows liveCnt
+            if feTblCap next >= rows then
+                eg.EgIdxTbl <- next
+                eg.EgIdx <- makeEgIdxColumns next
+        if not (feTblEnsure eg.EgPfTbl rows) then
+            let next = egGrowTableIfNeeded eg.EgPfTbl rows liveCnt
+            if feTblCap next >= rows then
+                eg.EgPfTbl <- next
+                eg.EgPf <- makeEgPfColumns next
+        if not (feTblEnsure eg.EgDirtyTbl dirtyNeed) then
+            let next = egGrowTableIfNeeded eg.EgDirtyTbl dirtyNeed dirtyLive
+            if feTblCap next >= dirtyNeed then
+                eg.EgDirtyTbl <- next
+                eg.EgDirty <- egSoleColView next
+        feTblCap eg.EgCoreTbl >= rows && feTblCap eg.EgUTbl >= rows &&
+        feTblCap eg.EgIdxTbl >= rows && feTblCap eg.EgPfTbl >= rows &&
+        feTblCap eg.EgDirtyTbl >= dirtyNeed &&
+        eg.EgCore.Kind.Length >= rows && eg.EgU.Parent.Length >= rows &&
+        eg.EgIdx.UseHead.Length >= rows && eg.EgPf.PfSrc.Length >= rows &&
+        eg.EgDirty.Length >= dirtyNeed
+
+/// @spec-rule: rule.saturation.unbounded@0239
+let egEnsureHashTableSlots (eg: RelEnvStore) (slots: int) : bool =
+    if slots < 0 then false
+    else
+        if not (feTblEnsure eg.EgHashTbl slots) then
+            let next = egGrowTableIfNeeded eg.EgHashTbl slots 0
+            if feTblCap next >= slots then
+                eg.EgHashTbl <- next
+                eg.EgHash <- makeEgHashColumns next
+        feTblCap eg.EgHashTbl >= slots && eg.EgHash.HashKey.Length >= slots && eg.EgHash.HashNode.Length >= slots
+
+/// @spec-rule: rule.saturation.unbounded@0239
+let egEnsureUseRows (eg: RelEnvStore) (rows: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    if rows < 0 then false
+    else
+        let liveUse = max 0 eg.Raw.[egHdrIdx EgHeaderSlot.UseCnt]
+        if not (feTblEnsure eg.EgUseTbl rows) then
+            let next = egGrowTableIfNeeded eg.EgUseTbl rows liveUse
+            if feTblCap next >= rows then
+                let cols = makeEgUseColumns next
+                eg.EgUseTbl <- next
+                eg.EgUseNode <- cols.EgUseNode
+                eg.EgUseNext <- cols.EgUseNext
+        feTblCap eg.EgUseTbl >= rows && eg.EgUseNode.Length >= rows && eg.EgUseNext.Length >= rows
+
+/// @spec-rule: rule.saturation.unbounded@0239
+let egEnsureTrailRows (eg: RelEnvStore) (rows: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    if rows < 0 then false
+    else
+        let liveTr = max 0 eg.Raw.[egHdrIdx EgHeaderSlot.TrailTop]
+        if not (feTblEnsure eg.EgTrTbl rows) then
+            let next = egGrowTableIfNeeded eg.EgTrTbl rows liveTr
+            if feTblCap next >= rows then
+                eg.EgTrTbl <- next
+                eg.EgTr <- makeEgTrColumns next
+        feTblCap eg.EgTrTbl >= rows && eg.EgTr.Slot.Length >= rows && eg.EgTr.OldVal.Length >= rows
+
+/// @spec-rule: rule.saturation.unbounded@0239
+let egEnsureWlRows (eg: RelEnvStore) (rows: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    if rows < 0 then false
+    else
+        let liveWl = max 0 eg.Raw.[egHdrIdx EgHeaderSlot.WlCnt]
+        if not (feTblEnsure eg.EgWlTbl rows) then
+            let next = egGrowTableIfNeeded eg.EgWlTbl rows liveWl
+            if feTblCap next >= rows then
+                eg.EgWlTbl <- next
+                eg.EgWl <- makeEgWlColumns next
+        feTblCap eg.EgWlTbl >= rows && eg.EgWl.U.Length >= rows && eg.EgWl.V.Length >= rows
+
+/// @spec-rule: rule.saturation.unbounded@0239
+let egEnsureVarGenRows (eg: RelEnvStore) (rows: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    if rows < 0 then false
+    else
+        let liveVg = max 0 eg.Raw.[egHdrIdx EgHeaderSlot.VarGenCnt]
+        if not (feTblEnsure eg.EgVarGenTbl rows) then
+            let next = egGrowTableIfNeeded eg.EgVarGenTbl rows liveVg
+            if feTblCap next >= rows then
+                eg.EgVarGenTbl <- next
+                eg.EgVarGen <- makeEgVarGenColumns next
+        feTblCap eg.EgVarGenTbl >= rows && eg.EgVarGen.Key.Length >= rows && eg.EgVarGen.Val.Length >= rows
+
+/// @spec-rule: rule.saturation.unbounded@0239
+let egEnsureHypRows (eg: RelEnvStore) (rows: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    if rows < 0 then false
+    else
+        let liveHyp = max 0 eg.Raw.[egHdrIdx EgHeaderSlot.HypCnt]
+        if not (feTblEnsure eg.EgHypTbl rows) then
+            let next = egGrowTableIfNeeded eg.EgHypTbl rows liveHyp
+            if feTblCap next >= rows then
+                eg.EgHypTbl <- next
+                eg.EgHyp <- egSoleColView next
+        feTblCap eg.EgHypTbl >= rows && eg.EgHyp.Length >= rows
+
+/// Ensure destination E-graph tables can receive a snapshot restore or copy of the given row counts.
+/// @spec-rule: rule.saturation.unbounded@0239
+let egEnsureSnapshotTables (eg: RelEnvStore) (egCnt: int) (hypCnt: int) (wlCnt: int) (trailCnt: int) (vgCnt: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    (egCnt <= 0 || egEnsureNodeRows eg egCnt) &&
+    (hypCnt <= 0 || egEnsureHypRows eg hypCnt) &&
+    (wlCnt <= 0 || egEnsureWlRows eg wlCnt) &&
+    (trailCnt <= 0 || egEnsureTrailRows eg trailCnt) &&
+    (vgCnt <= 0 || egEnsureVarGenRows eg vgCnt)
 
 let egClearHash (eg: RelEnvStore) (slots: int) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN && slots >= 0 && slots <= eg.EgHash.HashKey.Length && slots <= eg.EgHash.HashNode.Length)
@@ -891,8 +1066,9 @@ let egTrailRoom (eg: RelEnvStore) (writes: int) : bool =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let top = eg.Raw.[(egHdrIdx EgHeaderSlot.TrailTop)]
     eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)] <= 0 ||
-    (top >= 0 && writes >= 0 && top <= eg.EgTr.Slot.Length - writes &&
-     top <= eg.EgTr.OldVal.Length - writes && feTblEnsure eg.EgTrTbl (top + writes))
+    (top >= 0 && writes >= 0 && top <= VM_VSPACE_MAX - writes &&
+     egEnsureTrailRows eg (top + writes) &&
+     top <= eg.EgTr.Slot.Length - writes && top <= eg.EgTr.OldVal.Length - writes)
 
 let egTrailSet (eg: RelEnvStore) (col: EgTrailColumn) (row: int) (newVal: int) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
@@ -923,7 +1099,7 @@ let egFind (eg: RelEnvStore) (id: int) : int =
         let mutable cur = id
         let mutable p = egU.Parent.[cur]
         let mutable guard = 0
-        while p <> cur && guard < 64 do
+        while p <> cur && guard < eg.Raw.[egHdrIdx EgHeaderSlot.Cnt] do
             cur <- p
             p <- egU.Parent.[cur]
             guard <- guard + 1
@@ -940,7 +1116,7 @@ let egPushWl (eg: RelEnvStore) (a: int) (b: int) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let c = eg.Raw.[(egHdrIdx EgHeaderSlot.WlCnt)]
     if a >= 0 && b >= 0 then
-        if c >= 0 && feTblEnsure eg.EgWlTbl (c + 1) then
+        if c >= 0 && egEnsureWlRows eg (c + 1) then
             let wl = eg.EgWl
             wl.U.[c] <- a
             wl.V.[c] <- b
@@ -1031,23 +1207,22 @@ let egHashInsert (eg: RelEnvStore) (nodeId: int) (h: int) : unit =
             probes <- probes + 1
 
 let egHashSize (nodes: int) : int =
-    ensure fun r -> r >= 4096 && r <= 16777216 && (nodes < 0 || nodes > 8388608 || r >= 2 * nodes)
+    ensure fun r -> r >= 4096 && r <= VM_VSPACE_MAX && (nodes < 0 || nodes > VM_VSPACE_MAX / 2 || r >= 2 * nodes)
     if nodes <= 2048 then 4096
-    elif nodes > 8388608 then 16777216
+    elif nodes > VM_VSPACE_MAX / 2 then VM_VSPACE_MAX
     else
         let mutable slots = 4096
-        while slots < 2 * nodes && slots < 16777216 do
-            invariant (4096 <= slots && slots <= 16777216)
-            slots <- if slots >= 8388608 then 16777216 else slots * 2
-        if slots >= 2 * nodes then slots else 16777216
+        while slots < 2 * nodes && slots < VM_VSPACE_MAX do
+            invariant (4096 <= slots && slots <= VM_VSPACE_MAX)
+            slots <- if slots >= VM_VSPACE_MAX / 2 then VM_VSPACE_MAX else slots * 2
+        if slots >= 2 * nodes then slots else VM_VSPACE_MAX
 
 let egRehashSwiss (eg: RelEnvStore) (slots: int) : bool =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
     if cnt < 0 || cnt > eg.EgIdx.HashSlot.Length || cnt > eg.EgCore.Hash.Length ||
-       slots < 4096 || (slots &&& (slots - 1)) <> 0 || cnt > slots / 2 ||
-       slots > eg.EgHash.HashKey.Length || slots > eg.EgHash.HashNode.Length ||
-       not (feTblEnsure eg.EgHashTbl slots) then false
+       slots < 4096 || slots > VM_VSPACE_MAX || (slots &&& (slots - 1)) <> 0 || cnt > slots / 2 ||
+       not (egEnsureHashTableSlots eg slots) || slots > eg.EgHash.HashKey.Length || slots > eg.EgHash.HashNode.Length then false
     else
         egClearHash eg slots
         let mutable i = 0
@@ -1061,14 +1236,14 @@ let egRehashSwiss (eg: RelEnvStore) (slots: int) : bool =
 let egRehashWrapped (eg: RelEnvStore) : bool =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let slots = eg.Raw.[(egHdrIdx EgHeaderSlot.HashCap)]
-    let next = if slots <= eg.EgHash.HashKey.Length / 2 then 2 * slots else slots
+    let next = if slots <= VM_VSPACE_MAX / 2 then 2 * slots else slots
     egRehashSwiss eg next
 
 let egEnsureHashRows (eg: RelEnvStore) (nodes: int) : bool =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let slots = eg.Raw.[(egHdrIdx EgHeaderSlot.HashCap)]
-    nodes >= 0 && nodes <= 8388608 && nodes <= eg.EgHash.HashKey.Length / 2 &&
-    (slots >= 4096 && nodes <= slots / 2 || egRehashSwiss eg (egHashSize nodes))
+    nodes >= 0 && nodes <= VM_VSPACE_MAX / 2 &&
+    ((slots >= 4096 && nodes <= slots / 2 && slots <= eg.EgHash.HashKey.Length) || egRehashSwiss eg (egHashSize nodes))
 
 let egHashRemove (eg: RelEnvStore) (nodeId: int) : unit =
     let slot = eg.EgIdx.HashSlot.[nodeId]
@@ -1079,9 +1254,6 @@ let egHashRemove (eg: RelEnvStore) (nodeId: int) : unit =
 
 let egInternRaw (eg: RelEnvStore) (kind: int) (symV: int) (arity: int) (a0: int) (a1: int) (a2: int) (a3: int) (astN: int) : int =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
-    let egCore = eg.EgCore
-    let egU = eg.EgU
-    let egIdx = eg.EgIdx
     let rawC0 = if arity >= 1 then egFind eg a0 else -1
     let rawC1 = if arity >= 2 then egFind eg a1 else -1
     let swapC = arity = 2 && egIsCommBinop kind symV && rawC0 > rawC1
@@ -1096,7 +1268,7 @@ let egInternRaw (eg: RelEnvStore) (kind: int) (symV: int) (arity: int) (a0: int)
        (arity >= 2 && (c1 < 0 || c1 >= live)) || (arity >= 3 && (c2 < 0 || c2 >= live)) ||
        (arity >= 4 && (c3 < 0 || c3 >= live)) then -1
     elif existing >= 0 then
-        if astN >= 0 && egU.Ast.[existing] < 0 then
+        if astN >= 0 && eg.EgU.Ast.[existing] < 0 then
             egTrailSet eg EgTrailColumn.Ast existing astN
             eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] + 1
         existing
@@ -1106,11 +1278,14 @@ let egInternRaw (eg: RelEnvStore) (kind: int) (symV: int) (arity: int) (a0: int)
         let needUse = arity
         let slots = eg.Raw.[(egHdrIdx EgHeaderSlot.HashCap)]
         if cnt < 0 || useCnt0 < 0 || not (egEnsureNodeRows eg (cnt + 1)) ||
-           not (feTblEnsure eg.EgUseTbl (useCnt0 + needUse)) || not (egEnsureHashRows eg (cnt + 1)) ||
+           not (egEnsureUseRows eg (useCnt0 + needUse)) || not (egEnsureHashRows eg (cnt + 1)) ||
            (existing = -2 && slots = eg.Raw.[(egHdrIdx EgHeaderSlot.HashCap)] && not (egRehashWrapped eg)) then
             eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] + 1
             -1
         else
+            let egCore = eg.EgCore
+            let egU = eg.EgU
+            let egIdx = eg.EgIdx
             if (cnt &&& 63) = 0 then eg.EgDirty.[cnt >>> 6] <- 0
             egCore.Kind.[cnt] <- kind
             egCore.Sym.[cnt] <- symV
@@ -1165,10 +1340,6 @@ let egInternRaw (eg: RelEnvStore) (kind: int) (symV: int) (arity: int) (a0: int)
             eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] + 1
             cnt
 
-/// Opt 2a: SSA Variable & Field Generations — isolates mutated variables/fields in E-graph without wiping unrelated equalities.
-let egVarSym (vh: int) (gen: int) : int =
-    if gen = 0 then vh else pkHashStep (pkHashStep vh 35) gen
-
 let egFieldGenKey (nameH: int) : int =
     pkHashStep nameH 73
 
@@ -1180,23 +1351,25 @@ let egGetVarGen (eg: RelEnvStore) (vh: int) : int =
         let idx = Simd.findEq4 eg.EgVarGen.Key 0 cnt vh
         if idx >= 0 && idx < cnt then eg.EgVarGen.Val.[idx] else 0
 
-/// @spec-rule: rule.mutable-storage.reads-same-value@0040
+/// Each write gets its own revision-local sequence, even across rollback.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.identity@0239
 let egBumpVarGen (eg: RelEnvStore) (vh: int) : bool =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     if vh = 0 then true
-    elif not (egTrailRoom eg 2) then false
+    elif eg.Raw.[egHdrIdx EgHeaderSlot.VarGenSeq] = 9223372036854775807 || not (egTrailRoom eg 2) then false
     else
         let vg = eg.EgVarGen
         let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)]
         let idx = if cnt > 0 then Simd.findEq4 vg.Key 0 cnt vh else -1
         if idx >= 0 && idx < cnt then
-            egTrailSet eg EgTrailColumn.VarGenVal idx (vg.Val.[idx] + 1)
+            egTrailSet eg EgTrailColumn.VarGenVal idx (eg.Raw.[egHdrIdx EgHeaderSlot.VarGenSeq] + 1)
             eg.Raw.[(egHdrIdx EgHeaderSlot.VarGenSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.VarGenSeq)] + 1
             eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] + 1
             true
-        elif cnt >= 0 && feTblEnsure eg.EgVarGenTbl (cnt + 1) then
-            vg.Key.[cnt] <- vh
-            vg.Val.[cnt] <- 1
+        elif cnt >= 0 && egEnsureVarGenRows eg (cnt + 1) then
+            let vg2 = eg.EgVarGen
+            vg2.Key.[cnt] <- vh
+            vg2.Val.[cnt] <- eg.Raw.[egHdrIdx EgHeaderSlot.VarGenSeq] + 1
             egTrailWrite eg (egHdrIdx EgHeaderSlot.VarGenCnt) (cnt + 1)
             eg.Raw.[(egHdrIdx EgHeaderSlot.VarGenSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.VarGenSeq)] + 1
             eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] + 1
@@ -1204,28 +1377,41 @@ let egBumpVarGen (eg: RelEnvStore) (vh: int) : bool =
         else
             false
 
-let egFieldSym (eg: RelEnvStore) (fh: int) : int =
+/// Keep the storage version as a separate child. A hash bucket or a
+/// truncated counter cannot identify two reads across a write.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.revision@0239
+let egVersion (eg: RelEnvStore) (key: int) : int =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
-    egVarSym fh (egGetVarGen eg (egFieldGenKey fh))
+    let gen = egGetVarGen eg key
+    if gen = 0 then -1
+    else
+        let node = egInternRaw eg (int EgNodeKind.StorageVersion) gen 0 (-1) (-1) (-1) (-1) (-1)
+        if node < 0 then -2 else node
 
 let egInternVar (eg: RelEnvStore) (vh: int) (astTag: int) : int =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
-    let symV = egVarSym vh (egGetVarGen eg vh)
-    egInternRaw eg (int EgNodeKind.Var) symV 0 (-1) (-1) (-1) (-1) astTag
+    let ver = egVersion eg vh
+    egInternRaw eg (int EgNodeKind.Var) vh (if ver = -1 then 0 else 1) ver (-1) (-1) (-1) astTag
 
 let egLookupVar (eg: RelEnvStore) (vh: int) : int =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
-    let symV = egVarSym vh (egGetVarGen eg vh)
-    let h = egNodeHash (int EgNodeKind.Var) symV 0 (-1) (-1) (-1) (-1)
-    let id = egLookupRaw eg (int EgNodeKind.Var) symV 0 (-1) (-1) (-1) (-1) h
-    if id >= 0 then id else -1
+    let gen = egGetVarGen eg vh
+    let ver =
+        if gen = 0 then -1
+        else
+            let k = int EgNodeKind.StorageVersion
+            let h = egNodeHash k gen 0 (-1) (-1) (-1) (-1)
+            egLookupRaw eg k gen 0 (-1) (-1) (-1) (-1) h
+    let arity = if gen = 0 then 0 else 1
+    let h = egNodeHash (int EgNodeKind.Var) vh arity ver (-1) (-1) (-1)
+    let id = egLookupRaw eg (int EgNodeKind.Var) vh arity ver (-1) (-1) (-1) h
+    if id >= 0 && (gen = 0 || ver >= 0) then id else -1
 
 let egFreshSkolem (eg: RelEnvStore) : int =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let seq = eg.Raw.[(egHdrIdx EgHeaderSlot.SkolemSeq)]
     eg.Raw.[(egHdrIdx EgHeaderSlot.SkolemSeq)] <- seq + 1
-    let sh = (1397444428 ^^^ (seq * 16777619))
-    egInternRaw eg (int EgNodeKind.Var) (if sh = 0 then 991 else sh) 0 (-1) (-1) (-1) (-1) (-1)
+    egInternRaw eg (int EgNodeKind.Fresh) seq 0 (-1) (-1) (-1) (-1) (-1)
 
 /// Trail-logged small-to-large union with circular `ClassNext` ring merge, CSR parent use-list splice,
 /// Flatt FMCAD 2022 non-compressed congruence proof-forest recording (`PfSrc`/`PfDst`/`PfKind`),
@@ -1320,10 +1506,10 @@ let egUnionCore (eg: RelEnvStore) (a: int) (b: int) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     egUnionCoreWithReason eg a b 1
 
-/// Helper: walk `u` up non-compressed `egU.Parent` into `outPath.[0..63]` and return path length (`1..64`, or `0` on invalid).
+/// A root path in an acyclic forest contains at most one visit per node.
 let egBuildRootPath (eg: RelEnvStore) (u: int) (cnt: int) (outPath: int array) : int =
-    require (eg.Raw.Length >= EG_TOTAL_LEN && cnt >= 0 && outPath.Length >= 64)
-    ensure fun r -> 0 <= r && r <= 64
+    require (eg.Raw.Length >= EG_TOTAL_LEN && cnt >= 0 && outPath.Length >= cnt)
+    ensure fun r -> 0 <= r && r <= cnt
     let egU = eg.EgU
     if u < 0 || u >= cnt || cnt > feTblCap eg.EgCoreTbl then 0
     else
@@ -1331,36 +1517,46 @@ let egBuildRootPath (eg: RelEnvStore) (u: int) (cnt: int) (outPath: int array) :
         let mutable cu = u
         let mutable doneP = false
         let mutable g = 0
-        while g < 64 && not doneP do
-            invariant (0 <= g && g <= 64 && 0 <= len && len <= g)
-            decreases (64 - g)
+        while g < cnt && not doneP do
+            invariant (0 <= g && g <= cnt && 0 <= len && len <= g)
+            decreases (cnt - g)
             outPath.[len] <- cu
             len <- len + 1
             let pu = egU.Parent.[cu]
-            if pu = cu || pu < 0 || pu >= cnt then doneP <- true
+            if pu = cu then doneP <- true
+            elif pu < 0 || pu >= cnt then g <- cnt - 1
             else cu <- pu
             g <- g + 1
-        len
+        if doneP then len else 0
 
 /// Emit proof-forest edges along `path.[0 .. lcaIdx - 1]` into `outEdges`, queueing Flatt FMCAD 2022 sub-paths
 /// `(nodeX, pSrc)`, `(pDst, parX)`, and congruence child pairs into `(wlU, wlV)`.
-let egExplainEmitChain (eg: RelEnvStore) (cnt: int) (path: int array) (lcaIdx: int) (outEdges: int array) (edgeCntBox: int array) (wlU: int array) (wlV: int array) (wlTopBox: int array) : bool =
-    require (eg.Raw.Length >= EG_TOTAL_LEN && cnt >= 0 && cnt <= feTblCap eg.EgCoreTbl && path.Length >= 64 && 0 <= lcaIdx && lcaIdx < 64 && outEdges.Length >= 384 && edgeCntBox.Length >= 1 && wlU.Length >= 128 && wlV.Length >= 128 && wlTopBox.Length >= 1)
+let egExplainEmitChain (eg: RelEnvStore) (cnt: int) (path: int array) (lcaIdx: int) (outEdges: int array) (edgeCntBox: int array) (wlU: int array) (wlV: int array) (wlTopBox: int array) (seen: bool array) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN && cnt >= 0 && path.Length >= cnt && 0 <= lcaIdx && lcaIdx < cnt && edgeCntBox.Length >= 1 && wlTopBox.Length >= 1 && seen.Length >= cnt)
+    require (cnt <= feTblCap eg.EgCoreTbl)
     let egCore = eg.EgCore
     let egU = eg.EgU
     let egPf = eg.EgPf
     let mutable edgeCnt = edgeCntBox.[0]
     let mutable wlTop = wlTopBox.[0]
-    if edgeCnt < 0 || edgeCnt > 128 || wlTop < 0 || wlTop > 128 then false
+    let slots = min wlU.Length wlV.Length
+    let capacity = outEdges.Length / 3
+    if edgeCnt < 0 || edgeCnt > capacity then false
+    elif wlTop < 0 || wlTop > slots then false
     else
         let mutable ok = true
         let mutable k = 0
         while k < lcaIdx && ok do
-            invariant (0 <= k && k <= lcaIdx && 0 <= edgeCnt && edgeCnt <= 128 && 0 <= wlTop && wlTop <= 128)
+            invariant (0 <= k && k <= lcaIdx)
+            invariant (0 <= edgeCnt && edgeCnt <= capacity)
+            invariant (0 <= wlTop && wlTop <= slots)
             decreases (lcaIdx - k)
             let nodeX = path.[k]
             let parX = path.[k + 1]
-            if nodeX >= 0 && nodeX < cnt && edgeCnt < 128 then
+            if nodeX < 0 || nodeX >= cnt then ok <- false
+            elif seen.[nodeX] then ()
+            elif edgeCnt < capacity then
+                seen.[nodeX] <- true
                 let pSrc = if egPf.PfKind.[nodeX] > 0 && egPf.PfSrc.[nodeX] >= 0 then egPf.PfSrc.[nodeX] else nodeX
                 let pDst = if egPf.PfKind.[nodeX] > 0 && egPf.PfDst.[nodeX] >= 0 then egPf.PfDst.[nodeX] else parX
                 let pKind = if egPf.PfKind.[nodeX] > 0 then egPf.PfKind.[nodeX] else 1
@@ -1369,37 +1565,40 @@ let egExplainEmitChain (eg: RelEnvStore) (cnt: int) (path: int array) (lcaIdx: i
                 outEdges.[edgeCnt * 3 + 2] <- pKind
                 edgeCnt <- edgeCnt + 1
                 // Flatt FMCAD 2022 Algorithm 2: recursively explain sub-paths connecting `nodeX <-> pSrc` and `pDst <-> parX`!
+                let mutable nextTop = wlTop
                 if pSrc <> nodeX then
-                    if wlTop < 128 then
-                        wlU.[wlTop] <- nodeX; wlV.[wlTop] <- pSrc; wlTop <- wlTop + 1
+                    if nextTop < slots then
+                        wlU.[nextTop] <- nodeX; wlV.[nextTop] <- pSrc; nextTop <- nextTop + 1
                     else ok <- false
                 if ok && pDst <> parX then
-                    if wlTop < 128 then
-                        wlU.[wlTop] <- pDst; wlV.[wlTop] <- parX; wlTop <- wlTop + 1
+                    if nextTop < slots then
+                        wlU.[nextTop] <- pDst; wlV.[nextTop] <- parX; nextTop <- nextTop + 1
                     else ok <- false
                 if ok && pKind = 2 && pSrc >= 0 && pSrc < cnt && pDst >= 0 && pDst < cnt && egCore.Arity.[pSrc] = egCore.Arity.[pDst] then
                     let ar = egCore.Arity.[pSrc]
                     if ar = 2 && egIsCommBinop egCore.Kind.[pSrc] egCore.Sym.[pSrc] &&
                        (egFind eg egCore.Arg0.[pSrc] <> egFind eg egCore.Arg0.[pDst] || egFind eg egCore.Arg1.[pSrc] <> egFind eg egCore.Arg1.[pDst]) then
                         if egCore.Arg0.[pSrc] <> egCore.Arg1.[pDst] then
-                            if wlTop < 128 then wlU.[wlTop] <- egCore.Arg0.[pSrc]; wlV.[wlTop] <- egCore.Arg1.[pDst]; wlTop <- wlTop + 1
+                            if nextTop < slots then wlU.[nextTop] <- egCore.Arg0.[pSrc]; wlV.[nextTop] <- egCore.Arg1.[pDst]; nextTop <- nextTop + 1
                             else ok <- false
                         if ok && egCore.Arg1.[pSrc] <> egCore.Arg0.[pDst] then
-                            if wlTop < 128 then wlU.[wlTop] <- egCore.Arg1.[pSrc]; wlV.[wlTop] <- egCore.Arg0.[pDst]; wlTop <- wlTop + 1
+                            if nextTop < slots then wlU.[nextTop] <- egCore.Arg1.[pSrc]; wlV.[nextTop] <- egCore.Arg0.[pDst]; nextTop <- nextTop + 1
                             else ok <- false
                     else
                         if ar >= 1 && egCore.Arg0.[pSrc] <> egCore.Arg0.[pDst] then
-                            if wlTop < 128 then wlU.[wlTop] <- egCore.Arg0.[pSrc]; wlV.[wlTop] <- egCore.Arg0.[pDst]; wlTop <- wlTop + 1
+                            if nextTop < slots then wlU.[nextTop] <- egCore.Arg0.[pSrc]; wlV.[nextTop] <- egCore.Arg0.[pDst]; nextTop <- nextTop + 1
                             else ok <- false
                         if ok && ar >= 2 && egCore.Arg1.[pSrc] <> egCore.Arg1.[pDst] then
-                            if wlTop < 128 then wlU.[wlTop] <- egCore.Arg1.[pSrc]; wlV.[wlTop] <- egCore.Arg1.[pDst]; wlTop <- wlTop + 1
+                            if nextTop < slots then wlU.[nextTop] <- egCore.Arg1.[pSrc]; wlV.[nextTop] <- egCore.Arg1.[pDst]; nextTop <- nextTop + 1
                             else ok <- false
                         if ok && ar >= 3 && egCore.Arg2.[pSrc] <> egCore.Arg2.[pDst] then
-                            if wlTop < 128 then wlU.[wlTop] <- egCore.Arg2.[pSrc]; wlV.[wlTop] <- egCore.Arg2.[pDst]; wlTop <- wlTop + 1
+                            if nextTop < slots then wlU.[nextTop] <- egCore.Arg2.[pSrc]; wlV.[nextTop] <- egCore.Arg2.[pDst]; nextTop <- nextTop + 1
                             else ok <- false
                         if ok && ar >= 4 && egCore.Arg3.[pSrc] <> egCore.Arg3.[pDst] then
-                            if wlTop < 128 then wlU.[wlTop] <- egCore.Arg3.[pSrc]; wlV.[wlTop] <- egCore.Arg3.[pDst]; wlTop <- wlTop + 1
+                            if nextTop < slots then wlU.[nextTop] <- egCore.Arg3.[pSrc]; wlV.[nextTop] <- egCore.Arg3.[pDst]; nextTop <- nextTop + 1
                             else ok <- false
+                if nextTop >= 0 && nextTop <= slots then wlTop <- nextTop
+                else ok <- false
             else ok <- false
             k <- k + 1
         edgeCntBox.[0] <- edgeCnt
@@ -1408,19 +1607,23 @@ let egExplainEmitChain (eg: RelEnvStore) (cnt: int) (path: int array) (lcaIdx: i
 
 /// Flatt FMCAD 2022 Algorithm 2: Extract a linear congruence proof witness connecting `a` and `b`
 /// by walking non-compressed `egU.Parent` to LCA and emitting `(PfSrc, PfDst, PfKind)` triples into `outEdges`.
-/// Returns `true` iff `a` and `b` are provably connected within the 128-edge witness cap.
+/// Every non-root forest node contributes at most one edge and six requests
+/// (both endpoints and up to four congruence arguments). Deduplicate by child.
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.unbounded@0239
 let egExplainLca (eg: RelEnvStore) (a: int) (b: int) (outEdges: int array) (outCnt: int array) : bool =
-    require (eg.Raw.Length >= EG_TOTAL_LEN && outEdges.Length >= 384 && outCnt.Length >= 1)
+    require (eg.Raw.Length >= EG_TOTAL_LEN && outCnt.Length >= 1)
     let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
     outCnt.[0] <- 0
-    if a < 0 || b < 0 || a >= cnt || b >= cnt || cnt > feTblCap eg.EgCoreTbl then false
+    if a < 0 || b < 0 || a >= cnt || b >= cnt || cnt > (9223372036854775807 - 1) / 6 || cnt > feTblCap eg.EgCoreTbl then false
     elif a = b then true
     elif egFind eg a <> egFind eg b then false
     else
-        let wlU : int array = Array.zeroCreate 128
-        let wlV : int array = Array.zeroCreate 128
-        let pathA : int array = Array.zeroCreate 64
-        let pathB : int array = Array.zeroCreate 64
+        let slots = max 1 (1 + 6 * cnt)
+        let seen : bool array = Array.zeroCreate cnt
+        let wlU : int array = Array.zeroCreate slots
+        let wlV : int array = Array.zeroCreate slots
+        let pathA : int array = Array.zeroCreate cnt
+        let pathB : int array = Array.zeroCreate cnt
         let wlTopBox : int array = Array.zeroCreate 1
         let edgeCntBox : int array = Array.zeroCreate 1
         wlU.[0] <- a
@@ -1429,12 +1632,12 @@ let egExplainLca (eg: RelEnvStore) (a: int) (b: int) (outEdges: int array) (outC
         edgeCntBox.[0] <- 0
         let mutable steps = 0
         let mutable ok = true
-        while wlTopBox.[0] > 0 && steps < 128 && ok do
-            invariant (0 <= steps && steps <= 128)
-            decreases (128 - steps)
+        while wlTopBox.[0] > 0 && steps < slots && ok do
+            invariant (0 <= steps && steps <= slots)
+            decreases (slots - steps)
             let top = wlTopBox.[0] - 1
             wlTopBox.[0] <- top
-            if top >= 0 && top < 128 then
+            if top >= 0 && top < slots then
                 let u = wlU.[top]
                 let v = wlV.[top]
                 if u <> v then
@@ -1450,35 +1653,50 @@ let egExplainLca (eg: RelEnvStore) (a: int) (b: int) (outEdges: int array) (outC
                             decreases iA
                             iA <- iA - 1
                             iB <- iB - 1
-                        if not (egExplainEmitChain eg cnt pathA iA outEdges edgeCntBox wlU wlV wlTopBox) then ok <- false
-                        elif not (egExplainEmitChain eg cnt pathB iB outEdges edgeCntBox wlU wlV wlTopBox) then ok <- false
+                        if cnt < 0 || iA < 0 || iA >= pathA.Length || iB < 0 || iB >= pathB.Length then ok <- false
+                        elif cnt > feTblCap eg.EgCoreTbl || not (egExplainEmitChain eg cnt pathA iA outEdges edgeCntBox wlU wlV wlTopBox seen) then ok <- false
+                        elif cnt > feTblCap eg.EgCoreTbl || not (egExplainEmitChain eg cnt pathB iB outEdges edgeCntBox wlU wlV wlTopBox seen) then ok <- false
             else ok <- false
             steps <- steps + 1
         outCnt.[0] <- edgeCntBox.[0]
         ok && wlTopBox.[0] = 0
 
+/// Dirty words must fit both the live bitset and its snapshot before
+/// either propagation or rollback uses them.
+/// @spec-rule: rule.saturation.incomplete@0239
+let egDirtyWords (eg: RelEnvStore) : int =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    ensure fun result -> result >= 0
+    let count = eg.Raw.[egHdrIdx EgHeaderSlot.Cnt]
+    let words = (count + 63) >>> 6
+    if count < 0 || words < 0 || words > feTblCap eg.EgDirtyTbl || words > feTblCap eg.EgIdxTbl then
+        eg.Raw.[egHdrIdx EgHeaderSlot.SatCnt] <- eg.Raw.[egHdrIdx EgHeaderSlot.SatCnt] + 1
+        0
+    else words
+
 /// Zero-alloc amortized congruence closure rebuilding using CSR dirty parent bits + O(1) 4-way SIMD SwissTable lookup.
 let egRebuild (eg: RelEnvStore) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let egCore = eg.EgCore
-    let egWl = eg.EgWl
     let egIdx = eg.EgIdx
     let dirtySnap = egIdx.DirtySnap
-    let mutable rounds = 0
+    // Strict unions reduce the number of classes. Only their affected parents
+    // and newly discovered constructor equalities can enable another round.
+    let initialSat = eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)]
     let mutable progress = true
-    while progress && rounds < 24 do
+    while progress && initialSat = eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] do
         progress <- false
         // 1. Drain merge worklist
         let mutable wlIdx = 0
         while wlIdx < eg.Raw.[(egHdrIdx EgHeaderSlot.WlCnt)] do
-            let u = egWl.U.[wlIdx]
-            let v = egWl.V.[wlIdx]
+            let u = eg.EgWl.U.[wlIdx]
+            let v = eg.EgWl.V.[wlIdx]
             wlIdx <- wlIdx + 1
             if egFind eg u <> egFind eg v then
                 egUnionCore eg u v
                 progress <- true
         eg.Raw.[(egHdrIdx EgHeaderSlot.WlCnt)] <- 0
-        let words = (eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] + 63) >>> 6
+        let words = egDirtyWords eg
         let mutable dirtyAcc = 0
         let mutable wi = 0
         while wi + 4 <= words do
@@ -1528,7 +1746,6 @@ let egRebuild (eg: RelEnvStore) : unit =
                             elif existing <> -2 || egRehashWrapped eg then
                                 egHashInsert eg i nh
                 w <- w + 1
-        rounds <- rounds + 1
     eg.Raw.[(egHdrIdx EgHeaderSlot.Dirty)] <- if progress then 1 else 0
 
 let egEnsureRebuilt (eg: RelEnvStore) : unit =
@@ -1551,9 +1768,8 @@ let egUnion (eg: RelEnvStore) (a: int) (b: int) : unit =
 let egReindexUse (eg: RelEnvStore) (node: int) (child: int) (row: int) : int =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     ensure fun r -> r >= 0
-    if row < 0 then 0
-    elif child >= 0 && child < eg.EgIdx.UseHead.Length && row < eg.EgUseNode.Length &&
-         row < eg.EgUseNext.Length && feTblEnsure eg.EgUseTbl (row + 1) then
+    if row < 0 || row >= VM_VSPACE_MAX then 0
+    elif child >= 0 && child < eg.EgIdx.UseHead.Length && egEnsureUseRows eg (row + 1) then
         eg.EgUseNode.[row] <- node
         eg.EgUseNext.[row] <- eg.EgIdx.UseHead.[child]
         eg.EgIdx.UseHead.[child] <- row
@@ -1575,7 +1791,7 @@ let egReindex (eg: RelEnvStore) : unit =
     let egCore = eg.EgCore
     let egIdx = eg.EgIdx
     let slots = egHashSize cnt
-    if slots <= eg.EgHash.HashKey.Length && slots <= eg.EgHash.HashNode.Length && feTblEnsure eg.EgHashTbl slots then
+    if egEnsureHashTableSlots eg slots && slots <= eg.EgHash.HashKey.Length && slots <= eg.EgHash.HashNode.Length then
         egClearHash eg slots
     else
         eg.Raw.[(egHdrIdx EgHeaderSlot.HashCap)] <- 0
@@ -1648,7 +1864,7 @@ let egMark (eg: RelEnvStore) (markOut: int array) : unit =
 
 let egRollbackLive (eg: RelEnvStore) (mark: int array) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN && mark.Length >= 4)
-    let words = (eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] + 63) >>> 6
+    let words = egDirtyWords eg
     let tr = eg.EgTr
     let targetTop = mark.[1]
     let mutable cur = eg.Raw.[(egHdrIdx EgHeaderSlot.TrailTop)]
@@ -1709,6 +1925,7 @@ let egGetBoolVal (eg: RelEnvStore) (id: int) : int =
     else egU.BoolVal.[egFind eg id]
 
 let egAddBoolHyp (eg: RelEnvStore) (appNode: int) : unit =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
     if appNode >= 0 then
         let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)]
         let mutable dup = false
@@ -1717,221 +1934,16 @@ let egAddBoolHyp (eg: RelEnvStore) (appNode: int) : unit =
             if eg.EgHyp.[i] = appNode then dup <- true
             i <- i + 1
         if not dup then
-            if cnt >= 0 && feTblEnsure eg.EgHypTbl (cnt + 1) then
+            if cnt >= 0 && egEnsureHypRows eg (cnt + 1) then
                 eg.EgHyp.[cnt] <- appNode
                 eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] <- cnt + 1
                 eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] + 1
             else
                 eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] + 1
 
-/// Fail-closed coinductive purity gate for symbolic ADT beta-reduction: forbids mutation, loops,
-/// externs, async/JS, opaque HOFs, and I/O while permitting pure structural recursion (`visFn` cycle guard).
-let rec pkIsPureExprCore (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (visFn: int array) (visCnt: int) (depth: int) : bool =
-    require (visFn.Length >= 32 && 0 <= visCnt && visCnt <= 32)
-    let _sFn = sym.Core.Fn
-    if nid < 0 then true
-    elif depth > 24 then false
-    else
-        let o = nid
-        match toNodeKind ((int ast.Kind.[o])) with
-        | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Float | NodeKind.Qname -> true
-        | NodeKind.Var ->
-            if toVarKind ast.F4.[o].Idx = VarKind.ZeroArgFn then
-                let fi = ast.F5.[o]
-                let fo = fi
-                let fl = _sFn.Flags.[fo]
-                if hasAnyForeignFnFlag fl then false
-                elif hasFnFlag fl FnFlag.Erased then true
-                else
-                    let mutable seen = false
-                    let mutable vi = 0
-                    while vi < visCnt && not seen do
-                        invariant (0 <= vi && vi <= visCnt)
-                        decreases (visCnt - vi)
-                        if visFn.[vi] = fi then seen <- true
-                        vi <- vi + 1
-                    if seen then true
-                    elif visCnt >= 32 then false
-                    else
-                        let dn = _sFn.DeclNode.[fo]
-                        if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
-                            visFn.[visCnt] <- fi
-                            pkIsPureExprCore ast.F5.[dn] ast ex sym visFn (visCnt + 1) (depth + 1)
-                        else false
-            else true
-        | NodeKind.AssignVar | NodeKind.AssignIdx | NodeKind.AssignField | NodeKind.While | NodeKind.For | NodeKind.CeAsyncAll | NodeKind.CeSeqFor -> false
-        | NodeKind.Unary ->
-            pkIsPureExprCore ast.F2.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.ArrLength | NodeKind.TyAnnot ->
-            pkIsPureExprCore ast.F1.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.EnumCast ->
-            pkIsPureExprCore ast.F3.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.Field ->
-            if toFieldKind ast.F4.[o].Idx = FieldKind.ModZeroArgFn then
-                let fi = ast.F5.[o]
-                let fo = fi
-                let fl = _sFn.Flags.[fo]
-                if hasAnyForeignFnFlag fl then false
-                elif hasFnFlag fl FnFlag.Erased then true
-                else
-                    let mutable seen = false
-                    let mutable vi = 0
-                    while vi < visCnt && not seen do
-                        invariant (0 <= vi && vi <= visCnt)
-                        decreases (visCnt - vi)
-                        if visFn.[vi] = fi then seen <- true
-                        vi <- vi + 1
-                    if seen then true
-                    elif visCnt >= 32 then false
-                    else
-                        let dn = _sFn.DeclNode.[fo]
-                        if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
-                            visFn.[visCnt] <- fi
-                            pkIsPureExprCore ast.F5.[dn] ast ex sym visFn (visCnt + 1) (depth + 1)
-                        else false
-            else
-                pkIsPureExprCore ast.F1.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.Index ->
-            pkIsPureExprCore ast.F1.[o].Idx ast ex sym visFn visCnt (depth + 1) && pkIsPureExprCore ast.F2.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.Binop ->
-            pkIsPureExprCore ast.F2.[o].Idx ast ex sym visFn visCnt (depth + 1) && pkIsPureExprCore ast.F3.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.If ->
-            pkIsPureExprCore ast.F1.[o].Idx ast ex sym visFn visCnt (depth + 1) && pkIsPureExprCore ast.F2.[o].Idx ast ex sym visFn visCnt (depth + 1) && pkIsPureExprCore ast.F3.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.Check ->
-            pkIsPureExprCore ast.F2.[o].Idx ast ex sym visFn visCnt (depth + 1) && pkIsPureExprCore ast.F3.[o].Idx ast ex sym visFn visCnt (depth + 1) && pkIsPureExprCore ast.F4.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.Require | NodeKind.Ensure | NodeKind.Invariant | NodeKind.Decreases | NodeKind.Prove -> true
-        | NodeKind.Forall -> pkIsPureExprCore ast.F4.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.LetTup -> pkIsPureExprCore ast.F3.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.DeclRequireLet | NodeKind.DeclProveLet -> pkIsPureExprCore ast.F5.[o] ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.Lambda -> pkIsPureExprCore ast.F3.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.Tuple | NodeKind.Block | NodeKind.ArrLit ->
-            let sStart = ast.F1.[o].Idx
-            let sCnt = ast.F2.[o].Idx
-            let mutable ok = true
-            let mutable i = 0
-            while i < sCnt && ok do
-                if not (pkIsPureExprCore ex.[sStart + i] ast ex sym visFn visCnt (depth + 1)) then ok <- false
-                i <- i + 1
-            ok
-        | NodeKind.Record ->
-            let mutable ok = pkIsPureExprCore ast.F1.[o].Idx ast ex sym visFn visCnt (depth + 1)
-            let fStart = ast.F2.[o].Idx
-            let fCnt = ast.F3.[o].Idx
-            let mutable i = 0
-            while i < fCnt && ok do
-                if not (pkIsPureExprCore ex.[fStart + i * 2 + 1] ast ex sym visFn visCnt (depth + 1)) then ok <- false
-                i <- i + 1
-            ok
-        | NodeKind.Let ->
-            ast.F2.[o].Idx = 0 && pkIsPureExprCore ast.F4.[o].Idx ast ex sym visFn visCnt (depth + 1)
-        | NodeKind.Match ->
-            if not (pkIsPureExprCore ast.F1.[o].Idx ast ex sym visFn visCnt (depth + 1)) then false
-            else
-                let aStart = ast.F2.[o].Idx
-                let aCnt = ast.F3.[o].Idx
-                let mutable ok = true
-                let mutable i = 0
-                while i < aCnt && ok do
-                    let armN = ex.[aStart + i]
-                    if not (pkIsPureExprCore ast.F2.[armN].Idx ast ex sym visFn visCnt (depth + 1)) || not (pkIsPureExprCore ast.F3.[armN].Idx ast ex sym visFn visCnt (depth + 1)) then ok <- false
-                    i <- i + 1
-                ok
-        | NodeKind.Call ->
-            let ck = ast.F4.[o].Idx
-            let aStart = ast.F2.[o].Idx
-            let aCnt = ast.F3.[o].Idx
-            let impure =
-                match toCallKind (ck) with
-                | CallKind.ArrBlit | CallKind.ConWriteln | CallKind.ConWrite | CallKind.ConEwriteln | CallKind.ConEwrite | CallKind.FnIndirect | CallKind.FnLambda | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 | CallKind.JsNowMs | CallKind.PromiseAwait | CallKind.PromiseAwaitResult | CallKind.PromiseResolve | CallKind.CeAsyncAll -> true
-                | _ -> false
-            if impure then false
-            else
-                let mutable ok = true
-                if ck = (int CallKind.User) then
-                    let fi = ast.F5.[o]
-                    let fo = fi
-                    let fl = _sFn.Flags.[fo]
-                    if hasAnyForeignFnFlag fl then ok <- false
-                    elif not (hasFnFlag fl FnFlag.Erased) then
-                        let mutable seen = false
-                        let mutable vi = 0
-                        while vi < visCnt && not seen do
-                            invariant (0 <= vi && vi <= visCnt)
-                            decreases (visCnt - vi)
-                            if visFn.[vi] = fi then seen <- true
-                            vi <- vi + 1
-                        if not seen then
-                            if visCnt >= 32 then ok <- false
-                            else
-                                let dn = _sFn.DeclNode.[fo]
-                                if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
-                                    visFn.[visCnt] <- fi
-                                    if not (pkIsPureExprCore ast.F5.[dn] ast ex sym visFn (visCnt + 1) (depth + 1)) then ok <- false
-                                else ok <- false
-                elif ck = (int CallKind.ArrInit) || ck = (int CallKind.ArrMap) || ck = (int CallKind.ArrFilter) || ck = (int CallKind.ArrExists) || ck = (int CallKind.ListMap) || ck = (int CallKind.ListFilter) || ck = (int CallKind.ListExists) then
-                    let cbIdx = if ck = (int CallKind.ArrInit) then 1 else 0
-                    if aCnt <= cbIdx then ok <- false
-                    else
-                        let cbN = ex.[aStart + cbIdx]
-                        if cbN < 0 then ok <- false
-                        else
-                            let cbK = (int ast.Kind.[cbN])
-                            if cbK = (int NodeKind.Lambda) then
-                                if not (pkIsPureExprCore ast.F3.[cbN].Idx ast ex sym visFn visCnt (depth + 1)) then ok <- false
-                            elif cbK = (int NodeKind.Var) && toVarKind ast.F4.[cbN].Idx = VarKind.FnRef then
-                                let cfi = ast.F5.[cbN]
-                                let cfo = cfi
-                                let cfl = _sFn.Flags.[cfo]
-                                if hasAnyForeignFnFlag cfl then ok <- false
-                                elif not (hasFnFlag cfl FnFlag.Erased) then
-                                    let mutable seen = false
-                                    let mutable vi = 0
-                                    while vi < visCnt && not seen do
-                                        invariant (0 <= vi && vi <= visCnt)
-                                        decreases (visCnt - vi)
-                                        if visFn.[vi] = cfi then seen <- true
-                                        vi <- vi + 1
-                                    if not seen then
-                                        if visCnt >= 32 then ok <- false
-                                        else
-                                            let cdn = _sFn.DeclNode.[cfo]
-                                            if cdn >= 0 && (int ast.Kind.[cdn]) = (int NodeKind.DeclFn) then
-                                                visFn.[visCnt] <- cfi
-                                                if not (pkIsPureExprCore ast.F5.[cdn] ast ex sym visFn (visCnt + 1) (depth + 1)) then ok <- false
-                                            else ok <- false
-                            elif cbK = (int NodeKind.Field) && toFieldKind ast.F4.[cbN].Idx = FieldKind.ModFnRef then
-                                let cfi = ast.F5.[cbN]
-                                let cfo = cfi
-                                let cfl = _sFn.Flags.[cfo]
-                                if hasAnyForeignFnFlag cfl then ok <- false
-                                elif not (hasFnFlag cfl FnFlag.Erased) then
-                                    let mutable seen = false
-                                    let mutable vi = 0
-                                    while vi < visCnt && not seen do
-                                        invariant (0 <= vi && vi <= visCnt)
-                                        decreases (visCnt - vi)
-                                        if visFn.[vi] = cfi then seen <- true
-                                        vi <- vi + 1
-                                    if not seen then
-                                        if visCnt >= 32 then ok <- false
-                                        else
-                                            let cdn = _sFn.DeclNode.[cfo]
-                                            if cdn >= 0 && (int ast.Kind.[cdn]) = (int NodeKind.DeclFn) then
-                                                visFn.[visCnt] <- cfi
-                                                if not (pkIsPureExprCore ast.F5.[cdn] ast ex sym visFn (visCnt + 1) (depth + 1)) then ok <- false
-                                            else ok <- false
-                            else ok <- false
-                let mutable i = 0
-                while i < aCnt && ok do
-                    if not (pkIsPureExprCore ex.[aStart + i] ast ex sym visFn visCnt (depth + 1)) then ok <- false
-                    i <- i + 1
-                ok
-        | _ -> false
-
-/// @spec-rule: rule.contract.pure@0031
-let pkIsPureExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
-    let visFn : int array = Array.zeroCreate 32
-    pkIsPureExprCore nid ast ex sym visFn 0 depth
+/// @spec-rule: rule.contract.pure@0031, rule.saturation.projection@0239
+let pkIsPureExpr (nid: int) (ast: AstSoA) : bool =
+    nid >= 0 && nid < ast.Pure.Length && ast.Pure.[nid]
 
 /// Resolve the globally unique constructor tag (`dci >= 0` for DU, `10000..10003` for Option/Result) of a pattern node.
 let egPatCtorTag (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
@@ -1965,6 +1977,61 @@ let egPatCtorTag (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym
             | _ -> -1
         | _ -> -1
 
+/// @spec-rule: rule.premise.arm.pattern-matched@0033, rule.premise.arm.guard-true@0033, rule.premise.arm.earlier-not-selected@0033
+/// The outer tag decides a constructor pattern only when all payloads are irrefutable.
+let pkFlatBinders (start: int) (count: int) (ast: AstSoA) (ex: int array) : bool =
+    let mutable i = 0
+    let mutable ok = true
+    while i < count && ok do
+        let p = ex.[start + i]
+        ok <- p >= 0 && ((int ast.Kind.[p]) = (int NodeKind.PatWild) || ((int ast.Kind.[p]) = (int NodeKind.PatVar) && toPatVarKind ast.F4.[p].Idx = PatVarKind.Bind))
+        i <- i + 1
+    ok
+
+/// Select once for both interning and assumption. An undecided arm blocks all later arms.
+let egSelectArm (nid: int) (sId: int) (sTag: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (keys: int array) (args: int array) (count: int array) : int =
+    require (eg.Raw.Length >= EG_TOTAL_LEN && count.Length > 0)
+    let egCore = eg.EgCore
+    let cNode = egGetCtorNode eg sId
+    let mutable selected = -1
+    let mutable seeking = true
+    let mutable ai = 0
+    while ai < ast.F3.[nid].Idx && seeking do
+        let arm = ex.[ast.F2.[nid].Idx + ai]
+        let pat = ast.F1.[arm].Idx
+        let tag = egPatCtorTag pat src tok ast sym st
+        if tag < 0 || tag = sTag then
+            seeking <- false
+            if pat >= 0 && ast.F2.[arm].Idx < 0 then
+                let kind = toNodeKind (int ast.Kind.[pat])
+                if kind = NodeKind.PatWild || (kind = NodeKind.PatVar && tag >= 0) then
+                    selected <- ast.F3.[arm].Idx
+                elif kind = NodeKind.PatVar && toPatVarKind ast.F4.[pat].Idx = PatVarKind.Bind then
+                    keys.[count.[0]] <- pkTokenKey src tok ast.F1.[pat].Idx
+                    args.[count.[0]] <- sId
+                    count.[0] <- count.[0] + 1
+                    selected <- ast.F3.[arm].Idx
+                elif kind = NodeKind.PatCtor && tag = sTag && cNode >= 0 then
+                    let ps = ast.F2.[pat].Idx
+                    let pc = ast.F3.[pat].Idx
+                    if pc = egCore.Arity.[cNode] && pc <= 4 && pkFlatBinders ps pc ast ex then
+                        let mutable i = 0
+                        while i < pc do
+                            let p = ex.[ps + i]
+                            if (int ast.Kind.[p]) = (int NodeKind.PatVar) then
+                                keys.[count.[0]] <- pkTokenKey src tok ast.F1.[p].Idx
+                                args.[count.[0]] <-
+                                    match i with
+                                    | 0 -> egCore.Arg0.[cNode]
+                                    | 1 -> egCore.Arg1.[cNode]
+                                    | 2 -> egCore.Arg2.[cNode]
+                                    | _ -> egCore.Arg3.[cNode]
+                                count.[0] <- count.[0] + 1
+                            i <- i + 1
+                        selected <- ast.F3.[arm].Idx
+        ai <- ai + 1
+    selected
+
 /// Compile-time check (valid during contract checking, before post-contract layout settlement):
 /// true iff `ty` is a single-field immutable `int` struct carrying a direct type invariant (e.g., `NodeIndex`, `SourceOffset`, `SmallCount`).
 let egIsSingleIntStructTy (sym: SymStore) (ty: int) : bool =
@@ -1986,7 +2053,7 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
     let _sFn = sym.Core.Fn
     let egCore = eg.EgCore
     let egU = eg.EgU
-    if nid < 0 || depth > 24 then -1
+    if nid < 0 || depth > ast.Kind.Length then -1
     else
         let o = nid
         let astTag = if subCnt = 0 then nid else -1
@@ -1996,11 +2063,11 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
             egInternRaw eg (int EgNodeKind.Int) v 0 (-1) (-1) (-1) (-1) astTag
         | NodeKind.Bool ->
             egInternRaw eg (int EgNodeKind.Bool) ast.F1.[o].Idx 0 (-1) (-1) (-1) (-1) astTag
-        | NodeKind.Forall | NodeKind.Param ->
-            egInternRaw eg (int EgNodeKind.Var) (pkSkolemHash nid ast.F1.[o].Idx src tok) 0 (-1) (-1) (-1) (-1) astTag
+        | NodeKind.Forall | NodeKind.Param | NodeKind.Invariant ->
+            egInternRaw eg (int EgNodeKind.Var) (pkSkolemKey nid) 0 (-1) (-1) (-1) (-1) astTag
         | NodeKind.Lambda ->
-            let lh = pkHashAppendLit (pkHashStep 1469598103934665603 (nid + 1)) "#lam"
-            egInternRaw eg (int EgNodeKind.Var) lh 0 (-1) (-1) (-1) (-1) astTag
+            if subCnt <> 0 then -1
+            else egInternRaw eg (int EgNodeKind.Lambda) nid 0 (-1) (-1) (-1) (-1) astTag
         | NodeKind.Var ->
             match toVarKind ast.F4.[o].Idx with
             | VarKind.OptionNone ->
@@ -2021,14 +2088,14 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                     let appId = egInternRaw eg (int EgNodeKind.App) fi 0 (-1) (-1) (-1) (-1) astTag
                     if not (hasAnyForeignFnFlag fl0) && dn >= 0 then
                         let retE = pkBodyExprNode ast.F5.[dn] ast ex
-                        if retE >= 0 && pkIsPureExpr retE ast ex sym 0 then
+                        if retE >= 0 && pkIsPureExpr retE ast then
                             let eArr : int array = Array.zeroCreate 1
                             let uf = egInternExprCore retE eg src tok ast ex sym st eArr eArr 0 (fuel - 1) (depth + 1) true
                             if uf >= 0 then egUnion eg appId uf
                     appId
                 else
                     let nt = ast.F1.[o].Idx
-                    let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                    let vh = pkTokenKey src tok nt
                     let mutable hit = -1
                     let mutable si = subCnt - 1
                     while si >= 0 && hit < 0 do
@@ -2038,7 +2105,7 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                     else egInternVar eg vh astTag
             | _ ->
                 let nt = ast.F1.[o].Idx
-                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let vh = pkTokenKey src tok nt
                 let mutable hit = -1
                 let mutable si = subCnt - 1
                 while si >= 0 && hit < 0 do
@@ -2058,13 +2125,13 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
             let lAst = ast.F2.[o].Idx
             let rAst = ast.F3.[o].Idx
             let hasNestedAc =
-                isAcOp &&
+                isAcOp && ast.Ty.[o].Idx = (int PrimType.Int) &&
                 ((lAst >= 0 && (int ast.Kind.[lAst]) = (int NodeKind.Binop) && ast.F1.[lAst].Idx = op) ||
                  (rAst >= 0 && (int ast.Kind.[rAst]) = (int NodeKind.Binop) && ast.F1.[rAst].Idx = op))
             if hasNestedAc then
                 // Canonical AC flattening + sorting by canonical e-class root ID (`(a + b) + c == c + (b + a)`!)
-                let acNodes : int array = Array.zeroCreate 8
-                let acStk : int array = Array.zeroCreate 16
+                let mutable acNodes : int array = Array.zeroCreate 8
+                let mutable acStk : int array = Array.zeroCreate 16
                 let mutable acTop = 0
                 let mutable acCnt = 0
                 let mutable acOk = true
@@ -2074,35 +2141,42 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                 while acTop > 0 && acOk do
                     acTop <- acTop - 1
                     let curN = acStk.[acTop]
-                    if curN >= 0 && (int ast.Kind.[curN]) = (int NodeKind.Binop) && ast.F1.[curN].Idx = op then
-                        if acTop + 2 <= 16 then
-                            acStk.[acTop] <- ast.F3.[curN].Idx
-                            acStk.[acTop + 1] <- ast.F2.[curN].Idx
-                            acTop <- acTop + 2
-                        else acOk <- false
-                    elif acCnt < 8 then
+                    if curN >= 0 && ast.Ty.[curN].Idx = ast.Ty.[o].Idx && (int ast.Kind.[curN]) = (int NodeKind.Binop) && ast.F1.[curN].Idx = op then
+                        if acTop + 2 > acStk.Length then
+                            let more : int array = Array.zeroCreate (acStk.Length * 2)
+                            Array.blit acStk 0 more 0 acTop
+                            acStk <- more
+                        acStk.[acTop] <- ast.F3.[curN].Idx
+                        acStk.[acTop + 1] <- ast.F2.[curN].Idx
+                        acTop <- acTop + 2
+                    else
+                        if acCnt = acNodes.Length then
+                            let more : int array = Array.zeroCreate (acCnt * 2)
+                            Array.blit acNodes 0 more 0 acCnt
+                            acNodes <- more
                         let lid = egInternExprCore curN eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) closedScope
-                        if lid < 0 then acOk <- false
+                        if lid < 0 || acCnt < 0 || acCnt >= acNodes.Length then acOk <- false
                         else
                             acNodes.[acCnt] <- egFind eg lid
                             acCnt <- acCnt + 1
-                    else acOk <- false
-                if acOk && acCnt >= 2 then
+                if acOk && acCnt >= 2 && acCnt <= acNodes.Length then
                     // Insertion sort canonical leaf e-class IDs ascending
                     let mutable si = 1
-                    while si < acCnt do
+                    while si >= 1 && si < acCnt && si < acNodes.Length do
                         let key = acNodes.[si]
                         let mutable sj = si - 1
-                        while sj >= 0 && acNodes.[sj] > key do
+                        while sj >= 0 && sj + 1 < acNodes.Length && acNodes.[sj] > key do
                             acNodes.[sj + 1] <- acNodes.[sj]
                             sj <- sj - 1
-                        acNodes.[sj + 1] <- key
+                        if sj >= -1 && sj + 1 < acNodes.Length then acNodes.[sj + 1] <- key
+                        else acOk <- false
                         si <- si + 1
                     let mutable accId = egInternRaw eg (int EgNodeKind.BinOp) op 2 acNodes.[0] acNodes.[1] (-1) (-1) (if acCnt = 2 then astTag else -1)
                     let mutable fi2 = 2
                     while fi2 < acCnt && accId >= 0 do
                         accId <- egInternRaw eg (int EgNodeKind.BinOp) op 2 accId acNodes.[fi2] (-1) (-1) (if fi2 = acCnt - 1 then astTag else -1)
                         fi2 <- fi2 + 1
+                    if not acOk then accId <- -1
                     if accId >= 0 && (op = (int TokenKind.Plus) || op = (int TokenKind.Star)) then
                         let mutable allConst = true
                         let mutable accVal = if op = (int TokenKind.Plus) then 0 else 1
@@ -2111,9 +2185,9 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                             let cR = egFind eg acNodes.[ci2]
                             if egU.IntHas.[cR] <> 0 then
                                 let cv = egU.IntVal.[cR]
-                                if op = (int TokenKind.Plus) && pkAbs accVal <= PK_SAFE_SUM && pkAbs cv <= PK_SAFE_SUM then
+                                if op = (int TokenKind.Plus) && pkMagnitudeWithin accVal PK_SAFE_SUM && pkMagnitudeWithin cv PK_SAFE_SUM then
                                     accVal <- accVal + cv
-                                elif op = (int TokenKind.Star) && pkAbs accVal <= 1000000 && pkAbs cv <= 1000000 then
+                                elif op = (int TokenKind.Star) && pkMagnitudeWithin accVal 1000000 && pkMagnitudeWithin cv 1000000 then
                                     accVal <- accVal * cv
                                 else allConst <- false
                             else allConst <- false
@@ -2140,7 +2214,7 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                         elif egU.IntHas.[lr] <> 0 && egU.IntHas.[rr] <> 0 then
                             let lv = egU.IntVal.[lr]
                             let rv = egU.IntVal.[rr]
-                            if pkAbs lv <= PK_SAFE_SUM && pkAbs rv <= PK_SAFE_SUM then
+                            if pkMagnitudeWithin lv PK_SAFE_SUM && pkMagnitudeWithin rv PK_SAFE_SUM then
                                 let sumId = egInternRaw eg (int EgNodeKind.Int) (lv + rv) 0 (-1) (-1) (-1) (-1) (-1)
                                 if sumId >= 0 then egUnion eg resId sumId
                     elif op = (int TokenKind.Minus) then
@@ -2149,14 +2223,14 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                         elif egU.IntHas.[lr] <> 0 && egU.IntHas.[rr] <> 0 then
                             let lv = egU.IntVal.[lr]
                             let rv = egU.IntVal.[rr]
-                            if pkAbs lv <= PK_SAFE_SUM && pkAbs rv <= PK_SAFE_SUM then
+                            if pkMagnitudeWithin lv PK_SAFE_SUM && pkMagnitudeWithin rv PK_SAFE_SUM then
                                 let diffId = egInternRaw eg (int EgNodeKind.Int) (lv - rv) 0 (-1) (-1) (-1) (-1) (-1)
                                 if diffId >= 0 then egUnion eg resId diffId
                     elif op = (int TokenKind.Star) then
                         if egU.IntHas.[lr] <> 0 && egU.IntHas.[rr] <> 0 then
                             let lv = egU.IntVal.[lr]
                             let rv = egU.IntVal.[rr]
-                            if pkAbs lv <= 1000000 && pkAbs rv <= 1000000 then
+                            if pkMagnitudeWithin lv 1000000 && pkMagnitudeWithin rv 1000000 then
                                 let prodId = egInternRaw eg (int EgNodeKind.Int) (lv * rv) 0 (-1) (-1) (-1) (-1) (-1)
                                 if prodId >= 0 then egUnion eg resId prodId
                     resId
@@ -2213,14 +2287,14 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                 while fi < fCnt && curId >= 0 do
                     let ft = ex.[fStart + fi * 2]
                     let fv = ex.[fStart + fi * 2 + 1]
-                    let fh = pkHashSlice src (tokStart tok ft) (tokLen tok ft)
-                    let fhSym = egFieldSym eg fh
+                    let fh = pkTokenKey src tok ft
+                    let ver = egVersion eg (egFieldGenKey fh)
                     let vId = egInternExprCore fv eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) closedScope
                     if vId < 0 then curId <- -1
                     else
-                        curId <- egInternRaw eg (int EgNodeKind.RecUpd) fhSym 2 curId vId (-1) (-1) (if fi = fCnt - 1 then astTag else -1)
+                        curId <- egInternRaw eg (int EgNodeKind.RecUpd) fh (if ver = -1 then 2 else 3) curId vId ver (-1) (if fi = fCnt - 1 then astTag else -1)
                         if curId >= 0 then
-                            let fSel = egInternRaw eg (int EgNodeKind.Field) fhSym 1 curId (-1) (-1) (-1) (-1)
+                            let fSel = egInternRaw eg (int EgNodeKind.Field) fh (if ver = -1 then 1 else 2) curId ver (-1) (-1) (-1)
                             if fSel >= 0 then egUnionDeferred eg fSel vId
                     fi <- fi + 1
                 egEnsureRebuilt eg
@@ -2238,7 +2312,7 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                 let appId = egInternRaw eg (int EgNodeKind.App) fi 0 (-1) (-1) (-1) (-1) astTag
                 if not (hasAnyForeignFnFlag fl0) && dn >= 0 then
                     let retE = pkBodyExprNode ast.F5.[dn] ast ex
-                    if retE >= 0 && pkIsPureExpr retE ast ex sym 0 then
+                    if retE >= 0 && pkIsPureExpr retE ast then
                         let eArr : int array = Array.zeroCreate 1
                         let uf = egInternExprCore retE eg src tok ast ex sym st eArr eArr 0 (fuel - 1) (depth + 1) true
                         if uf >= 0 then egUnion eg appId uf
@@ -2251,17 +2325,18 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                     bId
                 else
                     let ft = ast.F2.[o].Idx
-                    let fh = pkHashSlice src (tokStart tok ft) (tokLen tok ft)
-                    let fhSym = egFieldSym eg fh
-                    let fldId = egInternRaw eg (int EgNodeKind.Field) fhSym 1 bId (-1) (-1) (-1) astTag
+                    let fh = pkTokenKey src tok ft
+                    let ver = egVersion eg (egFieldGenKey fh)
+                    let fldId = egInternRaw eg (int EgNodeKind.Field) fh (if ver = -1 then 1 else 2) bId ver (-1) (-1) astTag
                     // Record-update read-over-write projection: `{ r with a = v }.a = v` and `{ r with a = v }.b = r.b`!
                     if fldId >= 0 then
                         let egIdx = eg.EgIdx
                         let mutable curB = bId
                         let mutable curF = fldId
+                        let available = eg.Raw.[egHdrIdx EgHeaderSlot.Cnt]
                         let mutable hops = 0
                         let mutable keepWalk = true
-                        while hops < 6 && keepWalk do
+                        while hops < available && keepWalk do
                             keepWalk <- false
                             let bRoot = egFind eg curB
                             let cntE = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
@@ -2273,18 +2348,18 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                                 while keepRing && hitNode < 0 && steps < cntE do
                                     invariant (0 <= steps && steps <= cntE)
                                     decreases (cntE - steps)
-                                    if ci >= 0 && ci < cntE && egCore.Kind.[ci] = (int EgNodeKind.RecUpd) && egCore.Arity.[ci] = 2 then
+                                    if ci >= 0 && ci < cntE && egCore.Kind.[ci] = (int EgNodeKind.RecUpd) && egCore.Arity.[ci] >= 2 then
                                         hitNode <- ci
                                     let nxt = egIdx.ClassNext.[ci]
                                     if nxt = bRoot || nxt < 0 || nxt >= cntE then keepRing <- false
                                     else ci <- nxt
                                     steps <- steps + 1
                             if hitNode >= 0 then
-                                if egCore.Sym.[hitNode] = fhSym then
-                                    egUnion eg curF egCore.Arg1.[hitNode]
+                                if egCore.Sym.[hitNode] = fh then
+                                    if egCore.Arg2.[hitNode] = ver then egUnion eg curF egCore.Arg1.[hitNode]
                                 else
                                     let prevB = egCore.Arg0.[hitNode]
-                                    let prevF = egInternRaw eg (int EgNodeKind.Field) fhSym 1 prevB (-1) (-1) (-1) (-1)
+                                    let prevF = egInternRaw eg (int EgNodeKind.Field) fh (if ver = -1 then 1 else 2) prevB ver (-1) (-1) (-1)
                                     if prevF >= 0 then
                                         egUnion eg curF prevF
                                         curB <- prevB
@@ -2296,65 +2371,18 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
             let sId = egInternExprCore ast.F1.[o].Idx eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) closedScope
             let sTag = egGetCtorTag eg sId
             if sTag >= 0 then
-                let cNode = egGetCtorNode eg sId
-                let aStart = ast.F2.[o].Idx
-                let aCnt = ast.F3.[o].Idx
-                let mutable matchedId = -1
-                let mutable ai = 0
-                while ai < aCnt && matchedId < 0 do
-                    let armN = ex.[aStart + ai]
-                    let patN = ast.F1.[armN].Idx
-                    let bodyN = ast.F3.[armN].Idx
-                    let pTag = egPatCtorTag patN src tok ast sym st
-                    if pTag = sTag then
-                        let nSubH : int array = Array.zeroCreate 16
-                        let nSubEg : int array = Array.zeroCreate 16
-                        let mutable nSc = 0
-                        let mutable si = 0
-                        while si < subCnt && nSc < 12 do
-                            nSubH.[nSc] <- subH.[si]
-                            nSubEg.[nSc] <- subEg.[si]
-                            nSc <- nSc + 1
-                            si <- si + 1
-                        if (int ast.Kind.[patN]) = (int NodeKind.PatCtor) && cNode >= 0 then
-                            let psStart = ast.F2.[patN].Idx
-                            let psCnt = ast.F3.[patN].Idx
-                            let cAr = egCore.Arity.[cNode]
-                            let mutable pi = 0
-                            while pi < psCnt && pi < cAr && nSc < 16 do
-                                let sp = ex.[psStart + pi]
-                                if (int ast.Kind.[sp]) = (int NodeKind.PatVar) && ast.F4.[sp].Idx = 0 then
-                                    let pnt = ast.F1.[sp].Idx
-                                    let pvh = pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
-                                    let cArg =
-                                        match pi with
-                                        | 0 -> egCore.Arg0.[cNode]
-                                        | 1 -> egCore.Arg1.[cNode]
-                                        | 2 -> egCore.Arg2.[cNode]
-                                        | _ -> egCore.Arg3.[cNode]
-                                    nSubH.[nSc] <- pvh
-                                    nSubEg.[nSc] <- cArg
-                                    nSc <- nSc + 1
-                                pi <- pi + 1
-                        matchedId <- egInternExprCore bodyN eg src tok ast ex sym st nSubH nSubEg nSc fuel (depth + 1) closedScope
-                    elif (int ast.Kind.[patN]) = (int NodeKind.PatWild) || ((int ast.Kind.[patN]) = (int NodeKind.PatVar) && toPatVarKind ast.F4.[patN].Idx = PatVarKind.Bind) then
-                        let nSubH : int array = Array.zeroCreate 16
-                        let nSubEg : int array = Array.zeroCreate 16
-                        let mutable nSc = 0
-                        let mutable si = 0
-                        while si < subCnt && nSc < 15 do
-                            nSubH.[nSc] <- subH.[si]
-                            nSubEg.[nSc] <- subEg.[si]
-                            nSc <- nSc + 1
-                            si <- si + 1
-                        if (int ast.Kind.[patN]) = (int NodeKind.PatVar) then
-                            let pnt = ast.F1.[patN].Idx
-                            nSubH.[nSc] <- pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
-                            nSubEg.[nSc] <- sId
-                            nSc <- nSc + 1
-                        matchedId <- egInternExprCore bodyN eg src tok ast ex sym st nSubH nSubEg nSc fuel (depth + 1) closedScope
-                    ai <- ai + 1
-                matchedId
+                let keys : int array = Array.zeroCreate (max 4 (subCnt + 4))
+                let args : int array = Array.zeroCreate (max 4 (subCnt + 4))
+                let count : int array = Array.zeroCreate 1
+                let mutable si = 0
+                while si < subCnt do
+                    keys.[si] <- subH.[si]
+                    args.[si] <- subEg.[si]
+                    si <- si + 1
+                count.[0] <- subCnt
+                let bodyN = egSelectArm o sId sTag eg src tok ast ex sym st keys args count
+                if bodyN < 0 then -1
+                else egInternExprCore bodyN eg src tok ast ex sym st keys args count.[0] fuel (depth + 1) closedScope
             else -1
         | NodeKind.If ->
             let condN = ast.F1.[o].Idx
@@ -2389,7 +2417,7 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
             else -1
         | NodeKind.Call ->
             let ck = ast.F4.[o].Idx
-            let aStart = ast.F2.[o].Idx
+            let aStart = phgValueArgs ast o
             let aCnt = ast.F3.[o].Idx
             match toCallKind (ck) with
             | CallKind.CtorDu | CallKind.CtorSome | CallKind.CtorOk | CallKind.CtorErr ->
@@ -2434,7 +2462,7 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                             let isUnfoldDecl = dKindU = (int NodeKind.DeclFn) || dKindU = (int NodeKind.DeclRequire) || dKindU = (int NodeKind.DeclRequireLet) || dKindU = (int NodeKind.DeclProveLet)
                             if not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.Lambda) && isUnfoldDecl && pCnt = aCnt then
                                 let bodyN = pkBodyExprNode ast.F5.[dn] ast ex
-                                if bodyN >= 0 && pkIsPureExpr bodyN ast ex sym 0 then
+                                if bodyN >= 0 && pkIsPureExpr bodyN ast then
                                     let isMatchBody = (int ast.Kind.[bodyN]) = (int NodeKind.Match)
                                     let isIfBody = (int ast.Kind.[bodyN]) = (int NodeKind.If)
                                     let isNonRec = not (hasFnFlag flags FnFlag.Rec) && not isIfBody
@@ -2445,7 +2473,7 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                                         let mutable pi = 0
                                         while pi < pCnt do
                                             let pnt = ast.F1.[ex.[pStart + pi]].Idx
-                                            calH.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                                            calH.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
                                             calEg.[pi] <-
                                                 match pi with
                                                 | 0 -> n0
@@ -2481,89 +2509,97 @@ let egInternExpr (nid: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     egInternExprCore nid eg src tok ast ex sym st subH subEg subCnt fuel depth false
 
-/// Linear combination over canonical e-class roots: resolves `1 + (len t + len ys) = (1 + len t) + len ys`, etc.
-let rec egAccumLinear (nodeId: int) (scale: int) (eg: RelEnvStore) (vRoot: int array) (vCoeff: int array) (meta: int array) (depth: int) : unit =
-    require (eg.Raw.Length >= EG_TOTAL_LEN)
-    let egCore = eg.EgCore
-    let egU = eg.EgU
-    if meta.[0] = 0 || nodeId < 0 || depth > 16 then
-        meta.[0] <- 0
-    else
-        let r = egFind eg nodeId
-        if egU.IntHas.[r] <> 0 then
-            let v = egU.IntVal.[r]
-            if pkAbs v > PK_SAFE_LIM then meta.[0] <- 0
-            else
-                let ns = meta.[1] + scale * v
-                if pkAbs ns > PK_SAFE_SUM then meta.[0] <- 0
-                else meta.[1] <- ns
-        else
-            // Look for an additive `TK_PLUS`/`TK_MINUS` representative in `r`'s e-class via O(|e-class|) ClassNext ring
-            let mutable binNode = -1
-            if egCore.Kind.[nodeId] = (int EgNodeKind.BinOp) && (egCore.Sym.[nodeId] = (int TokenKind.Plus) || egCore.Sym.[nodeId] = (int TokenKind.Minus)) then
-                binNode <- nodeId
-            else
-                let egIdx = eg.EgIdx
-                let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
-                let mutable ci = r
-                let mutable steps = 0
-                let mutable keepRing = r >= 0 && r < cnt
-                if cnt > 0 then
-                    while keepRing && binNode < 0 && steps < cnt do
-                        invariant (0 <= steps && steps <= cnt)
-                        decreases (cnt - steps)
-                        if ci >= 0 && ci < cnt && egCore.Kind.[ci] = (int EgNodeKind.BinOp) && (egCore.Sym.[ci] = (int TokenKind.Plus) || egCore.Sym.[ci] = (int TokenKind.Minus)) then
-                            binNode <- ci
-                        let nxt = egIdx.ClassNext.[ci]
-                        if nxt = r || nxt < 0 || nxt >= cnt then keepRing <- false
-                        else ci <- nxt
-                        steps <- steps + 1
-            if binNode >= 0 then
-                let op = egCore.Sym.[binNode]
-                let a0 = egCore.Arg0.[binNode]
-                let a1 = egCore.Arg1.[binNode]
-                egAccumLinear a0 scale eg vRoot vCoeff meta (depth + 1)
-                if op = (int TokenKind.Plus) then
-                    egAccumLinear a1 scale eg vRoot vCoeff meta (depth + 1)
-                else
-                    egAccumLinear a1 (0 - scale) eg vRoot vCoeff meta (depth + 1)
-            else
-                let vc = meta.[2]
-                let mutable found = -1
-                let mutable vi = 0
-                while vi < vc && found < 0 do
-                    if vRoot.[vi] = r then found <- vi
-                    vi <- vi + 1
-                if found >= 0 then
-                    let nc = vCoeff.[found] + scale
-                    if pkAbs nc > PK_SAFE_LIM then meta.[0] <- 0
-                    else vCoeff.[found] <- nc
-                elif vc < PK_MAX_TERMS then
-                    vRoot.[vc] <- r
-                    vCoeff.[vc] <- scale
-                    meta.[2] <- vc + 1
-                else
-                    meta.[0] <- 0
-
+/// Demand one additive representative per e-class and propagate the two
+/// signed contributions together. A shared subterm is expanded only after
+/// every parent has contributed. A cycle cannot justify its own equality.
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.closure@0239, rule.saturation.unbounded@0239
 let egCheckLinearEq (eg: RelEnvStore) (n1: int) (n2: int) : bool =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     egEnsureRebuilt eg
-    let vRoot : int array = Array.zeroCreate PK_MAX_TERMS
-    let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
-    let meta : int array = Array.zeroCreate 4
-    meta.[0] <- 1
-    meta.[1] <- 0
-    meta.[2] <- 0
-    egAccumLinear n1 1 eg vRoot vCoeff meta 0
-    egAccumLinear n2 (-1) eg vRoot vCoeff meta 0
-    if meta.[0] = 0 || meta.[1] <> 0 then false
+    let count = eg.Raw.[egHdrIdx EgHeaderSlot.Cnt]
+    if n1 < 0 || n2 < 0 || n1 >= count || n2 >= count then false
     else
-        let mutable allZero = true
-        let mutable i = 0
-        while i < meta.[2] && allZero do
-            if vCoeff.[i] <> 0 then allZero <- false
-            i <- i + 1
-        allZero
+        let lhs = egFind eg n1
+        let rhs = egFind eg n2
+        if lhs = rhs then true
+        else
+            let core = eg.EgCore
+            let values = eg.EgU
+            let size = max 0 count
+            let order : int array = Array.zeroCreate size
+            let parents : int array = Array.create size (-1)
+            let weight : int array = Array.zeroCreate size
+            let expr : int array = Array.create size (-1)
+            order.[0] <- lhs
+            order.[1] <- rhs
+            parents.[lhs] <- 0
+            parents.[rhs] <- 0
+            weight.[lhs] <- 1
+            weight.[rhs] <- -1
+            let mutable head = 0
+            let mutable tail = 2
+            let mutable valid = true
+            while head < tail && valid do
+                let root = order.[head]
+                head <- head + 1
+                if values.IntHas.[root] = 0 then
+                    let mutable cursor = root
+                    let mutable search = true
+                    while search && valid do
+                        let op = core.Sym.[cursor]
+                        if core.Kind.[cursor] = int EgNodeKind.BinOp && (op = int TokenKind.Plus || op = int TokenKind.Minus) then
+                            expr.[root] <- cursor
+                            search <- false
+                            let mutable side = 0
+                            while side < 2 do
+                                let child = egFind eg (if side = 0 then core.Arg0.[cursor] else core.Arg1.[cursor])
+                                if child < 0 || child >= count then valid <- false
+                                else
+                                    if parents.[child] < 0 then
+                                        order.[tail] <- child
+                                        tail <- tail + 1
+                                        parents.[child] <- 0
+                                    parents.[child] <- parents.[child] + 1
+                                side <- side + 1
+                        else
+                            cursor <- eg.EgIdx.ClassNext.[cursor]
+                            if cursor < 0 || cursor >= count then valid <- false
+                            search <- cursor <> root
+            let demanded = tail
+            head <- 0
+            tail <- 0
+            if parents.[lhs] = 0 then
+                order.[tail] <- lhs
+                tail <- tail + 1
+            if parents.[rhs] = 0 then
+                order.[tail] <- rhs
+                tail <- tail + 1
+            let mutable constant = 0
+            while head < tail && valid do
+                let root = order.[head]
+                let term = expr.[root]
+                let scale = weight.[root]
+                head <- head + 1
+                if term >= 0 then
+                    let mutable side = 0
+                    while side < 2 do
+                        let child = egFind eg (if side = 0 then core.Arg0.[term] else core.Arg1.[term])
+                        let subtract = side = 1 && core.Sym.[term] = int TokenKind.Minus
+                        let c = weight.[child] + (if subtract then -scale else scale)
+                        if not (pkMagnitudeWithin c PK_SAFE_LIM) then valid <- false
+                        else weight.[child] <- c
+                        parents.[child] <- parents.[child] - 1
+                        if parents.[child] = 0 then
+                            order.[tail] <- child
+                            tail <- tail + 1
+                        side <- side + 1
+                elif scale <> 0 then
+                    let value = values.IntVal.[root]
+                    if values.IntHas.[root] = 0 || not (pkMagnitudeWithin value PK_SAFE_LIM) then valid <- false
+                    else
+                        constant <- constant + scale * value
+                        if not (pkMagnitudeWithin constant PK_SAFE_SUM) then valid <- false
+            valid && head = demanded && constant = 0
 
 /// Nelson-Oppen T2<->T3 equality check across e-graph congruence, linear sums over e-classes,
 /// constructor congruence, and `tnum`/bit-slice symbolic recovery!
@@ -2573,7 +2609,7 @@ let rec egCheckEqual (n1: int) (n2: int) (eg: RelEnvStore) (src: int array) (tok
     let egCore = eg.EgCore
     let egU = eg.EgU
     if eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 then (int ProofOutcome.Proved)
-    elif n1 < 0 || n2 < 0 || depth > 8 then (int ProofOutcome.Unsettled)
+    elif n1 < 0 || n2 < 0 || n1 >= eg.Raw.[egHdrIdx EgHeaderSlot.Cnt] || n2 >= eg.Raw.[egHdrIdx EgHeaderSlot.Cnt] || depth > eg.Raw.[egHdrIdx EgHeaderSlot.Cnt] then (int ProofOutcome.Unsettled)
     else
         let r1 = egFind eg n1
         let r2 = egFind eg n2
@@ -2638,7 +2674,7 @@ let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: RelEnvStore) (src: int ar
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let _sFn = sym.Core.Fn
     let egCore = eg.EgCore
-    if nid < 0 || depth > 20 || eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 then ()
+    if nid < 0 || depth > ast.Kind.Length || eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 then ()
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -2681,66 +2717,20 @@ let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: RelEnvStore) (src: int ar
         | NodeKind.Match ->
             let sId = egInternExpr ast.F1.[o].Idx eg src tok ast ex sym st subH subEg subCnt 4 0
             let sTag = egGetCtorTag eg sId
-            let aStart = ast.F2.[o].Idx
+            let aStart = phgValueArgs ast o
             let aCnt = ast.F3.[o].Idx
             if sTag >= 0 then
-                let cNode = egGetCtorNode eg sId
-                let mutable matched = false
-                let mutable ai = 0
-                while ai < aCnt && not matched do
-                    let armN = ex.[aStart + ai]
-                    let patN = ast.F1.[armN].Idx
-                    let bodyN = ast.F3.[armN].Idx
-                    let pTag = egPatCtorTag patN src tok ast sym st
-                    if pTag = sTag then
-                        matched <- true
-                        let nSubH : int array = Array.zeroCreate 16
-                        let nSubEg : int array = Array.zeroCreate 16
-                        let mutable nSc = 0
-                        let mutable si = 0
-                        while si < subCnt && nSc < 12 do
-                            nSubH.[nSc] <- subH.[si]
-                            nSubEg.[nSc] <- subEg.[si]
-                            nSc <- nSc + 1
-                            si <- si + 1
-                        if (int ast.Kind.[patN]) = (int NodeKind.PatCtor) && cNode >= 0 then
-                            let psStart = ast.F2.[patN].Idx
-                            let psCnt = ast.F3.[patN].Idx
-                            let cAr = egCore.Arity.[cNode]
-                            let mutable pi = 0
-                            while pi < psCnt && pi < cAr && nSc < 16 do
-                                let sp = ex.[psStart + pi]
-                                if (int ast.Kind.[sp]) = (int NodeKind.PatVar) && ast.F4.[sp].Idx = 0 then
-                                    let pnt = ast.F1.[sp].Idx
-                                    let pvh = pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
-                                    let cArg =
-                                        if pi = 0 then egCore.Arg0.[cNode]
-                                        elif pi = 1 then egCore.Arg1.[cNode]
-                                        elif pi = 2 then egCore.Arg2.[cNode]
-                                        else egCore.Arg3.[cNode]
-                                    nSubH.[nSc] <- pvh
-                                    nSubEg.[nSc] <- cArg
-                                    nSc <- nSc + 1
-                                pi <- pi + 1
-                        egAssumeBoolExpr bodyN truth eg src tok ast ex sym st nSubH nSubEg nSc fuel (depth + 1)
-                    elif (int ast.Kind.[patN]) = (int NodeKind.PatWild) || ((int ast.Kind.[patN]) = (int NodeKind.PatVar) && toPatVarKind ast.F4.[patN].Idx = PatVarKind.Bind) then
-                        matched <- true
-                        let nSubH : int array = Array.zeroCreate 16
-                        let nSubEg : int array = Array.zeroCreate 16
-                        let mutable nSc = 0
-                        let mutable si = 0
-                        while si < subCnt && nSc < 15 do
-                            nSubH.[nSc] <- subH.[si]
-                            nSubEg.[nSc] <- subEg.[si]
-                            nSc <- nSc + 1
-                            si <- si + 1
-                        if (int ast.Kind.[patN]) = (int NodeKind.PatVar) then
-                            let pnt = ast.F1.[patN].Idx
-                            nSubH.[nSc] <- pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
-                            nSubEg.[nSc] <- sId
-                            nSc <- nSc + 1
-                        egAssumeBoolExpr bodyN truth eg src tok ast ex sym st nSubH nSubEg nSc fuel (depth + 1)
-                    ai <- ai + 1
+                let keys : int array = Array.zeroCreate (max 4 (subCnt + 4))
+                let args : int array = Array.zeroCreate (max 4 (subCnt + 4))
+                let count : int array = Array.zeroCreate 1
+                let mutable si = 0
+                while si < subCnt do
+                    keys.[si] <- subH.[si]
+                    args.[si] <- subEg.[si]
+                    si <- si + 1
+                count.[0] <- subCnt
+                let bodyN = egSelectArm o sId sTag eg src tok ast ex sym st keys args count
+                if bodyN >= 0 then egAssumeBoolExpr bodyN truth eg src tok ast ex sym st keys args count.[0] fuel (depth + 1)
             elif truth && sId >= 0 then
                 // Sole Non-False Arm Inversion Rule: if every arm except 1 has body `false`,
                 // then `scrut` MUST equal that sole surviving arm's constructor pattern!
@@ -2762,12 +2752,12 @@ let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: RelEnvStore) (src: int ar
                     let patN = ast.F1.[armN].Idx
                     let bodyN = ast.F3.[armN].Idx
                     let pTag = egPatCtorTag patN src tok ast sym st
-                    if pTag >= 0 then
-                        let nSubH : int array = Array.zeroCreate 16
-                        let nSubEg : int array = Array.zeroCreate 16
+                    if pTag >= 0 && ((int ast.Kind.[patN]) <> (int NodeKind.PatCtor) || ast.F3.[patN].Idx <= 4) then
+                        let nSubH : int array = Array.zeroCreate (max 4 (subCnt + 4))
+                        let nSubEg : int array = Array.zeroCreate (max 4 (subCnt + 4))
                         let mutable nSc = 0
                         let mutable si = 0
-                        while si < subCnt && nSc < 12 do
+                        while si < subCnt do
                             nSubH.[nSc] <- subH.[si]
                             nSubEg.[nSc] <- subEg.[si]
                             nSc <- nSc + 1
@@ -2790,9 +2780,9 @@ let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: RelEnvStore) (src: int ar
                                     elif pi = 2 then c2 <- sk
                                     else c3 <- sk
                                     let sp = ex.[psStart + pi]
-                                    if (int ast.Kind.[sp]) = (int NodeKind.PatVar) && ast.F4.[sp].Idx = 0 && nSc < 16 then
+                                    if (int ast.Kind.[sp]) = (int NodeKind.PatVar) && ast.F4.[sp].Idx = 0 then
                                         let pnt = ast.F1.[sp].Idx
-                                        nSubH.[nSc] <- pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                                        nSubH.[nSc] <- pkTokenKey src tok pnt
                                         nSubEg.[nSc] <- sk
                                         nSc <- nSc + 1
                                     pi <- pi + 1
@@ -2803,7 +2793,7 @@ let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: RelEnvStore) (src: int ar
         | NodeKind.Call ->
             if ast.F4.[o].Idx = (int CallKind.User) && ast.F3.[o].Idx <= 4 then
                 let fi = ast.F5.[o]
-                let aStart = ast.F2.[o].Idx
+                let aStart = phgValueArgs ast o
                 let aCnt = ast.F3.[o].Idx
                 let n0 = if aCnt >= 1 then egInternExpr ex.[aStart] eg src tok ast ex sym st subH subEg subCnt 4 0 else -1
                 let n1 = if aCnt >= 2 then egInternExpr ex.[aStart + 1] eg src tok ast ex sym st subH subEg subCnt 4 0 else -1
@@ -2824,13 +2814,13 @@ let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: RelEnvStore) (src: int ar
                         let isUnfoldBoolDecl = dKindB = (int NodeKind.DeclFn) || dKindB = (int NodeKind.DeclRequire) || dKindB = (int NodeKind.DeclRequireLet) || dKindB = (int NodeKind.DeclProveLet)
                         if not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.Lambda) && isUnfoldBoolDecl && pCnt = aCnt then
                             let bodyN = pkBodyExprNode ast.F5.[dn] ast ex
-                            if bodyN >= 0 && pkIsPureExpr bodyN ast ex sym 0 then
+                            if bodyN >= 0 && pkIsPureExpr bodyN ast then
                                 let calH : int array = Array.zeroCreate 8
                                 let calEg : int array = Array.zeroCreate 8
                                 let mutable pi = 0
                                 while pi < pCnt do
                                     let pnt = ast.F1.[ex.[pStart + pi]].Idx
-                                    calH.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                                    calH.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
                                     calEg.[pi] <-
                                         match pi with
                                         | 0 -> n0
@@ -2850,8 +2840,7 @@ let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: RelEnvStore) (src: int ar
             egEnsureRebuilt eg
 
 // =========================================================================
-// Wave 3 (T1-C): Bounded E-Graph `simp` (Automatic Proved-Lemma Rewriting)
-// Hard cap: 3 saturation rounds, +64 e-nodes growth, 4-wide SIMD op probing.
+// Proved-lemma rewriting. The legacy block sizes size the initial buffers.
 // =========================================================================
 
 let literal EG_SIMP_MAX_ROUNDS = 6
@@ -2879,7 +2868,7 @@ let egExtractPatHead (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Call ->
             let ck = ast.F4.[o].Idx
-            let aStart = ast.F2.[o].Idx
+            let aStart = phgValueArgs ast o
             let aCnt = ast.F3.[o].Idx
             match toCallKind (ck) with
             | CallKind.User ->
@@ -2955,22 +2944,29 @@ let egExtractPatHead (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
             if toFieldKind ast.F4.[o].Idx <> FieldKind.ModZeroArgFn && ast.F2.[o].Idx >= 0 then
                 let ft = ast.F2.[o].Idx
                 outH.[0] <- (int EgNodeKind.Field)
-                outH.[1] <- pkHashSlice src (tokStart tok ft) (tokLen tok ft)
+                outH.[1] <- pkTokenKey src tok ft
                 outH.[2] <- 1
                 outH.[3] <- ast.F1.[o].Idx
                 true
             else false
         | _ -> false
 
+/// Restore only bindings introduced by the unsuccessful alternative.
+let egUndoPat (bindEg: int array) (trail: int array) (saved: int) : unit =
+    while trail.[0] > saved do
+        let slot = trail.[0]
+        bindEg.[trail.[slot]] <- -1
+        trail.[0] <- slot - 1
+
 /// E-graph pattern matcher: matches AST pattern `patN` against e-node `eNode` (or any equivalent node in `eNode`'s e-class when `depth > 0`).
 /// Binds pattern variables `pHashes.[0..pCnt-1]` into `bindEg.[0..pCnt-1]` (initialized to `-1`) with non-linear consistency checking.
-let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (pHashes: int array) (pCnt: int) (bindEg: int array) (depth: int) : bool =
-    require (eg.Raw.Length >= EG_TOTAL_LEN && pCnt >= 0 && pCnt <= 4 && pHashes.Length >= 4 && bindEg.Length >= 4 && depth >= 0 && depth <= 10)
-    decreases (10 - depth)
+let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (pHashes: int array) (pCnt: int) (bindEg: int array) (trail: int array) (depth: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN && pCnt >= 0 && pCnt <= pHashes.Length && pCnt <= bindEg.Length && pCnt < trail.Length && depth >= 0 && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
     let _sConst = sym.Core.Const
     let egCore = eg.EgCore
     let egU = eg.EgU
-    if patN < 0 || eNode < 0 || depth = 10 then false
+    if patN < 0 || eNode < 0 || depth = ast.Kind.Length then false
     else
         let cntE = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
         if eNode >= cntE then false
@@ -2996,7 +2992,7 @@ let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (
                     let nt = ast.F1.[po].Idx
                     if nt < 0 then false
                     else
-                        let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                        let vh = pkTokenKey src tok nt
                         let mutable pIdx = -1
                         let mutable pi = 0
                         while pi < pCnt && pIdx < 0 do
@@ -3006,21 +3002,15 @@ let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (
                             pi <- pi + 1
                         if pIdx >= 0 then
                             if bindEg.[pIdx] < 0 then
+                                trail.[0] <- trail.[0] + 1
+                                trail.[trail.[0]] <- pIdx
                                 bindEg.[pIdx] <- eRoot
                                 true
                             else
                                 egFind eg bindEg.[pIdx] = eRoot
                         else
-                            let lim = cntE
-                            let mutable hit = false
-                            let mutable ci = 0
-                            while ci < lim && not hit do
-                                invariant (0 <= ci && ci <= lim)
-                                decreases (lim - ci)
-                                if egCore.Kind.[ci] = (int EgNodeKind.Var) && egCore.Sym.[ci] = vh && egFind eg ci = eRoot then
-                                    hit <- true
-                                ci <- ci + 1
-                            hit
+                            let current = egLookupVar eg vh
+                            current >= 0 && egFind eg current = eRoot
             | _ ->
                 let hd : int array = Array.zeroCreate 7
                 if not (egExtractPatHead patN src tok ast ex hd) then false
@@ -3036,33 +3026,24 @@ let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (
                            egCore.Kind.[eNode] = wantK &&
                            egCore.Sym.[eNode] = wantS &&
                            egCore.Arity.[eNode] = wantA then
-                            let b0 = bindEg.[0]
-                            let b1 = bindEg.[1]
-                            let b2 = bindEg.[2]
-                            let b3 = bindEg.[3]
+                            let saved = trail.[0]
                             let okDirect =
-                                (wantA < 1 || egMatchPat hd.[3] egCore.Arg0.[eNode] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
-                                (wantA < 2 || egMatchPat hd.[4] egCore.Arg1.[eNode] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
-                                (wantA < 3 || egMatchPat hd.[5] egCore.Arg2.[eNode] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
-                                (wantA < 4 || egMatchPat hd.[6] egCore.Arg3.[eNode] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1))
+                                (wantA < 1 || egMatchPat hd.[3] egCore.Arg0.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
+                                (wantA < 2 || egMatchPat hd.[4] egCore.Arg1.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
+                                (wantA < 3 || egMatchPat hd.[5] egCore.Arg2.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
+                                (wantA < 4 || egMatchPat hd.[6] egCore.Arg3.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1))
                             if okDirect then
                                 matched <- true
                             else
-                                bindEg.[0] <- b0
-                                bindEg.[1] <- b1
-                                bindEg.[2] <- b2
-                                bindEg.[3] <- b3
+                                egUndoPat bindEg trail saved
                                 if isComm then
                                     let okSwap =
-                                        egMatchPat hd.[3] egCore.Arg1.[eNode] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1) &&
-                                        egMatchPat hd.[4] egCore.Arg0.[eNode] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)
+                                        egMatchPat hd.[3] egCore.Arg1.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1) &&
+                                        egMatchPat hd.[4] egCore.Arg0.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)
                                     if okSwap then
                                         matched <- true
                                     else
-                                        bindEg.[0] <- b0
-                                        bindEg.[1] <- b1
-                                        bindEg.[2] <- b2
-                                        bindEg.[3] <- b3
+                                        egUndoPat bindEg trail saved
                     else
                         // Opt 6: Walk ONLY `eRoot`'s circular `ClassNext` ring (O(|e-class|) instead of O(N) full scan!)
                         let clsNext = eg.EgIdx.ClassNext
@@ -3076,33 +3057,24 @@ let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (
                                 if egCore.Kind.[cur] = wantK &&
                                    egCore.Sym.[cur] = wantS &&
                                    egCore.Arity.[cur] = wantA then
-                                    let b0 = bindEg.[0]
-                                    let b1 = bindEg.[1]
-                                    let b2 = bindEg.[2]
-                                    let b3 = bindEg.[3]
+                                    let saved = trail.[0]
                                     let okDirect =
-                                        (wantA < 1 || egMatchPat hd.[3] egCore.Arg0.[cur] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
-                                        (wantA < 2 || egMatchPat hd.[4] egCore.Arg1.[cur] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
-                                        (wantA < 3 || egMatchPat hd.[5] egCore.Arg2.[cur] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
-                                        (wantA < 4 || egMatchPat hd.[6] egCore.Arg3.[cur] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1))
+                                        (wantA < 1 || egMatchPat hd.[3] egCore.Arg0.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
+                                        (wantA < 2 || egMatchPat hd.[4] egCore.Arg1.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
+                                        (wantA < 3 || egMatchPat hd.[5] egCore.Arg2.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
+                                        (wantA < 4 || egMatchPat hd.[6] egCore.Arg3.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1))
                                     if okDirect then
                                         matched <- true
                                     else
-                                        bindEg.[0] <- b0
-                                        bindEg.[1] <- b1
-                                        bindEg.[2] <- b2
-                                        bindEg.[3] <- b3
+                                        egUndoPat bindEg trail saved
                                         if isComm then
                                             let okSwap =
-                                                egMatchPat hd.[3] egCore.Arg1.[cur] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1) &&
-                                                egMatchPat hd.[4] egCore.Arg0.[cur] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)
+                                                egMatchPat hd.[3] egCore.Arg1.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1) &&
+                                                egMatchPat hd.[4] egCore.Arg0.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)
                                             if okSwap then
                                                 matched <- true
                                             else
-                                                bindEg.[0] <- b0
-                                                bindEg.[1] <- b1
-                                                bindEg.[2] <- b2
-                                                bindEg.[3] <- b3
+                                                egUndoPat bindEg trail saved
                                 let nxt = clsNext.[cur]
                                 if nxt = eRoot || nxt < 0 || nxt >= lim || nxt = cur then doneRing <- true
                                 else cur <- nxt
@@ -3111,25 +3083,28 @@ let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (
                             steps <- steps + 1
                     matched
 
-/// Bounded symbol-bucketed semi-naive e-graph `simp` rewriting over proved unconditional module equalities (`rwBuf`, cap 32).
+/// @spec-rule: rule.saturation.closure@0239, rule.saturation.unbounded@0239
 /// Opt 6: 64-bucket CSR symbol index + `ClassNext` ring subpattern matching + read-then-write batched deferred merges!
-/// Hard caps: at most `EG_SIMP_MAX_ROUNDS` (6) rounds and `+EG_SIMP_MAX_GROWTH` (+96) new e-nodes.
-let egApplySimpRulesBounded (lId: int) (rId: int) (eg: RelEnvStore) (rw: EgRewriteSoA) (rwCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    require (eg.Raw.Length >= EG_TOTAL_LEN && rwCnt >= 0 && rwCnt <= EG_RW_CAP)
+/// Grow the index as terms arrive. A merge batch is a scheduling unit only.
+let egApplySimpRules (lId: int) (rId: int) (eg: RelEnvStore) (rw: EgRewriteIndex) (rwCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (eg.Raw.Length >= EG_TOTAL_LEN && rwCnt >= 0 && rwCnt <= rw.Head.LhsN.Length && rwCnt <= rw.Keys.Length)
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved)
-    if eg.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] = 0 then egReindex eg
     egEnsureRebuilt eg
     let egCore = eg.EgCore
-    let rwLim =
-        let m0 = if rwCnt < rw.Head.LhsN.Length then rwCnt else rw.Head.LhsN.Length
-        if m0 < rw.Params.P0.Length then m0 else rw.Params.P0.Length
+    let rwLim = rwCnt
     if lId < 0 || rId < 0 || rwLim <= 0 then (int ProofOutcome.Unsettled)
     elif egFind eg lId = egFind eg rId then (int ProofOutcome.Proved)
     else
         let startCnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
-        let maxCnt = startCnt + EG_SIMP_MAX_GROWTH
-        let pHashes : int array = Array.zeroCreate 4
-        let bindEg : int array = Array.zeroCreate 4
+        let maxCnt = egCore.Kind.Length
+        let initialSat = eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)]
+        let mutable width = 0
+        let mutable rule = 0
+        while rule < rwLim do
+            width <- max width rw.Head.PCnt.[rule]
+            rule <- rule + 1
+        let bindEg = Array.create (max 0 width) (-1)
+        let trail : int array = Array.zeroCreate (max 1 (width + 1))
         // 64-bucket CSR symbol index incrementally maintained across rounds
         let symHead : int array = Array.zeroCreate 64
         let mutable bi0 = 0
@@ -3138,20 +3113,22 @@ let egApplySimpRulesBounded (lId: int) (rId: int) (eg: RelEnvStore) (rw: EgRewri
             decreases (64 - bi0)
             symHead.[bi0] <- -1
             bi0 <- bi0 + 1
-        let symNext : int array = Array.zeroCreate maxCnt
+        let mutable symNext : int array = Array.zeroCreate (max 1 (startCnt + EG_SIMP_MAX_GROWTH))
         let batchCand : int array = Array.zeroCreate 32
         let batchRhs : int array = Array.zeroCreate 32
         let mutable indexedCnt = 0
         let mutable prevCnt = 0
         let mutable anyUnionPrev = true
-        let mutable round = 0
         let mutable changed = true
-        while round < EG_SIMP_MAX_ROUNDS && changed && egFind eg lId <> egFind eg rId && eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] < maxCnt do
-            invariant (0 <= round && round <= EG_SIMP_MAX_ROUNDS && 0 <= indexedCnt && indexedCnt <= maxCnt)
-            decreases (EG_SIMP_MAX_ROUNDS - round)
+        while changed && egFind eg lId <> egFind eg rId && eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] = initialSat do
+            invariant (0 <= indexedCnt && indexedCnt <= maxCnt)
             changed <- false
             let snapCnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
             let limCnt = if snapCnt < 0 then 0 elif snapCnt > maxCnt then maxCnt else snapCnt
+            if limCnt > symNext.Length then
+                let grown : int array = Array.zeroCreate (limCnt * 2)
+                Array.blit symNext 0 grown 0 indexedCnt
+                symNext <- grown
             // Incrementally insert newly created e-nodes [indexedCnt .. limCnt - 1] into 64 symbol buckets
             if indexedCnt < limCnt then
                 let mutable niIdx = indexedCnt
@@ -3166,7 +3143,7 @@ let egApplySimpRulesBounded (lId: int) (rId: int) (eg: RelEnvStore) (rw: EgRewri
             // Read phase: match rules against matching symbol buckets and collect deferred merges
             let mutable batchCnt = 0
             let mutable ri = 0
-            while ri < rwLim && batchCnt < 32 && eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] < maxCnt do
+            while ri < rwLim && batchCnt < 32 do
                 invariant (0 <= ri && ri <= rwLim && 0 <= batchCnt && batchCnt <= 32)
                 decreases (rwLim - ri)
                 let lhsN = rw.Head.LhsN.[ri]
@@ -3175,26 +3152,20 @@ let egApplySimpRulesBounded (lId: int) (rId: int) (eg: RelEnvStore) (rw: EgRewri
                 let wantK = rw.Head.WantK.[ri]
                 let wantS = rw.Head.WantS.[ri]
                 let wantA = rw.Head.WantA.[ri]
-                if lhsN >= 0 && rhsN >= 0 && pCnt >= 0 && pCnt <= 4 then
-                    pHashes.[0] <- rw.Params.P0.[ri]
-                    pHashes.[1] <- rw.Params.P1.[ri]
-                    pHashes.[2] <- rw.Params.P2.[ri]
-                    pHashes.[3] <- rw.Params.P3.[ri]
+                let pHashes = rw.Keys.[ri].Hashes
+                if lhsN >= 0 && rhsN >= 0 && pCnt >= 0 && pCnt <= pHashes.Length && pCnt <= bindEg.Length && pCnt < trail.Length then
                     let rBkt = ((wantK * 31 + wantS * 17 + wantA) &&& 63)
                     let mutable cand = symHead.[rBkt]
                     let mutable bSteps = 0
-                    while cand >= 0 && cand < limCnt && bSteps < limCnt && batchCnt < 32 && eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] < maxCnt do
+                    while cand >= 0 && cand < limCnt && bSteps < limCnt && batchCnt < 32 do
                         invariant (0 <= bSteps && bSteps <= limCnt && 0 <= batchCnt && batchCnt <= 32)
                         decreases (limCnt - bSteps)
                         if (anyUnionPrev || cand >= prevCnt) &&
                            egCore.Kind.[cand] = wantK &&
                            egCore.Sym.[cand] = wantS &&
                            egCore.Arity.[cand] = wantA then
-                            bindEg.[0] <- -1
-                            bindEg.[1] <- -1
-                            bindEg.[2] <- -1
-                            bindEg.[3] <- -1
-                            if egMatchPat lhsN cand eg src tok ast ex sym pHashes pCnt bindEg 0 then
+                            egUndoPat bindEg trail 0
+                            if egMatchPat lhsN cand eg src tok ast ex sym pHashes pCnt bindEg trail 0 then
                                 let mutable allBound = true
                                 let mutable bi = 0
                                 while bi < pCnt do
@@ -3225,7 +3196,7 @@ let egApplySimpRulesBounded (lId: int) (rId: int) (eg: RelEnvStore) (rw: EgRewri
             else
                 anyUnionPrev <- false
             prevCnt <- limCnt
-            round <- round + 1
+            if eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > limCnt then changed <- true
         if egFind eg lId = egFind eg rId then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
 
 /// Re-evaluate active boolean `CK_USER` hypotheses (`validDeriv d1 e v1`, etc.) whenever a new constructor is learned!
@@ -3233,14 +3204,20 @@ let egPropagateBoolHyps (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast:
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let _sFn = sym.Core.Fn
     let egCore = eg.EgCore
-    let mutable pass = 0
-    while pass < 3 && eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] = 0 do
+    let mutable fired : int array = Array.zeroCreate (max 1 (eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] + 1))
+    let mutable progress = true
+    while progress && eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] = 0 do
+        progress <- false
         let snapCnt = eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)]
+        if snapCnt > fired.Length then
+            let more : int array = Array.zeroCreate (snapCnt * 2)
+            Array.blit fired 0 more 0 fired.Length
+            fired <- more
         let mutable hi = 0
         while hi < snapCnt && eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] = 0 do
             let hNode = eg.EgHyp.[hi]
             let bv = egGetBoolVal eg hNode
-            if hNode >= 0 && bv >= 0 && egCore.Kind.[hNode] = (int EgNodeKind.App) then
+            if fired.[hi] = 0 && hNode >= 0 && bv >= 0 && egCore.Kind.[hNode] = (int EgNodeKind.App) then
                 let fi = egCore.Sym.[hNode]
                 let ar = egCore.Arity.[hNode]
                 let fo = fi
@@ -3248,15 +3225,15 @@ let egPropagateBoolHyps (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast:
                 let dn = _sFn.DeclNode.[fo]
                 let pStart = _sFn.ParamStart.[fo]
                 let pCnt = _sFn.ParamCnt.[fo]
-                if not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.Lambda) && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) && pCnt = ar then
+                if not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.Lambda) && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) && pCnt = ar && ar >= 0 && ar <= 4 then
                     let bodyN = pkBodyExprNode ast.F5.[dn] ast ex
-                    if bodyN >= 0 && (int ast.Kind.[bodyN]) = (int NodeKind.Match) && pkIsPureExpr bodyN ast ex sym 0 then
-                        let calH : int array = Array.zeroCreate 8
-                        let calEg : int array = Array.zeroCreate 8
+                    if bodyN >= 0 && (int ast.Kind.[bodyN]) = (int NodeKind.Match) && pkIsPureExpr bodyN ast then
+                        let calH : int array = Array.zeroCreate pCnt
+                        let calEg : int array = Array.zeroCreate pCnt
                         let mutable pi = 0
                         while pi < pCnt do
                             let pnt = ast.F1.[ex.[pStart + pi]].Idx
-                            calH.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                            calH.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
                             calEg.[pi] <-
                                 if pi = 0 then egCore.Arg0.[hNode]
                                 elif pi = 1 then egCore.Arg1.[hNode]
@@ -3265,14 +3242,15 @@ let egPropagateBoolHyps (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast:
                             pi <- pi + 1
                         let sId = egInternExpr ast.F1.[bodyN].Idx eg src tok ast ex sym st calH calEg pCnt 0 0
                         if egGetCtorTag eg sId >= 0 then
+                            fired.[hi] <- 1
+                            progress <- true
                             egAssumeBoolExpr bodyN (bv <> 0) eg src tok ast ex sym st calH calEg pCnt 2 0
             hi <- hi + 1
-        pass <- pass + 1
 
 /// Intern a `match` arm pattern `patN` and assert `scrut == pat` in the e-graph, then propagate active boolean hypotheses!
 let rec egInternPat (patN: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
-    if patN < 0 || depth > 8 then -1
+    if patN < 0 || depth > ast.Kind.Length then -1
     else
         let po = patN
         match toNodeKind ((int ast.Kind.[po])) with
@@ -3290,7 +3268,7 @@ let rec egInternPat (patN: int) (eg: RelEnvStore) (src: int array) (tok: TokenSo
                 egInternRaw eg (int EgNodeKind.Ctor) pTag 0 (-1) (-1) (-1) (-1) (-1)
             else
                 let nt = ast.F1.[po].Idx
-                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let vh = pkTokenKey src tok nt
                 egInternVar eg vh (-1)
         | NodeKind.PatCtor ->
             let pTag = egPatCtorTag patN src tok ast sym st
@@ -3334,8 +3312,7 @@ let pkVerifyTriangleInequality (lhsN: int) (rhsN: int) (src: int array) (tok: To
             let bN = ex.[ast.F2.[r1].Idx]
             let cN = ex.[ast.F2.[r2].Idx]
             let emptyP : int array = Array.zeroCreate 1
-            let vH : int array = Array.zeroCreate PK_MAX_TERMS
-            let vC : int array = Array.zeroCreate PK_MAX_TERMS
+            let terms = pkNewLinear ()
             let meta : int array = Array.zeroCreate 4
             let mutable proved = false
             let mutable mask = 0
@@ -3345,14 +3322,14 @@ let pkVerifyTriangleInequality (lhsN: int) (rhsN: int) (src: int array) (tok: To
                 meta.[0] <- 1
                 meta.[1] <- 0
                 meta.[2] <- 0
-                pkAccumLinear aN 1 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt vH vC meta 2 0
-                pkAccumLinear bN s1 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt vH vC meta 2 0
-                pkAccumLinear cN s2 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt vH vC meta 2 0
+                pkAccumLinear aN 1 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
+                pkAccumLinear bN s1 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
+                pkAccumLinear cN s2 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
                 if meta.[0] <> 0 && meta.[1] = 0 then
                     let mutable allZ = true
                     let mutable vi = 0
                     while vi < meta.[2] && allZ do
-                        if vC.[vi] <> 0 then allZ <- false
+                        if terms.Coeffs.[vi] <> 0 then allZ <- false
                         vi <- vi + 1
                     if allZ then proved <- true
                 mask <- mask + 1

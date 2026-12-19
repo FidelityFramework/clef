@@ -216,12 +216,13 @@ let lspLoadWorkspaceSelection (rootDir: string) (outProjs: string array) (cntRef
                             let mutable qe = qs
                             while qe < le && buf.[qe] <> 34 do qe <- qe + 1
                             let rel = sliceStr buf qs (qe - qs)
-                            if strEndsWith rel ".fidproj" && cntRef.[0] < outProjs.Length then
+                            let slot = cntRef.[0]
+                            if strEndsWith rel ".fidproj" && slot >= 0 && slot < outProjs.Length then
                                 let full = hostJoinPathPreserve rootDir rel
                                 let k = hostNormKey full
-                                if hostFindNormKeyIdx outProjs cntRef.[0] k < 0 then
-                                    outProjs.[cntRef.[0]] <- full
-                                    cntRef.[0] <- cntRef.[0] + 1
+                                if hostFindNormKeyIdx outProjs slot k < 0 then
+                                    outProjs.[slot] <- full
+                                    cntRef.[0] <- slot + 1
                             j <- if qe < le then qe + 1 else le
                         else j <- j + 1
             true
@@ -379,8 +380,8 @@ let lspComposeCachedDag
     activeSpan.[2] <- -1
     let mutable combLen = 0
     let mutable k = 0
-    let mutable ok = true
-    while k < fileCnt && ok do
+    let mutable ok = fileCnt >= 0 && fileCnt <= dagFiles.Length
+    while k >= 0 && k < dagFiles.Length && k < fileCnt && ok do
         fileSpans.Start.[k] <- sourceOffset combLen
         let fk = hostNormKey dagFiles.[k]
         let isActive = activeKey.Length > 0 && fk = activeKey
@@ -430,59 +431,55 @@ let lspComposeCachedDag
                 activeSpan.[1] <- combLen
                 activeSpan.[2] <- k
             fileSpans.End.[k] <- sourceOffset combLen
-            if combLen < workBuf.Length then
+            if combLen >= 0 && combLen < workBuf.Length then
                 workBuf.[combLen] <- 10
                 combLen <- combLen + 1
+            else ok <- false
         k <- k + 1
-    if ok then combLen else -1
+    if ok && k = fileCnt then combLen else -1
 
 let lspLoadConcatWithOverride (files: string array) (fileCnt: int) (overrideKey: string) (overrideBuf: int array) (overrideLen: int) (fileSpans: FileSpanSoA) (activeSpan: int array) (st: int array) : int array =
     // activeSpan.[0] = activeStart, activeSpan.[1] = activeEnd, activeSpan.[2] = activeIdx
     activeSpan.[0] <- 0
     activeSpan.[1] <- 0
     activeSpan.[2] <- -1
-    let mutable totalBytes = 0
-    let mutable i = 0
-    while i < fileCnt do
-        if overrideKey.Length > 0 && hostNormKey files.[i] = overrideKey then
-            totalBytes <- totalBytes + overrideLen + 1
-        else
-            let fd = c_open files.[i] (int PosixOpenFlag.RdOnly) 0
-            if fd >= 0 then
-                let sz = c_lseek fd 0 (int PosixSeekWhence.End)
-                let _ = c_close fd
-                if sz > 0 then totalBytes <- totalBytes + sz + 1
-        i <- i + 1
-    let combined : int array = Array.zeroCreate (totalBytes + 8)
+    let valid = fileCnt >= 0 && fileCnt <= files.Length && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length && overrideLen >= 0 && overrideLen <= overrideBuf.Length
+    if not valid then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+    let count = if valid then fileCnt else 0
+    let mutable combined : int array = Array.zeroCreate 8
     let mutable combLen = 0
     let mutable k = 0
-    while k < fileCnt do
-        fileSpans.Start.[k] <- sourceOffset combLen
-        if overrideKey.Length > 0 && hostNormKey files.[k] = overrideKey then
-            activeSpan.[0] <- combLen
-            if overrideLen > 0 then
-                stripBomAndShebang overrideBuf overrideLen
-                Array.blit overrideBuf 0 combined combLen overrideLen
-                combLen <- combLen + overrideLen
-            activeSpan.[1] <- combLen
-            activeSpan.[2] <- k
-            fileSpans.End.[k] <- sourceOffset combLen
-            combined.[combLen] <- 10
-            combLen <- combLen + 1
+    let mutable ok = valid
+    while ok && k >= 0 && k < files.Length && k < count do
+        let active = overrideKey.Length > 0 && hostNormKey files.[k] = overrideKey
+        let fSt : int array = Array.zeroCreate 64
+        let buf = if active then overrideBuf else readFileBytes files.[k] fSt
+        let fl = if active then overrideLen elif fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then fSt.[(stSlotIdx StateSlot.SrcLen)] else 0
+        let needed = combLen + fl + 1
+        if fl < 0 || fl > buf.Length || combLen < 0 || needed <= combLen then ok <- false
         else
-            let fSt : int array = Array.zeroCreate 64
-            let fBuf = readFileBytes files.[k] fSt
-            if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && fSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
-                let fl = fSt.[(stSlotIdx StateSlot.SrcLen)]
-                stripBomAndShebang fBuf fl
-                Array.blit fBuf 0 combined combLen fl
+            if needed > combined.Length then
+                let larger : int array = Array.zeroCreate (max needed (combined.Length * 2))
+                Array.blit combined 0 larger 0 combLen
+                combined <- larger
+            fileSpans.Start.[k] <- sourceOffset combLen
+            if active then activeSpan.[0] <- combLen
+            if fl > 0 then
+                stripBomAndShebang buf fl
+                Array.blit buf 0 combined combLen fl
                 combLen <- combLen + fl
+            if active then
+                activeSpan.[1] <- combLen
+                activeSpan.[2] <- k
             fileSpans.End.[k] <- sourceOffset combLen
-            combined.[combLen] <- 10
-            combLen <- combLen + 1
+            if combLen >= 0 && combLen < combined.Length then
+                combined.[combLen] <- 10
+                combLen <- combLen + 1
+            else ok <- false
         k <- k + 1
-    st.[(stSlotIdx StateSlot.SrcLen)] <- combLen
-    st.[(stSlotIdx StateSlot.FileCnt)] <- fileCnt
+    if valid && not ok then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+    st.[(stSlotIdx StateSlot.SrcLen)] <- if ok then combLen else 0
+    st.[(stSlotIdx StateSlot.FileCnt)] <- if ok then count else 0
     combined
 
 let lspCountFileStats (ast: AstSoA) (tok: TokenSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (fStart: int) (fEnd: int) (outCounts: int array) : unit =
@@ -520,7 +517,7 @@ let lspInitProjectEntry
     (fidprojPath: string) (projIdx: int)
     (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA)
     (wsDepNames: string array) (wsCounters: int array) (ownSrcs: string array) (ownCnt: int array) : string =
-    require (ownCnt.Length >= 1 && wsCounters.Length >= 3)
+    require (projIdx >= 0 && projIdx < wsProjNames.Length && projIdx < wsProjPaths.Length && projIdx < wsProjDirs.Length && ownCnt.Length >= 1 && wsCounters.Length >= 3)
     let normProj = hostNormalizePathPreserve fidprojPath
     let pkgMeta : string array = Array.zeroCreate 3
     let wsOut : int array = Array.zeroCreate 0
@@ -543,26 +540,28 @@ let lspInitProjectEntry
     wsProjs.FileStart.[po] <- nodeIndex fStartPool
     wsProjs.DepStart.[po] <- nodeIndex dStartPool
     let mutable d = 0
-    while d < depCnt.[0] && wsCounters.[2] < wsDepNames.Length do
-        wsDepNames.[wsCounters.[2]] <- hostStemNoExt (basenameOfPath deps.[d])
-        wsCounters.[2] <- wsCounters.[2] + 1
+    let mutable depSlot = wsCounters.[2]
+    while d >= 0 && d < deps.Length && d < depCnt.[0] && depSlot >= 0 && depSlot < wsDepNames.Length do
+        wsDepNames.[depSlot] <- hostStemNoExt (basenameOfPath deps.[d])
+        depSlot <- depSlot + 1
         d <- d + 1
+    wsCounters.[2] <- depSlot
     wsProjs.DepCnt.[po] <- nodeIndex (wsCounters.[2] - dStartPool)
     normProj
 
 /// Fast manifest-only workspace project indexing (< 1ms/project): registers project name, owned files, and dependency edges
 /// without synchronously compiling & proof-checking every workspace project during `initialized`.
 let lspIndexOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) : unit =
-    require (wsCounters.Length >= 8)
+    require (projIdx >= 0 && projIdx < wsProjNames.Length && projIdx < wsProjPaths.Length && projIdx < wsProjDirs.Length && wsCounters.Length >= 8)
     let ownSrcs : string array = Array.zeroCreate 256
     let ownCnt : int array = Array.zeroCreate 1
     let fStartPool = wsCounters.[1]
     let _ = lspInitProjectEntry fidprojPath projIdx wsProjNames wsProjPaths wsProjDirs wsProjs wsDepNames wsCounters ownSrcs ownCnt
     let po = projIdx
     let mutable s = 0
-    while s < ownCnt.[0] && wsCounters.[1] < wsFilePaths.Length do
+    let mutable fi = wsCounters.[1]
+    while s >= 0 && s < ownSrcs.Length && s < ownCnt.[0] && fi >= 0 && fi < wsFilePaths.Length && fi < wsFileUris.Length && fi < wsFileNames.Length && fi < wsFiles.ErrCnt.Length do
         let fp = ownSrcs.[s]
-        let fi = wsCounters.[1]
         wsFilePaths.[fi] <- fp
         wsFileUris.[fi] <- lspPathToUri fp
         wsFileNames.[fi] <- basenameOfPath fp
@@ -570,7 +569,8 @@ let lspIndexOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string
         wsFiles.WarnCnt.[fi] <- { Idx = 0 }
         wsFiles.ObCnt.[fi] <- { Idx = 0 }
         wsFiles.ViolCnt.[fi] <- { Idx = 0 }
-        wsCounters.[1] <- fi + 1
+        fi <- fi + 1
+        wsCounters.[1] <- fi
         s <- s + 1
     wsProjs.FileCnt.[po] <- nodeIndex (wsCounters.[1] - fStartPool)
     wsProjs.NodeCnt.[po] <- { Idx = 0 }
@@ -579,7 +579,7 @@ let lspIndexOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string
     wsProjs.ErrCnt.[po] <- { Idx = 0 }
 
 let lspCheckOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) : unit =
-    require (wsCounters.Length >= 8)
+    require (projIdx >= 0 && projIdx < wsProjNames.Length && projIdx < wsProjPaths.Length && projIdx < wsProjDirs.Length && wsCounters.Length >= 8)
     // wsCounters: [0]=projCnt, [1]=filePoolTop, [2]=depPoolTop, [3]=totalNodes, [4]=totalObs, [5]=totalViol
     let ownSrcs : string array = Array.zeroCreate 256
     let ownCnt : int array = Array.zeroCreate 1
@@ -642,9 +642,9 @@ let lspCheckOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string
         checkedOk <- true
         // Record owned files with per-file obligation counts
         let mutable s = 0
-        while s < ownCnt.[0] && wsCounters.[1] < wsFilePaths.Length do
+        let mutable fi = wsCounters.[1]
+        while s >= 0 && s < ownSrcs.Length && s < ownCnt.[0] && fi >= 0 && fi < wsFilePaths.Length && fi < wsFileUris.Length && fi < wsFileNames.Length && fi < wsFiles.ErrCnt.Length do
             let fp = ownSrcs.[s]
-            let fi = wsCounters.[1]
             wsFilePaths.[fi] <- fp
             wsFileUris.[fi] <- lspPathToUri fp
             wsFileNames.[fi] <- basenameOfPath fp
@@ -661,13 +661,14 @@ let lspCheckOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string
                 wsFiles.WarnCnt.[fo] <- { Idx = 0 }
                 wsFiles.ObCnt.[fo] <- { Idx = 0 }
                 wsFiles.ViolCnt.[fo] <- { Idx = 0 }
-            wsCounters.[1] <- fi + 1
+            fi <- fi + 1
+            wsCounters.[1] <- fi
             s <- s + 1
     if not checkedOk then
         let mutable s = 0
-        while s < ownCnt.[0] && wsCounters.[1] < wsFilePaths.Length do
+        let mutable fi = wsCounters.[1]
+        while s >= 0 && s < ownSrcs.Length && s < ownCnt.[0] && fi >= 0 && fi < wsFilePaths.Length && fi < wsFileUris.Length && fi < wsFileNames.Length && fi < wsFiles.ErrCnt.Length do
             let fp = ownSrcs.[s]
-            let fi = wsCounters.[1]
             wsFilePaths.[fi] <- fp
             wsFileUris.[fi] <- lspPathToUri fp
             wsFileNames.[fi] <- basenameOfPath fp
@@ -676,7 +677,8 @@ let lspCheckOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string
             wsFiles.WarnCnt.[fo] <- { Idx = 0 }
             wsFiles.ObCnt.[fo] <- { Idx = 0 }
             wsFiles.ViolCnt.[fo] <- { Idx = 0 }
-            wsCounters.[1] <- fi + 1
+            fi <- fi + 1
+            wsCounters.[1] <- fi
             s <- s + 1
     wsProjs.FileCnt.[po] <- nodeIndex (wsCounters.[1] - fStartPool)
     wsProjs.NodeCnt.[po] <- nodeIndex nodeCnt
@@ -698,7 +700,8 @@ let lspFindOwningProject (fileUriOrPath: string) (wsProjCnt: int) (wsProjs: WsPr
         let fCnt = wsProjs.FileCnt.[po].Idx
         let mutable fi = 0
         while fi < fCnt && found < 0 do
-            if hostNormKey wsFilePaths.[fStart + fi] = key then
+            let slot = fStart + fi
+            if slot >= 0 && slot < wsFilePaths.Length && hostNormKey wsFilePaths.[slot] = key then
                 found <- pi
             fi <- fi + 1
         pi <- pi + 1

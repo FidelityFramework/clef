@@ -33,6 +33,7 @@ let literal VM_GROW_MIN_ELEMS = 8192
 let literal VM_GROW_MAX_STEP = 262144
 let literal VM_VSPACE_STD = 2097152
 let literal VM_VSPACE_LARGE = 8388608
+let literal VM_VSPACE_MAX = 268435456
 
 let literal VM_META_CAP = 0
 let literal VM_META_HIGHWATER = 1
@@ -49,6 +50,7 @@ prove vm_soa_alignment_laws =
         && VM_GROW_MAX_STEP % VM_GROW_MIN_ELEMS = 0
         && VM_VSPACE_STD % VM_GROW_MIN_ELEMS = 0
         && VM_VSPACE_LARGE % VM_GROW_MIN_ELEMS = 0
+        && VM_VSPACE_MAX % VM_GROW_MIN_ELEMS = 0
     )
 
 /// Rounds `n` up to the next multiple of `gran`.
@@ -73,12 +75,23 @@ let vmTableWarmElems (t: VmSoaTable) : int =
         let w = vmAlignUpElems t.WarmFloorElems VM_PAGE_ELEMS
         if w > t.ColVSpaceElems then t.ColVSpaceElems else w
 
+/// Allocate the status cells with the outcome of the reservation. No
+/// partially initialized table escapes either branch of vmTableCreate.
+let vmInitialMeta (capacity: int) (retired: int) : int array =
+    ensure fun r -> r.Length = VM_META_LEN
+    let meta : int array = Array.zeroCreate VM_META_LEN
+    meta.[VM_META_CAP] <- capacity
+    meta.[VM_META_HIGHWATER] <- capacity
+    meta.[VM_META_FAILED] <- retired
+    meta.[VM_META_GROWS] <- 0
+    meta.[VM_META_RELEASED] <- retired
+    meta
+
 /// Reserves `colCnt` column strides of `colVSpaceElems` elements and pre-commits the warm floor per column.
 /// On any reserve/commit failure the table is returned already retired (`FAILED = 1`, `RELEASED = 1`) over a 0-length view.
 let vmTableCreate (colCnt: int) (colVSpaceElems: int) (warmFloorElems: int) : VmSoaTable =
-    require (colCnt >= 1 && colCnt <= 64 && colVSpaceElems >= VM_GROW_MIN_ELEMS && colVSpaceElems <= 16777216 && warmFloorElems >= VM_PAGE_ELEMS && warmFloorElems <= colVSpaceElems)
+    require (colCnt >= 1 && colCnt <= 64 && colVSpaceElems >= VM_GROW_MIN_ELEMS && colVSpaceElems <= VM_VSPACE_MAX && warmFloorElems >= VM_PAGE_ELEMS && warmFloorElems <= colVSpaceElems)
     ensure fun r -> r.ColCnt = colCnt && r.Meta.Length >= VM_META_LEN && ((r.ColVSpaceElems = colVSpaceElems && r.Backing.Length = colCnt * colVSpaceElems) || (r.ColVSpaceElems = 0 && r.Backing.Length = 0))
-    let meta : int array = Array.zeroCreate VM_META_LEN
     let totalElems = colCnt * colVSpaceElems
     let warmA = vmAlignUpElems warmFloorElems VM_PAGE_ELEMS
     let warmElems = if warmA > colVSpaceElems then colVSpaceElems else warmA
@@ -87,7 +100,7 @@ let vmTableCreate (colCnt: int) (colVSpaceElems: int) (warmFloorElems: int) : Vm
     let mutable c = 0
     let mutable colOff = 0
     while ok && c < colCnt do
-        invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * 16777216)
+        invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * VM_VSPACE_MAX)
         decreases (colCnt - c)
         if warmElems > 0 && colOff + warmElems <= backing.Length then
             if clef_vm_commit_i64 backing colOff warmElems <> 1 then ok <- false
@@ -96,11 +109,7 @@ let vmTableCreate (colCnt: int) (colVSpaceElems: int) (warmFloorElems: int) : Vm
         colOff <- colOff + colVSpaceElems
         c <- c + 1
     if ok && backing.Length = colCnt * colVSpaceElems then
-        meta.[VM_META_CAP] <- warmElems
-        meta.[VM_META_HIGHWATER] <- warmElems
-        meta.[VM_META_FAILED] <- 0
-        meta.[VM_META_GROWS] <- 0
-        meta.[VM_META_RELEASED] <- 0
+        let meta = vmInitialMeta warmElems 0
         { ColCnt = colCnt
           ColVSpaceElems = colVSpaceElems
           WarmFloorElems = warmFloorElems
@@ -110,11 +119,7 @@ let vmTableCreate (colCnt: int) (colVSpaceElems: int) (warmFloorElems: int) : Vm
         if backing.Length > 0 then
             let _ = clef_vm_release_i64 backing
             ()
-        meta.[VM_META_CAP] <- 0
-        meta.[VM_META_HIGHWATER] <- 0
-        meta.[VM_META_FAILED] <- 1
-        meta.[VM_META_GROWS] <- 0
-        meta.[VM_META_RELEASED] <- 1
+        let meta = vmInitialMeta 0 1
         let emptyArr : int array = Array.zeroCreate 0
         { ColCnt = colCnt
           ColVSpaceElems = 0
@@ -149,7 +154,7 @@ let vmTableGrowCold (t: VmSoaTable) (needElems: int) : bool =
     require (t.Meta.Length >= VM_META_LEN && needElems >= 0)
     let colCnt = t.ColCnt
     let vspace = t.ColVSpaceElems
-    if t.Meta.[VM_META_RELEASED] <> 0 || t.Meta.[VM_META_FAILED] <> 0 || colCnt <= 0 || colCnt > 64 || vspace <= 0 || vspace > 16777216 || t.Backing.Length <> colCnt * vspace || needElems > vspace then
+    if t.Meta.[VM_META_RELEASED] <> 0 || t.Meta.[VM_META_FAILED] <> 0 || colCnt <= 0 || colCnt > 64 || vspace <= 0 || vspace > VM_VSPACE_MAX || t.Backing.Length <> colCnt * vspace || needElems > vspace then
         false
     else
         let oldCap = t.Meta.[VM_META_CAP]
@@ -167,7 +172,7 @@ let vmTableGrowCold (t: VmSoaTable) (needElems: int) : bool =
             let mutable c = 0
             let mutable colOff = 0
             while ok && c < colCnt do
-                invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * 16777216)
+                invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * VM_VSPACE_MAX)
                 decreases (colCnt - c)
                 let off = colOff + oldCap
                 if off >= 0 && growCnt > 0 && off + growCnt <= t.Backing.Length then
@@ -197,12 +202,12 @@ let vmTableTrimToWarm (t: VmSoaTable) : unit =
     let curCap = t.Meta.[VM_META_CAP]
     let colCnt = t.ColCnt
     let vspace = t.ColVSpaceElems
-    if t.Meta.[VM_META_RELEASED] = 0 && t.Meta.[VM_META_FAILED] = 0 && colCnt > 0 && colCnt <= 64 && vspace > 0 && vspace <= 16777216 && curCap > warm && curCap <= vspace then
+    if t.Meta.[VM_META_RELEASED] = 0 && t.Meta.[VM_META_FAILED] = 0 && colCnt > 0 && colCnt <= 64 && vspace > 0 && vspace <= VM_VSPACE_MAX && curCap > warm && curCap <= vspace then
         let trimCnt = curCap - warm
         let mutable c = 0
         let mutable colOff = 0
         while c < colCnt do
-            invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * 16777216)
+            invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * VM_VSPACE_MAX)
             decreases (colCnt - c)
             let off = colOff + warm
             if off >= 0 && trimCnt > 0 && off + trimCnt <= t.Backing.Length then
@@ -220,3 +225,51 @@ let vmTableRelease (t: VmSoaTable) : unit =
         t.Meta.[VM_META_CAP] <- 0
         let _ = clef_vm_release_i64 t.Backing
         ()
+
+/// Cold reallocation past a reservation's initial virtual stride: reserves a larger stride up to `VM_VSPACE_MAX`,
+/// commits `needElems`, copies `[0 .. liveRows)` per column, and retires the old reservation.
+/// On any failure returns `t` untouched so callers fail closed without losing prior rows.
+/// @spec-rule: rule.saturation.unbounded@0239
+let vmTableRealloc (t: VmSoaTable) (needElems: int) (liveRows: int) : VmSoaTable =
+    require (t.Meta.Length >= VM_META_LEN && needElems >= 0 && liveRows >= 0)
+    ensure fun r -> r.ColCnt = t.ColCnt && r.Meta.Length >= VM_META_LEN
+    let colCnt = t.ColCnt
+    let oldVSpace = t.ColVSpaceElems
+    let oldCap = vmTableCap t
+    if t.Meta.[VM_META_RELEASED] <> 0 || t.Meta.[VM_META_FAILED] <> 0 || colCnt <= 0 || colCnt > 64 || oldVSpace <= 0 || oldVSpace > VM_VSPACE_MAX || t.Backing.Length <> colCnt * oldVSpace || needElems > VM_VSPACE_MAX || liveRows > oldCap || liveRows > oldVSpace then
+        t
+    elif needElems <= oldVSpace then
+        let _ = vmTableEnsure t needElems
+        t
+    else
+        let mutable nextVSpace = if oldVSpace < VM_GROW_MIN_ELEMS then VM_GROW_MIN_ELEMS else oldVSpace
+        while nextVSpace < needElems && nextVSpace < VM_VSPACE_MAX do
+            invariant (VM_GROW_MIN_ELEMS <= nextVSpace && nextVSpace <= VM_VSPACE_MAX)
+            nextVSpace <- if nextVSpace >= VM_VSPACE_MAX / 2 then VM_VSPACE_MAX else nextVSpace * 2
+        let aligned = if nextVSpace <= 1000000000 then vmAlignUpElems nextVSpace VM_GROW_MIN_ELEMS else VM_VSPACE_MAX
+        let targetVSpace = if aligned > VM_VSPACE_MAX then VM_VSPACE_MAX elif aligned < VM_GROW_MIN_ELEMS then VM_GROW_MIN_ELEMS else aligned
+        let warm =
+            if t.WarmFloorElems < VM_PAGE_ELEMS then VM_PAGE_ELEMS
+            elif t.WarmFloorElems > targetVSpace then targetVSpace
+            else t.WarmFloorElems
+        if targetVSpace < needElems then t
+        else
+            let next = vmTableCreate colCnt targetVSpace warm
+            if next.ColVSpaceElems = targetVSpace && next.Backing.Length = colCnt * targetVSpace && vmTableEnsure next needElems && vmTableCap next >= liveRows then
+                let mutable c = 0
+                let mutable oldOff = 0
+                let mutable newOff = 0
+                while c < colCnt do
+                    invariant (0 <= c && c <= colCnt && 0 <= oldOff && oldOff <= c * VM_VSPACE_MAX && 0 <= newOff && newOff <= c * VM_VSPACE_MAX)
+                    decreases (colCnt - c)
+                    if liveRows > 0 && oldOff + liveRows <= t.Backing.Length && newOff + liveRows <= next.Backing.Length then
+                        Array.blit t.Backing oldOff next.Backing newOff liveRows
+                    oldOff <- oldOff + oldVSpace
+                    newOff <- newOff + targetVSpace
+                    c <- c + 1
+                next.Meta.[VM_META_GROWS] <- t.Meta.[VM_META_GROWS] + 1
+                vmTableRelease t
+                next
+            else
+                vmTableRelease next
+                t

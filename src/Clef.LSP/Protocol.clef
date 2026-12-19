@@ -108,7 +108,7 @@ let jsonFindValPosFrom (buf: int array) (startPos: int) (endPos: int) (key: stri
     let kl = key.Length
     let mutable i = startPos
     let mutable found = -1
-    while i < endPos && found < 0 do
+    while startPos >= 0 && endPos <= buf.Length && i >= 0 && i < endPos && found < 0 do
         if buf.[i] = 34 then
             let ks = i + 1
             let mutable j = ks
@@ -135,14 +135,15 @@ let jsonFindValPosFrom (buf: int array) (startPos: int) (endPos: int) (key: stri
 let jsonFindValPos (buf: int array) (len: int) (key: string) : int =
     jsonFindValPosFrom buf 0 len key
 
+/// @spec-rule: rule.index.required@0062
 let jsonDecodeStringAt (buf: int array) (len: int) (valPos: int) (dst: int array) : int =
-    if valPos < 0 || valPos >= len || buf.[valPos] <> 34 then -1
+    if valPos < 0 || valPos >= len || len > buf.Length || buf.[valPos] <> 34 then -1
     else
         let maxOut = dst.Length - 1
         let mutable i = valPos + 1
         let mutable outLen = 0
         let mutable fin = false
-        while i < len && not fin do
+        while i >= 0 && i < len && not fin do
             let c = buf.[i]
             if c = 34 then
                 fin <- true
@@ -179,13 +180,13 @@ let jsonExtractWorkspaceRoots (buf: int array) (len: int) (rootsOut: string arra
     let tmp : int array = Array.zeroCreate 4096
     // 1. Parse all `uri` entries inside `workspaceFolders: [ ... ]`
     let wfPos = jsonFindValPos buf len "workspaceFolders"
-    if wfPos >= 0 && wfPos < len && buf.[wfPos] = 91 then
+    if wfPos >= 0 && wfPos < len && wfPos < buf.Length && buf.[wfPos] = 91 then
         let mutable depth = 0
         let mutable i = wfPos
         let mutable arrEnd = wfPos
         let mutable inStr = false
         let mutable stop = false
-        while i < len && not stop do
+        while i >= 0 && i < buf.Length && i < len && not stop do
             let c = buf.[i]
             if inStr then
                 if c = 92 && i + 1 < len then i <- i + 2
@@ -216,9 +217,10 @@ let jsonExtractWorkspaceRoots (buf: int array) (len: int) (rootsOut: string arra
                 if slen > 0 then
                     let uStr = sliceStr tmp 0 slen
                     let pStr = lspUriToPath uStr
-                    if pStr.Length > 0 && hostFindNormKeyIdx rootsOut cntRef.[0] (hostNormKey pStr) < 0 then
-                        rootsOut.[cntRef.[0]] <- pStr
-                        cntRef.[0] <- cntRef.[0] + 1
+                    let slot = cntRef.[0]
+                    if pStr.Length > 0 && slot >= 0 && slot < rootsOut.Length && hostFindNormKeyIdx rootsOut slot (hostNormKey pStr) < 0 then
+                        rootsOut.[slot] <- pStr
+                        cntRef.[0] <- slot + 1
                 scan <- up + (if slen > 0 then slen + 2 else 1)
     // 2. Fallback to `rootUri` or `rootPath`
     if cntRef.[0] = 0 then
@@ -236,16 +238,16 @@ let jsonExtractWorkspaceRoots (buf: int array) (len: int) (rootsOut: string arra
 
 let jsonGetIntFrom (buf: int array) (startPos: int) (endPos: int) (key: string) : int =
     let vp = jsonFindValPosFrom buf startPos endPos key
-    if vp < 0 || vp >= endPos then -1
+    if vp < 0 || vp >= endPos || vp >= buf.Length then -1
     else
         let mutable i = vp
         let mutable neg = false
-        if buf.[i] = 45 then
+        if buf.[vp] = 45 then
             neg <- true
             i <- i + 1
         let mutable v = 0
         let mutable any = false
-        while i < endPos && buf.[i] >= 48 && buf.[i] <= 57 do
+        while i >= 0 && i < buf.Length && i < endPos && buf.[i] >= 48 && buf.[i] <= 57 do
             v <- v * 10 + (buf.[i] - 48)
             any <- true
             i <- i + 1
@@ -285,19 +287,20 @@ let jsonFindMatchingBrace (buf: int array) (startPos: int) (endPos: int) (openCh
                 else i <- i + 1
         found
 
+/// @spec-rule: rule.index.required@0062
 let jsonGetRawId (buf: int array) (len: int) : string =
     let vp = jsonFindValPos buf len "id"
-    if vp < 0 || vp >= len then "null"
+    if vp < 0 || vp >= len || len > buf.Length then "null"
     elif buf.[vp] = 34 then
         let mutable j = vp + 1
-        while j < len && buf.[j] <> 34 do
+        while j >= 0 && j < len && buf.[j] <> 34 do
             if buf.[j] = 92 && j + 1 < len then j <- j + 2
             else j <- j + 1
         if j < len then j <- j + 1
         sliceStr buf vp (j - vp)
     else
         let mutable j = vp
-        while j < len && buf.[j] <> 44 && buf.[j] <> 125 && buf.[j] <> 32 && buf.[j] <> 10 && buf.[j] <> 13 do
+        while j >= 0 && j < len && buf.[j] <> 44 && buf.[j] <> 125 && buf.[j] <> 32 && buf.[j] <> 10 && buf.[j] <> 13 do
             j <- j + 1
         sliceStr buf vp (j - vp)
 
@@ -338,12 +341,12 @@ let lspOffsetInFile (src: int array) (fileStart: int) (fileEnd: int) (targetLine
     let limEnd = if fileEnd < fsSafe then fsSafe elif fileEnd > src.Length then src.Length else fileEnd
     let mutable curLine = 0
     let mutable off = fsSafe
-    while off < limEnd && curLine < targetLine do
+    while off >= 0 && off < src.Length && off < limEnd && curLine < targetLine do
         if src.[off] = 10 then curLine <- curLine + 1
         off <- off + 1
     let mutable u16 = 0
     let mutable stopCol = false
-    while off < limEnd && src.[off] <> 10 && src.[off] <> 13 && u16 < targetChar && not stopCol do
+    while off >= 0 && off < src.Length && off < limEnd && src.[off] <> 10 && src.[off] <> 13 && u16 < targetChar && not stopCol do
         let b = src.[off]
         if b < 128 then
             off <- off + 1

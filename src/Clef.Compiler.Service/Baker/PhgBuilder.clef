@@ -57,9 +57,9 @@ let phgIsTrackedEscTy (sym: SymStore) (ty: int) : bool =
 /// True iff every arm pattern of `NodeKind.Match` only tests/destructures the scrutinee (`PatCtor`, `PatWild`, `PatTup`, `PatLit`,
 /// `PatOr` of safe patterns) and NEVER binds the whole scrutinee itself (`PatVar` Bind / `PatAnd`).
 let rec phgPatOnlyDestructures (pid: int) (ast: AstSoA) (depth: int) : bool =
-    require (0 <= depth && depth <= 8)
-    decreases (8 - depth)
-    if pid < 0 || pid >= ast.Kind.Length || depth >= 8 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if pid < 0 || pid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         match toNodeKind ((int ast.Kind.[pid])) with
         | NodeKind.PatCtor | NodeKind.PatWild | NodeKind.PatTup | NodeKind.PatInt | NodeKind.PatBool | NodeKind.PatStr | NodeKind.PatQual | NodeKind.PatArr | NodeKind.PatRec -> true
@@ -132,9 +132,9 @@ let phgExternParamSafeBorrow (isJsForeign: int) (retIsBorrow: int) (isNtStr: int
 /// Recursive helper for `phgIsOwnedHeapProducer`: also admits `NodeKind.If` when BOTH `then` and `else` branches
 /// unconditionally produce fresh owned base heap allocations (`Composer#221`).
 let rec phgIsOwnedHeapProducerRec (nid: int) (ast: AstSoA) (sym: SymStore) (depth: int) : bool =
-    require (0 <= depth && depth <= 8)
-    decreases (8 - depth)
-    if nid < 0 || nid >= ast.Kind.Length || depth >= 8 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -165,9 +165,9 @@ let phgIsOwnedHeapProducer (nid: int) (ast: AstSoA) (sym: SymStore) : bool =
 /// True iff `nid` directly constructs a heap-allocated box (`Record`, `Tuple`, heap `Option`, heap `Result`, or
 /// non-stack payload `DU`) that was NOT promoted to `PlacementKind.Stack` or `PlacementKind.Static`.
 let rec phgIsOwnedBoxProducer (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : bool =
-    require (0 <= depth && depth <= 16)
-    decreases (16 - depth)
-    if nid < 0 || nid >= ast.Kind.Length || depth >= 16 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -221,9 +221,9 @@ let rec phgIsOwnedBoxProducer (nid: int) (ast: AstSoA) (ex: int array) (sym: Sym
 /// Returns `true` iff `nid` unconditionally produces a fresh `memref.alloc`-backed heap value (never `Stack`, `Static`,
 /// `.rodata` literal, empty global, `Arena` view, unboxed vector `Option`/`Result`/DU, niche `Option<CHandle>`, or alias).
 let rec phgIsFreshHeapNode (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : bool =
-    require (0 <= depth && depth <= 16)
-    decreases (16 - depth)
-    if nid < 0 || nid >= ast.Kind.Length || depth >= 16 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -283,9 +283,9 @@ let phgArrElemBytes (sym: SymStore) (ty: int) : int =
 /// Evaluate a bounded positive constant integer expression (`Int`, `ConstLit`, or `+`/`-`/`*` over constants) for static/stack array counts.
 /// Returns `0` (not constant / non-positive / overflow) on any unsupported or out-of-range node.
 let rec phgEvalPosConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) : int =
-    require (0 <= depth && depth <= 16)
-    decreases (16 - depth)
-    if nid < 0 || nid >= ast.Kind.Length || depth >= 16 then 0
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then 0
     else
         let k = (int ast.Kind.[nid])
         if k = (int NodeKind.Int) then
@@ -352,9 +352,9 @@ let phgCallArgIsBorrowProjection (ck: int) (argIdx: int) : bool =
 /// rooted at local/parameter `NodeKind.Var` leaves. Records distinct source hashes in `outSrc.[0..1]` and count in `outSrc.[2]`.
 /// Fail-closed: returns `false` if any branch is not a pure view borrow over a var, or if > 2 distinct sources, or depth >= 8.
 let rec phgViewBorrowSrcHashes (nid: int) (sawProj: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (outSrc: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 8 && outSrc.Length >= 3)
-    decreases (8 - depth)
-    if nid < 0 || nid >= ast.Kind.Length || depth >= 8 then false
+    require (0 <= depth && depth <= ast.Kind.Length && outSrc.Length >= 3)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -392,10 +392,10 @@ let rec phgViewBorrowSrcHashes (nid: int) (sawProj: bool) (src: int array) (tok:
 
 /// Fail-closed pattern-binder shadowing check for single-variable escape predicate (`phgArrVarEscapes`).
 let rec phgPatShadowsVar (pid: int) (varHash: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 32)
-    decreases (32 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
     if pid < 0 || pid >= ast.Kind.Length then false
-    elif depth >= 32 then true
+    elif depth >= ast.Kind.Length then true
     else
         let o = pid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -433,10 +433,10 @@ let rec phgPatShadowsVar (pid: int) (varHash: int) (src: int array) (tok: TokenS
 
 /// Fail-closed pattern-binder shadowing mark for parameter + param-borrow escape bitmask (`outMask.[0]`).
 let rec phgMarkPatShadowParam (pid: int) (pHashes: int array) (totCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (outMask: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 32 && totCnt >= 0 && totCnt <= 60)
-    decreases (32 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && totCnt >= 0 && totCnt <= 60)
+    decreases (ast.Kind.Length - depth)
     if pid < 0 || pid >= ast.Kind.Length || outMask.[0] = -1 then ()
-    elif depth >= 32 then outMask.[0] <- -1
+    elif depth >= ast.Kind.Length then outMask.[0] <- -1
     else
         let o = pid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -448,7 +448,7 @@ let rec phgMarkPatShadowParam (pid: int) (pHashes: int array) (totCnt: int) (src
                     let first = Simd.findEq4 pHashes 0 totCnt vh
                     if first >= 0 && first < totCnt then
                         let rec markLoop (s: int) : unit =
-                            if s < totCnt then
+                            if s >= 0 && s < 60 && s < totCnt then
                                 if pHashes.[s] = vh then
                                     outMask.[0] <- outMask.[0] ||| (1 <<< s)
                                 markLoop (s + 1)
@@ -488,10 +488,10 @@ let rec phgMarkPatShadowParam (pid: int) (pHashes: int array) (totCnt: int) (src
 
 /// Fail-closed pattern-binder shadowing mark for local candidate escape bitset (`outEsc.[0..4]`).
 let rec phgMarkPatShadowLocal (pid: int) (cHashes: int array) (cCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (outEsc: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 32 && cCnt >= 0 && cCnt <= 240)
-    decreases (32 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && cCnt >= 0 && cCnt <= 240)
+    decreases (ast.Kind.Length - depth)
     if pid < 0 || pid >= ast.Kind.Length || outEsc.[4] <> 0 then ()
-    elif depth >= 32 then
+    elif depth >= ast.Kind.Length then
         outEsc.[0] <- -1
         outEsc.[1] <- -1
         outEsc.[2] <- -1
@@ -551,9 +551,9 @@ let rec phgMarkPatShadowLocal (pid: int) (cHashes: int array) (cCnt: int) (src: 
 
 /// Unwrap a chain (`1..8`) of zero-copy view borrow projections to find an underlying expression node.
 let rec phgUnwrapViewBorrowArg (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : int =
-    require (0 <= depth && depth <= 8)
-    decreases (8 - depth)
-    if nid < 0 || nid >= ast.Kind.Length || depth >= 8 then -1
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then -1
     else
         let o = nid
         if (int ast.Kind.[o]) = (int NodeKind.Call) then
@@ -578,17 +578,17 @@ let phgPlacementForType (sym: SymStore) (ty: int) : int =
     else (int PlacementKind.Stack)
 
 /// Collect all payload-DU constructor AST nodes flowing directly into an RHS expression.
-/// Fail-closed: returns `false` on any non-ctor leaf, depth >= 16, or > 16 ctors.
+/// Every possible result must be a constructor in the current PHG slice.
 let rec phgCollectDuCtors (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (outIds: int array) (outCnt: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 16)
-    decreases (16 - depth)
-    if nid < 0 || depth >= 16 || outIds.Length < 16 || outCnt.Length < 1 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || depth >= ast.Kind.Length || outCnt.Length < 1 then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
         if (k = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.CtorDu)) || (k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.NullaryDu && phgIsPayloadDuTy sym ast.Ty.[o].Idx) then
             let c = outCnt.[0]
-            if c >= 0 && c < 16 then
+            if c >= 0 && c < outIds.Length then
                 outIds.[c] <- nid
                 outCnt.[0] <- c + 1
                 true
@@ -609,13 +609,13 @@ let rec phgCollectDuCtors (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStor
 /// position (return, call arg, array/record/tuple/ctor store, alias, reassignment, lambda capture, or depth >= 48).
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.placement.general-four-point-lattice@0225
 let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
-    require (0 <= depth && depth <= 48)
-    decreases (48 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 then false
-    elif depth >= 48 then true
+    elif depth >= ast.Kind.Length then true
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -760,9 +760,9 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
 
 /// Scan function body for local non-escaping payload-DU bindings and direct match scrutinees; promote to `PLC_STACK`.
 let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgHdr: int array) (phgNodes: PhgNodesSoA) (ctorIds: int array) (ctorCnt: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 48)
-    decreases (48 - depth)
-    if nid >= 0 && depth < 48 then
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid >= 0 && depth < ast.Kind.Length then
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Block ->
@@ -837,13 +837,13 @@ let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: TokenS
 /// `safeProjLeft`: `0` = unsafe, `1..9` = safe with `safeProjLeft - 1` borrow projections remaining.
 /// @spec-rule: rule.borrow.no-escape@0168, rule.region.lifetime-containment@0167, rule.placement.implicit-scoped-arena@0225
 let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (safeProjLeft: int) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
-    require (0 <= depth && depth <= 48 && fnCnt >= 0)
-    decreases (48 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && fnCnt >= 0)
+    decreases (ast.Kind.Length - depth)
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 then false
-    elif depth >= 48 then true
+    elif depth >= ast.Kind.Length then true
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -1048,9 +1048,9 @@ let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (safeProjLef
 /// Collect local immutable view-borrow `let` bindings inside a function body for parameter-escape tracking.
 /// Appends into `pHashes.[pCnt..totCnt-1]`, recording defining `Let` node in `pBorrowLets` and up to 2 source hashes in `pBorrowSrc.[2*s..2*s+1]`.
 let rec phgCollectParamViewBorrows (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (pHashes: int array) (pBorrowLets: int array) (pBorrowSrc: int array) (totCnt: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 96 && totCnt.Length >= 1 && pHashes.Length >= 60 && pBorrowLets.Length >= 60 && pBorrowSrc.Length >= 120)
-    decreases (96 - depth)
-    if nid >= 0 && depth < 96 && totCnt.[0] < 60 then
+    require (0 <= depth && depth <= ast.Kind.Length && totCnt.Length >= 1 && pHashes.Length >= 60 && pBorrowLets.Length >= 60 && pBorrowSrc.Length >= 120)
+    decreases (ast.Kind.Length - depth)
+    if nid >= 0 && depth < ast.Kind.Length && totCnt.[0] < 60 then
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Block ->
@@ -1174,7 +1174,7 @@ let phgMarkParamHashEscaping (pHashes: int array) (totCnt: int) (vh: int) (outMa
         let first = Simd.findEq4 pHashes 0 totCnt vh
         if first >= 0 && first < totCnt then
             let rec markLoop (s: int) : unit =
-                if s < totCnt then
+                if s >= 0 && s < totCnt then
                     if pHashes.[s] = vh && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
                     markLoop (s + 1)
                 else ()
@@ -1184,15 +1184,14 @@ let phgMarkParamHashEscaping (pHashes: int array) (totCnt: int) (vh: int) (outMa
 /// and local immutable view-borrow bindings (`pHashes.[pCnt..totCnt-1]`) of a function simultaneously.
 /// Uses AVX2 `Simd.findEq4` against `pHashes.[0..totCnt-1]` so a function with 15 params is walked ONCE per round.
 /// `safeProjLeft`: `0` = unsafe, `1..9` = safe with `safeProjLeft - 1` nested borrow projections remaining (depth-8 cap).
-/// When `callerFi >= 0` (round 0), records direct `(caller, callee)` `CallKind.User` edges into `edgeCaller/edgeCallee` for worklist propagation.
-let rec phgCollectParamEscMask (nid: int) (callerFi: int) (pHashes: int array) (pBorrowLets: int array) (pCnt: int) (totCnt: int) (safeProjLeft: int) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outMask: int array) (edgeCaller: int array) (edgeCallee: int array) (edgeMeta: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 96 && fnCnt >= 0 && pCnt >= 0 && pCnt <= totCnt && totCnt <= 60 && pHashes.Length >= 60 && pBorrowLets.Length >= 60 && outMask.Length >= 1 && edgeMeta.Length >= 2)
-    decreases (96 - depth)
+let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pBorrowLets: int array) (pCnt: int) (totCnt: int) (safeProjLeft: int) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outMask: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= ast.Kind.Length && fnCnt >= 0 && pCnt >= 0 && pCnt <= totCnt && totCnt <= 60 && pHashes.Length >= 60 && pBorrowLets.Length >= 60 && outMask.Length >= 1)
+    decreases (ast.Kind.Length - depth)
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
-    if nid < 0 || (outMask.[0] = -1 && callerFi < 0) then ()
-    elif depth >= 96 then
+    if nid < 0 || (outMask.[0] = -1) then ()
+    elif depth >= ast.Kind.Length then
         outMask.[0] <- -1
     else
         let o = nid
@@ -1203,48 +1202,39 @@ let rec phgCollectParamEscMask (nid: int) (callerFi: int) (pHashes: int array) (
                 let vh = hashSlice src (tokStart tok nt) (tokLen tok nt) 7
                 phgMarkParamHashEscaping pHashes totCnt vh outMask
         | NodeKind.Index ->
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 9 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F2.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 9 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.AssignIdx ->
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 9 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F2.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 9 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.ArrLength ->
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 9 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 9 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.Call ->
             let ck = ast.F4.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
             let isDirectCall = ck = (int CallKind.User) || ck = (int CallKind.FnLambda)
             let cfi = if isDirectCall then ast.F5.[o] else -1
-            if callerFi >= 0 && cfi >= 0 && cfi < fnCnt then
-                let ec = edgeMeta.[0]
-                if ec >= 0 && ec < edgeCaller.Length && ec < edgeCallee.Length then
-                    if ec = 0 || edgeCaller.[ec - 1] <> callerFi || edgeCallee.[ec - 1] <> cfi then
-                        edgeCaller.[ec] <- callerFi
-                        edgeCallee.[ec] <- cfi
-                        edgeMeta.[0] <- ec + 1
-                else
-                    edgeMeta.[1] <- 1
             let cPCnt = if cfi >= 0 && cfi < fnCnt then _sFn.ParamCnt.[cfi] else 0
             let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
             let mutable i = 0
-            while i < aCnt && (outMask.[0] <> -1 || callerFi >= 0) do
+            while i < aCnt && (outMask.[0] <> -1) do
                 let argSafe =
                     if phgCallArgIsNonEscaping ck i then 9
                     elif phgCallArgIsBorrowProjection ck i then (if safeProjLeft > 1 then safeProjLeft - 1 else 0)
                     elif isDirectCall && cfi >= 0 && cfi < fnCnt && i < cPCnt && i < 60 && ((cMask >>> i) &&& 1) = 0 then 9
                     else 0
-                phgCollectParamEscMask ex.[aStart + i] callerFi pHashes pBorrowLets pCnt totCnt argSafe fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+                phgCollectParamEscMask ex.[aStart + i] pHashes pBorrowLets pCnt totCnt argSafe fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
         | NodeKind.Block ->
             let bStart = ast.F1.[o].Idx
             let bCnt = ast.F2.[o].Idx
             let mutable i = 0
-            while i < bCnt && (outMask.[0] <> -1 || callerFi >= 0) do
+            while i < bCnt && (outMask.[0] <> -1) do
                 let bSafe = if bCnt = 1 then safeProjLeft else 0
-                phgCollectParamEscMask ex.[bStart + i] callerFi pHashes pBorrowLets pCnt totCnt bSafe fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+                phgCollectParamEscMask ex.[bStart + i] pHashes pBorrowLets pCnt totCnt bSafe fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
         | NodeKind.Let ->
             let vt = ast.F1.[o].Idx
@@ -1269,35 +1259,35 @@ let rec phgCollectParamEscMask (nid: int) (callerFi: int) (pHashes: int array) (
                             rhsSafe <- 9
                         else
                             phgMarkParamHashEscaping pHashes totCnt vh outMask
-            phgCollectParamEscMask ast.F4.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt rhsSafe fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F4.[o].Idx pHashes pBorrowLets pCnt totCnt rhsSafe fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.LetTup ->
             let nStart = ast.F1.[o].Idx
             let arity = ast.F2.[o].Idx
             if totCnt > 0 then
                 let mutable ti = 0
-                while ti < arity && (outMask.[0] <> -1 || callerFi >= 0) do
+                while ti < arity && (outMask.[0] <> -1) do
                     let bt = ex.[nStart + ti]
                     if bt >= 0 then
                         let vh = hashSlice src (tokStart tok bt) (tokLen tok bt) 7
                         phgMarkParamHashEscaping pHashes totCnt vh outMask
                     ti <- ti + 1
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.AssignVar ->
             let vt = ast.F1.[o].Idx
             if vt >= 0 && totCnt > 0 then
                 let vh = hashSlice src (tokStart tok vt) (tokLen tok vt) 7
                 phgMarkParamHashEscaping pHashes totCnt vh outMask
-            phgCollectParamEscMask ast.F2.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.AssignField ->
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 9 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 9 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.If ->
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F2.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt safeProjLeft fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt safeProjLeft fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt safeProjLeft fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt safeProjLeft fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.While ->
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F2.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.For ->
             let fvt = ast.F1.[o].Idx
             if fvt >= 0 && totCnt > 0 then
@@ -1306,20 +1296,20 @@ let rec phgCollectParamEscMask (nid: int) (callerFi: int) (pHashes: int array) (
             let rawForMode = ast.F4.[o].Idx
             let loN = ast.F2.[o].Idx
             let domSafe = phgForDomainSafeProj (if forLoopMode rawForMode = ForLoopMode.ContigIn then 1 else 0) (if forLoopSeqIdxPlus1 rawForMode <> 0 then 1 else 0) (if loN >= 0 && loN < ast.Ty.Length && phgForDomainElemIsScalar sym ast.Ty.[loN].Idx then 1 else 0)
-            phgCollectParamEscMask loN callerFi pHashes pBorrowLets pCnt totCnt domSafe fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F5.[o] callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask loN pHashes pBorrowLets pCnt totCnt domSafe fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F5.[o] pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.Match ->
             let mScrutSafe = if phgMatchArmsOnlyDestructure o ast ex then 9 else 0
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt mScrutSafe fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt mScrutSafe fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
             let mutable i = 0
-            while i < aCnt && (outMask.[0] <> -1 || callerFi >= 0) do
+            while i < aCnt && (outMask.[0] <> -1) do
                 let armN = ex.[aStart + i]
                 phgMarkPatShadowParam ast.F1.[armN].Idx pHashes totCnt src tok ast ex outMask 0
-                phgCollectParamEscMask ast.F2.[armN].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-                phgCollectParamEscMask ast.F3.[armN].Idx callerFi pHashes pBorrowLets pCnt totCnt safeProjLeft fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+                phgCollectParamEscMask ast.F2.[armN].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+                phgCollectParamEscMask ast.F3.[armN].Idx pHashes pBorrowLets pCnt totCnt safeProjLeft fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
         | NodeKind.Binop ->
             let opB = ast.F1.[o].Idx
@@ -1328,28 +1318,28 @@ let rec phgCollectParamEscMask (nid: int) (callerFi: int) (pHashes: int array) (
                    ((opB = (int TokenKind.Eq) || opB = (int TokenKind.Neq)) &&
                     (ast.F2.[o].Idx >= 0 && ast.Ty.[ast.F2.[o].Idx].Idx = (int PrimType.Str))) then 9
                 else 0
-            phgCollectParamEscMask ast.F2.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt strSafeB fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt strSafeB fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt strSafeB fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt strSafeB fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.Unary ->
-            phgCollectParamEscMask ast.F2.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.EnumCast ->
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.Field ->
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 9 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 9 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.Record ->
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
             let fStart = ast.F2.[o].Idx
             let fCnt = ast.F3.[o].Idx
             let mutable i = 0
-            while i < fCnt && (outMask.[0] <> -1 || callerFi >= 0) do
-                phgCollectParamEscMask ex.[fStart + i * 2 + 1] callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            while i < fCnt && (outMask.[0] <> -1) do
+                phgCollectParamEscMask ex.[fStart + i * 2 + 1] pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
         | NodeKind.ArrLit | NodeKind.Tuple ->
             let eStart = ast.F1.[o].Idx
             let eCnt = ast.F2.[o].Idx
             let mutable i = 0
-            while i < eCnt && (outMask.[0] <> -1 || callerFi >= 0) do
-                phgCollectParamEscMask ex.[eStart + i] callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            while i < eCnt && (outMask.[0] <> -1) do
+                phgCollectParamEscMask ex.[eStart + i] pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
         | NodeKind.Lambda ->
             let lpStart = ast.F1.[o].Idx
@@ -1384,45 +1374,45 @@ let rec phgCollectParamEscMask (nid: int) (callerFi: int) (pHashes: int array) (
                     outMask.[0] <- -1
             else
                 outMask.[0] <- -1
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.Check ->
-            phgCollectParamEscMask ast.F2.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt safeProjLeft fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F4.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt safeProjLeft fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt safeProjLeft fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F4.[o].Idx pHashes pBorrowLets pCnt totCnt safeProjLeft fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.RequireLet | NodeKind.RequireLetTup ->
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.DeclRequireLet ->
-            phgCollectParamEscMask ast.F5.[o] callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F5.[o] pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.Slice ->
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F2.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.ArrComp ->
             let ckC = toArrCompKind ast.F2.[o].Idx
             let f4C = ast.F4.[o].Idx
             if (ckC = ArrCompKind.ForIn || ckC = ArrCompKind.ForRange) && f4C >= 0 && totCnt > 0 then
                 let cvh = hashSlice src (tokStart tok f4C) (tokLen tok f4C) 7
                 phgMarkParamHashEscaping pHashes totCnt cvh outMask
-            phgCollectParamEscMask ast.F5.[o] callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F5.[o] pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
             let eStart = ast.F1.[o].Idx
             let eCnt = arrCompExCount ckC f4C
             let mutable i = 0
-            while i < eCnt && (outMask.[0] <> -1 || callerFi >= 0) do
+            while i < eCnt && (outMask.[0] <> -1) do
                 let cn = ex.[eStart + i]
                 let cSafe = phgForDomainSafeProj (if ckC = ArrCompKind.ForIn && i = 0 then 1 else 0) 0 (if cn >= 0 && cn < ast.Ty.Length && phgForDomainElemIsScalar sym ast.Ty.[cn].Idx then 1 else 0)
-                phgCollectParamEscMask cn callerFi pHashes pBorrowLets pCnt totCnt cSafe fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+                phgCollectParamEscMask cn pHashes pBorrowLets pCnt totCnt cSafe fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
         | NodeKind.CeYield ->
-            phgCollectParamEscMask ast.F1.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.CeSeqFor ->
             let svt = ast.F2.[o].Idx
             if svt >= 0 && totCnt > 0 then
                 let svh = hashSlice src (tokStart tok svt) (tokLen tok svt) 7
                 phgMarkParamHashEscaping pHashes totCnt svh outMask
-            phgCollectParamEscMask ast.F3.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F4.[o].Idx callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.F5.[o] callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
-            phgCollectParamEscMask ast.Aux.[o] callerFi pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask edgeCaller edgeCallee edgeMeta (depth + 1)
+            phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F4.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F5.[o] pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.Aux.[o] pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Float | NodeKind.Qname | NodeKind.Prove | NodeKind.Require | NodeKind.Ensure | NodeKind.Invariant | NodeKind.Decreases | NodeKind.Forall | NodeKind.ProveLet | NodeKind.DeclProveLet | NodeKind.ProveLetTup -> ()
         | _ -> outMask.[0] <- -1
 
@@ -1477,10 +1467,10 @@ let phgLookupHoCalleeMask (calleeN: int) (hoInfo: int array) (src: int array) (t
 /// Fail-closed check: returns `true` iff any binding, pattern, loop var, lambda param, or assignment
 /// inside `nid` shadows or mutates `vh` (or recursion exceeds depth 64).
 let rec phgBodyShadowsOrMutatesHash (nid: int) (vh: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 64)
-    decreases (64 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
     if nid < 0 || nid >= ast.Kind.Length || vh = 0 then false
-    elif depth >= 64 then true
+    elif depth >= ast.Kind.Length then true
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -1617,9 +1607,9 @@ let rec phgBodyShadowsOrMutatesHash (nid: int) (vh: int) (src: int array) (tok: 
 
 /// Tag every AST node directly owned by function `ownerFi` (stopping at nested `NodeKind.Lambda` boundaries).
 let rec phgTagNodeOwnerFn (nid: int) (ownerFi: int) (ast: AstSoA) (ex: int array) (nodeOwnerFn: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 96)
-    decreases (96 - depth)
-    if nid >= 0 && nid < ast.Kind.Length && nid < nodeOwnerFn.Length && depth < 96 then
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid >= 0 && nid < ast.Kind.Length && nid < nodeOwnerFn.Length && depth < ast.Kind.Length then
         nodeOwnerFn.[nid] <- ownerFi
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -1713,13 +1703,13 @@ let rec phgTagNodeOwnerFn (nid: int) (ownerFi: int) (ast: AstSoA) (ex: int array
 /// `safeProjLeft`: `0` = unsafe, `1..9` = safe with `safeProjLeft - 1` nested borrow projections remaining (depth-8 cap).
 /// `outEsc.[0..3]` store 4 x 60-bit escape masks; `outEsc.[4]` is the fail-closed `allEscaped` flag (`0` = ok, `1` = all escape).
 let rec phgCollectLocalArrEscMask (nid: int) (cHashes: int array) (cLets: int array) (cK: int array) (cCnt: int) (safeProjLeft: int) (fnEscMask: int array) (fnCnt: int) (hoInfo: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outEsc: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 96 && fnCnt >= 0 && cCnt >= 0 && cCnt <= 240 && outEsc.Length >= 5 && cHashes.Length >= cCnt && cLets.Length >= cCnt && cK.Length >= cCnt)
-    decreases (96 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && fnCnt >= 0 && cCnt >= 0 && cCnt <= 240 && outEsc.Length >= 5 && cHashes.Length >= cCnt && cLets.Length >= cCnt && cK.Length >= cCnt)
+    decreases (ast.Kind.Length - depth)
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 || outEsc.[4] <> 0 then ()
-    elif depth >= 96 then
+    elif depth >= ast.Kind.Length then
         outEsc.[4] <- 1
     else
         let o = nid
@@ -1963,9 +1953,9 @@ let phgUncoveredStackScope (stackScope: int) : int =
 /// Collect local owned-heap array/string/record/box `let` candidates (`candK > 0` stack-eligible, `candK = 0` dynamic scope-exit `memref.dealloc`)
 /// plus immutable local view-borrow `let` bindings (`candK = -1`, `candBorrowSrc.[2*c..2*c+1]` = up to 2 root var hashes).
 let rec phgCollectStackArrCands (nid: int) (stackScope: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (candLets: int array) (candRhs: int array) (candK: int array) (candHashes: int array) (candBorrowSrc: int array) (candCnt: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 96 && candCnt.Length >= 1 && candLets.Length >= 240 && candRhs.Length >= 240 && candK.Length >= 240 && candHashes.Length >= 240 && candBorrowSrc.Length >= 480)
-    decreases (96 - depth)
-    if nid >= 0 && depth < 96 then
+    require (0 <= depth && depth <= ast.Kind.Length && candCnt.Length >= 1 && candLets.Length >= 240 && candRhs.Length >= 240 && candK.Length >= 240 && candHashes.Length >= 240 && candBorrowSrc.Length >= 480)
+    decreases (ast.Kind.Length - depth)
+    if nid >= 0 && depth < ast.Kind.Length then
         let o = nid
         let allowStack = stackScope <> -2
         let covScope = phgNextCoveredStackScope stackScope
@@ -2149,10 +2139,10 @@ let rec phgCollectStackArrCands (nid: int) (stackScope: int) (src: int array) (t
 /// Mark anonymous rvalue owned-heap call arguments as `EscapeKind.Local` (or `PlacementKind.Stack` for small constant arrays
 /// when `stackScope <> -2`, i.e., outside loops or in positions covered by Alex's `exprHasStackDu` `alloca_scope` reclamation).
 let rec phgMarkNonEscapingCallArgs (nid: int) (stackScope: int) (fnEscMask: int array) (fnCnt: int) (hoInfo: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : unit =
-    require (0 <= depth && depth <= 96 && fnCnt >= 0)
-    decreases (96 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && fnCnt >= 0)
+    decreases (ast.Kind.Length - depth)
     let _sFn = sym.Core.Fn
-    if nid >= 0 && depth < 96 then
+    if nid >= 0 && depth < ast.Kind.Length then
         let o = nid
         let allowStack = stackScope <> -2
         let covScope = phgNextCoveredStackScope stackScope
@@ -2412,9 +2402,9 @@ let rec phgMarkNonEscapingCallArgs (nid: int) (stackScope: int) (fnEscMask: int 
 /// type `retTy` (never a parameter, global, `.rodata`/`.bss` static, stack alloca, or locally-aliased binding).
 /// @spec-rule: rule.memory.hosted-dynamic-owner-drop@0222
 let rec phgExprReturnsFreshOwned (nid: int) (curFi: int) (retTy: int) (fnRetFresh: int array) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : bool =
-    require (0 <= depth && depth <= 32 && fnCnt >= 0 && fnRetFresh.Length >= fnCnt)
-    decreases (32 - depth)
-    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 then false
+    require (0 <= depth && depth <= ast.Kind.Length && fnCnt >= 0 && fnRetFresh.Length >= fnCnt)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     elif phgRepTy sym ast.Ty.[nid].Idx <> phgRepTy sym retTy then false
     else
         let o = nid
@@ -2494,109 +2484,669 @@ let rec phgExprReturnsFreshOwned (nid: int) (curFi: int) (retTy: int) (fnRetFres
                     else false
             | _ -> false
 
-/// Exact AST-scoped call collector for function reachability (avoids O(fnCnt * astCnt) scans on lambdas/mono decls).
-let rec phgMarkReachableCalls (nid: int) (ast: AstSoA) (ex: int array) (fnReachBits: int array) (fnNextBits: int array) (fnCnt: int) (depth: int) : unit =
-    require (0 <= depth && depth <= 48 && fnCnt >= 0)
-    decreases (48 - depth)
-    if nid >= 0 && depth < 48 then
-        let o = nid
+/// Attach once to the lexical tree. Other references keep their own incidence
+/// edges. A node is queued exactly when its owner becomes known.
+let phgAttach (child: int) (parent: int) (scope: int) (owner: int) (erased: bool) (ast: AstSoA) (nodes: PhgNodesSoA) (work: int array) (tail: int array) : unit =
+    if child >= 0 && child < work.Length && child <> parent && ast.Owner.[child] < 0 then
+        ast.Owner.[child] <- owner
+        ast.Erased.[child] <- erased
+        ast.Control.[child] <- parent
+        nodes.Core.Parent.[child + 1] <- nodeIndex (parent + 1)
+        nodes.Core.Scope.[child + 1] <- nodeIndex scope
+        work.[tail.[0]] <- child
+        tail.[0] <- tail.[0] + 1
+    elif child >= 0 && child < work.Length && parent >= 0 && parent < work.Length && nodes.Core.Parent.[child + 1].Idx <> parent + 1 then
+        // Shared syntax cannot certify a second parent's purity through the first edge.
+        ast.Control.[child] <- -2
+        ast.Pure.[parent] <- false
+
+/// @spec-rule: rule.contract.pure@0031, rule.saturation.dependencies@0239
+/// Seed local effects only. Structural edges and resolved calls transmit impurity below.
+let phgLocallyPure (o: int) (ast: AstSoA) (ex: int array) : bool =
+    match toNodeKind (int ast.Kind.[o]) with
+    | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Float | NodeKind.Qname -> true
+    | NodeKind.Var | NodeKind.Field | NodeKind.Unary | NodeKind.ArrLength | NodeKind.TyAnnot -> true
+    | NodeKind.EnumCast | NodeKind.Index | NodeKind.Binop | NodeKind.If | NodeKind.Check -> true
+    | NodeKind.Require | NodeKind.Ensure | NodeKind.Invariant | NodeKind.Decreases | NodeKind.Prove -> true
+    | NodeKind.Forall | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup -> true
+    | NodeKind.ProveLetTup | NodeKind.LetTup | NodeKind.Lambda | NodeKind.Tuple | NodeKind.Block -> true
+    | NodeKind.Record | NodeKind.Match | NodeKind.MatchArm | NodeKind.Param -> true
+    | NodeKind.ArrLit -> (ast.Aux.[o] &&& 1) = 0
+    | NodeKind.PatWild | NodeKind.PatVar | NodeKind.PatInt | NodeKind.PatBool | NodeKind.PatStr -> true
+    | NodeKind.PatTup | NodeKind.PatCtor | NodeKind.PatOr | NodeKind.PatQual | NodeKind.PatAnd -> true
+    | NodeKind.PatArr | NodeKind.PatRec | NodeKind.PatCons -> true
+    | NodeKind.Let -> ast.F2.[o].Idx = 0
+    | NodeKind.Call ->
+        let ck = toCallKind ast.F4.[o].Idx
+        match ck with
+        | CallKind.ArrBlit | CallKind.ConWriteln | CallKind.ConWrite | CallKind.ConEwriteln | CallKind.ConEwrite -> false
+        | CallKind.FnIndirect | CallKind.FnLambda | CallKind.SimdOr4 | CallKind.SimdAnd4 -> false
+        | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 -> false
+        | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 | CallKind.JsNowMs | CallKind.PromiseAwait -> false
+        | CallKind.PromiseAwaitResult | CallKind.PromiseResolve | CallKind.CeAsyncAll | CallKind.RefNew -> false
+        | CallKind.AtomicLoad | CallKind.AtomicStore | CallKind.AtomicFetchAdd | CallKind.AtomicExchange -> false
+        | CallKind.AtomicFence | CallKind.AtomicLoadAt | CallKind.AtomicStoreAt | CallKind.AtomicFetchAddAt -> false
+        | CallKind.AtomicExchangeAt | CallKind.AtomicCompareExchangeAt | CallKind.ArenaReset -> false
+        | CallKind.ArenaAlloc | CallKind.ArenaAllocFill | CallKind.ArenaAllocInit | CallKind.ArenaRemaining -> false
+        | CallKind.ArenaAllocAligned | CallKind.ArenaTryAlloc | CallKind.ArenaTryAllocFill -> false
+        | CallKind.ArenaTryAllocInit | CallKind.ArenaTryAllocAligned -> false
+        | CallKind.ArrInit | CallKind.ArrMap | CallKind.ArrFilter | CallKind.ArrExists | CallKind.ListMap | CallKind.ListFilter | CallKind.ListExists ->
+            let i = if ck = CallKind.ArrInit then 1 else 0
+            if i >= ast.F3.[o].Idx then false
+            else
+                let cb = ex.[ast.F2.[o].Idx + i]
+                cb >= 0 && (ast.Kind.[cb] = NodeKind.Lambda ||
+                            (ast.Kind.[cb] = NodeKind.Var && ast.F4.[cb].Idx = int VarKind.FnRef) ||
+                            (ast.Kind.[cb] = NodeKind.Field && ast.F4.[cb].Idx = int FieldKind.ModFnRef))
+        | _ -> true
+    | _ -> false
+
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.closure@0239
+/// Every expression leaves the candidate pure set at most once. Cycles with no
+/// path to an effect stay pure. Termination is a separate proof obligation.
+let phgInvalidatePurity (site: int) (cause: int) (ast: AstSoA) (sym: SymStore) (work: int array) (tail: int array) : unit =
+    if site >= 0 && site < work.Length && ast.Pure.[site] then
+        ast.Pure.[site] <- false
+        work.[tail.[0]] <- site
+        tail.[0] <- tail.[0] + 1
+        phgEnqueued sym.Journal
+        phgRecord sym.Journal PhgInference.Purity site cause 1 0
+
+/// A source binder can be instantiated in several owners. The first
+/// declaration is stored inline. Additional declarations form a chain
+/// local to the binder, never a replacement for an earlier instance.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+type PhgBindingRows : struct =
+    { Decl: int array
+      Previous: int array }
+
+type PhgBindingIndex : struct =
+    { Heads: int array
+      Count: int array
+      Rows: PhgBindingRows array }
+
+let phgBindDefinition (defs: PhgBindingIndex) (key: int) (decl: int) : unit =
+    if key > 0 && key < defs.Heads.Length then
+        let head = defs.Heads.[key]
+        if head = 0 then defs.Heads.[key] <- decl + 1
+        else
+            let pos = defs.Count.[0]
+            let old = defs.Rows.[0]
+            if pos >= old.Decl.Length then
+                let slots = max 0 (old.Decl.Length * 2)
+                let nodes : int array = Array.zeroCreate slots
+                let links : int array = Array.zeroCreate slots
+                Array.blit old.Decl 0 nodes 0 pos
+                Array.blit old.Previous 0 links 0 pos
+                defs.Rows.[0] <- { Decl = nodes; Previous = links }
+            let rows = defs.Rows.[0]
+            rows.Decl.[pos] <- decl
+            rows.Previous.[pos] <- head
+            defs.Heads.[key] <- -1 - pos
+            defs.Count.[0] <- pos + 1
+
+let phgFindDefinition (defs: PhgBindingIndex) (key: int) (site: int) (ast: AstSoA) : int =
+    if key <= 0 || key >= defs.Heads.Length then 0
+    else
+        let head = defs.Heads.[key]
+        if head >= 0 then head
+        else
+            let rows = defs.Rows.[0]
+            let owner = ast.Owner.[site]
+            let mutable cursor = head
+            let mutable found = 0
+            while cursor <> 0 && found >= 0 && owner >= 0 do
+                let d = if cursor > 0 then cursor - 1 else rows.Decl.[-1 - cursor]
+                if ast.Owner.[d] = owner then
+                    found <- if found = 0 || found = d + 1 then d + 1 else -1
+                cursor <- if cursor > 0 then 0 else rows.Previous.[-1 - cursor]
+            max 0 found
+
+/// @spec-rule: rule.saturation.authority@0239, rule.saturation.dependencies@0239, rule.saturation.delta@0239
+let phgIndexArithmetic (ast: AstSoA) (site: int) : unit =
+    let op = ast.F1.[site].Idx
+    let k = ast.Kind.[site]
+    let control = k = NodeKind.If || k = NodeKind.While || (k = NodeKind.Binop && (op = int TokenKind.And || op = int TokenKind.Or))
+    let arithmetic = ast.Ty.[site].Idx = int PrimType.Int && (k = NodeKind.Binop || k = NodeKind.Unary) &&
+                     (op = int TokenKind.Plus || op = int TokenKind.Minus || op = int TokenKind.Star || op = int TokenKind.Slash || op = int TokenKind.Mod)
+    if not ast.Erased.[site] && (control || arithmetic) then
+        ast.Arithmetic.[site + 1] <- ast.Arithmetic.[0]
+        ast.Arithmetic.[0] <- site + 1
+
+/// @spec-rule: rule.saturation.authority@0239, rule.saturation.dependencies@0239, rule.saturation.delta@0239
+let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (nodes: PhgNodesSoA) (defs: PhgBindingIndex) : unit =
+    let uses = ast
+    let fns = sym.Core.Fn
+    let work : int array = Array.zeroCreate (max 0 astCnt)
+    let tail : int array = Array.zeroCreate 1
+    uses.Arithmetic.[0] <- 0
+    // Reverse links into the retained prefix may still name the previous suffix.
+    // Reindex the retained targets before reusing any suffix storage.
+    let mutable i = 0
+    while i < startAst do
+        uses.FirstCaller.[i] <- -1
+        uses.FirstWrite.[i] <- -1
+        uses.DirectCalls.[i] <- 0
+        if uses.Owner.[i] >= 0 then phgIndexArithmetic uses i
+        i <- i + 1
+    i <- 0
+    while i < startAst do
+        let target = uses.Target.[i]
+        if target >= 0 && target < startFn then
+            let decl = fns.DeclNode.[target]
+            if decl >= 0 && decl < startAst then
+                uses.NextCaller.[i] <- uses.FirstCaller.[decl]
+                uses.FirstCaller.[decl] <- i
+        i <- i + 1
+    while i < astCnt do
+        // The frontend resolved the sealed member. Seed its signature
+        // alongside the implementation so nested calls share effect facts.
+        let owner = if ast.Kind.[i] = NodeKind.SigElem then uses.Owner.[i] else -1
+        uses.Owner.[i] <- -1
+        uses.Target.[i] <- -1
+        uses.FirstUse.[i] <- -1
+        uses.FirstCaller.[i] <- -1
+        uses.NextCaller.[i] <- -1
+        uses.NextUse.[i] <- -1
+        uses.Erased.[i] <- false
+        uses.Escapes.[i] <- false
+        uses.Pure.[i] <- false
+        uses.Control.[i] <- -1
+        uses.FirstWrite.[i] <- -1
+        uses.NextWrite.[i] <- -1
+        uses.LoopOwner.[i] <- -1
+        uses.WriteStart.[i] <- 0
+        uses.WriteCount.[i] <- 0
+        uses.GuardTerms.[i] <- 0
+        uses.BlockBindings.[i] <- 0
+        uses.StorageEffects.[i] <- 0
+        uses.ValueArgs.[i] <- 0
+        uses.DirectCalls.[i] <- 0
+        if owner >= 0 && owner < fnCnt then
+            phgAttach i (-1) (i + 1) owner true ast nodes work tail
+        i <- i + 1
+    let mutable root = startFn
+    while root < fnCnt do
+        let dn = fns.DeclNode.[root]
+        let flags = fns.Flags.[root]
+        if dn >= 0 && dn < astCnt && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.GenericTmpl) then
+            let body = if hasFnFlag flags FnFlag.Lambda then ast.F3.[dn].Idx else ast.F5.[dn]
+            let erased = hasFnFlag flags FnFlag.Erased
+            uses.Pure.[dn] <- body >= 0 && body < astCnt && not (hasAnyForeignFnFlag flags)
+            phgAttach body dn (dn + 1) root erased ast nodes work tail
+            let mutable pi = 0
+            while pi < fns.ParamCnt.[root] do
+                let pn = ex.[fns.ParamStart.[root] + pi]
+                phgAttach pn dn (dn + 1) root erased ast nodes work tail
+                pi <- pi + 1
+        root <- root + 1
+    let mutable head = 0
+    while head < tail.[0] do
+        let o = work.[head]
+        head <- head + 1
+        let fi = uses.Owner.[o]
+        let erased = uses.Erased.[o]
+        let scope =
+            if ast.Kind.[o] = NodeKind.Block || ast.Kind.[o] = NodeKind.MatchArm || ast.Kind.[o] = NodeKind.Forall || ast.Kind.[o] = NodeKind.For then o + 1
+            else nodes.Core.Scope.[o + 1].Idx
+        let kind = ast.Kind.[o]
+        // PHG ownership is assigned parent first, stopping at callable boundaries.
+        let parent = uses.Control.[o]
+        if parent >= 0 && uses.Owner.[parent] = fi then
+            let loop =
+                if uses.Kind.[parent] = NodeKind.While || uses.Kind.[parent] = NodeKind.For then parent
+                else uses.LoopOwner.[parent]
+            uses.LoopOwner.[o] <- loop
+        if kind = NodeKind.AssignVar then uses.WriteCount.[o] <- 1
+        phgIndexArithmetic uses o
+        if kind = NodeKind.Binop then uses.GuardTerms.[o] <- 1
+        if kind = NodeKind.PatVar then
+            uses.Definition.[o] <- nodeIndex 0
+            let p = nodes.Core.Parent.[o + 1].Idx - 1
+            if p >= 0 && ast.Kind.[p] = NodeKind.PatCtor && ast.F3.[p].Idx = 1 then
+                let arm = nodes.Core.Parent.[p + 1].Idx - 1
+                if arm >= 0 && ast.Kind.[arm] = NodeKind.MatchArm then
+                    let m = nodes.Core.Parent.[arm + 1].Idx - 1
+                    if m >= 0 && ast.Kind.[m] = NodeKind.Match then
+                        uses.Definition.[o] <- nodeIndex (ast.F1.[m].Idx + 1)
+        if kind = NodeKind.Let || kind = NodeKind.Param || kind = NodeKind.PatVar || kind = NodeKind.For || kind = NodeKind.Forall || kind = NodeKind.RequireLet || kind = NodeKind.ProveLet then
+            let t = ast.F1.[o].Idx
+            if t >= 0 && t < tok.Binder.Length then
+                let key = tok.Binder.[t]
+                phgBindDefinition defs key o
+        uses.Pure.[o] <- phgLocallyPure o ast ex
+        let mutable target = -1
         match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.SigElem ->
+            let ek = toSigElemKind ast.F1.[o].Idx
+            if ek = SigElemKind.Val || int ek >= int SigElemKind.ProveLaw then
+                phgAttach ast.F5.[o] o scope fi true ast nodes work tail
+                if int ek >= int SigElemKind.RequirePred then
+                    phgAttach (sigErasedRevExpr ast.Aux.[o]) o scope fi true ast nodes work tail
+                let mutable pi = 0
+                while pi < ast.F4.[o].Idx do
+                    phgAttach ex.[ast.F3.[o].Idx + pi] o scope fi true ast nodes work tail
+                    pi <- pi + 1
+        | NodeKind.Var ->
+            let vk = toVarKind ast.F4.[o].Idx
+            if vk = VarKind.FnRef || vk = VarKind.ZeroArgFn then
+                target <- ast.F5.[o]
+        | NodeKind.Field ->
+            let fk = toFieldKind ast.F4.[o].Idx
+            if fk = FieldKind.ModFnRef || fk = FieldKind.ModZeroArgFn then
+                target <- ast.F5.[o]
+            else
+                phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+        | NodeKind.Lambda ->
+            target <- ast.F5.[o]
         | NodeKind.Call ->
-            if ast.F4.[o].Idx = (int CallKind.User) then
-                let callee = ast.F5.[o]
-                if callee >= 0 && callee < fnCnt && phgBitsetTest fnReachBits callee = 0 then
-                    phgBitsetSet fnReachBits callee
-                    phgBitsetSet fnNextBits callee
-            phgMarkReachableCalls ast.F1.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
+            let ck = ast.F4.[o].Idx
+            if ck = (int CallKind.User) || ck = (int CallKind.FnLambda) || ck = (int CallKind.FnPtrOfFunction) then
+                target <- ast.F5.[o]
+            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
-            let mutable i = 0
-            while i < aCnt do
-                phgMarkReachableCalls ex.[aStart + i] ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-                i <- i + 1
+            let mutable ai = 0
+            while ai < aCnt do
+                phgAttach ex.[aStart + ai] o scope fi erased ast nodes work tail
+                ai <- ai + 1
         | NodeKind.Block ->
             let bStart = ast.F1.[o].Idx
             let bCnt = ast.F2.[o].Idx
-            let mutable i = 0
-            while i < bCnt do
-                phgMarkReachableCalls ex.[bStart + i] ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-                i <- i + 1
+            let mutable bi = 0
+            while bi < bCnt do
+                let stmt = ex.[bStart + bi]
+                if stmt >= 0 && stmt < astCnt then
+                    let sk = ast.Kind.[stmt]
+                    if sk = NodeKind.LetTup || sk = NodeKind.RequireLetTup then
+                        uses.BlockBindings.[o] <- uses.BlockBindings.[o] + ast.F2.[stmt].Idx
+                    elif sk = NodeKind.Let || sk = NodeKind.RequireLet then
+                        uses.BlockBindings.[o] <- uses.BlockBindings.[o] + 1
+                phgAttach stmt o scope fi erased ast nodes work tail
+                bi <- bi + 1
         | NodeKind.Let ->
-            phgMarkReachableCalls ast.F4.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-        | NodeKind.LetTup | NodeKind.RequireLet | NodeKind.RequireLetTup ->
-            phgMarkReachableCalls ast.F3.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
+            phgAttach ast.F4.[o].Idx o scope fi erased ast nodes work tail
+        | NodeKind.LetTup ->
+            // Each projection has its own binder even though all point
+            // to one tuple definition. Resolve the ordinal from that binder.
+            let mutable ti = 0
+            while ti < ast.F2.[o].Idx do
+                let t = ex.[ast.F1.[o].Idx + ti]
+                if t >= 0 && t < tok.Binder.Length then
+                    let key = tok.Binder.[t]
+                    phgBindDefinition defs key o
+                ti <- ti + 1
+            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+        | NodeKind.AssignVar ->
+            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+        | NodeKind.AssignIdx ->
+            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+        | NodeKind.AssignField ->
+            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+        | NodeKind.Index | NodeKind.While ->
+            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+        | NodeKind.Binop ->
+            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.If ->
-            phgMarkReachableCalls ast.F1.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F2.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F3.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
+            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            if ast.F3.[o].Idx >= 0 then
+                phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.Check ->
-            phgMarkReachableCalls ast.F2.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F3.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F4.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-        | NodeKind.While | NodeKind.Index ->
-            phgMarkReachableCalls ast.F1.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F2.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
+            if ast.Aux.[o] <> 0 then
+                if ast.F3.[o].Idx >= 0 then
+                    phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+            else
+                let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
+                phgAttach effPred o scope fi erased ast nodes work tail
+                if ast.F3.[o].Idx >= 0 then
+                    phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+                if ast.F4.[o].Idx >= 0 then
+                    phgAttach ast.F4.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.For ->
-            phgMarkReachableCalls ast.F2.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F3.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            let stepN = forLoopStepNode ast.F4.[o].Idx
-            if stepN >= 0 then
-                phgMarkReachableCalls stepN ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F5.[o] ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-        | NodeKind.CeUse ->
-            phgMarkReachableCalls ast.F2.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            let dispFiU = ast.F5.[o] - 1
-            if dispFiU >= 0 && dispFiU < fnCnt && phgBitsetTest fnReachBits dispFiU = 0 then
-                phgBitsetSet fnReachBits dispFiU
-                phgBitsetSet fnNextBits dispFiU
+            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            let fStepN = forLoopStepNode ast.F4.[o].Idx
+            if fStepN >= 0 then
+                phgAttach fStepN o scope fi erased ast nodes work tail
+            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F5.[o] o scope fi erased ast nodes work tail
         | NodeKind.Match ->
-            phgMarkReachableCalls ast.F1.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
+            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
+            let mutable ai = 0
+            while ai < aCnt do
+                let arm = ex.[aStart + ai]
+                phgAttach arm o scope fi erased ast nodes work tail
+                ai <- ai + 1
+        | NodeKind.Record | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.Unary | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield | NodeKind.EnumCast ->
+            let count = phgValueOperandCount ast o
             let mutable i = 0
-            while i < aCnt do
-                let armN = ex.[aStart + i]
-                phgMarkReachableCalls ast.F2.[armN].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-                phgMarkReachableCalls ast.F3.[armN].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
+            while i < count do
+                phgAttach (phgValueOperand ast ex o i) o scope fi erased ast nodes work tail
                 i <- i + 1
-        | NodeKind.Binop ->
-            phgMarkReachableCalls ast.F2.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F3.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-        | NodeKind.Unary | NodeKind.AssignVar ->
-            phgMarkReachableCalls ast.F2.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-        | NodeKind.AssignField ->
-            phgMarkReachableCalls ast.F1.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F3.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-        | NodeKind.AssignIdx | NodeKind.Slice ->
-            phgMarkReachableCalls ast.F1.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F2.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            phgMarkReachableCalls ast.F3.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-        | NodeKind.Field | NodeKind.ArrLength ->
-            phgMarkReachableCalls ast.F1.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-        | NodeKind.EnumCast | NodeKind.Lambda ->
-            phgMarkReachableCalls ast.F3.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-        | NodeKind.Record ->
-            phgMarkReachableCalls ast.F1.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-            let fStart = ast.F2.[o].Idx
-            let fCnt = ast.F3.[o].Idx
-            let mutable i = 0
-            while i < fCnt do
-                phgMarkReachableCalls ex.[fStart + i * 2 + 1] ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-                i <- i + 1
-        | NodeKind.ArrLit | NodeKind.Tuple ->
+        | NodeKind.Slice ->
+            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+        | NodeKind.ArrComp ->
+            phgAttach ast.F5.[o] o scope fi erased ast nodes work tail
             let eStart = ast.F1.[o].Idx
-            let eCnt = ast.F2.[o].Idx
-            let mutable i = 0
-            while i < eCnt do
-                phgMarkReachableCalls ex.[eStart + i] ast ex fnReachBits fnNextBits fnCnt (depth + 1)
-                i <- i + 1
+            let eCnt = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
+            let mutable ei = 0
+            while ei < eCnt do
+                phgAttach ex.[eStart + ei] o scope fi erased ast nodes work tail
+                ei <- ei + 1
+        | NodeKind.CeUse ->
+            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            if ast.F5.[o] > 0 then
+                target <- (ast.F5.[o] - 1)
+        | NodeKind.PatTup | NodeKind.PatArr | NodeKind.PatRec | NodeKind.PatCtor ->
+            let isCtor = kind = NodeKind.PatCtor
+            let start = if isCtor then ast.F2.[o].Idx else ast.F1.[o].Idx
+            let count = if isCtor then ast.F3.[o].Idx else ast.F2.[o].Idx
+            let mutable j = 0
+            while j < count do
+                let offset = if kind = NodeKind.PatRec then j * 2 + 1 else j
+                phgAttach ex.[start + offset] o scope fi erased ast nodes work tail
+                j <- j + 1
+        | NodeKind.PatAnd | NodeKind.PatOr | NodeKind.PatCons ->
+            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+        | NodeKind.MatchArm ->
+            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+        | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases ->
+            phgAttach ast.F2.[o].Idx o scope fi true ast nodes work tail
+        | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLet | NodeKind.ProveLetTup ->
+            phgAttach ast.F3.[o].Idx o scope fi true ast nodes work tail
+        | NodeKind.Forall ->
+            phgAttach ast.F2.[o].Idx o scope fi true ast nodes work tail
+            phgAttach ast.F3.[o].Idx o scope fi true ast nodes work tail
+            phgAttach ast.F4.[o].Idx o scope fi true ast nodes work tail
         | _ -> ()
+        if target >= 0 && target < fnCnt then
+            let dn = fns.DeclNode.[fi]
+            let td = fns.DeclNode.[target]
+            uses.Target.[o] <- target
+            if hasAnyForeignFnFlag fns.Flags.[target] || td < 0 || td >= astCnt || hasFnFlag fns.Flags.[target] FnFlag.GenericTmpl || (td < startAst && not uses.Pure.[td]) then
+                uses.Pure.[o] <- false
+            // A constraint on a named function can cross a value boundary only
+            // through an immutable alias or a parameter with a checked refinement.
+            if (ast.Kind.[o] = NodeKind.Var && ast.F4.[o].Idx = int VarKind.FnRef) ||
+               (ast.Kind.[o] = NodeKind.Field && ast.F4.[o].Idx = int FieldKind.ModFnRef) then
+                let parent = nodes.Core.Parent.[o + 1].Idx - 1
+                let mutable checkedUse = parent >= 0 && ast.Kind.[parent] = NodeKind.Let && ast.F2.[parent].Idx = 0
+                if parent >= 0 && ast.Kind.[parent] = NodeKind.Call then
+                    if ast.F1.[parent].Idx = o then checkedUse <- ast.F4.[parent].Idx = int CallKind.User
+                    elif ast.F4.[parent].Idx = int CallKind.User then
+                        let callee = ast.F5.[parent]
+                        let mutable ai = 0
+                        while ai < ast.F3.[parent].Idx && ai < fns.ParamCnt.[callee] && not checkedUse do
+                            if ex.[ast.F2.[parent].Idx + ai] = o then
+                                let pn = ex.[fns.ParamStart.[callee] + ai]
+                                let ty = ast.F2.[pn].Idx
+                                checkedUse <- ty >= 0 && ast.Kind.[ty] = NodeKind.TyRfn
+                            ai <- ai + 1
+                uses.Escapes.[o] <- not checkedUse
+            uses.NextUse.[o] <- uses.FirstUse.[dn]
+            uses.FirstUse.[dn] <- o
+            if td >= 0 && td < astCnt then
+                nodes.Core.RefTgt.[o + 1] <- nodeIndex (td + 1)
+                uses.NextCaller.[o] <- uses.FirstCaller.[td]
+                uses.FirstCaller.[td] <- o
+        elif (kind = NodeKind.Call && ast.F4.[o].Idx = int CallKind.User) ||
+             (kind = NodeKind.Var && ast.F4.[o].Idx = int VarKind.ZeroArgFn) ||
+             (kind = NodeKind.Field && ast.F4.[o].Idx = int FieldKind.ModZeroArgFn) then
+            uses.Pure.[o] <- false
+    // Compact the initial effect seeds in place after all reverse edges exist.
+    let visited = tail.[0]
+    // Each incidence contributes to its parent once, after its descendants.
+    let mutable pending = visited
+    while pending > 0 do
+        pending <- pending - 1
+        let child = work.[pending]
+        let parent = uses.Control.[child]
+        if parent >= startAst && uses.Owner.[parent] = uses.Owner.[child] then
+            uses.WriteCount.[parent] <- uses.WriteCount.[parent] + uses.WriteCount.[child]
+            if uses.Kind.[parent] = NodeKind.Binop then
+                uses.GuardTerms.[parent] <- uses.GuardTerms.[parent] + uses.GuardTerms.[child]
+    // Allocate disjoint root slices, then partition each among its children.
+    // The cursor becomes the slice end. Restore starts after the last child.
+    let mutable cursor = startAst
+    head <- 0
+    while head < visited do
+        let child = work.[head]
+        let parent = uses.Control.[child]
+        let count = uses.WriteCount.[child]
+        if parent >= startAst && uses.Owner.[parent] = uses.Owner.[child] then
+            uses.WriteStart.[child] <- uses.WriteStart.[parent]
+            uses.WriteStart.[parent] <- uses.WriteStart.[parent] + count
+        else
+            uses.WriteStart.[child] <- cursor
+            cursor <- cursor + count
+        if uses.Kind.[child] = NodeKind.AssignVar then
+            let slot = uses.WriteStart.[child]
+            uses.WriteSites.[slot] <- child
+            uses.WriteStart.[child] <- slot + 1
+        head <- head + 1
+    tail.[0] <- 0
+    head <- 0
+    while head < visited do
+        let site = work.[head]
+        uses.WriteStart.[site] <- uses.WriteStart.[site] - uses.WriteCount.[site]
+        if not uses.Pure.[site] then
+            work.[tail.[0]] <- site
+            tail.[0] <- tail.[0] + 1
+            phgEnqueued sym.Journal
+            phgRecord sym.Journal PhgInference.Purity site site (int ast.Kind.[site]) 0
+        head <- head + 1
+    head <- 0
+    while head < tail.[0] do
+        let site = work.[head]
+        phgDequeued sym.Journal
+        let parent = nodes.Core.Parent.[site + 1].Idx - 1
+        if parent >= 0 && ast.Kind.[parent] <> NodeKind.Require && ast.Kind.[parent] <> NodeKind.Ensure && ast.Kind.[parent] <> NodeKind.Prove && ast.Kind.[parent] <> NodeKind.Invariant && ast.Kind.[parent] <> NodeKind.Decreases then
+            phgInvalidatePurity parent site ast sym work tail
+        let mutable caller = uses.FirstCaller.[site]
+        while caller >= 0 do
+            phgInvalidatePurity caller site ast sym work tail
+            caller <- uses.NextCaller.[caller]
+        head <- head + 1
+
+/// Join changed storage dependencies into a node and propagate their delta
+/// through the lexical parent and the already resolved reverse call index.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.delta@0239
+let phgJoinStorage (work: PhgFrontier) (ast: AstSoA) (journal: PhgJournal) (site: int) (source: int) (mask: int) : unit =
+    if site >= work.First && site < work.Queued.Length then
+        let prev = ast.StorageEffects.[site]
+        let delta = mask &&& (~~~prev)
+        if delta <> 0 then
+            ast.StorageEffects.[site] <- prev ||| delta
+            work.Cause.[site] <- work.Cause.[site] ||| delta
+            phgRecord journal PhgInference.Storage site source delta (prev ||| delta)
+            phgSchedule work site
+
+/// A call can read a location before a later argument writes it. Give that
+/// occurrence its own value identity. The source argument vector remains
+/// available for evaluation, alias effects, diagnostics and lowering.
+/// @spec-rule: rule.read.evaluated-where-passed@0063, rule.effect.evaluated-where-passed@0064
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+let phgArgumentValues (site: int) (ast: AstSoA) (ex: int array) (st: int array) (sym: SymStore) : unit =
+    let first = ast.F2.[site].Idx
+    let count = ast.F3.[site].Idx
+    let mutable writes = 0
+    let mutable pos = count - 1
+    while pos >= 0 do
+        let arg = ex.[first + pos]
+        if arg >= 0 then
+            let effects = ast.StorageEffects.[arg]
+            let allocation =
+                (ast.F4.[site].Idx = int CallKind.User || ast.F4.[site].Idx = int CallKind.FnLambda) &&
+                ast.Kind.[arg] = NodeKind.Call &&
+                (ast.F4.[arg].Idx = int CallKind.ArrZero || ast.F4.[arg].Idx = int CallKind.ArrCreate)
+            if allocation || (effects &&& writes &&& STORAGE_ALL) <> 0 then
+                let basePos = st.[stSlotIdx StateSlot.ExCnt]
+                let next = st.[stSlotIdx StateSlot.AstCnt]
+                if next < 0 || next >= ast.Kind.Length || basePos < 0 ||
+                   (ast.ValueArgs.[site] = 0 && count > ex.Length - basePos) then
+                    reportOblDiagAt "CCS8483 [ProofUnsettled]: no storage for argument identity" 0 1 (int DiagKind.ProofUnsettled) sym st
+                else
+                    if ast.ValueArgs.[site] = 0 then
+                        Array.blit ex first ex basePos count
+                        ast.ValueArgs.[site] <- basePos + 1
+                        st.[stSlotIdx StateSlot.ExCnt] <- basePos + count
+                    let key = -2 - ast.Kind.Length - next
+                    let value = allocAst ast st (int NodeKind.Var) key 0 0 (int VarKind.Local) (-1)
+                    ast.Ty.[value] <- ast.Ty.[arg]
+                    ast.Owner.[value] <- ast.Owner.[site]
+                    ast.Target.[value] <- -1
+                    ast.Control.[value] <- site
+                    ast.Pure.[value] <- true
+                    ast.ValueArgs.[value] <- 0
+                    ast.StorageEffects.[value] <- 0
+                    ex.[ast.ValueArgs.[site] - 1 + pos] <- value
+                    phgRecord sym.Journal PhgInference.ArgumentValue site arg pos value
+            writes <- writes ||| (effects >>> STORAGE_WRITE_SHIFT)
+        pos <- pos - 1
+
+let phgStorageSeed (ast: AstSoA) (site: int) (target: int) (sym: SymStore) : int =
+    let kind = ast.Kind.[site]
+    if kind = NodeKind.Index || kind = NodeKind.Slice then STORAGE_INDEX
+    elif kind = NodeKind.AssignVar then STORAGE_CELL <<< STORAGE_WRITE_SHIFT
+    elif kind = NodeKind.AssignIdx then STORAGE_INDEX <<< STORAGE_WRITE_SHIFT
+    elif kind = NodeKind.AssignField then STORAGE_FIELD <<< STORAGE_WRITE_SHIFT
+    elif kind = NodeKind.Var && ast.F4.[site].Idx = int VarKind.Local then
+        if target <= 0 || target > ast.Kind.Length || (ast.Kind.[target - 1] = NodeKind.Let && ast.F2.[target - 1].Idx <> 0) then STORAGE_CELL else 0
+    elif kind = NodeKind.Field && ast.F4.[site].Idx = int FieldKind.RecordField then
+        let obj = ast.F1.[site].Idx
+        let ri = if obj >= 0 then ast.Ty.[obj].Idx - int TypeRange.RecBase else -1
+        let field = ast.F5.[site]
+        if ri < 0 || ri >= sym.Core.Rec.FldCnt.Length || field < 0 || field >= sym.Core.Rec.FldCnt.[ri] then STORAGE_FIELD
+        elif (sym.Core.RecFld.Flags.[sym.Core.Rec.FldStart.[ri] + field] &&& (1 <<< 30)) <> 0 then STORAGE_FIELD
+        else 0
+    elif kind = NodeKind.Call || (kind = NodeKind.Var && ast.F4.[site].Idx = int VarKind.ZeroArgFn) || (kind = NodeKind.Field && ast.F4.[site].Idx = int FieldKind.ModZeroArgFn) then
+        let reads = if kind = NodeKind.Call && ast.F4.[site].Idx <> int CallKind.User then STORAGE_INDEX else 0
+        if not ast.Pure.[site] then reads ||| (STORAGE_ALL <<< STORAGE_WRITE_SHIFT)
+        else reads
+    else 0
+
+/// Resolve every use against the same closed purity column. A missing
+/// declaration or an unresolved specialization cannot certify purity.
+/// @spec-rule: rule.saturation.projection@0239, rule.contract.pure@0031
+/// @spec-diag: CLEF5003@0031
+let phgSettlePurityRequests (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    let requests = sym.PurityRequests
+    let words = requests.Block.[0].Words
+    let fns = sym.Core.Fn
+    let mutable pos = 0
+    while pos < requests.Count.[0] do
+        let kind = words.[pos]
+        let fi = words.[pos + 1]
+        let site = words.[pos + 2]
+        let detail = words.[pos + 3]
+        let valid = fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt]
+        let dn = if valid then fns.DeclNode.[fi] else -1
+        let pure = dn >= 0 && dn < st.[stSlotIdx StateSlot.AstCnt] && ast.Pure.[dn] && not (hasAnyForeignFnFlag fns.Flags.[fi])
+        if kind = int PhgPurityUse.ValueKey then
+            if pure && site >= 0 && site < ast.Kind.Length && ast.Target.[site] = fi then
+                ast.Aux.[site] <- -(detail + 2)
+        elif kind = int PhgPurityUse.ActivePattern then
+            if not pure then
+                reportOblDiagAt "CLEF4042 [ActivePatternNotPure]: active pattern body must be pure" site detail (int DiagKind.ActivePatNotPure) sym st
+        elif not pure && not (valid && hasFnFlag fns.Flags.[fi] FnFlag.Erased) then
+            reportOblDiagAt "CCS8480 [ContractImpureExpression]: an erased contract calls an impure or unresolved function" site detail (int DiagKind.ContractImpure) sym st
+        pos <- pos + 4
+    requests.Count.[0] <- 0
+
+let reachMarkFn (fi: int) (fnCnt: int) (reachBits: int array) (qBuf: int array) (qTail: int array) (journal: PhgJournal) (parent: int) (site: int) : unit =
+    if fi >= 0 && fi < fnCnt then
+        let wi = fi >>> 6
+        let bit = 1 <<< (fi &&& 63)
+        if (reachBits.[wi] &&& bit) = 0 then
+            reachBits.[wi] <- reachBits.[wi] ||| bit
+            let qt = qTail.[0]
+            if qt < qBuf.Length then
+                qBuf.[qt] <- fi
+                qTail.[0] <- qt + 1
+                phgEnqueued journal
+                phgRecord journal PhgInference.Reach fi parent site 1
+            else journal.State.[7] <- 1
+
+/// Compute transitive reachability from `ST_ENTRY_FN` and/or `FnFlag.CExport` roots into a dense bitset
+/// and soft-delete unreachable functions (works for both executables and C-ABI shared/static libraries).
+/// @spec-rule: rule.entry.stated-by-platform-description@0007
+/// @spec-rule: rule.saturation.closure@0239, rule.saturation.projection@0239
+let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: PhgNodesSoA) (nodeBits: int array) : unit =
+    let _sFn = sym.Core.Fn
+    let entryFi = st.[(stSlotIdx StateSlot.EntryFn)]
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable hasCExportRoot = false
+    if entryFi < 0 && fnCnt > 0 then
+        let mutable ci = 0
+        while ci < fnCnt && not hasCExportRoot do
+            let cfl = _sFn.Flags.[ci]
+            if (cfl &&& (int FnFlag.CExport)) <> 0 && (cfl &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 then
+                hasCExportRoot <- true
+            ci <- ci + 1
+    if (entryFi >= 0 || hasCExportRoot) && fnCnt > 0 then
+        let words = (fnCnt + 63) / 64 + 1
+        let reachBits : int array = Array.zeroCreate (max 0 words)
+        let qBuf : int array = Array.zeroCreate (fnCnt + 1)
+        let qTail : int array = Array.zeroCreate 1
+        if entryFi >= 0 then
+            reachMarkFn entryFi fnCnt reachBits qBuf qTail sym.Journal (-1) _sFn.DeclNode.[entryFi]
+        // Explicit module-level `let x = eager expr` startup frontiers and `FnFlag.CExport`
+        // C-ABI entrypoints are unconditional reachability roots.
+        let mutable eiRoot = 0
+        while eiRoot < fnCnt do
+            let efo = eiRoot
+            let efl = _sFn.Flags.[efo]
+            let isEagerRoot = (efl &&& (int FnFlag.Eager)) <> 0 && _sFn.ParamCnt.[efo] = 0
+            let isCExportRoot = (efl &&& (int FnFlag.CExport)) <> 0
+            if (isEagerRoot || isCExportRoot) && (efl &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 then
+                reachMarkFn eiRoot fnCnt reachBits qBuf qTail sym.Journal (-1) _sFn.DeclNode.[eiRoot]
+            eiRoot <- eiRoot + 1
+        let mutable qHead = 0
+        while qHead < qTail.[0] do
+            let fi = qBuf.[qHead]
+            phgDequeued sym.Journal
+            qHead <- qHead + 1
+            let fo = fi
+            let flags = _sFn.Flags.[fo]
+            let dn = _sFn.DeclNode.[fo]
+            if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && dn >= 0 then
+                let mutable site = ast.FirstUse.[dn]
+                while site >= 0 do
+                    if not ast.Erased.[site] then
+                        reachMarkFn ast.Target.[site] fnCnt reachBits qBuf qTail sym.Journal fi site
+                    site <- ast.NextUse.[site]
+        let mutable fi2 = 0
+        while fi2 < fnCnt do
+            let wi = fi2 >>> 6
+            let bit = 1 <<< (fi2 &&& 63)
+            if (reachBits.[wi] &&& bit) = 0 then
+                let fo = fi2
+                _sFn.Flags.[fo] <- _sFn.Flags.[fo] ||| (int FnFlag.Unreachable)
+                let dn = _sFn.DeclNode.[fi2]
+                if dn >= 0 && dn + 1 < nodes.Ana.Reach.Length then
+                    nodes.Ana.Reach.[dn + 1] <- false
+                    phgBitsetClear nodeBits (dn + 1)
+            else
+                _sFn.Flags.[fi2] <- _sFn.Flags.[fi2] &&& (~~~(int FnFlag.Unreachable))
+            fi2 <- fi2 + 1
 
 /// Promote strictly local, non-escaping, non-loop constant-size `TY_INT_ARR` scratch buffers (`1 <= K <= 32`) to `PLC_STACK`.
 let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : unit =
-    require (0 <= depth && depth <= 48 && fnCnt >= 0)
-    decreases (48 - depth)
-    if nid >= 0 && depth < 48 && not inLoop then
+    require (0 <= depth && depth <= ast.Kind.Length && fnCnt >= 0)
+    decreases (ast.Kind.Length - depth)
+    if nid >= 0 && depth < ast.Kind.Length && not inLoop then
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Block ->
@@ -2657,6 +3207,118 @@ let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: i
                 i <- i + 1
         | _ -> ()
 
+/// Resolve alternatives on the value path, following immutable definitions
+/// only. Unknown producers force conservative writes on mutable arguments.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.closure@0239
+let phgIndirectWrites (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (effects: PhgParamEffects) (work: PhgFrontier) : unit =
+    let args = ast.F2.[site].Idx
+    let count = ast.F3.[site].Idx
+    let mutable i = 0
+    let mutable relevant = false
+    while i < count do
+        let arg = ex.[args + i]
+        if arg >= 0 && isContiguousTy ast.Ty.[arg].Idx then relevant <- true
+        i <- i + 1
+    if relevant then
+        let paths = phgVisitCreate effects.Written.Length
+        phgVisitAdd paths ast.F1.[site].Idx
+        let mutable head = 0
+        let mutable resolved = false
+        let mutable unknown = false
+        while head < paths.Tail.[0] do
+            let node = paths.Block.[0].Words.[head]
+            head <- head + 1
+            let kind = ast.Kind.[node]
+            let fi = ast.Target.[node]
+            if fi >= 0 && (kind = NodeKind.Var || kind = NodeKind.Field || kind = NodeKind.Lambda) then
+                if fi >= sym.Core.Fn.ParamCnt.Length || sym.Core.Fn.ParamCnt.[fi] <> count || hasAnyForeignFnFlag sym.Core.Fn.Flags.[fi] then
+                    unknown <- true
+                else
+                    resolved <- true
+                    i <- 0
+                    while i < count do
+                        phgForwardWrite effects (phgFormal sym ex fi i) (ex.[args + i] + 1) site
+                        i <- i + 1
+            elif kind = NodeKind.Var && ast.Definition.[node].Idx > 0 then
+                phgVisitAdd paths (ast.Definition.[node].Idx - 1)
+            elif kind = NodeKind.Let && ast.F2.[node].Idx = 0 then
+                phgVisitAdd paths ast.F4.[node].Idx
+            elif kind = NodeKind.If && ast.F3.[node].Idx >= 0 then
+                phgVisitAdd paths ast.F2.[node].Idx
+                phgVisitAdd paths ast.F3.[node].Idx
+            elif kind = NodeKind.Match then
+                let mutable j = 0
+                while j < ast.F3.[node].Idx do
+                    let arm = ex.[ast.F2.[node].Idx + j]
+                    if arm >= 0 then phgVisitAdd paths ast.F3.[arm].Idx
+                    else unknown <- true
+                    j <- j + 1
+            elif kind = NodeKind.Block && ast.F2.[node].Idx > 0 then
+                phgVisitAdd paths ex.[ast.F1.[node].Idx + ast.F2.[node].Idx - 1]
+            elif kind = NodeKind.TyAnnot then phgVisitAdd paths ast.F1.[node].Idx
+            else unknown <- true
+        if unknown || not resolved then
+            i <- 0
+            while i < count do
+                let arg = ex.[args + i]
+                if arg >= 0 && isContiguousTy ast.Ty.[arg].Idx then phgMarkWrite effects work (arg + 1) site 0
+                i <- i + 1
+
+/// A write through a projection, branch result or local binding may reach
+/// its producers. Resolve these links alongside the ordinary use incidence.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.identity@0239, rule.access-kind.transitive-projection@0145
+let phgIndexWrite (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (effects: PhgParamEffects) (work: PhgFrontier) : unit =
+    let id = site + 1
+    let kind = ast.Kind.[site]
+    let a = ast.F1.[site].Idx
+    let b = ast.F2.[site].Idx
+    let c = ast.F3.[site].Idx
+    match toNodeKind (int kind) with
+    | NodeKind.Var | NodeKind.PatVar ->
+        phgForwardWrite effects id ast.Definition.[site].Idx site
+    | NodeKind.Let ->
+        phgForwardWrite effects id (ast.F4.[site].Idx + 1) site
+    | NodeKind.RequireLet | NodeKind.ProveLet ->
+        phgForwardWrite effects id (c + 1) site
+    | NodeKind.AssignVar ->
+        phgForwardWrite effects ast.Definition.[site].Idx (b + 1) site
+    | NodeKind.AssignField | NodeKind.AssignIdx ->
+        phgMarkWrite effects work (a + 1) site 0
+    | NodeKind.Field | NodeKind.Index | NodeKind.Slice | NodeKind.TyAnnot ->
+        phgForwardWrite effects id (a + 1) site
+    | NodeKind.Unary ->
+        if a = int TokenKind.Amp then phgForwardWrite effects id (b + 1) site
+    | NodeKind.Block ->
+        if b > 0 then phgForwardWrite effects id (ex.[a + b - 1] + 1) site
+    | NodeKind.If ->
+        phgForwardWrite effects id (b + 1) site
+        phgForwardWrite effects id (c + 1) site
+    | NodeKind.Match ->
+        let mutable i = 0
+        while i < c do
+            let arm = ex.[b + i]
+            if arm >= 0 then phgForwardWrite effects id (ast.F3.[arm].Idx + 1) site
+            i <- i + 1
+    | NodeKind.Call ->
+        match toCallKind ast.F4.[site].Idx with
+        | CallKind.User | CallKind.FnLambda ->
+            let fi = ast.Target.[site]
+            let mutable i = 0
+            while i < c do
+                phgForwardWrite effects (phgFormal sym ex fi i) (ex.[b + i] + 1) site
+                i <- i + 1
+        | CallKind.FnIndirect -> phgIndirectWrites site ast ex sym effects work
+        | CallKind.ViewOfArray ->
+            if c > 0 then phgForwardWrite effects id (ex.[b] + 1) site
+        | CallKind.ViewSlice ->
+            if c >= 3 then phgForwardWrite effects id (ex.[b + 2] + 1) site
+        | CallKind.ArrBlit ->
+            if c >= 3 then phgMarkWrite effects work (ex.[b + 2] + 1) site 0
+        | CallKind.AtomicStoreAt | CallKind.AtomicFetchAddAt | CallKind.AtomicExchangeAt | CallKind.AtomicCompareExchangeAt | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 ->
+            if c > 0 then phgMarkWrite effects work (ex.[b] + 1) site 0
+        | _ -> ()
+    | _ -> ()
+
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.borrow.no-escape@0168, rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225, rule.element-assignment.partial@0062, rule.range.step-required@0183
 /// @spec-diag: CLEF7003@0235, CLEF7027@0223
@@ -2676,6 +3338,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         phgHdr.[(phgHdrSlot PhgHdrSlot.StackDuCnt)] <- 0
     else
         phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)] <- 0
+    phgResetObligationLinks phgObs phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
     phgHdr.[(phgHdrSlot PhgHdrSlot.Fp)] <- phg4Fnv1a64 src 0 st.[(stSlotIdx StateSlot.SrcLen)]
     phgHdr.[(phgHdrSlot PhgHdrSlot.RevId)] <- 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.StrBytes)] <- st.[(stSlotIdx StateSlot.StrBytes)]
@@ -2705,9 +3368,9 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         if remBits > 0 && fullWords < reachBits.Length then
             reachBits.[fullWords] <- (1 <<< remBits) - 1
     // Track payload-DU constructor sites & scratch-array existence during the single AST pass!
-    let duCtorSites : int array = Array.zeroCreate (if isSuffix then 512 else 8192)
+    let firstSite = if isSuffix && startAst > 0 then startAst else 0
+    let duCtorSites : int array = Array.zeroCreate (max 0 (astCnt - firstSite))
     let mutable duCtorCnt = 0
-    let mutable duCtorOverflow = false
     let mutable hasAnyArrZero = false
 
     // Root module node 0
@@ -2726,7 +3389,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         phgNodes.Core.Selw.[0] <- phgSelwOfWidth 64 false
 
     // Populate per-AST-node SoA attributes, structural edges, call edges & baseline obligations
-    let mutable aid = if isSuffix && startAst > 0 then startAst else 0
+    let mutable aid = firstSite
     while aid < astCnt do
         invariant (aid >= 0)
         let nid = aid + 1
@@ -2839,11 +3502,8 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
             elif ((k = (int NodeKind.Call) && ast.F4.[ao].Idx = (int CallKind.CtorDu)) || (k = (int NodeKind.Var) && toVarKind ast.F4.[ao].Idx = VarKind.NullaryDu)) && phgIsPayloadDuTy sym ty then
                 phgNodes.Ana.Esc.[nid] <- EscapeKind.Return
                 phgNodes.Ana.Plc.[nid] <- PlacementKind.Heap
-                if duCtorCnt < duCtorSites.Length then
-                    duCtorSites.[duCtorCnt] <- aid
-                    duCtorCnt <- duCtorCnt + 1
-                else
-                    duCtorOverflow <- true
+                duCtorSites.[duCtorCnt] <- aid
+                duCtorCnt <- duCtorCnt + 1
         if phgIsOwnedHeapProducer aid ast sym then
             hasAnyArrZero <- true
             if nid < phgNodes.Ana.Esc.Length && nid < phgNodes.Ana.Plc.Length then
@@ -2858,20 +3518,6 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
             if nid < phgNodes.Ana.Esc.Length && nid < phgNodes.Ana.Plc.Length then
                 phgNodes.Ana.Esc.[nid] <- EscapeKind.Return
                 phgNodes.Ana.Plc.[nid] <- PlacementKind.Heap
-
-        // Structural edge from root (placeholder parent refined below for declarations)
-        let _ = phgAddEdge phgHdr phgEdges ((aid &&& 65535) <<< 16) 0 nid 1
-
-        // Call reference edges
-        if k = (int NodeKind.Call) && ast.F4.[ao].Idx = (int CallKind.User) then
-            let fi = ast.F5.[ao]
-            if fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
-                let dn = _sFn.DeclNode.[fi]
-                if dn >= 0 && dn < astCnt then
-                    if nid < phgNodes.Core.RefTgt.Length then
-                        phgNodes.Core.RefTgt.[nid] <- nodeIndex (dn + 1)
-                    let _ = phgAddEdge phgHdr phgEdges (1 ||| (1 <<< 8)) (dn + 1) nid 1
-                    ()
 
         // Division / modulo obligation (`DivisorNonZero`)
         if k = (int NodeKind.Binop) && (ast.F1.[ao].Idx = (int TokenKind.Slash) || ast.F1.[ao].Idx = (int TokenKind.Mod)) then
@@ -2906,6 +3552,15 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         // Power domain obligation (`PowerDomain`: int exp >= 0, or real base > 0 || (base >= 0 && exp >= 0))
         if k = (int NodeKind.Binop) && ast.F1.[ao].Idx = (int TokenKind.Pow) then
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RealRange) (int ObligationStatus.Pending) 0 0 0
+            ()
+
+        // @spec-rule: rule.array.operations.supplied@0216, rule.saturation.projection@0239
+        if k = int NodeKind.Call && ast.F3.[ao].Idx > 0 &&
+           (ast.F4.[ao].Idx = int CallKind.ArrZero || ast.F4.[ao].Idx = int CallKind.ArrCreate || ast.F4.[ao].Idx = int CallKind.ArrInit) then
+            let length = ex.[ast.F2.[ao].Idx]
+            let known = length >= 0 && length < astCnt && ast.Kind.[length] = NodeKind.Int && parseIntVal src tok ast.F1.[length].Idx >= 0
+            let status = if known then ObligationStatus.Static else ObligationStatus.Pending
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RangeBounds) (int status) 0 0 length
             ()
 
         // Array indexing, slicing, and contiguous cons/match bounds obligations (`ArrayIndexBounds`)
@@ -3024,56 +3679,150 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
             ()
 
         aid <- aid + 1
-
-    // Mark top-level function reachability via call graph if an [<EntryPoint>] exists (soft-delete Reachable bitset only!)
-    // Uses 64-bit word-packed bitset + `phgBitsetCollectSet` (`Simd.anyNonZero4` + `Bits.ctz`) — zero full-fnCnt scalar rescans!
     let entryFn = st.[(stSlotIdx StateSlot.EntryFn)]
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-    if not isSuffix && entryFn >= 0 && fnCnt > 0 && entryFn < fnCnt then
-        let fnWords = phgBitsetWords fnCnt
-        let fnReachBits : int array = Array.zeroCreate (if fnWords > 0 then fnWords else 4)
-        let fnWorkBits : int array = Array.zeroCreate (if fnWords > 0 then fnWords else 4)
-        let fnNextBits : int array = Array.zeroCreate (if fnWords > 0 then fnWords else 4)
-        let activeFns : int array = Array.zeroCreate (fnCnt + 1)
-        phgBitsetSet fnReachBits entryFn
-        phgBitsetSet fnWorkBits entryFn
-        let mutable rounds = 0
-        let mutable activeCnt = phgBitsetCollectSet fnWorkBits fnWords fnCnt activeFns
-        while activeCnt > 0 && rounds < 32 do
-            rounds <- rounds + 1
-            let mutable wi = 0
-            while wi < fnWords do
-                fnNextBits.[wi] <- 0
-                wi <- wi + 1
-            let mutable ai = 0
-            while ai < activeCnt do
-                let fi = activeFns.[ai]
+    let defs : PhgBindingIndex =
+        { Heads = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.SrcLen] + 1))
+          Count = Array.zeroCreate 1
+          Rows = Array.create 1 { Decl = Array.zeroCreate 16; Previous = Array.zeroCreate 16 } }
+    phgIndexUses startAst startFn astCnt fnCnt tok ast ex sym phgNodes defs
+    phgSettlePurityRequests ast sym st
+    let storage = phgEmptyFrontier sym.Journal startAst astCnt
+    let effects = phgNodes.ParamWrites
+    let slots = phgNodes.Core.Kind.Length
+    effects.Written <- Array.zeroCreate slots
+    effects.Head <- Array.create slots (-1)
+    effects.Source <- Array.create slots (-1)
+    effects.Used <- 0
+    effects.Invalid <- false
+    let writeWork = phgEmptyFrontier sym.Journal 1 slots
+    // Keep the complete set of module storage identities for opaque paths.
+    let globals : int array = Array.zeroCreate (max 0 fnCnt)
+    let seenGlobal : bool array = Array.zeroCreate (max 0 fnCnt)
+    sym.Writes.GlobalRoots <- globals
+    sym.Writes.GlobalCount <- 0
+    let mutable valueHead = -1
+    let mutable site = 0
+    while site < astCnt do
+        let id = site + 1
+        let parent = phgNodes.Core.Parent.[id].Idx
+        // Count resolved PHG calls. Transparent bindings retain the target,
+        // while partial applications and other value uses open the set.
+        let kind = ast.Kind.[site]
+        let direct = kind = NodeKind.Call && (ast.F4.[site].Idx = int CallKind.User || ast.F4.[site].Idx = int CallKind.FnLambda)
+        let valueRef = (kind = NodeKind.Var && ast.F4.[site].Idx = int VarKind.FnRef) ||
+                       (kind = NodeKind.Field && ast.F4.[site].Idx = int FieldKind.ModFnRef)
+        let address = kind = NodeKind.Call && ast.F4.[site].Idx = int CallKind.FnPtrOfFunction
+        if (kind = NodeKind.Var && ast.F4.[site].Idx = int VarKind.ZeroArgFn) ||
+           (kind = NodeKind.Field && ast.F4.[site].Idx = int FieldKind.ModZeroArgFn) then
+            let fi = ast.F5.[site]
+            if fi < 0 || fi >= seenGlobal.Length then sym.Writes.GlobalCount <- -1
+            elif not seenGlobal.[fi] then
+                seenGlobal.[fi] <- true
+                let n = sym.Writes.GlobalCount
+                if n >= 0 && n < globals.Length then
+                    globals.[n] <- -(fi + 1)
+                    sym.Writes.GlobalCount <- n + 1
+        // A first-class reference to a local callable carries its resolved
+        // function slot in Aux. An immutable alias keeps this target.
+        let alias = parent > 0 && ast.Kind.[parent - 1] = NodeKind.Let && ast.F2.[parent - 1].Idx = 0 &&
+                    ast.F4.[parent - 1].Idx = site && ast.F1.[parent - 1].Idx >= 0
+        if kind = NodeKind.Var && ast.F4.[site].Idx = int VarKind.Local && ast.Aux.[site] > 0 && ast.Aux.[site] <= fnCnt then
+            let local = ast.Aux.[site] - 1
+            let decl = _sFn.DeclNode.[local]
+            if not alias && decl >= 0 && decl < astCnt && ast.Kind.[decl] = NodeKind.Lambda then ast.DirectCalls.[decl] <- -1
+        if direct || (valueRef && not alias) || address then
+            // Uninstantiated syntax also has zero-filled call slots.
+            // Only the resolved use index can identify a live target.
+            let fi = ast.Target.[site]
+            if fi >= 0 && fi < fnCnt then
                 let dn = _sFn.DeclNode.[fi]
-                if dn >= 0 && dn < astCnt then
-                    let flagsR = _sFn.Flags.[fi]
-                    let bodyN = if hasFnFlag flagsR FnFlag.Lambda then ast.F3.[dn].Idx else ast.F5.[dn]
-                    if bodyN >= 0 then
-                        phgMarkReachableCalls bodyN ast ex fnReachBits fnNextBits fnCnt 0
-                ai <- ai + 1
-            wi <- 0
-            while wi < fnWords do
-                fnWorkBits.[wi] <- fnNextBits.[wi]
-                wi <- wi + 1
-            activeCnt <- phgBitsetCollectSet fnWorkBits fnWords fnCnt activeFns
-        let mutable fi = 0
-        while fi < fnCnt do
-            invariant (fi >= 0)
-            if phgBitsetTest fnReachBits fi = 0 then
-                let dn = _sFn.DeclNode.[fi]
-                if dn >= 0 && dn < astCnt && dn + 1 < phgNodes.Ana.Reach.Length then
-                    phgNodes.Ana.Reach.[dn + 1] <- false
-                    phgBitsetClear reachBits (dn + 1)
-            fi <- fi + 1
+                if dn >= 0 && dn < astCnt && ast.DirectCalls.[dn] >= 0 then
+                    if direct && ast.Ty.[site].Idx <> int PrimType.Unknown && ast.F3.[site].Idx = _sFn.ParamCnt.[fi] then
+                        ast.DirectCalls.[dn] <- ast.DirectCalls.[dn] + 1
+                    elif not (valueRef && parent > 0 && ast.Kind.[parent - 1] = NodeKind.Call &&
+                              ast.F1.[parent - 1].Idx = site && ast.F4.[parent - 1].Idx = int CallKind.User &&
+                              ast.Target.[parent - 1] = fi) then
+                        ast.DirectCalls.[dn] <- -1
+        if site >= startAst && (kind = NodeKind.Var || kind = NodeKind.AssignVar) then
+            let t = ast.F1.[site].Idx
+            if t >= 0 && t < tok.Binder.Length && phgNodes.Core.RefTgt.[id].Idx < 0 then
+                let key = tok.Binder.[t]
+                if ast.Definition.[site].Idx > 0 then
+                    phgNodes.Core.RefTgt.[id] <- ast.Definition.[site]
+                else
+                    let definition = phgFindDefinition defs key site ast
+                    if definition > 0 then
+                        ast.Definition.[site] <- nodeIndex definition
+                        phgNodes.Core.RefTgt.[id] <- ast.Definition.[site]
+        let target = phgNodes.Core.RefTgt.[id].Idx
+        if ast.Owner.[site] >= 0 && not ast.Erased.[site] then
+            phgIndexWrite site ast ex sym effects writeWork
+        // Link local and quantified reads to their declaration. Calls retain
+        // the separate use chain of their owning function.
+        if site >= startAst && kind = NodeKind.Var && target > startAst && target <= astCnt &&
+           (ast.Kind.[target - 1] = NodeKind.Forall || ast.Kind.[target - 1] = NodeKind.Let || ast.Kind.[target - 1] = NodeKind.Param) && ast.Target.[site] < 0 && ast.Definition.[site].Idx = target then
+            ast.NextUse.[site] <- ast.FirstUse.[target - 1]
+            ast.FirstUse.[target - 1] <- site
+        // A captured or addressed counter cannot be certified by its direct writes.
+        if kind = NodeKind.Var && target > 0 && target <= astCnt && ast.Kind.[target - 1] = NodeKind.Let then
+            let p = ast.Control.[site]
+            // Only direct element and length operations keep a local array
+            // private. Aggregate construction, branch results, callbacks and
+            // other value uses may expose the allocation through another key.
+            let sharedArray =
+                ast.F2.[target - 1].Idx = 0 && isContiguousTy ast.Ty.[site].Idx && p >= 0 &&
+                not ((ast.Kind.[p] = NodeKind.Index || ast.Kind.[p] = NodeKind.AssignIdx || ast.Kind.[p] = NodeKind.ArrLength) &&
+                     ast.F1.[p].Idx = site)
+            if sharedArray || ast.Owner.[site] <> ast.Owner.[target - 1] || p < 0 ||
+               (ast.Kind.[p] = NodeKind.Unary && ast.F1.[p].Idx = int TokenKind.Amp) then
+                ast.Escapes.[target - 1] <- true
+        if kind = NodeKind.AssignVar && target > 0 && target <= astCnt && ast.Definition.[site].Idx = target then
+            if ast.Owner.[site] <> ast.Owner.[target - 1] || ast.Control.[site] < 0 then
+                ast.Escapes.[target - 1] <- true
+            ast.NextWrite.[site] <- ast.FirstWrite.[target - 1]
+            ast.FirstWrite.[target - 1] <- site
+        if site >= startAst then
+            if kind = NodeKind.Call && ast.F3.[site].Idx > 0 && (direct ||
+               ast.F4.[site].Idx = int CallKind.ArrCreate || ast.F4.[site].Idx = int CallKind.ArrInit ||
+               ast.F4.[site].Idx = int CallKind.ArenaAllocFill || ast.F4.[site].Idx = int CallKind.ArenaAllocInit) then
+                ast.ValueArgs.[site] <- -1 - valueHead
+                valueHead <- site
+            let mutable local = phgStorageSeed ast site target sym
+            if target > 0 && target <= startAst && ast.Target.[site] >= 0 then local <- local ||| ast.StorageEffects.[target - 1]
+            if local <> 0 then phgJoinStorage storage ast sym.Journal site site local
+            let _ = phgAddEdge phgHdr phgEdges ((site &&& 65535) <<< 16) parent id 1
+            if target > 0 then
+                let _ = phgAddEdge phgHdr phgEdges (1 ||| (1 <<< 8)) target id 1
+            ()
+        site <- site + 1
+    phgCloseWrites effects writeWork
+    sym.Writes.Current <- effects
+    sym.Writes.Closed <- false
+    while storage.Count.[0] > 0 do
+        let changed = phgTake storage
+        let delta = storage.Cause.[changed]
+        storage.Cause.[changed] <- 0
+        let parent = phgNodes.Core.Parent.[changed + 1].Idx - 1
+        if parent >= startAst && (not ast.Erased.[changed] || ast.Erased.[parent]) then
+            phgJoinStorage storage ast sym.Journal parent changed delta
+        let mutable caller = ast.FirstCaller.[changed]
+        while caller >= startAst do
+            phgJoinStorage storage ast sym.Journal caller changed delta
+            caller <- ast.NextCaller.[caller]
+    while valueHead >= 0 do
+        let call = valueHead
+        valueHead <- -1 - ast.ValueArgs.[call]
+        ast.ValueArgs.[call] <- 0
+        phgArgumentValues call ast ex st sym
+    if not isSuffix then
+        phgCloseReachability ast sym st phgNodes reachBits
+
 
     // Payload-DU escape & placement pass (`ESC_LOCAL` -> `PLC_STACK`, `ESC_RETURN` -> `PLC_HEAP`)
     let fnCntAll = st.[(stSlotIdx StateSlot.FnCnt)]
-    if duCnt > 0 && fnCntAll > 0 && (duCtorCnt > 0 || duCtorOverflow) then
-        let ctorIds : int array = Array.zeroCreate 16
+    if duCnt > 0 && fnCntAll > 0 && duCtorCnt > 0 then
+        let ctorIds : int array = Array.zeroCreate duCtorCnt
         let ctorCnt : int array = Array.zeroCreate 1
         let mutable fni = if isSuffix && startFn > 0 then startFn else 0
         while fni < fnCntAll do
@@ -3086,31 +3835,17 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 if bN >= 0 then
                     phgScanFnStackDus bN bN src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt 0
             fni <- fni + 1
-        // Reject escaping `struct` payload DUs (scan only collected `duCtorSites` unless overflowed!)
-        if not duCtorOverflow then
-            let mutable dci = 0
-            while dci < duCtorCnt do
-                let si = duCtorSites.[dci]
-                let sty = ast.Ty.[si].Idx
-                if isStructDuTy sym sty && not (isTagOnlyDuTy sym sty) then
-                    let snid = si + 1
-                    if snid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[snid] <> PlacementKind.Stack then
-                        let stok = tcAstTok ast si 0
-                        reportOblDiagAt "CCS8023 [StructDuEscape]: `struct` payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) (int DiagKind.StructEscape) sym st
-                dci <- dci + 1
-        else
-            let mutable si = 0
-            while si < astCnt do
-                let so = si
-                let sk = (int ast.Kind.[so])
-                let sty = ast.Ty.[so].Idx
-                if isStructDuTy sym sty && not (isTagOnlyDuTy sym sty) &&
-                   ((sk = (int NodeKind.Call) && ast.F4.[so].Idx = (int CallKind.CtorDu)) || (sk = (int NodeKind.Var) && toVarKind ast.F4.[so].Idx = VarKind.NullaryDu)) then
-                    let snid = si + 1
-                    if snid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[snid] <> PlacementKind.Stack then
-                        let stok = tcAstTok ast si 0
-                        reportOblDiagAt "CCS8023 [StructDuEscape]: `struct` payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) (int DiagKind.StructEscape) sym st
-                si <- si + 1
+        // Each constructor in this revision slice has one placement to check.
+        let mutable dci = 0
+        while dci < duCtorCnt do
+            let si = duCtorSites.[dci]
+            let sty = ast.Ty.[si].Idx
+            if isStructDuTy sym sty && not (isTagOnlyDuTy sym sty) then
+                let snid = si + 1
+                if snid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[snid] <> PlacementKind.Stack then
+                    let stok = tcAstTok ast si 0
+                    reportOblDiagAt "CCS8023 [StructDuEscape]: `struct` payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) (int DiagKind.StructEscape) sym st
+            dci <- dci + 1
 
     // Static `.bss` placement (`PlacementKind.Static`) for 0-parameter module-level `Array.zeroCreate K` bindings (`1 <= K <= 16777216`).
     // Settled BEFORE `fnReturnsFreshOwned` so static `.bss` bindings are never misclassified as fresh owned heap allocations.
@@ -3192,164 +3927,125 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         let pBorrowSrc : int array = Array.zeroCreate 128
         let pTotCnt : int array = Array.zeroCreate 1
         let outMask : int array = Array.zeroCreate 1
-        let curDirtyE : int array = Array.create fnCntAll 1
-        let prevChgE : int array = Array.zeroCreate fnCntAll
-        let edgeCallerE : int array = Array.zeroCreate 65536
-        let edgeCalleeE : int array = Array.zeroCreate 65536
-        let edgeMetaE : int array = Array.zeroCreate 2
-        let mutable round = 0
-        let mutable changed = true
-        while round < 32 && changed do
-            changed <- false
-            let mutable zc = 0
-            while zc < fnCntAll do
-                prevChgE.[zc] <- 0
-                zc <- zc + 1
-            let mutable fni1 = 0
-            while fni1 < fnCntAll do
-                if round = 0 || edgeMetaE.[1] <> 0 || curDirtyE.[fni1] <> 0 then
-                    let fo = fni1
-                    let flags = _sFn.Flags.[fo]
-                    let dn = _sFn.DeclNode.[fo]
-                    let pStart = _sFn.ParamStart.[fo]
-                    let pCnt = _sFn.ParamCnt.[fo]
-                    let isLamP = hasFnFlag flags FnFlag.Lambda
-                    if fnEscMask.[fni1] <> -1 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 && dn < astCnt && pCnt > 0 && pCnt <= 60 then
-                        let bN = if isLamP then ast.F3.[dn].Idx else ast.F5.[dn]
-                        if bN >= 0 then
-                            let oldM = fnEscMask.[fni1]
-                            let mutable anyArrParam = false
-                            let mutable initM = oldM
-                            let mutable pi = 0
-                            while pi < pCnt do
-                                pBorrowLets.[pi] <- -1
-                                pBorrowSrc.[pi * 2] <- 0
-                                pBorrowSrc.[pi * 2 + 1] <- 0
-                                if ((oldM >>> pi) &&& 1) = 0 then
-                                    let pn = ex.[pStart + pi]
-                                    let pnt = ast.F1.[pn].Idx
-                                    if pnt < 0 || not (phgIsTrackedEscTy sym ast.Ty.[pn].Idx) then
-                                        pHashes.[pi] <- 0
-                                        initM <- initM ||| (1 <<< pi)
-                                    else
-                                        let ph = hashSlice src (tokStart tok pnt) (tokLen tok pnt) 7
-                                        pHashes.[pi] <- ph
-                                        if ph = 0 then initM <- initM ||| (1 <<< pi)
-                                        else anyArrParam <- true
-                                else
-                                    pHashes.[pi] <- 0
-                                pi <- pi + 1
-                            pTotCnt.[0] <- pCnt
-                            if anyArrParam && pCnt < 60 then
-                                phgCollectParamViewBorrows bN src tok ast ex pHashes pBorrowLets pBorrowSrc pTotCnt 0
-                            let totCnt = pTotCnt.[0]
-                            // Fail-closed on duplicate/shadowed hashes across params and local view borrows.
-                            let mutable di0 = 0
-                            while di0 < totCnt do
-                                let h0 = pHashes.[di0]
-                                if h0 <> 0 then
-                                    let mutable di1 = di0 + 1
-                                    while di1 < totCnt do
-                                        if pHashes.[di1] = h0 then
-                                            initM <- initM ||| (1 <<< di0) ||| (1 <<< di1)
-                                        di1 <- di1 + 1
-                                di0 <- di0 + 1
-                            outMask.[0] <- initM
-                            if anyArrParam && totCnt >= pCnt && totCnt <= 60 then
-                                if isLamP then
-                                    if ((ast.Aux.[dn] >>> 1) &&& 1) <> 0 then
-                                        let nh = hashSlice src _sFn.NameOff.[fo] _sFn.NameLen.[fo] 7
-                                        phgMarkParamHashEscaping pHashes totCnt nh outMask
-                                    let lid = _sFn.Aux.[fo]
-                                    if lid >= 0 && lid < SYM_LAM_META_CAP then
-                                        let _sLamMeta = sym.Ext.LamMeta
-                                        let _sCap = sym.Ext.Cap
-                                        let cStart = _sLamMeta.CapStart.[lid]
-                                        let cCntL = _sLamMeta.CapCnt.[lid]
-                                        let mutable ciL = 0
-                                        while ciL < cCntL do
-                                            let co = cStart + ciL
-                                            let ch = hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7
-                                            phgMarkParamHashEscaping pHashes totCnt ch outMask
-                                            ciL <- ciL + 1
-                                    else
-                                        outMask.[0] <- -1
-                                let recCaller = if round = 0 then fni1 else -1
-                                phgCollectParamEscMask bN recCaller pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCntAll src tok ast ex sym outMask edgeCallerE edgeCalleeE edgeMetaE 0
-                                // Propagate escape from local view-borrow slots (`>= pCnt`) back to source variables/params.
-                                if totCnt > pCnt && outMask.[0] <> -1 then
-                                    let mutable propChanged = true
-                                    let mutable propRound = 0
-                                    while propChanged && propRound < totCnt do
-                                        propChanged <- false
-                                        let mutable si = pCnt
-                                        while si < totCnt do
-                                            if ((outMask.[0] >>> si) &&& 1) <> 0 then
-                                                let srcH0 = pBorrowSrc.[si * 2]
-                                                let srcH1 = pBorrowSrc.[si * 2 + 1]
-                                                if srcH0 <> 0 || srcH1 <> 0 then
-                                                    let mutable sj = 0
-                                                    while sj < totCnt do
-                                                        let hSj = pHashes.[sj]
-                                                        if ((srcH0 <> 0 && hSj = srcH0) || (srcH1 <> 0 && hSj = srcH1)) && ((outMask.[0] >>> sj) &&& 1) = 0 then
-                                                            outMask.[0] <- outMask.[0] ||| (1 <<< sj)
-                                                            propChanged <- true
-                                                        sj <- sj + 1
-                                            si <- si + 1
-                                        propRound <- propRound + 1
-                                    if propChanged then
-                                        outMask.[0] <- -1
-                            let paramBitsMask = if pCnt >= 60 then -1 else ((1 <<< pCnt) - 1)
-                            let nextM = if outMask.[0] = -1 then -1 else (outMask.[0] &&& paramBitsMask) ||| (oldM &&& (~~~paramBitsMask))
-                            if nextM <> oldM then
-                                fnEscMask.[fni1] <- nextM
-                                prevChgE.[fni1] <- 1
-                                changed <- true
-                fni1 <- fni1 + 1
-            if changed && edgeMetaE.[1] = 0 then
-                let mutable zd = 0
-                while zd < fnCntAll do
-                    curDirtyE.[zd] <- 0
-                    zd <- zd + 1
-                let ecE = edgeMetaE.[0]
-                let mutable eiE = 0
-                while eiE < ecE && eiE < edgeCallerE.Length && eiE < edgeCalleeE.Length do
-                    let cee = edgeCalleeE.[eiE]
-                    let cer = edgeCallerE.[eiE]
-                    if cee >= 0 && cee < fnCntAll && prevChgE.[cee] <> 0 && cer >= 0 && cer < fnCntAll then
-                        curDirtyE.[cer] <- 1
-                    eiE <- eiE + 1
-            round <- round + 1
-        // Fail-closed: if fixed-point did not converge within 32 rounds, assume all array/string/view params escape!
-        if changed then
-            let mutable fniF = 0
-            while fniF < fnCntAll do
-                fnEscMask.[fniF] <- -1
-                fniF <- fniF + 1
+        let escapeWork = phgSeed sym.Journal 0 fnCntAll
+        while escapeWork.Count.[0] > 0 do
+            let fni1 = phgTake escapeWork
+            let fo = fni1
+            let flags = _sFn.Flags.[fo]
+            let dn = _sFn.DeclNode.[fo]
+            let pStart = _sFn.ParamStart.[fo]
+            let pCnt = _sFn.ParamCnt.[fo]
+            let isLamP = hasFnFlag flags FnFlag.Lambda
+            if fnEscMask.[fni1] <> -1 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 && dn < astCnt && pCnt > 0 && pCnt <= 60 then
+                let bN = if isLamP then ast.F3.[dn].Idx else ast.F5.[dn]
+                if bN >= 0 then
+                    let oldM = fnEscMask.[fni1]
+                    let mutable anyArrParam = false
+                    let mutable initM = oldM
+                    let mutable pi = 0
+                    while pi < pCnt do
+                        pBorrowLets.[pi] <- -1
+                        pBorrowSrc.[pi * 2] <- 0
+                        pBorrowSrc.[pi * 2 + 1] <- 0
+                        if ((oldM >>> pi) &&& 1) = 0 then
+                            let pn = ex.[pStart + pi]
+                            let pnt = ast.F1.[pn].Idx
+                            if pnt < 0 || not (phgIsTrackedEscTy sym ast.Ty.[pn].Idx) then
+                                pHashes.[pi] <- 0
+                                initM <- initM ||| (1 <<< pi)
+                            else
+                                let ph = hashSlice src (tokStart tok pnt) (tokLen tok pnt) 7
+                                pHashes.[pi] <- ph
+                                if ph = 0 then initM <- initM ||| (1 <<< pi)
+                                else anyArrParam <- true
+                        else
+                            pHashes.[pi] <- 0
+                        pi <- pi + 1
+                    pTotCnt.[0] <- pCnt
+                    if anyArrParam && pCnt < 60 then
+                        phgCollectParamViewBorrows bN src tok ast ex pHashes pBorrowLets pBorrowSrc pTotCnt 0
+                    let rawCount = pTotCnt.[0]
+                    let totCnt = if rawCount >= pCnt && rawCount <= 60 then rawCount else 0
+                    if totCnt = 0 then initM <- -1
+                    // Fail-closed on duplicate/shadowed hashes across params and local view borrows.
+                    let mutable di0 = 0
+                    while di0 < totCnt && di0 < pHashes.Length do
+                        let h0 = pHashes.[di0]
+                        if h0 <> 0 then
+                            let mutable di1 = di0 + 1
+                            while di1 < totCnt && di1 < pHashes.Length do
+                                if pHashes.[di1] = h0 then
+                                    initM <- initM ||| (1 <<< di0) ||| (1 <<< di1)
+                                di1 <- di1 + 1
+                        di0 <- di0 + 1
+                    outMask.[0] <- initM
+                    if anyArrParam && totCnt >= pCnt && totCnt <= 60 then
+                        if isLamP then
+                            if ((ast.Aux.[dn] >>> 1) &&& 1) <> 0 then
+                                let nh = hashSlice src _sFn.NameOff.[fo] _sFn.NameLen.[fo] 7
+                                phgMarkParamHashEscaping pHashes totCnt nh outMask
+                            let lid = _sFn.Aux.[fo]
+                            if lid >= 0 && lid < SYM_LAM_META_CAP then
+                                let _sLamMeta = sym.Ext.LamMeta
+                                let _sCap = sym.Ext.Cap
+                                let cStart = _sLamMeta.CapStart.[lid]
+                                let cCntL = _sLamMeta.CapCnt.[lid]
+                                let mutable ciL = 0
+                                while ciL < cCntL do
+                                    let co = cStart + ciL
+                                    let ch = hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7
+                                    phgMarkParamHashEscaping pHashes totCnt ch outMask
+                                    ciL <- ciL + 1
+                            else
+                                outMask.[0] <- -1
+                        phgCollectParamEscMask bN pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCntAll src tok ast ex sym outMask 0
+                        // Propagate escape from local view-borrow slots (`>= pCnt`) back to source variables/params.
+                        if totCnt > pCnt && outMask.[0] <> -1 then
+                            let mutable propChanged = true
+                            let mutable propRound = 0
+                            while propChanged && propRound < totCnt do
+                                propChanged <- false
+                                let mutable si = pCnt
+                                while si < totCnt do
+                                    if ((outMask.[0] >>> si) &&& 1) <> 0 then
+                                        let srcH0 = pBorrowSrc.[si * 2]
+                                        let srcH1 = pBorrowSrc.[si * 2 + 1]
+                                        if srcH0 <> 0 || srcH1 <> 0 then
+                                            let mutable sj = 0
+                                            while sj < totCnt do
+                                                let hSj = pHashes.[sj]
+                                                if ((srcH0 <> 0 && hSj = srcH0) || (srcH1 <> 0 && hSj = srcH1)) && ((outMask.[0] >>> sj) &&& 1) = 0 then
+                                                    outMask.[0] <- outMask.[0] ||| (1 <<< sj)
+                                                    propChanged <- true
+                                                sj <- sj + 1
+                                    si <- si + 1
+                                propRound <- propRound + 1
+                            if propChanged then
+                                outMask.[0] <- -1
+                    let paramBitsMask = if pCnt >= 60 then -1 else ((1 <<< pCnt) - 1)
+                    let nextM = if outMask.[0] = -1 then -1 else (outMask.[0] &&& paramBitsMask) ||| oldM
+                    if nextM <> oldM then
+                        fnEscMask.[fni1] <- nextM
+                        phgScheduleCallers escapeWork ast dn
         // Monotone least fixed point for `FnFlag.ReturnsFreshOwned` (`Composer#221`, `spine/0222` Option 2):
         // Marks non-extern functions whose every return path yields a fresh, unaliased `pi = 1` heap allocation.
         let fnRetFresh : int array = Array.zeroCreate fnCntAll
         let nonFreshBits = (int FnFlag.Extern) ||| (int FnFlag.Entry) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.Erased) ||| (int FnFlag.LocalErased) ||| (int FnFlag.JsExtern) ||| (int FnFlag.JsBridge)
-        let mutable rfRound = 0
-        let mutable rfChanged = true
-        while rfRound < 32 && rfChanged do
-            rfChanged <- false
-            let mutable fiR = 0
-            while fiR < fnCntAll do
-                if fnRetFresh.[fiR] = 0 then
-                    let flagsR = _sFn.Flags.[fiR]
-                    let dnR = _sFn.DeclNode.[fiR]
-                    let pCntR = _sFn.ParamCnt.[fiR]
-                    let retTyR = _sFn.RetTy.[fiR]
-                    if pCntR >= 1 && fiR <> entryFn && (flagsR &&& nonFreshBits) = 0 && dnR >= 0 && dnR < astCnt && phgIsOwnedHeapCarrierTy sym retTyR then
-                        let isLamR = hasFnFlag flagsR FnFlag.Lambda
-                        let bNR = if isLamR then ast.F3.[dnR].Idx else ast.F5.[dnR]
-                        if bNR >= 0 && phgExprReturnsFreshOwned bNR fiR retTyR fnRetFresh fnEscMask fnCntAll src tok ast ex sym phgNodes 0 then
-                            fnRetFresh.[fiR] <- 1
-                            _sFn.Flags.[fiR] <- setFnFlag flagsR FnFlag.ReturnsFreshOwned
-                            rfChanged <- true
-                fiR <- fiR + 1
-            rfRound <- rfRound + 1
+        let freshWork = phgSeed sym.Journal 0 fnCntAll
+        while freshWork.Count.[0] > 0 do
+            let fiR = phgTake freshWork
+            if fnRetFresh.[fiR] = 0 then
+                let flagsR = _sFn.Flags.[fiR]
+                let dnR = _sFn.DeclNode.[fiR]
+                let pCntR = _sFn.ParamCnt.[fiR]
+                let retTyR = _sFn.RetTy.[fiR]
+                if pCntR >= 1 && fiR <> entryFn && (flagsR &&& nonFreshBits) = 0 && dnR >= 0 && dnR < astCnt && phgIsOwnedHeapCarrierTy sym retTyR then
+                    let isLamR = hasFnFlag flagsR FnFlag.Lambda
+                    let bNR = if isLamR then ast.F3.[dnR].Idx else ast.F5.[dnR]
+                    if bNR >= 0 && phgExprReturnsFreshOwned bNR fiR retTyR fnRetFresh fnEscMask fnCntAll src tok ast ex sym phgNodes 0 then
+                        fnRetFresh.[fiR] <- 1
+                        _sFn.Flags.[fiR] <- setFnFlag flagsR FnFlag.ReturnsFreshOwned
+                        phgScheduleCallers freshWork ast dnR
 
         // Closed-world higher-order function-parameter callee non-escape fixed point (`Composer#221`):
         // For internal non-address-taken functions with function-typed parameters `pi < 8` (e.g., `wipe: int array -> unit`),
@@ -3502,7 +4198,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
             while hoChg && hoRnd < 16 do
                 hoChg <- false
                 let mutable ei = 0
-                while ei < hoEdgeCnt do
+                while ei < hoEdgeCnt && ei < hoEdgeSrc.Length && ei < hoEdgeDst.Length do
                     let srcS = hoEdgeSrc.[ei]
                     let dstS = hoEdgeDst.[ei]
                     let nextV = hoEsc.[dstS] ||| hoEsc.[srcS]
@@ -3539,9 +4235,10 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                             let sl = fo * 8 + hpi
                             if hoParamHash.[sl] <> 0 && hoEsc.[sl] <> -1 then
                                 let idx = curHoInfo.[0]
-                                curHoInfo.[1 + idx * 2] <- hoParamHash.[sl]
-                                curHoInfo.[2 + idx * 2] <- hoEsc.[sl]
-                                curHoInfo.[0] <- idx + 1
+                                if idx >= 0 && 2 + idx * 2 < curHoInfo.Length then
+                                    curHoInfo.[1 + idx * 2] <- hoParamHash.[sl]
+                                    curHoInfo.[2 + idx * 2] <- hoEsc.[sl]
+                                    curHoInfo.[0] <- idx + 1
                             hpi <- hpi + 1
                     candCnt.[0] <- 0
                     phgCollectStackArrCands bN (-1) src tok ast ex sym phgNodes candLets candRhs candK candHashes candBorrowSrc candCnt 0
@@ -3649,11 +4346,23 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
             fni2 <- fni2 + 1
 
     // Publish settled `FreshHeap` provenance bit on every AST node so Alex witnesses reclamation passively in O(1) (`ALEX-BOUNDARY`).
+    // @spec-rule: rule.memory.no-dynamic-on-heap-free@0222, rule.saturation.projection@0239
+    if not isSuffix then phgHdr.[phgHdrSlot PhgHdrSlot.HeapSite] <- 0
     let mutable niF = startAst
     while niF < astCnt do
         let nn = niF + 1
         if nn >= 0 && nn < phgNodes.Ana.FreshHeap.Length && nn < phgNodes.Ana.Plc.Length then
             phgNodes.Ana.FreshHeap.[nn] <- phgIsFreshHeapNode niF ast ex sym phgNodes 0
+            let owner = ast.Owner.[niF]
+            if owner >= 0 && owner < fnCnt && not ast.Erased.[niF] && phgHdr.[phgHdrSlot PhgHdrSlot.HeapSite] = 0 then
+                let dn = _sFn.DeclNode.[owner]
+                if dn >= 0 && dn < astCnt && phgNodes.Ana.Reach.[dn + 1] then
+                    let k = ast.Kind.[niF]
+                    let boxed = k = NodeKind.Let && (ast.Aux.[niF] &&& 2) <> 0
+                    let ck = ast.F4.[niF].Idx
+                    let ctor = k = NodeKind.Call && (ck = int CallKind.CtorDu || ck = int CallKind.CtorSome || ck = int CallKind.CtorOk || ck = int CallKind.CtorErr)
+                    if boxed || (phgNodes.Ana.Plc.[nn] = PlacementKind.Heap && (ctor || k = NodeKind.Record || k = NodeKind.Tuple || phgIsOwnedHeapProducer niF ast sym)) then
+                        phgHdr.[phgHdrSlot PhgHdrSlot.HeapSite] <- nn
         niF <- niF + 1
 
     // Synchronize RegionLifetime obligation placement payloads with final settled PHG placement

@@ -868,8 +868,8 @@ let naDualAxis (axisTag: int) (expectedTy: int) (headTok: int) (src: int array) 
         let eTag = naSigAxis sym expectedTy
         if eTag > 0 && naAxisDimId g (eTag - 1) false src tok ast ex sym st = want then eTag
         else
-            let axN : int array = Array.create 256 (-1)
-            let axM : int array = Array.create 256 (-1)
+            let axN : int array = Array.create (max 0 bound) (-1)
+            let axM : int array = Array.create (max 0 bound) (-1)
             let cnt : int array = Array.zeroCreate 1
             naCollectAxes dStart dCnt (-1) axN axM cnt ast ex bound 0
             let mutable srcMod = -1

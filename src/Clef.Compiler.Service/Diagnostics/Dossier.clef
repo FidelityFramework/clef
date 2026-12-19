@@ -117,9 +117,8 @@ let dossierEmitParamName (dst: int array) (pos: int array) (fi: int) (pIdx: int)
         else fdEmitStr dst pos "arg"
     else fdEmitStr dst pos "arg"
 
-let dossierEmitCondPremise (dst: int array) (pos: int array) (fi: int) (pIdx: int) (ccPool: CcPoolStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
-    require (pos.Length >= 1 && ccPool.Raw.Length >= CC_POOL_LEN && pIdx >= 0 && pIdx < COND_PREM_TOT)
-    let cPrem = ccPool.CondPrem
+let dossierEmitCondPremise (dst: int array) (pos: int array) (fi: int) (pIdx: int) (cPrem: CondPremSoA) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
+    require (pos.Length >= 1 && pIdx >= 0 && pIdx < cPrem.Kind.Length)
     let pk = cPrem.Kind.[pIdx]
     let arrP = cPrem.ArrParam.[pIdx]
     let pA = cPrem.ParamA.[pIdx]
@@ -428,7 +427,7 @@ let dossierEmitJson
         if maxExtBudget <= 0 then 1
         elif extAllocNeed < maxExtBudget then extAllocNeed + 16
         else maxExtBudget + 16
-    let extBuf : int array = Array.zeroCreate extBufCap
+    let extBuf : int array = Array.zeroCreate (max 0 extBufCap)
     let extPos : int array = Array.zeroCreate 1
     let mutable oExtEm = 0
     let mutable oExtOmit = 0
@@ -462,18 +461,18 @@ let dossierEmitJson
 
     // Guarantees (all proved contracts; transactional rollback on buffer limit with explicit accounting)
     let rawCtCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
-    let ctCnt = if rawCtCnt <= 0 then 0 elif rawCtCnt <= phgCts.Owner.Length then rawCtCnt else phgCts.Owner.Length
+    let ctCnt = if rawCtCnt <= 0 then 0 elif rawCtCnt <= phgCts.Rows.Owner.Length then rawCtCnt else phgCts.Rows.Owner.Length
     let mutable gEm = 0
     let mutable gOmit = 0
     let mutable ci = 0
     while ci < ctCnt do
-        let packed = phgCts.Packed.[ci]
+        let packed = phgCts.Rows.Packed.[ci]
         let ck = packed.Kind
         let ds = packed.Discharge
         if ds = (int ContractDischarge.Proved) || ds = (int ContractDischarge.Kernel) || ds = (int ContractDischarge.Product) then
             let savedPos = pos.[0]
             if gEm > 0 then fdEmitByte outBuf pos 44
-            let ownerDn = phgCts.Owner.[ci].Idx - 1
+            let ownerDn = phgCts.Rows.Owner.[ci].Idx - 1
             let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
             let tierStr = if ds = (int ContractDischarge.Product) then "T4" elif ds = (int ContractDischarge.Kernel) then "T3" else "T2"
             fdEmitStr outBuf pos "{\"function\":\""
@@ -509,13 +508,13 @@ let dossierEmitJson
         oi <- oi + 1
     ci <- 0
     while ci < ctCnt do
-        let packed = phgCts.Packed.[ci]
+        let packed = phgCts.Rows.Packed.[ci]
         let ck = packed.Kind
         let ds = packed.Discharge
         if ds = (int ContractDischarge.Refuted) || ds = (int ContractDischarge.Unsettled) || ds = (int ContractDischarge.Falsifiable) || ds = (int ContractDischarge.Vacuous) then
             let savedPos = pos.[0]
             if fEm > 0 then fdEmitByte outBuf pos 44
-            let ownerDn = phgCts.Owner.[ci].Idx - 1
+            let ownerDn = phgCts.Rows.Owner.[ci].Idx - 1
             let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
             fdEmitStr outBuf pos "{\"kind\":\"contract\",\"function\":\""
             dossierEmitFnName outBuf pos ownerFi src sym st
@@ -539,13 +538,13 @@ let dossierEmitJson
     let mutable kOmit = 0
     ci <- 0
     while ci < ctCnt do
-        let packed = phgCts.Packed.[ci]
+        let packed = phgCts.Rows.Packed.[ci]
         let ck = packed.Kind
         let ds = packed.Discharge
         if ds = (int ContractDischarge.Dynamic) then
             let savedPos = pos.[0]
             if kEm > 0 then fdEmitByte outBuf pos 44
-            let ownerDn = phgCts.Owner.[ci].Idx - 1
+            let ownerDn = phgCts.Rows.Owner.[ci].Idx - 1
             let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
             fdEmitStr outBuf pos "{\"function\":\""
             dossierEmitFnName outBuf pos ownerFi src sym st
@@ -560,14 +559,14 @@ let dossierEmitJson
     fdEmitStr outBuf pos "],\"open\":["
     let mutable oEm = 0
     let mutable oCondOmit = 0
-    let fnLim = if fnCnt < COND_FN_CAP then fnCnt else COND_FN_CAP
-    let condCapOmit = if fnCnt > COND_FN_CAP then fnCnt - COND_FN_CAP else 0
+    let fnLim = if fnCnt < ccPool.Conditions.[0].Meta.PremCnt.Length then fnCnt else ccPool.Conditions.[0].Meta.PremCnt.Length
+    let condCapOmit = if fnCnt > ccPool.Conditions.[0].Meta.PremCnt.Length then fnCnt - ccPool.Conditions.[0].Meta.PremCnt.Length else 0
     // 1. Copy exact pre-emitted `extern_ffi` block (guaranteed to fit inside `bodyLimit`!)
     if exactExtLen > 0 then
         fdEmitSlice outBuf pos extBuf 0 exactExtLen
         oEm <- oExtEm
     // 2. Conditional bounds open-world / blocked rollups (`restsOn` premises!)
-    let cMeta = ccPool.CondFnMeta
+    let cMeta = ccPool.Conditions.[0].Meta
     let mutable fi = 0
     while fi < fnLim do
         let pCntC = cMeta.PremCnt.[fi]
@@ -581,11 +580,12 @@ let dossierEmitJson
             fdEmitStr outBuf pos "\",\"coveredSites\":"
             fdEmitInt outBuf pos covCnt
             fdEmitStr outBuf pos ",\"restsOn\":["
+            let row = ccPool.Conditions.[0].Rows.[fi]
             let mutable pi = 0
-            while pi < pCntC && pi < COND_PREM_PER_FN do
+            while pi < pCntC && pi < row.Kind.Length do
                 if pi > 0 then fdEmitByte outBuf pos 44
                 fdEmitByte outBuf pos 34
-                dossierEmitCondPremise outBuf pos fi (fi * COND_PREM_PER_FN + pi) ccPool src tok ast ex sym
+                dossierEmitCondPremise outBuf pos fi pi row src tok ast ex sym
                 fdEmitByte outBuf pos 34
                 pi <- pi + 1
             if dossierCommitEntry outBuf pos savedPos "]}" bodyLimit then

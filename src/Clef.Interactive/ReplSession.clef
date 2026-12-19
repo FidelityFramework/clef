@@ -112,10 +112,10 @@ let makeEscStr () : string =
 
 let trimLineBytes (buf: int array) (len: int) : string =
     let mutable s = 0
-    while s < len && (buf.[s] = 32 || buf.[s] = 9 || buf.[s] = 13 || buf.[s] = 10) do
+    while s >= 0 && s < buf.Length && s < len && (buf.[s] = 32 || buf.[s] = 9 || buf.[s] = 13 || buf.[s] = 10) do
         s <- s + 1
-    let mutable e = len
-    while e > s && (buf.[e - 1] = 32 || buf.[e - 1] = 9 || buf.[e - 1] = 13 || buf.[e - 1] = 10) do
+    let mutable e = if len < buf.Length then len else buf.Length
+    while e > 0 && e <= buf.Length && e > s && (buf.[e - 1] = 32 || buf.[e - 1] = 9 || buf.[e - 1] = 13 || buf.[e - 1] = 10) do
         e <- e - 1
     sliceStr buf s (e - s)
 
@@ -187,7 +187,7 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: 
     if defsLen = 0 then
         Console.writeln "(no definitions in session)"
     else
-        let probe : int array = Array.zeroCreate (defsLen + 128)
+        let probe : int array = Array.zeroCreate (max 0 (defsLen + 128))
         let ppos : int array = Array.zeroCreate 1
         bufEmitStr probe ppos "module ClefRepl.Analysis\n"
         bufEmitSlice probe ppos defsBuf 0 defsLen
@@ -219,7 +219,7 @@ let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: Ast
     if defsLen = 0 then
         Console.writeln "(no definitions in session)"
     else
-        let probe : int array = Array.zeroCreate (defsLen + 128)
+        let probe : int array = Array.zeroCreate (max 0 (defsLen + 128))
         let ppos : int array = Array.zeroCreate 1
         bufEmitStr probe ppos "module ClefRepl.Types\n"
         bufEmitSlice probe ppos defsBuf 0 defsLen
@@ -280,7 +280,7 @@ let replEvalProbeExpr
     (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array)
     (stProbe: int array) (metaOut: int array) (tyNameOut: string array) : int array =
     require (stProbe.Length >= 64 && metaOut.Length >= 2 && tyNameOut.Length >= 1)
-    let probe : int array = Array.zeroCreate (defsLen + valLen + exprStr.Length + 512)
+    let probe : int array = Array.zeroCreate (max 0 (defsLen + valLen + exprStr.Length + 512))
     let ppos : int array = Array.zeroCreate 1
     bufEmitStr probe ppos "module ClefRepl.Eval\n"
     bufEmitSlice probe ppos defsBuf 0 defsLen
@@ -332,7 +332,7 @@ let replEvalPrepareRun
     (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array)
     (st2: int array) (out: int array) (statusOut: int array) : int array =
     require (st2.Length >= 64 && statusOut.Length >= 1)
-    let runSrc : int array = Array.zeroCreate (defsLen + valLen + exprStr.Length + 1024)
+    let runSrc : int array = Array.zeroCreate (max 0 (defsLen + valLen + exprStr.Length + 1024))
     let rpos : int array = Array.zeroCreate 1
     bufEmitStr runSrc rpos "module ClefRepl.Run\n"
     bufEmitSlice runSrc rpos defsBuf 0 defsLen
@@ -371,8 +371,11 @@ let replEvalPrepareRun
         let phgObs2 = phgObsSoaCreate (if phgN2 > 256 then phgN2 else 256)
         let phgCts2 = phgCtsSoaCreate (if phgN2 > 256 then phgN2 else 256)
         buildPhgFromAst runSrc tok ast ex sym strBuf st2 phgHdr2 phgNodes2 phgEdges2 phgObs2 phgCts2
-        checkContracts runSrc tok ast ex sym st2 phgHdr2 phgObs2 phgCts2
-        if target = CompileTarget.Wasm || target = CompileTarget.Invalid then
+        checkContractsFor true runSrc tok ast ex sym st2 phgHdr2 phgObs2 phgCts2
+        if st2.[stSlotIdx StateSlot.ErrCnt] <> 0 then
+            Console.ewriteln "clefx: script check failed"
+            statusOut.[0] <- 1
+        elif target = CompileTarget.Wasm || target = CompileTarget.Invalid then
             statusOut.[0] <- 1
         elif target = CompileTarget.Jsir then
             statusOut.[0] <- 3
@@ -408,10 +411,10 @@ let replCheckScriptSrc
         if fileCnt > 0 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length && fileCnt <= filePaths.Length then fileCnt
         else 0
     if dirS.FileCnt.Length >= 1 then
-        let dfLim = if effFc <= dirS.FileStart.Length && effFc <= dirS.FileEnd.Length && effFc <= dirS.FilePaths.Length then effFc else 0
+        let dfLim = if effFc <= filePaths.Length && effFc <= dirS.FileStart.Length && effFc <= dirS.FileEnd.Length && effFc <= dirS.FilePaths.Length then effFc else 0
         dirS.FileCnt.[0] <- dfLim
         let mutable fi = 0
-        while fi < dfLim do
+        while fi >= 0 && fi < filePaths.Length && fi < dfLim do
             invariant (0 <= fi && fi <= dfLim)
             decreases (dfLim - fi)
             dirS.FileStart.[fi] <- fileSpans.Start.[fi].Pos
@@ -450,7 +453,7 @@ let replCheckScriptSrc
         phgObs <- phgObsSoaCreate (if phgN > 1024 then phgN else 1024)
         phgCts <- phgCtsSoaCreate (if phgN > 1024 then phgN else 1024)
         buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-        checkContracts src tok ast ex sym st phgHdr phgObs phgCts
+        checkContractsFor (not checkOnly) src tok ast ex sym st phgHdr phgObs phgCts
         runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
         let stats : int array = Array.zeroCreate 28
@@ -488,6 +491,7 @@ let cliTargetValue (argv: string array) (i: int) : string =
         else ""
 
 let replParseCliArgs (argv: string array) (startIdx: int) (strOut: string array) (intOut: int array) : unit =
+    require (startIdx >= 0)
     require (strOut.Length >= 2 && intOut.Length >= 4)
     let mutable evalExpr = ""
     let mutable hasEval = 0
@@ -497,6 +501,7 @@ let replParseCliArgs (argv: string array) (startIdx: int) (strOut: string array)
     let mutable checkOnly = 0
     let mutable i = startIdx
     while i < argv.Length do
+        invariant (i >= 0)
         let a = argv.[i]
         if (a = "--eval" || a = "-e") && i + 1 < argv.Length then
             evalExpr <- argv.[i + 1]
@@ -505,7 +510,7 @@ let replParseCliArgs (argv: string array) (startIdx: int) (strOut: string array)
         elif a = "--target" || strStartsWith a "--target=" then
             target <- parseTargetName (cliTargetValue argv i)
             if target = CompileTarget.Invalid || target = CompileTarget.Wasm then i <- argv.Length
-            elif a = "--target" then i <- i + 2
+            elif a = "--target" && i + 1 < argv.Length then i <- i + 2
             else i <- i + 1
         elif a = "--emit-ir" then
             emitIr <- 1
@@ -605,7 +610,7 @@ let replStepInputLine
             let savedLen = defsPos.[0]
             bufEmitStr defsBuf defsPos line
             bufEmitOctet defsBuf defsPos 10
-            let probe : int array = Array.zeroCreate (defsPos.[0] + 128)
+            let probe : int array = Array.zeroCreate (max 0 (defsPos.[0] + 128))
             let ppos : int array = Array.zeroCreate 1
             bufEmitStr probe ppos "module ClefRepl.Def\n"
             bufEmitSlice probe ppos defsBuf 0 defsPos.[0]

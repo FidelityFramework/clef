@@ -24,114 +24,139 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 // RFC 0006 Phase 3: Type-Attached `invariant` Validation Helpers
 // =========================================================================
 
+/// The same type dependencies serve foreign-boundary checking, stratification
+/// and proof invalidation. Traverse inline and overflow payloads uniformly.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.invariant.type.required@0159
+let tcVisitTypeParts (ty: int) (sym: SymStore) (work: PhgVisit) : unit =
+    let core = sym.Core
+    match classifyType ty with
+    | TypeKind.Array | TypeKind.View | TypeKind.RoView | TypeKind.WoView ->
+        phgVisitAdd work (contiguousElemTy sym ty)
+    | TypeKind.List -> phgVisitAdd work (builtinListElemTy sym ty)
+    | TypeKind.Option ->
+        let slot = (symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))
+        if slot >= 0 && slot < sym.Raw.Length then phgVisitAdd work sym.Raw.[slot]
+    | TypeKind.Result ->
+        let row = ty - (int TypeRange.ResBase)
+        if row >= 0 && row < core.Res.OkTy.Length then
+            phgVisitAdd work core.Res.OkTy.[row]
+            phgVisitAdd work core.Res.ErrTy.[row]
+    | TypeKind.Tuple ->
+        let row = ty - (int TypeRange.TupBase)
+        if row >= 0 && row < core.Tup.Arity.Length then
+            let mutable i = 0
+            while i < core.Tup.Arity.[row] do
+                phgVisitAdd work (phgTupElemTy sym row i)
+                i <- i + 1
+    | TypeKind.Record ->
+        let row = ty - (int TypeRange.RecBase)
+        if row >= 0 && row < core.Rec.NameOff.Length then
+            if core.Rec.OwnerMod.[row] >= 2 then
+                phgVisitAdd work (core.Rec.OwnerMod.[row] - 2)
+            else
+                let mutable i = 0
+                while i < core.Rec.FldCnt.[row] do
+                    let field = core.Rec.FldStart.[row] + i
+                    if field >= 0 && field < core.RecFld.Ty.Length then phgVisitAdd work core.RecFld.Ty.[field]
+                    i <- i + 1
+    | TypeKind.Union ->
+        let row = ty - (int TypeRange.DuBase)
+        if row >= 0 && row < core.Du.NameOff.Length then
+            let mutable i = 0
+            while i < core.Du.CaseCnt.[row] do
+                let caseId = core.Du.CaseStart.[row] + i
+                if caseId >= 0 && caseId < core.DuCase.PayCnt.Length then
+                    let mutable p = 0
+                    while p < core.DuCase.PayCnt.[caseId] do
+                        phgVisitAdd work (phgDuCasePayloadTy sym caseId p)
+                        p <- p + 1
+                i <- i + 1
+    | TypeKind.Fn ->
+        let row = ty - (int TypeRange.FnBase)
+        if row >= 0 && row < core.FnSig.ParamCnt.Length then
+            phgVisitAdd work core.FnSig.RetTy.[row]
+            let mutable p = 0
+            while p < core.FnSig.ParamCnt.[row] do
+                phgVisitAdd work (phgFnParamTy sym row p)
+                p <- p + 1
+    | _ -> ()
+
+/// A negative target asks for any invariant-bearing type. Only the queried
+/// root inherits a positive result. A closed negative slice proves absence
+/// for every member, including cycles with no invariant-bearing exit.
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.closure@0239
+let tcTypeReaches (root: int) (target: int) (sym: SymStore) : bool =
+    let memo = sym.InvariantReach
+    if root < 0 || root >= memo.Length then false
+    elif target < 0 && memo.[root] <> 0 then memo.[root] > 0
+    else
+        let work = phgVisitCreate memo.Length
+        phgVisitAdd work root
+        let mutable hit = false
+        let mutable i = 0
+        while i < work.Tail.[0] && not hit do
+            let ty = work.Block.[0].Words.[i]
+            if ty = target || (target < 0 && (memo.[ty] > 0 || tyDirectInvBlk sym ty >= 0)) then
+                hit <- true
+            elif target >= 0 || memo.[ty] = 0 then
+                tcVisitTypeParts ty sym work
+            i <- i + 1
+        if target < 0 then
+            if hit then memo.[root] <- 1
+            else
+                let mutable j = 0
+                while j < work.Tail.[0] do
+                    memo.[work.Block.[0].Words.[j]] <- -1
+                    j <- j + 1
+        hit
+
+let tcTyContainsInvariant (ty: int) (sym: SymStore) : bool =
+    tcTypeReaches ty (-1) sym
+
 /// Verify that `ty` is deeply immutable (no `mutable` record fields, no writable `View<'U>`,
 /// `JsValue`, or `JsRef<'U>`). Arrays and `ReadOnlyView<'U>` fields are checked recursively for
 /// deeply immutable element types while heap element reads are separately banned in `inv_T`.
-let rec tcTyDeeplyImmutable (ty: int) (sym: SymStore) (depth: int) : bool =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
-    let _sDu = sym.Core.Du
-    let _sDuCase = sym.Core.DuCase
-    let _sTup = sym.Core.Tup
-    let _sRes = sym.Core.Res
-    if depth > 24 then false
-    else
+let tcTyDeeplyImmutable (root: int) (sym: SymStore) : bool =
+    let work = phgVisitCreate sym.InvariantReach.Length
+    phgVisitAdd work root
+    let mutable ok = root >= 0 && root < work.Size
+    let mutable i = 0
+    while i < work.Tail.[0] && ok do
+        let ty = work.Block.[0].Words.[i]
         match classifyType ty with
         | TypeKind.Prim ->
             let pt = toPrimType ty
-            pt <> PrimType.JsValue && pt <> PrimType.OctetView && pt <> PrimType.Arena
-        | TypeKind.View | TypeKind.JsRef | TypeKind.CHandle | TypeKind.FnPtr -> false
-        | TypeKind.Array | TypeKind.RoView ->
-            let et = contiguousElemTy sym ty
-            if et = (int PrimType.Unknown) then true else tcTyDeeplyImmutable et sym (depth + 1)
-        | TypeKind.List ->
-            let et = builtinListElemTy sym ty
-            if et = (int PrimType.Unknown) then true else tcTyDeeplyImmutable et sym (depth + 1)
-        | TypeKind.Option ->
-            let oi = ty - (int TypeRange.OptBase)
-            if oi >= 0 && (symSlot SymRegion.OptBase) + oi < sym.Raw.Length then
-                tcTyDeeplyImmutable sym.Raw.[(symSlot SymRegion.OptBase) + oi] sym (depth + 1)
-            else true
-        | TypeKind.Result ->
-            let ri = ty - (int TypeRange.ResBase)
-            let ro = ri
-            if ri >= 0 && ro < _sRes.OkTy.Length then
-                tcTyDeeplyImmutable _sRes.OkTy.[ro] sym (depth + 1) && tcTyDeeplyImmutable _sRes.ErrTy.[ro] sym (depth + 1)
-            else true
-        | TypeKind.Tuple ->
-            let ti = ty - (int TypeRange.TupBase)
-            let toff = ti
-            if ti >= 0 && toff < _sTup.Arity.Length then
-                let cnt = _sTup.Arity.[toff]
-                let lim = if cnt > 6 then 6 elif cnt < 0 then 0 else cnt
-                let mutable ok = true
-                let mutable i = 0
-                while i < lim && ok do
-                    invariant (0 <= i && i <= lim)
-                    decreases (lim - i)
-                    if not (tcTyDeeplyImmutable (phgTupElemTy sym toff i) sym (depth + 1)) then ok <- false
-                    i <- i + 1
-                ok
-            else true
+            ok <- pt <> PrimType.JsValue && pt <> PrimType.OctetView && pt <> PrimType.Arena
+        | TypeKind.View | TypeKind.WoView | TypeKind.JsRef | TypeKind.CHandle | TypeKind.FnPtr -> ok <- false
         | TypeKind.Record ->
-            let ri = ty - (int TypeRange.RecBase)
-            let ro = ri
-            if ri >= 0 && ro < _sRec.NameOff.Length then
-                if _sRec.OwnerMod.[ro] >= 2 then
-                    tcTyDeeplyImmutable (_sRec.OwnerMod.[ro] - 2) sym (depth + 1)
-                else
-                    let fStart = _sRec.FldStart.[ro]
-                    let fCntRaw = _sRec.FldCnt.[ro]
-                    let fCnt = if fCntRaw > 0 then fCntRaw else 0
-                    let mutable ok = true
-                    let mutable i = 0
-                    while i < fCnt && ok do
-                        invariant (0 <= i && i <= fCnt)
-                        decreases (fCnt - i)
-                        let fIdx = fStart + i
-                        let fo = fIdx
-                        if fo < _sRecFld.NameOff.Length then
-                            if isRecFldMutable sym fIdx then ok <- false
-                            elif not (tcTyDeeplyImmutable _sRecFld.Ty.[fo] sym (depth + 1)) then ok <- false
-                        i <- i + 1
-                    ok
-            else false
+            let recs = sym.Core.Rec
+            let row = ty - (int TypeRange.RecBase)
+            if row < 0 || row >= recs.NameOff.Length then ok <- false
+            elif recs.OwnerMod.[row] < 2 then
+                let mutable f = 0
+                while f < recs.FldCnt.[row] && ok do
+                    let field = recs.FldStart.[row] + f
+                    ok <- field >= 0 && field < sym.Core.RecFld.Ty.Length && not (isRecFldMutable sym field)
+                    f <- f + 1
         | TypeKind.Union ->
-            let di = ty - (int TypeRange.DuBase)
-            let doo = di
-            if di >= 0 && doo < _sDu.NameOff.Length then
-                let cStart = _sDu.CaseStart.[doo]
-                let cCntRaw = _sDu.CaseCnt.[doo]
-                let cCnt = if cCntRaw > 0 then cCntRaw else 0
-                let mutable ok = true
-                let mutable ci = 0
-                while ci < cCnt && ok do
-                    invariant (0 <= ci && ci <= cCnt)
-                    decreases (cCnt - ci)
-                    let co = cStart + ci
-                    if co < _sDuCase.NameOff.Length then
-                        let pCnt = _sDuCase.PayCnt.[co]
-                        let pLim = if pCnt > 3 then 3 elif pCnt < 0 then 0 else pCnt
-                        let mutable pi = 0
-                        while pi < pLim && ok do
-                            invariant (0 <= pi && pi <= pLim)
-                            decreases (pLim - pi)
-                            let pTy = phgDuCasePayloadTy sym co pi
-                            if pTy <> ty && not (tcTyDeeplyImmutable pTy sym (depth + 1)) then ok <- false
-                            pi <- pi + 1
-                    ci <- ci + 1
-                ok
-            else false
-        | _ -> true
+            let row = ty - (int TypeRange.DuBase)
+            ok <- row >= 0 && row < sym.Core.Du.NameOff.Length
+        | _ -> ()
+        if ok then tcVisitTypeParts ty sym work
+        i <- i + 1
+    ok
 
 /// Verify that a type-invariant predicate expression is completely heap-state independent
 /// (RFC 0006 §3.2 #1): no element/heap reads on `array`/`View`/`ReadOnlyView`/`JsValue`/`JsRef`,
 /// no mutable field/global reads, no closure/function-field invocations, transitively through callees.
-let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : bool =
+/// @spec-rule: rule.saturation.closure@0239, rule.saturation.unbounded@0239
+let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (work: PhgVisit) : bool =
+    let depend (child: int) =
+        phgVisitAdd work child
+        child < work.Size
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
     if nid < 0 then true
-    elif depth > 48 then false
     else
         let o = nid
         if o >= ast.Kind.Length then false
@@ -148,7 +173,7 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                         else
                             let cdn = _sFn.DeclNode.[cfo]
                             let cb = if cdn >= 0 then ast.F5.[cdn] else -1
-                            tcInvExprHeapIndependent cb src tok ast ex sym st (depth + 1)
+                            cb >= 0 && depend cb
                     else false
                 elif vk = VarKind.Local then
                     let vTy = ast.Ty.[o].Idx
@@ -166,7 +191,7 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                             if ro < _sRec.NameOff.Length && fIdx >= 0 then isRecFldMutable sym (_sRec.FldStart.[ro] + fIdx) else false
                         else false
                     if mutBad || classifyType ast.Ty.[o].Idx = TypeKind.Fn then false
-                    else tcInvExprHeapIndependent recN src tok ast ex sym st (depth + 1)
+                    else depend recN
                 elif fk = FieldKind.ModZeroArgFn then
                     let cfi = ast.F5.[o]
                     if cfi >= 0 && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
@@ -175,7 +200,7 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                         else
                             let cdn = _sFn.DeclNode.[cfo]
                             let cb = if cdn >= 0 then ast.F5.[cdn] else -1
-                            tcInvExprHeapIndependent cb src tok ast ex sym st (depth + 1)
+                            cb >= 0 && depend cb
                     else false
                 else true
             | NodeKind.Index ->
@@ -184,16 +209,16 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                 let bTy = if baseN >= 0 then ast.Ty.[baseN].Idx else (int PrimType.Unknown)
                 if bTy <> (int PrimType.Str) then false
                 else
-                    tcInvExprHeapIndependent baseN src tok ast ex sym st (depth + 1) &&
-                    tcInvExprHeapIndependent idxN src tok ast ex sym st (depth + 1)
+                    depend baseN &&
+                    depend idxN
             | NodeKind.Slice ->
                 let baseN = ast.F1.[o].Idx
                 let bTy = if baseN >= 0 then ast.Ty.[baseN].Idx else (int PrimType.Unknown)
                 if bTy <> (int PrimType.Str) then false
                 else
-                    tcInvExprHeapIndependent baseN src tok ast ex sym st (depth + 1) &&
-                    tcInvExprHeapIndependent ast.F2.[o].Idx src tok ast ex sym st (depth + 1) &&
-                    tcInvExprHeapIndependent ast.F3.[o].Idx src tok ast ex sym st (depth + 1)
+                    depend baseN &&
+                    depend ast.F2.[o].Idx &&
+                    depend ast.F3.[o].Idx
             | NodeKind.Forall ->
                 let domLo = ast.F2.[o].Idx
                 let domHi = ast.F3.[o].Idx
@@ -202,36 +227,25 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                     let dTy = ast.Ty.[domLo].Idx
                     if isContiguousTy dTy then false
                     else
-                        tcInvExprHeapIndependent domLo src tok ast ex sym st (depth + 1) &&
-                        tcInvExprHeapIndependent predN src tok ast ex sym st (depth + 1)
+                        depend domLo &&
+                        depend predN
                 else
-                    tcInvExprHeapIndependent domLo src tok ast ex sym st (depth + 1) &&
-                    tcInvExprHeapIndependent domHi src tok ast ex sym st (depth + 1) &&
-                    tcInvExprHeapIndependent predN src tok ast ex sym st (depth + 1)
+                    depend domLo &&
+                    depend domHi &&
+                    depend predN
             | NodeKind.ArrLength ->
-                tcInvExprHeapIndependent ast.F1.[o].Idx src tok ast ex sym st (depth + 1)
+                depend ast.F1.[o].Idx
             | NodeKind.Binop ->
-                let bOp = ast.F1.[o].Idx
-                if bOp = (int TokenKind.And) || bOp = (int TokenKind.Or) then
-                    let mutable cur = nid
-                    let mutable ok = true
-                    let mutable steps = 0
-                    while cur >= 0 && cur < ast.Kind.Length && (int ast.Kind.[cur]) = (int NodeKind.Binop) && (ast.F1.[cur].Idx = (int TokenKind.And) || ast.F1.[cur].Idx = (int TokenKind.Or)) && ok && steps < 256 do
-                        if not (tcInvExprHeapIndependent ast.F3.[cur].Idx src tok ast ex sym st (depth + 1)) then ok <- false
-                        cur <- ast.F2.[cur].Idx
-                        steps <- steps + 1
-                    ok && tcInvExprHeapIndependent cur src tok ast ex sym st (depth + 1)
-                else
-                    tcInvExprHeapIndependent ast.F2.[o].Idx src tok ast ex sym st (depth + 1) &&
-                    tcInvExprHeapIndependent ast.F3.[o].Idx src tok ast ex sym st (depth + 1)
+                depend ast.F2.[o].Idx &&
+                depend ast.F3.[o].Idx
             | NodeKind.Unary ->
-                tcInvExprHeapIndependent ast.F2.[o].Idx src tok ast ex sym st (depth + 1)
+                depend ast.F2.[o].Idx
             | NodeKind.TyAnnot | NodeKind.Eager ->
-                tcInvExprHeapIndependent ast.F1.[o].Idx src tok ast ex sym st (depth + 1)
+                depend ast.F1.[o].Idx
             | NodeKind.If ->
-                tcInvExprHeapIndependent ast.F1.[o].Idx src tok ast ex sym st (depth + 1) &&
-                tcInvExprHeapIndependent ast.F2.[o].Idx src tok ast ex sym st (depth + 1) &&
-                tcInvExprHeapIndependent ast.F3.[o].Idx src tok ast ex sym st (depth + 1)
+                depend ast.F1.[o].Idx &&
+                depend ast.F2.[o].Idx &&
+                depend ast.F3.[o].Idx
             | NodeKind.Block ->
                 let s = ast.F1.[o].Idx
                 let cntRaw = ast.F2.[o].Idx
@@ -241,20 +255,20 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                 while i < cnt && ok do
                     invariant (0 <= i && i <= cnt)
                     decreases (cnt - i)
-                    if not (tcInvExprHeapIndependent ex.[s + i] src tok ast ex sym st (depth + 1)) then ok <- false
+                    if not (depend ex.[s + i]) then ok <- false
                     i <- i + 1
                 ok
             | NodeKind.Let ->
                 if ast.F2.[o].Idx <> 0 then false
-                else tcInvExprHeapIndependent ast.F4.[o].Idx src tok ast ex sym st (depth + 1)
+                else depend ast.F4.[o].Idx
             | NodeKind.LetTup | NodeKind.RequireLet | NodeKind.ProveLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
-                tcInvExprHeapIndependent ast.F3.[o].Idx src tok ast ex sym st (depth + 1)
+                depend ast.F3.[o].Idx
             | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
-                tcInvExprHeapIndependent ast.F5.[o] src tok ast ex sym st (depth + 1)
+                depend ast.F5.[o]
             | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases ->
-                tcInvExprHeapIndependent ast.F2.[o].Idx src tok ast ex sym st (depth + 1)
+                depend ast.F2.[o].Idx
             | NodeKind.Record ->
-                let mutable ok = tcInvExprHeapIndependent ast.F1.[o].Idx src tok ast ex sym st (depth + 1)
+                let mutable ok = depend ast.F1.[o].Idx
                 let fStart = ast.F2.[o].Idx
                 let fCntRaw = ast.F3.[o].Idx
                 let fCnt = if fCntRaw > 0 then fCntRaw else 0
@@ -262,7 +276,7 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                 while i < fCnt && ok do
                     invariant (0 <= i && i <= fCnt)
                     decreases (fCnt - i)
-                    if not (tcInvExprHeapIndependent ex.[fStart + i * 2 + 1] src tok ast ex sym st (depth + 1)) then ok <- false
+                    if not (depend ex.[fStart + i * 2 + 1]) then ok <- false
                     i <- i + 1
                 ok
             | NodeKind.Tuple | NodeKind.ArrLit ->
@@ -274,11 +288,11 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                 while i < cnt && ok do
                     invariant (0 <= i && i <= cnt)
                     decreases (cnt - i)
-                    if not (tcInvExprHeapIndependent ex.[s + i] src tok ast ex sym st (depth + 1)) then ok <- false
+                    if not (depend ex.[s + i]) then ok <- false
                     i <- i + 1
                 ok
             | NodeKind.Match ->
-                let mutable ok = tcInvExprHeapIndependent ast.F1.[o].Idx src tok ast ex sym st (depth + 1)
+                let mutable ok = depend ast.F1.[o].Idx
                 let armStart = ast.F2.[o].Idx
                 let armCntRaw = ast.F3.[o].Idx
                 let armCnt = if armCntRaw > 0 then armCntRaw else 0
@@ -287,8 +301,8 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                     invariant (0 <= ai && ai <= armCnt)
                     decreases (armCnt - ai)
                     let armN = ex.[armStart + ai]
-                    if not (tcInvExprHeapIndependent ast.F2.[armN].Idx src tok ast ex sym st (depth + 1)) ||
-                       not (tcInvExprHeapIndependent ast.F3.[armN].Idx src tok ast ex sym st (depth + 1)) then ok <- false
+                    if not (depend ast.F2.[armN].Idx) ||
+                       not (depend ast.F3.[armN].Idx) then ok <- false
                     ai <- ai + 1
                 ok
             | NodeKind.Call ->
@@ -315,7 +329,7 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                     while ai < argCnt && ok do
                         invariant (0 <= ai && ai <= argCnt)
                         decreases (argCnt - ai)
-                        if not (tcInvExprHeapIndependent ex.[argStart + ai] src tok ast ex sym st (depth + 1)) then ok <- false
+                        if not (depend ex.[argStart + ai]) then ok <- false
                         ai <- ai + 1
                     if ok && (ck = CallKind.User || ck = CallKind.FnLambda) then
                         let cfi = ast.F5.[o]
@@ -326,9 +340,21 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                                 let cdn = _sFn.DeclNode.[cfo]
                                 if cdn >= 0 then
                                     let cb = if (int ast.Kind.[cdn]) = (int NodeKind.Lambda) then ast.F3.[cdn].Idx else ast.F5.[cdn]
-                                    if not (tcInvExprHeapIndependent cb src tok ast ex sym st (depth + 1)) then ok <- false
+                                    if not (depend cb) then ok <- false
+                                else ok <- false
+                        else ok <- false
                     ok
             | _ -> false
+
+let tcInvExprHeapIndependent (root: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let work = phgVisitCreate st.[stSlotIdx StateSlot.AstCnt]
+    phgVisitAdd work root
+    let mutable i = 0
+    let mutable ok = root >= 0 && root < work.Size
+    while i < work.Tail.[0] && ok do
+        ok <- tcInvHeapStep work.Block.[0].Words.[i] ast ex sym st work
+        i <- i + 1
+    ok
 
 /// Validate that a type-invariant pattern `patN` is irrefutable for `targetTy` and push its bound variables.
 /// @spec-rule: rule.invariant.type.irrefutable-and-bool@0159
@@ -336,7 +362,7 @@ let rec tcCheckIrrefutableInvPat (patN: int) (targetTy: int) (src: int array) (t
     let _sDu = sym.Core.Du
     let _sDuCase = sym.Core.DuCase
     let _sTup = sym.Core.Tup
-    if patN < 0 || depth > 24 then false
+    if patN < 0 || depth >= ast.Kind.Length then false
     else
         let po = patN
         if po >= ast.Kind.Length then false
@@ -363,7 +389,7 @@ let rec tcCheckIrrefutableInvPat (patN: int) (targetTy: int) (src: int array) (t
                     else
                         ast.F4.[po] <- nodeIndex (int PatVarKind.Bind)
                         ast.Ty.[po] <- nodeIndex (targetTy)
-                        pushLocal sym st ns nl targetTy 0
+                        pushLocalToken tok sym st nt targetTy 0
                         true
             | NodeKind.PatTup ->
                 if classifyType targetTy <> TypeKind.Tuple then false
@@ -417,11 +443,11 @@ let rec tcCheckIrrefutableInvPat (patN: int) (targetTy: int) (src: int array) (t
 /// Desugar bare-field record invariant shorthand `invariant (1 <= Raw && Raw <= 4095)` (`patN < 0`)
 /// into canonical `invariant fun <kwTok> -> 1 <= <kwTok>.Raw && <kwTok>.Raw <= 4095` in place on the AST.
 let rec tcDesugarBareRecInvExpr (nid: int) (recRi: int) (selfTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 24)
-    decreases (24 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
-    if nid >= 0 && depth < 24 && nid < ast.Kind.Length then
+    if nid >= 0 && depth < ast.Kind.Length && nid < ast.Kind.Length then
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Var ->
@@ -523,7 +549,7 @@ let tcIsHeaderOnlyViewStructRec (ty: int) (sym: SymStore) : bool =
                 if fo < _sRecFld.NameOff.Length then
                     let ft = _sRecFld.Ty.[fo]
                     if isRecFldMutable sym fIdx then ok <- false
-                    elif not (isContiguousTy ft) && not (tcTyDeeplyImmutable ft sym 0) then ok <- false
+                    elif not (isContiguousTy ft) && not (tcTyDeeplyImmutable ft sym) then ok <- false
                 i <- i + 1
             ok
 
@@ -555,7 +581,7 @@ let tcCheckOneTypeInvClause (invN: int) (targetTy: int) (ownerMod: int) (errOff:
             let pTy = checkExpr predN (int PrimType.Bool) src tok ast ex sym strBuf st
             let pTok = tcAstTok ast predN 0
             checkForeignCompat (int PrimType.Bool) pTy (if pTok >= 0 then tokStart tok pTok else kwOff) (if pTok >= 0 then tokLen tok pTok else kwLen) sym st
-            if not (tcInvExprHeapIndependent predN src tok ast ex sym st 0) then
+            if not (tcInvExprHeapIndependent predN ast ex sym st) then
                 reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: type invariant predicate must be heap-state independent" kwOff kwLen (int DiagKind.TypeInvInvalid) sym st
 
 /// Type-check and validate all `NodeKind.Invariant` clauses inside `invBlk` for nominal type `targetTy`.
@@ -566,7 +592,7 @@ let tcCheckTypeInvBlock (invBlk: int) (targetTy: int) (ownerMod: int) (src: int 
         let firstTok = tcAstTok ast invBlk 0
         let errOff = if firstTok >= 0 then tokStart tok firstTok else 0
         let errLen = if firstTok >= 0 then tokLen tok firstTok else 1
-        if not (tcTyDeeplyImmutable targetTy sym 0) && not (tcIsHeaderOnlyViewStructRec targetTy sym) then
+        if not (tcTyDeeplyImmutable targetTy sym) && not (tcIsHeaderOnlyViewStructRec targetTy sym) then
             reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: type invariant requires a deeply immutable nominal record or discriminated union" errOff errLen (int DiagKind.TypeInvInvalid) sym st
         else
             let prevMod = st.[(stSlotIdx StateSlot.CurMod)]
@@ -594,222 +620,35 @@ let tcCheckTypeInvBlock (invBlk: int) (targetTy: int) (ownerMod: int) (src: int 
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- prevSc
             st.[(stSlotIdx StateSlot.CurMod)] <- prevMod
 
-/// Return `true` iff `ty` directly has or transitively contains a nominal type with an attached `invariant`.
-let rec tcTyContainsInvariant (ty: int) (sym: SymStore) (depth: int) : bool =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
-    let _sDu = sym.Core.Du
-    let _sDuCase = sym.Core.DuCase
-    let _sTup = sym.Core.Tup
-    let _sRes = sym.Core.Res
-    let _sFnSig = sym.Core.FnSig
-    if depth > 24 then true
-    elif tyDirectInvBlk sym ty >= 0 then true
-    else
-        match classifyType ty with
-        | TypeKind.Array | TypeKind.View | TypeKind.RoView ->
-            let et = contiguousElemTy sym ty
-            if et = (int PrimType.Unknown) then false else tcTyContainsInvariant et sym (depth + 1)
-        | TypeKind.List ->
-            let et = builtinListElemTy sym ty
-            if et = (int PrimType.Unknown) then false else tcTyContainsInvariant et sym (depth + 1)
-        | TypeKind.Option ->
-            let oi = ty - (int TypeRange.OptBase)
-            if oi >= 0 && (symSlot SymRegion.OptBase) + oi < sym.Raw.Length then
-                tcTyContainsInvariant sym.Raw.[(symSlot SymRegion.OptBase) + oi] sym (depth + 1)
-            else false
-        | TypeKind.Result ->
-            let ri = ty - (int TypeRange.ResBase)
-            let ro = ri
-            if ri >= 0 && ro < _sRes.OkTy.Length then
-                tcTyContainsInvariant _sRes.OkTy.[ro] sym (depth + 1) || tcTyContainsInvariant _sRes.ErrTy.[ro] sym (depth + 1)
-            else false
-        | TypeKind.Tuple ->
-            let ti = ty - (int TypeRange.TupBase)
-            let toff = ti
-            if ti >= 0 && toff < _sTup.Arity.Length then
-                let cnt = _sTup.Arity.[toff]
-                let lim = if cnt > 6 then 6 elif cnt < 0 then 0 else cnt
-                let mutable hit = false
-                let mutable i = 0
-                while i < lim && not hit do
-                    invariant (0 <= i && i <= lim)
-                    decreases (lim - i)
-                    if tcTyContainsInvariant (phgTupElemTy sym toff i) sym (depth + 1) then hit <- true
-                    i <- i + 1
-                hit
-            else false
-        | TypeKind.Record ->
-            let ri = ty - (int TypeRange.RecBase)
-            let ro = ri
-            if ri >= 0 && ro < _sRec.NameOff.Length then
-                if _sRec.OwnerMod.[ro] >= 2 then tcTyContainsInvariant (_sRec.OwnerMod.[ro] - 2) sym (depth + 1)
-                else
-                    let fStart = _sRec.FldStart.[ro]
-                    let fCntRaw = _sRec.FldCnt.[ro]
-                    let fCnt = if fCntRaw > 0 then fCntRaw else 0
-                    let mutable hit = false
-                    let mutable i = 0
-                    while i < fCnt && not hit do
-                        invariant (0 <= i && i <= fCnt)
-                        decreases (fCnt - i)
-                        let fo = fStart + i
-                        if fo < _sRecFld.NameOff.Length && _sRecFld.Ty.[fo] <> ty && tcTyContainsInvariant _sRecFld.Ty.[fo] sym (depth + 1) then hit <- true
-                        i <- i + 1
-                    hit
-            else false
-        | TypeKind.Union ->
-            let di = ty - (int TypeRange.DuBase)
-            let doo = di
-            if di >= 0 && doo < _sDu.NameOff.Length then
-                let cStart = _sDu.CaseStart.[doo]
-                let cCntRaw = _sDu.CaseCnt.[doo]
-                let cCnt = if cCntRaw > 0 then cCntRaw else 0
-                let mutable hit = false
-                let mutable ci = 0
-                while ci < cCnt && not hit do
-                    invariant (0 <= ci && ci <= cCnt)
-                    decreases (cCnt - ci)
-                    let co = cStart + ci
-                    if co < _sDuCase.NameOff.Length then
-                        let pCnt = _sDuCase.PayCnt.[co]
-                        let pLim = if pCnt > 3 then 3 elif pCnt < 0 then 0 else pCnt
-                        let mutable pi = 0
-                        while pi < pLim && not hit do
-                            invariant (0 <= pi && pi <= pLim)
-                            decreases (pLim - pi)
-                            let pTy = phgDuCasePayloadTy sym co pi
-                            if pTy <> ty && tcTyContainsInvariant pTy sym (depth + 1) then hit <- true
-                            pi <- pi + 1
-                    ci <- ci + 1
-                hit
-            else false
-        | TypeKind.Fn ->
-            let fi = ty - (int TypeRange.FnBase)
-            let fo = fi
-            if fi >= 0 && fo < _sFnSig.ParamCnt.Length then
-                if tcTyContainsInvariant _sFnSig.RetTy.[fo] sym (depth + 1) then true
-                else
-                    let pCnt = _sFnSig.ParamCnt.[fo]
-                    let pLim = if pCnt > 5 then 5 elif pCnt < 0 then 0 else pCnt
-                    let mutable hit = false
-                    let mutable pi = 0
-                    while pi < pLim && not hit do
-                        invariant (0 <= pi && pi <= pLim)
-                        decreases (pLim - pi)
-                        if tcTyContainsInvariant (phgFnParamTy sym fo pi) sym (depth + 1) then hit <- true
-                        pi <- pi + 1
-                    hit
-            else false
-        | _ -> false
-
 /// Polarized untrusted foreign-boundary check (RFC 0006 §3.2 #6): returns `true` iff `ty` is FORBIDDEN
 /// at a foreign boundary in polarity `posForeignToClef` (`true` = foreign->Clef, `false` = Clef->foreign).
-let rec tcPolarizedInvBoundaryForbidden (ty: int) (posForeignToClef: bool) (sym: SymStore) (depth: int) : bool =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
-    let _sDu = sym.Core.Du
-    let _sDuCase = sym.Core.DuCase
-    let _sTup = sym.Core.Tup
-    let _sRes = sym.Core.Res
-    let _sFnSig = sym.Core.FnSig
-    if depth > 24 then true
-    elif posForeignToClef then tcTyContainsInvariant ty sym 0
+let tcPolarizedInvBoundaryForbidden (root: int) (posForeignToClef: bool) (sym: SymStore) : bool =
+    if posForeignToClef then tcTyContainsInvariant root sym
     else
-        match classifyType ty with
-        | TypeKind.Array | TypeKind.View ->
-            let et = contiguousElemTy sym ty
-            et <> (int PrimType.Unknown) && tcTyContainsInvariant et sym 0
-        | TypeKind.JsRef | TypeKind.CHandle -> false
-        | TypeKind.FnPtr -> tcPolarizedInvBoundaryForbidden (fnPtrSigTy sym ty) posForeignToClef sym (depth + 1)
-        | TypeKind.Fn ->
-            let fi = ty - (int TypeRange.FnBase)
-            let fo = fi
-            if fi >= 0 && fo < _sFnSig.ParamCnt.Length then
-                if tcPolarizedInvBoundaryForbidden _sFnSig.RetTy.[fo] false sym (depth + 1) then true
-                else
-                    let pCnt = _sFnSig.ParamCnt.[fo]
-                    let pLim = if pCnt > 5 then 5 elif pCnt < 0 then 0 else pCnt
-                    let mutable bad = false
-                    let mutable pi = 0
-                    while pi < pLim && not bad do
-                        invariant (0 <= pi && pi <= pLim)
-                        decreases (pLim - pi)
-                        if tcPolarizedInvBoundaryForbidden (phgFnParamTy sym fo pi) true sym (depth + 1) then bad <- true
-                        pi <- pi + 1
-                    bad
-            else false
-        | TypeKind.Option ->
-            let oi = ty - (int TypeRange.OptBase)
-            if oi >= 0 && (symSlot SymRegion.OptBase) + oi < sym.Raw.Length then
-                tcPolarizedInvBoundaryForbidden sym.Raw.[(symSlot SymRegion.OptBase) + oi] false sym (depth + 1)
-            else false
-        | TypeKind.Result ->
-            let ri = ty - (int TypeRange.ResBase)
-            let ro = ri
-            if ri >= 0 && ro < _sRes.OkTy.Length then
-                tcPolarizedInvBoundaryForbidden _sRes.OkTy.[ro] false sym (depth + 1) ||
-                tcPolarizedInvBoundaryForbidden _sRes.ErrTy.[ro] false sym (depth + 1)
-            else false
-        | TypeKind.Tuple ->
-            let ti = ty - (int TypeRange.TupBase)
-            let toff = ti
-            if ti >= 0 && toff < _sTup.Arity.Length then
-                let cnt = _sTup.Arity.[toff]
-                let lim = if cnt > 6 then 6 elif cnt < 0 then 0 else cnt
-                let mutable bad = false
-                let mutable i = 0
-                while i < lim && not bad do
-                    invariant (0 <= i && i <= lim)
-                    decreases (lim - i)
-                    if tcPolarizedInvBoundaryForbidden (phgTupElemTy sym toff i) false sym (depth + 1) then bad <- true
-                    i <- i + 1
-                bad
-            else false
-        | TypeKind.Record ->
-            let ri = ty - (int TypeRange.RecBase)
-            let ro = ri
-            if ri >= 0 && ro < _sRec.NameOff.Length then
-                let fStart = _sRec.FldStart.[ro]
-                let fCntRaw = _sRec.FldCnt.[ro]
-                let fCnt = if fCntRaw > 0 then fCntRaw else 0
-                let mutable bad = false
-                let mutable i = 0
-                while i < fCnt && not bad do
-                    invariant (0 <= i && i <= fCnt)
-                    decreases (fCnt - i)
-                    let fo = fStart + i
-                    if fo < _sRecFld.NameOff.Length && _sRecFld.Ty.[fo] <> ty && tcPolarizedInvBoundaryForbidden _sRecFld.Ty.[fo] false sym (depth + 1) then bad <- true
-                    i <- i + 1
-                bad
-            else false
-        | TypeKind.Union ->
-            let di = ty - (int TypeRange.DuBase)
-            let doo = di
-            if di >= 0 && doo < _sDu.NameOff.Length then
-                let cStart = _sDu.CaseStart.[doo]
-                let cCntRaw = _sDu.CaseCnt.[doo]
-                let cCnt = if cCntRaw > 0 then cCntRaw else 0
-                let mutable bad = false
-                let mutable ci = 0
-                while ci < cCnt && not bad do
-                    invariant (0 <= ci && ci <= cCnt)
-                    decreases (cCnt - ci)
-                    let co = cStart + ci
-                    if co < _sDuCase.NameOff.Length then
-                        let pCnt = _sDuCase.PayCnt.[co]
-                        let pLim = if pCnt > 3 then 3 elif pCnt < 0 then 0 else pCnt
-                        let mutable pi = 0
-                        while pi < pLim && not bad do
-                            invariant (0 <= pi && pi <= pLim)
-                            decreases (pLim - pi)
-                            let pTy = phgDuCasePayloadTy sym co pi
-                            if pTy <> ty && tcPolarizedInvBoundaryForbidden pTy false sym (depth + 1) then bad <- true
-                            pi <- pi + 1
-                    ci <- ci + 1
-                bad
-            else false
-        | _ -> false
+        let work = phgVisitCreate sym.InvariantReach.Length
+        phgVisitAdd work root
+        let mutable i = 0
+        let mutable bad = false
+        while i < work.Tail.[0] && not bad do
+            let ty = work.Block.[0].Words.[i]
+            match classifyType ty with
+            | TypeKind.Array | TypeKind.View | TypeKind.WoView ->
+                bad <- tcTyContainsInvariant (contiguousElemTy sym ty) sym
+            | TypeKind.FnPtr -> phgVisitAdd work (fnPtrSigTy sym ty)
+            | TypeKind.Fn ->
+                let sigs = sym.Core.FnSig
+                let row = ty - (int TypeRange.FnBase)
+                if row >= 0 && row < sigs.ParamCnt.Length then
+                    phgVisitAdd work sigs.RetTy.[row]
+                    let mutable p = 0
+                    while p < sigs.ParamCnt.[row] && not bad do
+                        bad <- tcTyContainsInvariant (phgFnParamTy sym row p) sym
+                        p <- p + 1
+            | TypeKind.Option | TypeKind.Result | TypeKind.Record | TypeKind.Union | TypeKind.Tuple ->
+                tcVisitTypeParts ty sym work
+            | _ -> ()
+            i <- i + 1
+        bad
 
 /// Enforce polarized untrusted boundary rejection (`CCS8489`) across all foreign imports & JS exports.
 /// @spec-rule: rule.invariant.type.required@0159
@@ -836,14 +675,14 @@ let tcCheckForeignInvBoundaries (ast: AstSoA) (ex: int array) (sym: SymStore) (s
                 let retTy = _sFn.RetTy.[fo]
                 let mutable bad = false
                 if isForeignImport then
-                    if tcPolarizedInvBoundaryForbidden retTy true sym 0 then bad <- true
+                    if tcPolarizedInvBoundaryForbidden retTy true sym then bad <- true
                     let mutable pi = 0
                     while pi < pCnt && not bad do
                         invariant (0 <= pi && pi <= pCnt)
                         decreases (pCnt - pi)
                         let pn = ex.[pStart + pi]
                         if pn >= 0 && pn < ast.Kind.Length then
-                            if tcPolarizedInvBoundaryForbidden ast.Ty.[pn].Idx false sym 0 then bad <- true
+                            if tcPolarizedInvBoundaryForbidden ast.Ty.[pn].Idx false sym then bad <- true
                         pi <- pi + 1
                 if isForeignExport && not bad then
                     let mutable pi = 0
@@ -852,7 +691,7 @@ let tcCheckForeignInvBoundaries (ast: AstSoA) (ex: int array) (sym: SymStore) (s
                         decreases (pCnt - pi)
                         let pn = ex.[pStart + pi]
                         if pn >= 0 && pn < ast.Kind.Length then
-                            if tcPolarizedInvBoundaryForbidden ast.Ty.[pn].Idx true sym 0 then bad <- true
+                            if tcPolarizedInvBoundaryForbidden ast.Ty.[pn].Idx true sym then bad <- true
                         pi <- pi + 1
                 if bad then
                     reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: invariant-bearing type cannot cross untrusted foreign boundary" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.TypeInvInvalid) sym st
@@ -1049,7 +888,7 @@ let rec tcSettleBitPackedRec (ri: int) (src: int array) (tok: TokenSoA) (ast: As
                         let maxV = _sEnum.MaxVal.[eo]
                         bnd.[0] <- 1; bnd.[1] <- minV; bnd.[2] <- 1; bnd.[3] <- maxV
                         flg <- flg ||| (int RecBitFldFlag.EnumField)
-                        if not (tcComputeZeroInhabited fTy sym 0) then fZi <- false
+                        if not (tcZeroInhabited fTy sym) then fZi <- false
                 elif classifyType fTy = TypeKind.Record then
                     let subRi = fTy - (int TypeRange.RecBase)
                     if subRi >= 0 && subRi < SYM_REC_FLAGS_CAP && subRi <> ri then
@@ -1059,7 +898,7 @@ let rec tcSettleBitPackedRec (ri: int) (src: int array) (tok: TokenSoA) (ast: As
                             if subW > 0 && subW <= 62 then
                                 bnd.[0] <- 1; bnd.[1] <- 0; bnd.[2] <- 1; bnd.[3] <- (1 <<< subW) - 1
                                 flg <- flg ||| (int RecBitFldFlag.NestedBitPacked)
-                                if not (tcComputeZeroInhabited fTy sym 0) then fZi <- false
+                                if not (tcZeroInhabited fTy sym) then fZi <- false
                         else
                             let subRo = subRi
                             if hasRecFlag sym subRi RecFlag.Struct && _sRec.FldCnt.[subRo] = 1 then

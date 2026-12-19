@@ -24,80 +24,34 @@ open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 //     4. Binary resolution & CDCL RUP refutation witnesses (`pkAuditResolutionWitness`, `pkAuditCdclRup`)
 // =========================================================================
 
+// Baseline buffer sizes for callers with small witnesses. Actual storage is checked per witness.
 let literal PK_AUDIT_MAX_EDGES = 128
 let literal PK_AUDIT_UF_CAP = 256
 let literal PK_AUDIT_CP_CAP = 2048
 
-/// Local union-find helper: intern an e-graph node ID into `nodeIds.[0..cnt-1]` (cap 128).
-let pkAuditUfIntern (nodeIds: int array) (par: int array) (cntBox: int array) (nid: int) : int =
-    require (nodeIds.Length >= PK_AUDIT_UF_CAP && par.Length >= PK_AUDIT_UF_CAP && cntBox.Length >= 1)
-    ensure fun r -> r >= -1 && r < PK_AUDIT_UF_CAP
-    let cur = cntBox.[0]
-    let lim = if cur < 0 then 0 elif cur > PK_AUDIT_UF_CAP then PK_AUDIT_UF_CAP else cur
-    let mutable found = -1
-    let mutable i = 0
-    while i < lim && found < 0 do
-        invariant (0 <= i && i <= lim && found >= -1 && found < PK_AUDIT_UF_CAP)
-        decreases (lim - i)
-        if nodeIds.[i] = nid then found <- i
-        i <- i + 1
-    if found >= 0 then found
-    elif lim < PK_AUDIT_UF_CAP then
-        nodeIds.[lim] <- nid
-        par.[lim] <- lim
-        cntBox.[0] <- lim + 1
-        lim
-    else -1
-
-/// Local union-find helper: lookup existing node ID without inserting.
-let pkAuditUfFindIdx (nodeIds: int array) (cnt: int) (nid: int) : int =
-    require (nodeIds.Length >= PK_AUDIT_UF_CAP && 0 <= cnt && cnt <= PK_AUDIT_UF_CAP)
-    ensure fun r -> r >= -1 && r < PK_AUDIT_UF_CAP
-    let mutable found = -1
-    let mutable i = 0
-    while i < cnt && found < 0 do
-        invariant (0 <= i && i <= cnt && found >= -1 && found < PK_AUDIT_UF_CAP)
-        decreases (cnt - i)
-        if nodeIds.[i] = nid then found <- i
-        i <- i + 1
-    found
-
 /// Local union-find helper: find canonical root in `par.[0..cnt-1]`.
 let pkAuditUfRoot (par: int array) (cnt: int) (x: int) : int =
-    require (par.Length >= PK_AUDIT_UF_CAP && 0 <= cnt && cnt <= PK_AUDIT_UF_CAP && 0 <= x && x < cnt)
+    require (0 <= cnt && cnt <= par.Length && 0 <= x && x < cnt)
     ensure fun r -> 0 <= r && r < cnt
     let mutable cur = x
     let mutable steps = 0
-    while steps < PK_AUDIT_UF_CAP && par.[cur] <> cur do
-        invariant (0 <= steps && steps <= PK_AUDIT_UF_CAP && 0 <= cur && cur < cnt)
-        decreases (PK_AUDIT_UF_CAP - steps)
+    while steps < cnt && par.[cur] <> cur do
+        invariant (0 <= steps && steps <= cnt && 0 <= cur && cur < cnt)
+        decreases (cnt - steps)
         let p = par.[cur]
         if p >= 0 && p < cnt then cur <- p
-        else steps <- PK_AUDIT_UF_CAP
+        else steps <- cnt - 1
         steps <- steps + 1
     cur
 
 /// Local union-find helper: check whether e-graph node IDs `a` and `b` are already connected in local UF.
-let pkAuditUfSame (nodeIds: int array) (par: int array) (cnt: int) (a: int) (b: int) : bool =
-    require (nodeIds.Length >= PK_AUDIT_UF_CAP && par.Length >= PK_AUDIT_UF_CAP && 0 <= cnt && cnt <= PK_AUDIT_UF_CAP)
-    if a = b then true
-    else
-        let ia = pkAuditUfFindIdx nodeIds cnt a
-        let ib = pkAuditUfFindIdx nodeIds cnt b
-        if ia >= 0 && ia < cnt && ib >= 0 && ib < cnt then
-            pkAuditUfRoot par cnt ia = pkAuditUfRoot par cnt ib
-        else false
-
-/// Local union-find helper: union two indices `ia, ib` in `par`.
-let pkAuditUfUnionIdx (par: int array) (cnt: int) (ia: int) (ib: int) : unit =
-    require (par.Length >= PK_AUDIT_UF_CAP && 0 <= cnt && cnt <= PK_AUDIT_UF_CAP && 0 <= ia && ia < cnt && 0 <= ib && ib < cnt)
-    let ra = pkAuditUfRoot par cnt ia
-    let rb = pkAuditUfRoot par cnt ib
-    if ra <> rb then par.[rb] <- ra
+let pkAuditUfSame (par: int array) (cnt: int) (a: int) (b: int) : bool =
+    require (0 <= cnt && cnt <= par.Length)
+    a >= 0 && a < cnt && b >= 0 && b < cnt && (a = b || pkAuditUfRoot par cnt a = pkAuditUfRoot par cnt b)
 
 /// Independently verify whether congruence edge `(u, v)` is justified by the current local UF state.
-let pkAuditCheckCongrStep (eg: RelEnvStore) (u: int) (v: int) (cnt: int) (nodeIds: int array) (par: int array) (ufCnt: int) : bool =
-    require (eg.Raw.Length >= EG_TOTAL_LEN && 0 <= cnt && nodeIds.Length >= PK_AUDIT_UF_CAP && par.Length >= PK_AUDIT_UF_CAP && 0 <= ufCnt && ufCnt <= PK_AUDIT_UF_CAP)
+let pkAuditCheckCongrStep (eg: RelEnvStore) (u: int) (v: int) (cnt: int) (par: int array) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN && 0 <= cnt && cnt <= par.Length)
     if u < 0 || u >= cnt || v < 0 || v >= cnt || cnt > feTblCap eg.EgCoreTbl then false
     else
         let egCore = eg.EgCore
@@ -106,43 +60,82 @@ let pkAuditCheckCongrStep (eg: RelEnvStore) (u: int) (v: int) (cnt: int) (nodeId
         let ar = egCore.Arity.[u]
         if kU <> egCore.Kind.[v] || sU <> egCore.Sym.[v] || ar <> egCore.Arity.[v] || ar <= 0 || ar > 4 then false
         elif ar = 1 then
-            pkAuditUfSame nodeIds par ufCnt egCore.Arg0.[u] egCore.Arg0.[v]
+            pkAuditUfSame par cnt egCore.Arg0.[u] egCore.Arg0.[v]
         elif ar = 2 then
-            let direct = pkAuditUfSame nodeIds par ufCnt egCore.Arg0.[u] egCore.Arg0.[v] && pkAuditUfSame nodeIds par ufCnt egCore.Arg1.[u] egCore.Arg1.[v]
+            let direct = pkAuditUfSame par cnt egCore.Arg0.[u] egCore.Arg0.[v] && pkAuditUfSame par cnt egCore.Arg1.[u] egCore.Arg1.[v]
             if direct then true
             elif egIsCommBinop kU sU then
-                pkAuditUfSame nodeIds par ufCnt egCore.Arg0.[u] egCore.Arg1.[v] && pkAuditUfSame nodeIds par ufCnt egCore.Arg1.[u] egCore.Arg0.[v]
+                pkAuditUfSame par cnt egCore.Arg0.[u] egCore.Arg1.[v] && pkAuditUfSame par cnt egCore.Arg1.[u] egCore.Arg0.[v]
             else false
         elif ar = 3 then
-            pkAuditUfSame nodeIds par ufCnt egCore.Arg0.[u] egCore.Arg0.[v] &&
-            pkAuditUfSame nodeIds par ufCnt egCore.Arg1.[u] egCore.Arg1.[v] &&
-            pkAuditUfSame nodeIds par ufCnt egCore.Arg2.[u] egCore.Arg2.[v]
+            pkAuditUfSame par cnt egCore.Arg0.[u] egCore.Arg0.[v] &&
+            pkAuditUfSame par cnt egCore.Arg1.[u] egCore.Arg1.[v] &&
+            pkAuditUfSame par cnt egCore.Arg2.[u] egCore.Arg2.[v]
         else
-            pkAuditUfSame nodeIds par ufCnt egCore.Arg0.[u] egCore.Arg0.[v] &&
-            pkAuditUfSame nodeIds par ufCnt egCore.Arg1.[u] egCore.Arg1.[v] &&
-            pkAuditUfSame nodeIds par ufCnt egCore.Arg2.[u] egCore.Arg2.[v] &&
-            pkAuditUfSame nodeIds par ufCnt egCore.Arg3.[u] egCore.Arg3.[v]
+            pkAuditUfSame par cnt egCore.Arg0.[u] egCore.Arg0.[v] &&
+            pkAuditUfSame par cnt egCore.Arg1.[u] egCore.Arg1.[v] &&
+            pkAuditUfSame par cnt egCore.Arg2.[u] egCore.Arg2.[v] &&
+            pkAuditUfSame par cnt egCore.Arg3.[u] egCore.Arg3.[v]
 
-/// Independent base-edge membership check against the recorded non-congruence proof-forest log (`eg.EgPf`).
-/// Does NOT call `egFind` on the union-find under audit: only accepts `(u, v, k)` when `k <> 2` AND
-/// an active direct proof-forest edge (`egU.Parent.[m] <> m`, `PfKind.[m] = k`) was recorded between `u` and `v`.
-let pkAuditHasRecordedBaseEdge (eg: RelEnvStore) (cnt: int) (u: int) (v: int) (k: int) : bool =
-    require (eg.Raw.Length >= EG_TOTAL_LEN && cnt >= 0 && cnt <= (feTblCap eg.EgCoreTbl))
+/// Pending congruences watch both sides of each argument. The smaller class
+/// changes representative on union. Only its incident edges can become ready.
+type AuditForest : struct =
+    { Parent: int array
+      Weight: int array
+      Head: int array
+      Next: int array
+      Ready: int array
+      Queued: bool array
+      Done: bool array }
+
+let pkAuditUnion (forest: AuditForest) (a: int) (b: int) (top: int) : int =
+    let n = forest.Parent.Length
+    if a < 0 || a >= n || b < 0 || b >= n then -1
+    else
+        let ra = pkAuditUfRoot forest.Parent n a
+        let rb = pkAuditUfRoot forest.Parent n b
+        let mutable count = top
+        if ra <> rb then
+            let small = if forest.Weight.[ra] <= forest.Weight.[rb] then ra else rb
+            let large = if small = ra then rb else ra
+            forest.Parent.[small] <- large
+            forest.Weight.[large] <- forest.Weight.[large] + forest.Weight.[small]
+            let mutable link = forest.Head.[small]
+            forest.Head.[small] <- -1
+            while link >= 0 do
+                let edge = link / 8
+                let next = forest.Next.[link]
+                if not forest.Done.[edge] then
+                    if not forest.Queued.[edge] then
+                        forest.Queued.[edge] <- true
+                        forest.Ready.[count] <- edge
+                        count <- count + 1
+                    forest.Next.[link] <- forest.Head.[large]
+                    forest.Head.[large] <- link
+                link <- next
+        count
+
+/// Index a base assertion by its unordered first endpoint. Always recheck
+/// the actual recorded reason and both endpoints in the independent audit.
+let pkAuditHasRecordedBaseEdge (eg: RelEnvStore) (cnt: int) (u: int) (v: int) (k: int) (head: int array) (next: int array) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN && cnt >= 0)
+    require (cnt <= feTblCap eg.EgCoreTbl)
     if k <= 0 || k = 2 || k > 6 || u < 0 || v < 0 || u >= cnt || v >= cnt then false
     else
         let egU = eg.EgU
         let egPf = eg.EgPf
         let mutable found = false
-        let mutable m = 0
-        while m < cnt && not found do
-            invariant (0 <= m && m <= cnt)
-            decreases (cnt - m)
+        let mutable m = head.[min u v]
+        let mutable remaining = cnt
+        while m >= 0 && m < cnt && not found && remaining > 0 do
+            invariant (0 <= remaining && remaining <= cnt)
+            decreases remaining
             if egPf.PfKind.[m] = k && egU.Parent.[m] <> m then
                 let s = egPf.PfSrc.[m]
                 let d = egPf.PfDst.[m]
-                if (s = u && d = v) || (s = v && d = u) then
-                    found <- true
-            m <- m + 1
+                if (s = u && d = v) || (s = v && d = u) then found <- true
+            m <- next.[m]
+            remaining <- remaining - 1
         found
 
 /// Independent E-graph congruence proof-forest witness verifier (`Opt 7b-audit`).
@@ -152,81 +145,85 @@ let pkAuditHasRecordedBaseEdge (eg: RelEnvStore) (cnt: int) (u: int) (v: int) (k
 ///   - `kind = 2`: congruence step — independently checks `Kind`/`Sym`/`Arity` equality AND that every
 ///     argument pair is already connected in the local proof checker's own union-find!
 /// Returns `true` iff every edge is valid and `lhs` and `rhs` are connected in the local proof graph.
+/// @spec-rule: rule.saturation.closure@0239, rule.saturation.delta@0239, rule.saturation.unbounded@0239
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.premise.only-what-holds@0033
 let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int array) (edgeCnt: int) : bool =
-    require (eg.Raw.Length >= EG_TOTAL_LEN && edges.Length >= PK_AUDIT_MAX_EDGES * 3)
-    let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
-    if cnt < 0 || cnt > (feTblCap eg.EgCoreTbl) || lhs < 0 || rhs < 0 || lhs >= cnt || rhs >= cnt then false
-    elif edgeCnt < 0 || edgeCnt > PK_AUDIT_MAX_EDGES then false
-    elif lhs = rhs then true
-    elif edgeCnt = 0 then false
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    let cnt = eg.Raw.[egHdrIdx EgHeaderSlot.Cnt]
+    if cnt < 0 || cnt > feTblCap eg.EgCoreTbl || lhs < 0 || rhs < 0 || lhs >= cnt || rhs >= cnt then false
+    elif edgeCnt < 0 || edgeCnt > edges.Length / 3 then false
+    elif edgeCnt = 0 then lhs = rhs
     else
-        let nodeIds : int array = Array.zeroCreate PK_AUDIT_UF_CAP
-        let par : int array = Array.zeroCreate PK_AUDIT_UF_CAP
-        let ufCntBox : int array = Array.zeroCreate 1
-        let doneEdge : int array = Array.zeroCreate PK_AUDIT_MAX_EDGES
-        let iLhs = pkAuditUfIntern nodeIds par ufCntBox lhs
-        let iRhs = pkAuditUfIntern nodeIds par ufCntBox rhs
-        if iLhs < 0 || iRhs < 0 then false
-        else
-            let mutable ok = true
-            let mutable pendingCongr = 0
-            // Pass 1: validate & apply all base equality edges (`kind <> 2`) and intern endpoints
-            let mutable ei = 0
-            while ei < edgeCnt && ok do
-                invariant (0 <= ei && ei <= edgeCnt && 0 <= pendingCongr && pendingCongr <= ei)
-                decreases (edgeCnt - ei)
-                let u = edges.[ei * 3]
-                let v = edges.[ei * 3 + 1]
-                let k = edges.[ei * 3 + 2]
-                if u < 0 || u >= cnt || v < 0 || v >= cnt || k <= 0 || k > 6 then
-                    ok <- false
+        let forest : AuditForest =
+            { Parent = Array.zeroCreate cnt; Weight = Array.create cnt 1; Head = Array.create cnt (-1)
+              Next = Array.zeroCreate (8 * edgeCnt); Ready = Array.zeroCreate edgeCnt
+              Queued = Array.zeroCreate edgeCnt; Done = Array.zeroCreate edgeCnt }
+        let head : int array = Array.create cnt (-1)
+        let next : int array = Array.zeroCreate cnt
+        let mutable i = 0
+        while i < cnt do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            forest.Parent.[i] <- i
+            let key = min eg.EgPf.PfSrc.[i] eg.EgPf.PfDst.[i]
+            if key >= 0 && key < cnt && eg.EgPf.PfKind.[i] <> 2 && eg.EgU.Parent.[i] <> i then
+                next.[i] <- head.[key]
+                head.[key] <- i
+            i <- i + 1
+        let mutable ok = true
+        let mutable pending = 0
+        let mutable top = 0
+        let mutable ei = 0
+        while ei < edgeCnt && ok do
+            invariant (0 <= ei && ei <= edgeCnt && 0 <= pending && pending <= ei)
+            decreases (edgeCnt - ei)
+            let u = edges.[ei * 3]
+            let v = edges.[ei * 3 + 1]
+            let k = edges.[ei * 3 + 2]
+            if u < 0 || u >= cnt || v < 0 || v >= cnt || k <= 0 || k > 6 then ok <- false
+            elif k = 2 then
+                let ar = eg.EgCore.Arity.[u]
+                if ar <= 0 || ar > 4 || ar <> eg.EgCore.Arity.[v] then ok <- false
                 else
-                    let iu = pkAuditUfIntern nodeIds par ufCntBox u
-                    let iv = pkAuditUfIntern nodeIds par ufCntBox v
-                    if iu < 0 || iv < 0 then ok <- false
-                    elif k = 2 then
-                        pendingCongr <- pendingCongr + 1
-                    else
-                        if not (pkAuditHasRecordedBaseEdge eg cnt u v k) then ok <- false
+                    let mutable j = 0
+                    while j < 2 * ar && ok do
+                        let side = if j % 2 = 0 then u else v
+                        let arg =
+                            if j < 2 then eg.EgCore.Arg0.[side]
+                            elif j < 4 then eg.EgCore.Arg1.[side]
+                            elif j < 6 then eg.EgCore.Arg2.[side]
+                            else eg.EgCore.Arg3.[side]
+                        if arg < 0 || arg >= cnt || forest.Parent.Length < cnt then ok <- false
                         else
-                            let curC = ufCntBox.[0]
-                            if curC > 0 && curC <= PK_AUDIT_UF_CAP && iu < curC && iv < curC then
-                                pkAuditUfUnionIdx par curC iu iv
-                                doneEdge.[ei] <- 1
-                            else ok <- false
-                ei <- ei + 1
-            // Pass 2: iteratively discharge congruence edges (`kind = 2`) bottom-up
-            let mutable rounds = 0
-            let mutable progressed = true
-            while ok && pendingCongr > 0 && progressed && rounds < PK_AUDIT_MAX_EDGES do
-                invariant (0 <= rounds && rounds <= PK_AUDIT_MAX_EDGES && 0 <= pendingCongr && pendingCongr <= edgeCnt)
-                decreases (PK_AUDIT_MAX_EDGES - rounds)
-                progressed <- false
-                let curC = ufCntBox.[0]
-                if curC <= 0 || curC > PK_AUDIT_UF_CAP then ok <- false
-                else
-                    let mutable ci = 0
-                    while ci < edgeCnt && ok && pendingCongr > 0 do
-                        invariant (0 <= ci && ci <= edgeCnt && 0 <= pendingCongr && pendingCongr <= edgeCnt)
-                        decreases (edgeCnt - ci)
-                        if doneEdge.[ci] = 0 && edges.[ci * 3 + 2] = 2 then
-                            let u = edges.[ci * 3]
-                            let v = edges.[ci * 3 + 1]
-                            if pkAuditCheckCongrStep eg u v cnt nodeIds par curC then
-                                let iu = pkAuditUfFindIdx nodeIds curC u
-                                let iv = pkAuditUfFindIdx nodeIds curC v
-                                if iu >= 0 && iu < curC && iv >= 0 && iv < curC then
-                                    pkAuditUfUnionIdx par curC iu iv
-                                    doneEdge.[ci] <- 1
-                                    pendingCongr <- pendingCongr - 1
-                                    progressed <- true
-                                else ok <- false
-                        ci <- ci + 1
-                rounds <- rounds + 1
-            let finalC = ufCntBox.[0]
-            if not ok || pendingCongr <> 0 || finalC <= 0 || finalC > PK_AUDIT_UF_CAP then false
-            else pkAuditUfSame nodeIds par finalC lhs rhs
+                            let root = pkAuditUfRoot forest.Parent cnt arg
+                            let link = 8 * ei + j
+                            forest.Next.[link] <- forest.Head.[root]
+                            forest.Head.[root] <- link
+                        j <- j + 1
+                    forest.Queued.[ei] <- true
+                    forest.Ready.[top] <- ei
+                    top <- top + 1
+                    pending <- pending + 1
+            elif cnt > feTblCap eg.EgCoreTbl || not (pkAuditHasRecordedBaseEdge eg cnt u v k head next) then ok <- false
+            else
+                top <- pkAuditUnion forest u v top
+                if top < 0 then ok <- false
+            ei <- ei + 1
+        // A failed check stays dormant until an argument's class changes.
+        // Only a checked edge can cause a union. Circular explanations stall.
+        while ok && top > 0 do
+            top <- top - 1
+            let edge = forest.Ready.[top]
+            forest.Queued.[edge] <- false
+            let u = edges.[3 * edge]
+            let v = edges.[3 * edge + 1]
+            if forest.Parent.Length < cnt then ok <- false
+            elif pkAuditCheckCongrStep eg u v cnt forest.Parent then
+                forest.Done.[edge] <- true
+                pending <- pending - 1
+                top <- pkAuditUnion forest u v top
+                if top < 0 then ok <- false
+        ok && pending = 0 && cnt <= forest.Parent.Length && pkAuditUfSame forest.Parent cnt lhs rhs
 
 /// Independent Octagon / Difference-Graph closed negative-cycle witness verifier (`Opt 7b-audit`).
 /// `edges.[0 .. edgeCnt-1]` holds active edge indices into `relEnv.Edge`.
@@ -260,7 +257,7 @@ let pkAuditNegCycleWitness (relEnv: RelEnvStore) (liveEdges: int) (edges: int ar
                 let rhs = rEdge.Rhs.[ei]
                 let w = rEdge.Delta.[ei]
                 let nextLhs = rEdge.Lhs.[eNext]
-                if tg = 0 || lhs = 0 || rhs = 0 || rhs <> nextLhs || pkAbs w > wLim then
+                if tg = 0 || lhs = 0 || rhs = 0 || rhs <> nextLhs || not (pkMagnitudeWithin w wLim) then
                     ok <- false
                 else
                     let nextSum = sumW + w
@@ -279,7 +276,7 @@ let pkAuditFarkasOrCutWitness (rows: int array) (rowBase: int) (rowStride: int) 
     require (rowBase >= 0 && rhsBase >= 0 && rowStride >= 1 && rowStride <= 64)
     ensure fun r -> r = false || (cnt >= 1 && cnt <= 64 && varCnt >= 1 && varCnt <= 64 && varCnt <= rowStride)
     if cnt < 1 || cnt > 64 || varCnt < 1 || varCnt > 64 || varCnt > rowStride then false
-    elif rowBase + cnt * rowStride > rows.Length || rhsBase + cnt > rhs.Length || mults.Length < cnt then false
+    elif rowBase > rows.Length - cnt * rowStride || rhsBase > rhs.Length - cnt || mults.Length < cnt then false
     else
         let safeFac = 1000000
         let safeAcc = PK_SAFE_SUM / 2
@@ -304,13 +301,16 @@ let pkAuditFarkasOrCutWitness (rows: int array) (rowBase: int) (rowStride: int) 
                 decreases (cnt - r)
                 let m = mults.[r]
                 if m > 0 then
-                    let a = rows.[rowBase + r * rowStride + v]
-                    if pkAbs a > safeFac || pkAbs colSum > safeAcc then
-                        ok <- false
+                    let index = rowBase + r * rowStride + v
+                    if index < 0 || index >= rows.Length then ok <- false
                     else
-                        let prod = m * a
-                        if pkAbs prod > safeAcc then ok <- false
-                        else colSum <- colSum + prod
+                        let a = rows.[index]
+                        if a < -safeFac || a > safeFac || not (pkMagnitudeWithin colSum safeAcc) then
+                            ok <- false
+                        else
+                            let prod = m * a
+                            if not (pkMagnitudeWithin prod safeAcc) then ok <- false
+                            else colSum <- colSum + prod
                 r <- r + 1
             if colSum <> 0 then ok <- false
             v <- v + 1
@@ -323,11 +323,11 @@ let pkAuditFarkasOrCutWitness (rows: int array) (rowBase: int) (rowStride: int) 
             let m = mults.[r2]
             if m > 0 then
                 let b = rhs.[rhsBase + r2]
-                if pkAbs b > safeFac || pkAbs rhsSum > safeAcc then
+                if b < -safeFac || b > safeFac || not (pkMagnitudeWithin rhsSum safeAcc) then
                     ok <- false
                 else
                     let prod = m * b
-                    if pkAbs prod > safeAcc then ok <- false
+                    if not (pkMagnitudeWithin prod safeAcc) then ok <- false
                     else rhsSum <- rhsSum + prod
             r2 <- r2 + 1
         ok && rhsSum < 0
@@ -375,21 +375,21 @@ let pkAuditVerifyCuttingPlaneChain (inRows: int array) (inRowsOff: int) (inRhs: 
                         decreases (varCnt - v)
                         let ca = dRows.[a * 8 + v]
                         let cb = dRows.[b * 8 + v]
-                        if pkAbs ca > safeFac || pkAbs cb > safeFac then ok <- false
+                        if not (pkMagnitudeWithin ca safeFac) || not (pkMagnitudeWithin cb safeFac) then ok <- false
                         else
                             let sumC = m1 * ca + m2 * cb
-                            if pkAbs sumC > safeAcc then ok <- false
+                            if not (pkMagnitudeWithin sumC safeAcc) then ok <- false
                             else dRows.[s * 8 + v] <- sumC
                         v <- v + 1
                     if ok then
                         let ra = dRhs.[a]
                         let rb = dRhs.[b]
-                        if pkAbs ra > safeAcc || pkAbs rb > safeAcc then ok <- false
-                        elif m1 > 0 && pkAbs ra > safeAcc / m1 then ok <- false
-                        elif m2 > 0 && pkAbs rb > safeAcc / m2 then ok <- false
+                        if not (pkMagnitudeWithin ra safeAcc) || not (pkMagnitudeWithin rb safeAcc) then ok <- false
+                        elif m1 > 0 && not (pkMagnitudeWithin ra (safeAcc / m1)) then ok <- false
+                        elif m2 > 0 && not (pkMagnitudeWithin rb (safeAcc / m2)) then ok <- false
                         else
                             let sumR = m1 * ra + m2 * rb
-                            if pkAbs sumR > safeAcc then ok <- false
+                            if not (pkMagnitudeWithin sumR safeAcc) then ok <- false
                             else dRhs.[s] <- sumR
             elif op = 3 then
                 if a < 0 || a >= s || m1 < 2 then ok <- false
@@ -424,7 +424,7 @@ let pkAuditLiaCombinePair (curRows: int array) (curRhs: int array) (curSid: int 
     // stateBox.[0]=nxtCnt, stateBox.[1]=stepCnt, stateBox.[2]=foundContra
     let nxtCnt = stateBox.[0]
     let stepCnt = stateBox.[1]
-    if nxtCnt >= 0 && nxtCnt < 64 && stepCnt >= 0 && stepCnt + 2 <= PK_AUDIT_CP_CAP && stateBox.[2] = 0 then
+    if bestV >= 0 && bestV < 8 && nxtCnt >= 0 && nxtCnt < 64 && stepCnt >= 0 && stepCnt + 2 <= PK_AUDIT_CP_CAP && stateBox.[2] = 0 then
         let cp = curRows.[rp * 8 + bestV]
         let cn = curRows.[rn * 8 + bestV]
         if cp > 0 && cn < 0 then
@@ -433,8 +433,8 @@ let pkAuditLiaCombinePair (curRows: int array) (curRhs: int array) (curSid: int 
             let aPos = cp
             let bPos = 0 - cn
             let g0 = pkGcd aPos bPos
-            let mp = bPos / g0
-            let mn = aPos / g0
+            let mp = if g0 > 0 then bPos / g0 else 0
+            let mn = if g0 > 0 then aPos / g0 else 0
             if mp > 0 && mn > 0 && mp <= safeFac && mn <= safeFac then
                 let mutable rowOk = true
                 let mutable gRow = 0
@@ -444,10 +444,10 @@ let pkAuditLiaCombinePair (curRows: int array) (curRhs: int array) (curSid: int 
                     decreases (varCnt - k)
                     let c1 = curRows.[rp * 8 + k]
                     let c2 = curRows.[rn * 8 + k]
-                    if pkAbs c1 > safeFac || pkAbs c2 > safeFac then rowOk <- false
+                    if not (pkMagnitudeWithin c1 safeFac) || not (pkMagnitudeWithin c2 safeFac) then rowOk <- false
                     else
                         let sumC = mp * c1 + mn * c2
-                        if pkAbs sumC > safeAcc then rowOk <- false
+                        if not (pkMagnitudeWithin sumC safeAcc) then rowOk <- false
                         else
                             nxtRows.[nxtCnt * 8 + k] <- sumC
                             if sumC <> 0 then
@@ -456,9 +456,9 @@ let pkAuditLiaCombinePair (curRows: int array) (curRhs: int array) (curSid: int 
                     k <- k + 1
                 let r1 = curRhs.[rp]
                 let r2 = curRhs.[rn]
-                if rowOk && pkAbs r1 <= safeAcc && pkAbs r2 <= safeAcc && pkAbs r1 <= safeAcc / mp && pkAbs r2 <= safeAcc / mn then
+                if rowOk && pkMagnitudeWithin r1 safeAcc && pkMagnitudeWithin r2 safeAcc && pkMagnitudeWithin r1 (safeAcc / mp) && pkMagnitudeWithin r2 (safeAcc / mn) then
                     let sumR = mp * r1 + mn * r2
-                    if pkAbs sumR <= safeAcc then
+                    if pkMagnitudeWithin sumR safeAcc then
                         let sComb = stepCnt
                         stOp.[sComb] <- 2; stA.[sComb] <- curSid.[rp]; stB.[sComb] <- curSid.[rn]; stM1.[sComb] <- mp; stM2.[sComb] <- mn
                         stateBox.[1] <- sComb + 1
@@ -741,7 +741,9 @@ let pkAuditCdclCheckRupClause (cdcl: CdclStore) (clauseLimit: int) (assumeClause
     let nVars = cdcl.Hdr.[CDCL_NVARS]
     let nCl = cdcl.Hdr.[CDCL_NCL]
     let arenaTop = cdcl.Hdr.[CDCL_ARENA_TOP]
-    if nVars <= 0 || nVars > CDCL_VAR_LIMIT || clauseLimit > nCl || arenaTop < 0 then false
+    if nVars <= 0 || nVars > CDCL_ADDRESSABLE_VARS || not (pkCdclHasVars cdcl nVars) || clauseLimit > nCl || arenaTop < 0 ||
+       cdcl.Hdr.[CDCL_HIT_CAP] <> 0 || nCl > pkCdclLiveRows cdcl.ClTbl cdcl.ClStart.Length ||
+       arenaTop > pkCdclLiveRows cdcl.LitTbl cdcl.Lits.Length || assumeClauseIdx < -1 || assumeClauseIdx >= nCl then false
     else
         let vals : int array = Array.zeroCreate (nVars + 1)
         let mutable confl = false
@@ -749,7 +751,7 @@ let pkAuditCdclCheckRupClause (cdcl: CdclStore) (clauseLimit: int) (assumeClause
         if assumeClauseIdx >= 0 && assumeClauseIdx < nCl then
             let st0 = cdcl.ClStart.[assumeClauseIdx]
             let ln0 = cdcl.ClLen.[assumeClauseIdx]
-            if st0 < 0 || ln0 < 0 || st0 + ln0 > arenaTop then valid <- false
+            if st0 < 0 || ln0 < 0 || st0 > arenaTop - ln0 then valid <- false
             else
                 let mutable k = 0
                 while k < ln0 && valid && not confl do
@@ -763,10 +765,11 @@ let pkAuditCdclCheckRupClause (cdcl: CdclStore) (clauseLimit: int) (assumeClause
                     elif vals.[v] <> wantVal then confl <- true
                     k <- k + 1
         let mutable progressed = true
+        let roundEnd = max 0 (nVars + 2)
         let mutable rounds = 0
-        while valid && not confl && progressed && rounds <= nVars + 1 do
-            invariant (0 <= rounds && rounds <= nVars + 2)
-            decreases (nVars + 2 - rounds)
+        while valid && not confl && progressed && rounds < roundEnd do
+            invariant (0 <= rounds && rounds <= roundEnd)
+            decreases (roundEnd - rounds)
             progressed <- false
             let mutable ci = 0
             while ci < clauseLimit && valid && not confl do
@@ -774,7 +777,7 @@ let pkAuditCdclCheckRupClause (cdcl: CdclStore) (clauseLimit: int) (assumeClause
                 decreases (clauseLimit - ci)
                 let cSt = cdcl.ClStart.[ci]
                 let cLn = cdcl.ClLen.[ci]
-                if cSt < 0 || cLn < 0 || cSt + cLn > arenaTop then
+                if cSt < 0 || cLn < 0 || cSt > arenaTop - cLn then
                     valid <- false
                 else
                     let mutable sat = false

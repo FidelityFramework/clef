@@ -74,15 +74,15 @@ let lspCoreFindFileIdx (spans: FileSpanSoA) (fileCnt: int) (off: int) : int =
 
 let lspCoreLineTrimSpan (src: int array) (srcLen: int) (off: int) (outSpan: int array) : unit =
     require (outSpan.Length >= 2)
-    let mutable ls = if off < 0 then 0 elif off > srcLen then srcLen else off
-    while ls > 0 && src.[ls - 1] <> 10 do
+    let mutable ls = max 0 (min off (min srcLen src.Length))
+    while ls > 0 && ls <= src.Length && src.[ls - 1] <> 10 do
         ls <- ls - 1
-    let mutable le = if off < 0 then 0 elif off > srcLen then srcLen else off
-    while le < srcLen && src.[le] <> 10 && src.[le] <> 13 do
+    let mutable le = max 0 (min off (min srcLen src.Length))
+    while le >= 0 && le < src.Length && le < srcLen && src.[le] <> 10 && src.[le] <> 13 do
         le <- le + 1
-    while ls < le && (src.[ls] = 32 || src.[ls] = 9) do
+    while ls >= 0 && ls < src.Length && ls < le && (src.[ls] = 32 || src.[ls] = 9) do
         ls <- ls + 1
-    while le > ls && (src.[le - 1] = 32 || src.[le - 1] = 9) do
+    while le > 0 && le <= src.Length && le > ls && (src.[le - 1] = 32 || src.[le - 1] = 9) do
         le <- le - 1
     outSpan.[0] <- ls
     outSpan.[1] <- le - ls
@@ -158,16 +158,16 @@ let lspCoreIndexLoad () : LspCoreIndex =
                     let fb = readFileBytes filePaths.[fi] fSt
                     let flen = if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then fSt.[(stSlotIdx StateSlot.SrcLen)] else 0
                     if flen > 0 then stripBomAndShebang fb flen
-                    if fi > 0 && cLen < src.Length then
+                    if fi > 0 && cLen >= 0 && cLen < src.Length then
                         src.[cLen] <- 10
                         cLen <- cLen + 1
                     let fStart = cLen
-                    if flen > 0 && cLen + flen <= src.Length then
+                    if flen > 0 && cLen >= 0 && flen <= src.Length - cLen then
                         Array.blit fb 0 src cLen flen
                         cLen <- cLen + flen
                     fileSpans.Start.[fi] <- sourceOffset fStart
                     fileSpans.End.[fi] <- sourceOffset cLen
-                    if cLen < src.Length then
+                    if cLen >= 0 && cLen < src.Length then
                         src.[cLen] <- 10
                         cLen <- cLen + 1
                     fi <- fi + 1
@@ -176,7 +176,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                 st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
                 let tok = tokenSoaCreate (if cLen > 16384 then cLen else 16384)
                 let ast = astSoaCreate (if cLen > 16384 then cLen else 16384)
-                let ex : int array = Array.zeroCreate (if cLen * 2 > 32768 then cLen * 2 else 32768)
+                let ex : int array = Array.zeroCreate (max 0 (if cLen * 2 > 32768 then cLen * 2 else 32768))
                 let stk : int array = Array.zeroCreate 16384
                 let sym = symStoreCreate SYM_CAP
                 let strBuf : int array = Array.zeroCreate (if cLen > 32768 then cLen else 32768)
@@ -184,7 +184,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                 parseFileEx true src tok ast ex stk st
                 checkFile src tok ast ex sym strBuf st
                 let docEntries = docEntrySoaCreate ()
-                let docText : int array = Array.zeroCreate (if cLen * 2 > 65536 then cLen * 2 else 65536)
+                let docText : int array = Array.zeroCreate (max 0 (if cLen * 2 > 65536 then cLen * 2 else 65536))
                 let docTextPos : int array = Array.zeroCreate 1
                 let docCnt = docScanFileDocs src cLen docEntries docText docTextPos
                 let symKind : int array = Array.zeroCreate CORE_IDX_CAP
@@ -509,12 +509,12 @@ let lspCoreEmitSignatureHelp (resp: int array) (rpos: int array) (coreIdx: LspCo
                 dOff <- o
                 dLen <- l
         let tbl = docParseTags coreIdx.DocText dOff dLen
-        let pNameOff : int array = Array.zeroCreate 16
-        let pNameLen : int array = Array.zeroCreate 16
-        let pTyOff : int array = Array.zeroCreate 16
-        let pTyLen : int array = Array.zeroCreate 16
-        let pSpanOff : int array = Array.zeroCreate 16
-        let pSpanLen : int array = Array.zeroCreate 16
+        let pNameOff : int array = Array.zeroCreate (max 0 sLen)
+        let pNameLen : int array = Array.zeroCreate (max 0 sLen)
+        let pTyOff : int array = Array.zeroCreate (max 0 sLen)
+        let pTyLen : int array = Array.zeroCreate (max 0 sLen)
+        let pSpanOff : int array = Array.zeroCreate (max 0 sLen)
+        let pSpanLen : int array = Array.zeroCreate (max 0 sLen)
         let pCnt = docExtractSigParams coreIdx.Src sOff sLen pNameOff pNameLen pTyOff pTyLen pSpanOff pSpanLen
         let clampedActive =
             if pCnt <= 0 then 0

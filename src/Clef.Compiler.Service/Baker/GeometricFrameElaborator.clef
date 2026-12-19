@@ -711,7 +711,7 @@ let gfCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) 
                         while slot < 0 && sl < genCnt do
                             if g.AlgBasisId.[algId * GF_ALG_MAX_GEN + sl] = bId then slot <- sl
                             sl <- sl + 1
-                        if bId < 0 || slot < 0 then
+                        if bId < 0 || slot < 0 || slot >= 64 then
                             if gt >= 0 then
                                 reportOblDiagAt "CCS8546 [BasisSortMismatch]: blade generators must be `basis` generators of the algebra" (tokStart tok gt) (tokLen tok gt) (int DiagKind.BasisSortMismatch) sym st
                             ok <- false

@@ -45,9 +45,9 @@ prove cc_quad_skolem_nonempty_bounds (lo: int) (hi: int) (sk: int) =
     ensure (lo <= hi)
 
 let rec ccExprHasMul (nid: int) (ast: AstSoA) (depth: int) : bool =
-    require (0 <= depth && depth <= 14)
-    decreases (14 - depth)
-    if nid < 0 || depth = 14 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || depth = ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -58,7 +58,7 @@ let rec ccExprHasMul (nid: int) (ast: AstSoA) (depth: int) : bool =
             ccExprHasMul ast.F2.[o].Idx ast (depth + 1)
         else false
 
-/// Check if masked polynomial variable hash `polyH` is provably non-zero in `fEnv`.
+/// Check the exact polynomial variable in the active fact snapshot.
 let ccPolyVarIsNeq0 (polyH: int) (fEnv: FEnvStore) (fMeta: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
     let fv = fEnv.Var
@@ -72,9 +72,7 @@ let ccPolyVarIsNeq0 (polyH: int) (fEnv: FEnvStore) (fMeta: int array) : bool =
         while i < lim && not nz do
             invariant (0 <= i && i <= lim)
             decreases (lim - i)
-            let hPos = fv.Hash.[i] &&& 4611686018427387903
-            let mh = if hPos = 0 then 1 else hPos
-            if mh = polyH then
+            if fv.Hash.[i] = polyH then
                 if (feNeq0 fv (i)) <> 0 ||
                    ((feHasLo fv (i)) <> 0 && fv.Lo.[i] > 0) ||
                    ((feHasHi fv (i)) <> 0 && fv.Hi.[i] < 0) then
@@ -94,9 +92,9 @@ let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA
         let isStrict = op = (int TokenKind.Gt) || op = (int TokenKind.Lt)
         let posN = if op = (int TokenKind.Ge) || op = (int TokenKind.Gt) then lN else rN
         let negN = if op = (int TokenKind.Ge) || op = (int TokenKind.Gt) then rN else lN
-        let pT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let pT = ccPolyCreate ()
         let pC : int array = Array.zeroCreate 1
-        let nT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let nT = ccPolyCreate ()
         let nC : int array = Array.zeroCreate 1
         if not (ccPolyBuild posN src tok ast ex fEnv fMeta subParamH subArgNode subCnt pT pC 0) then (int ProofOutcome.Unsettled)
         elif not (ccPolyBuild negN src tok ast ex fEnv fMeta subParamH subArgNode subCnt nT nC 0) then (int ProofOutcome.Unsettled)
@@ -105,7 +103,9 @@ let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA
             let mutable j = 0
             while j < nC.[0] && ok do
                 let ro = j * 4
-                ok <- ccPolyAddTerm pT pC (0 - nT.[ro]) nT.[ro + 1] nT.[ro + 2] nT.[ro + 3]
+                if ro < 0 || ro + 3 >= nT.Words.Length then ok <- false
+                else
+                    ok <- ccPolyAddTerm pT pC (0 - nT.Words.[ro]) nT.Words.[ro + 1] nT.Words.[ro + 2] nT.Words.[ro + 3]
                 j <- j + 1
             if not ok then (int ProofOutcome.Unsettled)
             else
@@ -120,40 +120,42 @@ let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA
                 let mutable i = 0
                 while i < cnt && safe do
                     let o = i * 4
-                    let c = pT.[o]
-                    let h1 = pT.[o + 1]
-                    let h2 = pT.[o + 2]
-                    let h3 = pT.[o + 3]
-                    if c <> 0 then
-                        if h1 <> 0 || pkAbs c > CC_QUAD_COEFF_LIM then
-                            safe <- false
-                        elif h2 = 0 && h3 = 0 then
-                            c0 <- c
-                        else
-                            if not (h2 <> 0 && h2 = h3 && c > 0) then
-                                allPureSqNonNeg <- false
-                            elif ccPolyVarIsNeq0 h2 fEnv fMeta then
-                                hasPosNzSq <- true
-                            if h2 <> 0 then
-                                if nVars = 0 then
-                                    v0 <- h2
-                                    nVars <- 1
-                                elif h2 <> v0 then
-                                    if nVars = 1 then
-                                        v1 <- h2
-                                        nVars <- 2
-                                    elif h2 <> v1 then
-                                        nVars <- 3
-                            if h3 <> 0 then
-                                if nVars = 0 then
-                                    v0 <- h3
-                                    nVars <- 1
-                                elif h3 <> v0 then
-                                    if nVars = 1 then
-                                        v1 <- h3
-                                        nVars <- 2
-                                    elif h3 <> v1 then
-                                        nVars <- 3
+                    if o < 0 || o + 3 >= pT.Words.Length then safe <- false
+                    else
+                        let c = pT.Words.[o]
+                        let h1 = pT.Words.[o + 1]
+                        let h2 = pT.Words.[o + 2]
+                        let h3 = pT.Words.[o + 3]
+                        if c <> 0 then
+                            if h1 <> 0 || not (pkMagnitudeWithin c CC_QUAD_COEFF_LIM) then
+                                safe <- false
+                            elif h2 = 0 && h3 = 0 then
+                                c0 <- c
+                            else
+                                if not (h2 <> 0 && h2 = h3 && c > 0) then
+                                    allPureSqNonNeg <- false
+                                elif ccPolyVarIsNeq0 h2 fEnv fMeta then
+                                    hasPosNzSq <- true
+                                if h2 <> 0 then
+                                    if nVars = 0 then
+                                        v0 <- h2
+                                        nVars <- 1
+                                    elif h2 <> v0 then
+                                        if nVars = 1 then
+                                            v1 <- h2
+                                            nVars <- 2
+                                        elif h2 <> v1 then
+                                            nVars <- 3
+                                if h3 <> 0 then
+                                    if nVars = 0 then
+                                        v0 <- h3
+                                        nVars <- 1
+                                    elif h3 <> v0 then
+                                        if nVars = 1 then
+                                            v1 <- h3
+                                            nVars <- 2
+                                        elif h3 <> v1 then
+                                            nVars <- 3
                     i <- i + 1
                 if not safe then (int ProofOutcome.Unsettled)
                 elif allPureSqNonNeg && c0 >= 0 then
@@ -166,14 +168,16 @@ let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA
                     let mutable k = 0
                     while k < cnt do
                         let o = k * 4
-                        let c = pT.[o]
-                        let h2 = pT.[o + 2]
-                        let h3 = pT.[o + 3]
-                        if c <> 0 then
-                            if h2 = v0 && h3 = v0 then a <- c
-                            elif h2 = 0 && h3 = v0 then b <- c
+                        if o < 0 || o + 3 >= pT.Words.Length then safe <- false
+                        else
+                            let c = pT.Words.[o]
+                            let h2 = pT.Words.[o + 2]
+                            let h3 = pT.Words.[o + 3]
+                            if c <> 0 then
+                                if h2 = v0 && h3 = v0 then a <- c
+                                elif h2 = 0 && h3 = v0 then b <- c
                         k <- k + 1
-                    if a > 0 && pkAbs a <= CC_QUAD_COEFF_LIM && pkAbs b <= CC_QUAD_COEFF_LIM && pkAbs c0 <= CC_QUAD_COEFF_LIM then
+                    if safe && a > 0 && pkMagnitudeWithin a CC_QUAD_COEFF_LIM && pkMagnitudeWithin b CC_QUAD_COEFF_LIM && pkMagnitudeWithin c0 CC_QUAD_COEFF_LIM then
                         let disc = b * b - 4 * a * c0
                         if disc < 0 then (int ProofOutcome.Proved)
                         elif disc <= 0 && not isStrict then (int ProofOutcome.Proved)
@@ -189,19 +193,21 @@ let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA
                     let mutable k = 0
                     while k < cnt do
                         let o = k * 4
-                        let cf = pT.[o]
-                        let h2 = pT.[o + 2]
-                        let h3 = pT.[o + 3]
-                        if cf <> 0 then
-                            if h2 = v0 && h3 = v0 then a <- cf
-                            elif h2 = v1 && h3 = v1 then c <- cf
-                            elif (h2 = v0 && h3 = v1) || (h2 = v1 && h3 = v0) then b <- cf
-                            elif h2 = 0 && h3 = v0 then d <- cf
-                            elif h2 = 0 && h3 = v1 then e <- cf
+                        if o < 0 || o + 3 >= pT.Words.Length then safe <- false
+                        else
+                            let cf = pT.Words.[o]
+                            let h2 = pT.Words.[o + 2]
+                            let h3 = pT.Words.[o + 3]
+                            if cf <> 0 then
+                                if h2 = v0 && h3 = v0 then a <- cf
+                                elif h2 = v1 && h3 = v1 then c <- cf
+                                elif (h2 = v0 && h3 = v1) || (h2 = v1 && h3 = v0) then b <- cf
+                                elif h2 = 0 && h3 = v0 then d <- cf
+                                elif h2 = 0 && h3 = v1 then e <- cf
                         k <- k + 1
-                    if d = 0 && e = 0 then
+                    if safe && d = 0 && e = 0 then
                         // Homogeneous quadratic + constant: `a*x^2 + b*x*y + c*y^2 + c0`
-                        if a > 0 && c > 0 && c0 >= 0 && pkAbs a <= CC_QUAD_COEFF_LIM && pkAbs b <= CC_QUAD_COEFF_LIM && pkAbs c <= CC_QUAD_COEFF_LIM then
+                        if a > 0 && c > 0 && c0 >= 0 && pkMagnitudeWithin a CC_QUAD_COEFF_LIM && pkMagnitudeWithin b CC_QUAD_COEFF_LIM && pkMagnitudeWithin c CC_QUAD_COEFF_LIM then
                             let disc = b * b - 4 * a * c
                             if disc <= 0 then
                                 if not isStrict || c0 > 0 then (int ProofOutcome.Proved)
@@ -209,8 +215,8 @@ let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA
                                 else (int ProofOutcome.Unsettled)
                             else (int ProofOutcome.Unsettled)
                         else (int ProofOutcome.Unsettled)
-                    elif a > 0 && pkAbs a <= CC_QUAD_SCHUR_LIM && pkAbs b <= CC_QUAD_SCHUR_LIM && pkAbs c <= CC_QUAD_SCHUR_LIM &&
-                         pkAbs d <= CC_QUAD_SCHUR_LIM && pkAbs e <= CC_QUAD_SCHUR_LIM && pkAbs c0 <= CC_QUAD_SCHUR_LIM then
+                    elif a > 0 && pkMagnitudeWithin a CC_QUAD_SCHUR_LIM && pkMagnitudeWithin b CC_QUAD_SCHUR_LIM && pkMagnitudeWithin c CC_QUAD_SCHUR_LIM &&
+                         pkMagnitudeWithin d CC_QUAD_SCHUR_LIM && pkMagnitudeWithin e CC_QUAD_SCHUR_LIM && pkMagnitudeWithin c0 CC_QUAD_SCHUR_LIM then
                         // Completing the square (Schur complement): `4*a*P = (2*a*x + b*y + d)^2 + A2*y^2 + B2*y + C2`
                         let a2 = 4 * a * c - b * b
                         let b2 = 4 * a * e - 2 * b * d
@@ -219,7 +225,7 @@ let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA
                             if c2 > 0 then (int ProofOutcome.Proved)
                             elif c2 >= 0 && not isStrict then (int ProofOutcome.Proved)
                             else (int ProofOutcome.Unsettled)
-                        elif a2 > 0 && pkAbs a2 <= CC_QUAD_COEFF_LIM && pkAbs b2 <= CC_QUAD_COEFF_LIM && pkAbs c2 <= CC_QUAD_COEFF_LIM then
+                        elif a2 > 0 && pkMagnitudeWithin a2 CC_QUAD_COEFF_LIM && pkMagnitudeWithin b2 CC_QUAD_COEFF_LIM && pkMagnitudeWithin c2 CC_QUAD_COEFF_LIM then
                             let disc2 = b2 * b2 - 4 * a2 * c2
                             if disc2 < 0 then (int ProofOutcome.Proved)
                             elif disc2 <= 0 && not isStrict then (int ProofOutcome.Proved)
@@ -280,7 +286,7 @@ let ccResolvePureCallable (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 bodyN <- pkBodyExprNode (ccFnBodyNode lfi ast sym) ast ex
                 fnIdx <- lfi
                 checkMutCapture <- true
-        if bodyN < 0 || pCnt < 1 || pCnt > 4 || not (pkIsPureExpr bodyN ast ex sym 0) then
+        if bodyN < 0 || pCnt < 1 || pCnt > 4 || not (pkIsPureExpr bodyN ast) then
             false
         else
             let mutable impureCapture = false
@@ -304,7 +310,7 @@ let ccResolvePureCallable (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                             let mutable pi = 0
                             while pi < pCnt && not shadowed do
                                 let pTok = ast.F1.[ex.[pStart + pi]].Idx
-                                if pTok >= 0 && ccHashSlice src (tokStart tok pTok) (tokLen tok pTok) = mh then
+                                if pTok >= 0 && pkTokenKey src tok pTok = mh then
                                     shadowed <- true
                                 pi <- pi + 1
                             if not shadowed then
@@ -325,9 +331,9 @@ let ccResolvePureCallable (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
 let ccPolyEqualSubst2 (lN: int) (lSubP: int array) (lSubA: int array) (lSubCnt: int) (rN: int) (rSubP: int array) (rSubA: int array) (rSubCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (lSubCnt >= 0 && rSubCnt >= 0)
-    let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let lT = ccPolyCreate ()
     let lC : int array = Array.zeroCreate 1
-    let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let rT = ccPolyCreate ()
     let rC : int array = Array.zeroCreate 1
     if not (ccPolyBuild lN src tok ast ex fEnv fMeta lSubP lSubA lSubCnt lT lC 0) then false
     elif not (ccPolyBuild rN src tok ast ex fEnv fMeta rSubP rSubA rSubCnt rT rC 0) then false
@@ -336,14 +342,16 @@ let ccPolyEqualSubst2 (lN: int) (lSubP: int array) (lSubA: int array) (lSubCnt: 
         let mutable j = 0
         while j < rC.[0] && ok do
             let ro = j * 4
-            ok <- ccPolyAddTerm lT lC (0 - rT.[ro]) rT.[ro + 1] rT.[ro + 2] rT.[ro + 3]
+            if ro < 0 || ro + 3 >= rT.Words.Length then ok <- false
+            else
+                ok <- ccPolyAddTerm lT lC (0 - rT.Words.[ro]) rT.Words.[ro + 1] rT.Words.[ro + 2] rT.Words.[ro + 3]
             j <- j + 1
         if not ok then false
         else
             let mutable allZero = true
             let mutable i = 0
             while i < lC.[0] && allZero do
-                if lT.[i * 4] <> 0 then allZero <- false
+                if i * 4 < 0 || i * 4 >= lT.Words.Length || lT.Words.[i * 4] <> 0 then allZero <- false
                 i <- i + 1
             allZero
 
@@ -380,8 +388,8 @@ let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: TokenSoA) 
             if fpn < 0 || fpt < 0 || gpn < 0 || gpt < 0 then
                 paramsOk <- false
             else
-                fSubP.[pi] <- ccHashSlice src (tokStart tok fpt) (tokLen tok fpt)
-                gSubP.[pi] <- ccHashSlice src (tokStart tok gpt) (tokLen tok gpt)
+                fSubP.[pi] <- pkTokenKey src tok fpt
+                gSubP.[pi] <- pkTokenKey src tok gpt
                 sharedA.[pi] <- fpn
             pi <- pi + 1
         if not paramsOk then
@@ -414,7 +422,7 @@ let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: TokenSoA) 
                     if sn < 0 then
                         egOk <- false
                     else
-                        let skH = pkSkolemHash sn ast.F1.[sn].Idx src tok
+                        let skH = pkSkolemKey sn
                         let id = egInternRaw relEnv (int EgNodeKind.Var) skH 0 (-1) (-1) (-1) (-1) (-1)
                         if id < 0 then egOk <- false
                         else skEg.[ei] <- id

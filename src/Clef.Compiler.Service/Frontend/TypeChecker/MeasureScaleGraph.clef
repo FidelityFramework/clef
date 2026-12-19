@@ -559,6 +559,8 @@ let rec mgResolveDimRec (g: MeasureGraphStore) (id: int) (depth: int) (dimCnt: i
                     let dep = g.TermDim.[tStart + u]
                     let e = g.TermExp.[tStart + u]
                     if e < 0 - MS_EXP_LIM || e > MS_EXP_LIM then res <- MG_ERR_OVERFLOW
+                    elif dep < 0 || dep >= dimCnt then res <- MG_ERR_BAD_ID
+                    elif dep * MS_VEC_STRIDE < 0 || dep * MS_VEC_STRIDE + MS_VEC_STRIDE > g.DimVec.Length || row < 0 || row + MS_VEC_STRIDE > g.DimVec.Length then res <- MG_ERR_BAD_ID
                     elif not (mgVecAxpy e g.DimVec (dep * MS_VEC_STRIDE) g.DimVec row) then res <- MG_ERR_OVERFLOW
                     u <- u + 1
             if res = MG_OK then g.DimState.[id] <- MG_DIM_ST_RESOLVED
@@ -763,14 +765,14 @@ let mgRelate (g: MeasureGraphStore) (lhs: int array) (lOff: int) (num: int) (den
                 else
                     // A - B = 0 at w (coefficient s = ±1): w = rho^s * Π_{j<>w} root_j^(-s * d_j).
                     let s = g.ScrA.[w]
-                    if not (msRatPow rhoN rhoD s g.ScrRat) then MG_ERR_OVERFLOW
+                    if s < -1 || s > 1 || g.ScrRat.Length < 2 || not (msRatPow rhoN rhoD s g.ScrRat) then MG_ERR_OVERFLOW
                     else
                         let wn = g.ScrRat.[0]
                         let wd = g.ScrRat.[1]
                         let wRow = w * MS_VEC_STRIDE
                         mgVecClear g.GenScaleTgt wRow
                         g.ScrA.[w] <- 0
-                        if not (mgVecAxpy (0 - s) g.ScrA 0 g.GenScaleTgt wRow) then
+                        if wRow < 0 || wRow + MS_VEC_STRIDE > g.GenScaleTgt.Length || g.ScrA.Length < MS_VEC_STRIDE || not (mgVecAxpy (0 - s) g.ScrA 0 g.GenScaleTgt wRow) then
                             g.Meta.[MG_META_POISON] <- 1
                             MG_ERR_OVERFLOW
                         else

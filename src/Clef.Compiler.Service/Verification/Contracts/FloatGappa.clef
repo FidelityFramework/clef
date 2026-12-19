@@ -219,20 +219,20 @@ let ccFloatHalfUlpAtto (maxMagLra: int) : int =
         else -1
 
 /// Build exact-real degree-<=2 float polynomial over `LRA_SCALE` (`10^6`) into `(terms, cntBox)` to check algebraic real equality `a_R = b_R`.
-let rec ccFloatPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (terms: int array) (cntBox: int array) (depth: int) : bool =
-    require (subCnt >= 0 && depth >= 0 && depth <= 12)
-    decreases (12 - depth)
-    if nid < 0 || depth = 12 then false
+let rec ccFloatPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (terms: CcPolynomial) (cntBox: int array) (depth: int) : bool =
+    require (subCnt >= 0 && depth >= 0 && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || depth = ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Float) then
             let fa : int array = Array.zeroCreate 4
-            if ccParseFloatAttoNode o src tok ast fa && pkAbs fa.[3] <= 1000000000 then
+            if ccParseFloatAttoNode o src tok ast fa && pkMagnitudeWithin fa.[3] 1000000000 then
                 ccPolyAddTerm terms cntBox fa.[3] 0 0 0
             else false
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
-            let subT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let subT = ccPolyCreate ()
             let subC : int array = Array.zeroCreate 1
             if not (ccFloatPolyBuild ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt subT subC (depth + 1)) then false
             else
@@ -240,14 +240,16 @@ let rec ccFloatPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                 let mutable i = 0
                 while i < subC.[0] && ok do
                     let so = i * 4
-                    ok <- ccPolyAddTerm terms cntBox (0 - subT.[so]) subT.[so + 1] subT.[so + 2] subT.[so + 3]
+                    if so < 0 || so + 3 >= subT.Words.Length then ok <- false
+                    else
+                        ok <- ccPolyAddTerm terms cntBox (0 - subT.Words.[so]) subT.Words.[so + 1] subT.Words.[so + 2] subT.Words.[so + 3]
                     i <- i + 1
                 ok
         elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus)) then
             let isSub = ast.F1.[o].Idx = (int TokenKind.Minus)
             if not (ccFloatPolyBuild ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt terms cntBox (depth + 1)) then false
             else
-                let rhsT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+                let rhsT = ccPolyCreate ()
                 let rhsC : int array = Array.zeroCreate 1
                 if not (ccFloatPolyBuild ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt rhsT rhsC (depth + 1)) then false
                 else
@@ -255,14 +257,16 @@ let rec ccFloatPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                     let mutable i = 0
                     while i < rhsC.[0] && ok do
                         let ro = i * 4
-                        let c = if isSub then 0 - rhsT.[ro] else rhsT.[ro]
-                        ok <- ccPolyAddTerm terms cntBox c rhsT.[ro + 1] rhsT.[ro + 2] rhsT.[ro + 3]
+                        if ro < 0 || ro + 3 >= rhsT.Words.Length then ok <- false
+                        else
+                            let c = if isSub then 0 - rhsT.Words.[ro] else rhsT.Words.[ro]
+                            ok <- ccPolyAddTerm terms cntBox c rhsT.Words.[ro + 1] rhsT.Words.[ro + 2] rhsT.Words.[ro + 3]
                         i <- i + 1
                     ok
         elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Star) then
-            let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let lT = ccPolyCreate ()
             let lC : int array = Array.zeroCreate 1
-            let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let rT = ccPolyCreate ()
             let rC : int array = Array.zeroCreate 1
             if not (ccFloatPolyBuild ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt lT lC (depth + 1)) then false
             elif not (ccFloatPolyBuild ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt rT rC (depth + 1)) then false
@@ -271,65 +275,37 @@ let rec ccFloatPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                 let mutable i = 0
                 while i < lC.[0] && ok do
                     let lo = i * 4
-                    let lc = lT.[lo]
-                    let lh1 = lT.[lo + 1]
-                    let lh2 = lT.[lo + 2]
-                    let lh3 = lT.[lo + 3]
-                    let mutable j = 0
-                    while j < rC.[0] && ok do
-                        let ro = j * 4
-                        let rc = rT.[ro]
-                        let rh1 = rT.[ro + 1]
-                        let rh2 = rT.[ro + 2]
-                        let rh3 = rT.[ro + 3]
-                        if lc <> 0 && rc <> 0 then
-                            if pkAbs lc > LRA_MUL_LIM || pkAbs rc > LRA_MUL_LIM then ok <- false
+                    if lo < 0 || lo + 3 >= lT.Words.Length then ok <- false
+                    else
+                        let lc = lT.Words.[lo]
+                        let mutable j = 0
+                        while j < rC.[0] && ok do
+                            let ro = j * 4
+                            if ro < 0 || ro + 3 >= rT.Words.Length then ok <- false
                             else
-                                let prod = lc * rc
-                                if (prod % LRA_SCALE) <> 0 then ok <- false
-                                else
-                                    let sc = prod / LRA_SCALE
-                                    let degL = (if lh1 <> 0 then 1 else 0) + (if lh2 <> 0 then 1 else 0) + (if lh3 <> 0 then 1 else 0)
-                                    let degR = (if rh1 <> 0 then 1 else 0) + (if rh2 <> 0 then 1 else 0) + (if rh3 <> 0 then 1 else 0)
-                                    if degL + degR > 3 then ok <- false
+                                let rc = rT.Words.[ro]
+                                if lc <> 0 && rc <> 0 then
+                                    if not (pkMagnitudeWithin lc LRA_MUL_LIM) || not (pkMagnitudeWithin rc LRA_MUL_LIM) then ok <- false
                                     else
-                                        let fBuf : int array = Array.zeroCreate 4
-                                        let mutable fc = 0
-                                        if lh1 <> 0 then
-                                            fBuf.[fc] <- lh1
-                                            fc <- fc + 1
-                                        if lh2 <> 0 then
-                                            fBuf.[fc] <- lh2
-                                            fc <- fc + 1
-                                        if lh3 <> 0 then
-                                            fBuf.[fc] <- lh3
-                                            fc <- fc + 1
-                                        if rh1 <> 0 then
-                                            fBuf.[fc] <- rh1
-                                            fc <- fc + 1
-                                        if rh2 <> 0 then
-                                            fBuf.[fc] <- rh2
-                                            fc <- fc + 1
-                                        if rh3 <> 0 then
-                                            fBuf.[fc] <- rh3
-                                            fc <- fc + 1
-                                        ok <- ccPolyAddTerm terms cntBox sc fBuf.[0] fBuf.[1] fBuf.[2]
-                        j <- j + 1
+                                        let prod = lc * rc
+                                        if (prod % LRA_SCALE) <> 0 then ok <- false
+                                        else
+                                            let sc = prod / LRA_SCALE
+                                            ok <- ccPolyAddProduct terms cntBox sc lT.Words lo rT.Words ro
+                            j <- j + 1
                     i <- i + 1
                 ok
         else
             let hRaw = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
             if hRaw <> 0 then
-                let hPos = hRaw &&& 4611686018427387903
-                let h = if hPos = 0 then 1 else hPos
-                ccPolyAddTerm terms cntBox LRA_SCALE 0 0 h
+                ccPolyAddTerm terms cntBox LRA_SCALE 0 0 hRaw
             else false
 
 let ccFloatPolyEqual (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (subCnt >= 0)
-    let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let lT = ccPolyCreate ()
     let lC : int array = Array.zeroCreate 1
-    let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let rT = ccPolyCreate ()
     let rC : int array = Array.zeroCreate 1
     if not (ccFloatPolyBuild aN src tok ast ex subParamH subArgNode subCnt lT lC 0) then false
     elif not (ccFloatPolyBuild bN src tok ast ex subParamH subArgNode subCnt rT rC 0) then false
@@ -338,14 +314,16 @@ let ccFloatPolyEqual (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: 
         let mutable j = 0
         while j < rC.[0] && ok do
             let ro = j * 4
-            ok <- ccPolyAddTerm lT lC (0 - rT.[ro]) rT.[ro + 1] rT.[ro + 2] rT.[ro + 3]
+            if ro < 0 || ro + 3 >= rT.Words.Length then ok <- false
+            else
+                ok <- ccPolyAddTerm lT lC (0 - rT.Words.[ro]) rT.Words.[ro + 1] rT.Words.[ro + 2] rT.Words.[ro + 3]
             j <- j + 1
         if not ok then false
         else
             let mutable allZero = true
             let mutable i = 0
             while i < lC.[0] && allZero do
-                if lT.[i * 4] <> 0 then allZero <- false
+                if i * 4 < 0 || i * 4 >= lT.Words.Length || lT.Words.[i * 4] <> 0 then allZero <- false
                 i <- i + 1
             allZero
 
@@ -355,14 +333,14 @@ let ccFloatPolyEqual (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: 
 /// Fails closed (`ok = 0`) on unbounded variables, division, or magnitude overflow.
 let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outE: int array) (depth: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    require (subCnt >= 0 && depth >= 0 && depth <= 12 && outE.Length >= 5)
-    decreases (12 - depth)
+    require (subCnt >= 0 && depth >= 0 && depth <= ast.Kind.Length && outE.Length >= 5)
+    decreases (ast.Kind.Length - depth)
     outE.[feErrSlot FloatErrSlot.Ok] <- 0
     outE.[feErrSlot FloatErrSlot.LoLra] <- 0
     outE.[feErrSlot FloatErrSlot.HiLra] <- 0
     outE.[feErrSlot FloatErrSlot.ErrAtto] <- 0
     outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 0
-    if nid < 0 || depth = 12 then false
+    if nid < 0 || depth = ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -371,7 +349,7 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
             if not (ccParseFloatAttoNode o src tok ast fa) then false
             else
                 let v = fa.[3]
-                if pkAbs v > CC_FLOAT_ERR_MAG_CAP then false
+                if not (pkMagnitudeWithin v CC_FLOAT_ERR_MAG_CAP) then false
                 elif fa.[2] <> 0 then
                     outE.[feErrSlot FloatErrSlot.Ok] <- 1
                     outE.[feErrSlot FloatErrSlot.LoLra] <- v
@@ -394,7 +372,7 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
             let bnd : int array = Array.zeroCreate 8
             ccEvalFloat nid src tok ast ex fEnv fMeta subParamH subArgNode subCnt bnd 0
             if bnd.[0] = 0 || bnd.[2] = 0 then false
-            elif pkAbs bnd.[1] > CC_FLOAT_ERR_MAG_CAP || pkAbs bnd.[3] > CC_FLOAT_ERR_MAG_CAP || bnd.[1] > bnd.[3] then false
+            elif not (pkMagnitudeWithin bnd.[1] CC_FLOAT_ERR_MAG_CAP) || not (pkMagnitudeWithin bnd.[3] CC_FLOAT_ERR_MAG_CAP) || bnd.[1] > bnd.[3] then false
             else
                 outE.[feErrSlot FloatErrSlot.Ok] <- 1
                 outE.[feErrSlot FloatErrSlot.LoLra] <- bnd.[1]
@@ -490,69 +468,81 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                                 true
         else false
 
-/// Correlated 1st-order affine error form layout in `outA.[0..27]`:
-///   [0] = ok (1/0), [1] = loLra, [2] = hiLra, [3] = remAtto (>= 0), [4] = termCnt (0..8), [5] = isExactDyadic (1/0)
-///   [6..13]  = symH.[0..7]   (structural subexpression hash of rounding site)
-///   [14..21] = coeff.[0..7]  (signed integer multiplicity; cancels to 0 on correlated subtraction!)
-///   [22..29] = bnd.[0..7]    (upper bound in atto-units >= 0 for |delta_sym|)
-let literal CC_AFF_LEN = 30
-let literal CC_AFF_MAX_TERMS = 8
+/// A signed multiplicity per resolved rounding site preserves cancellation
+/// even when a subexpression has many independent sources of error.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.identity@0239
+type CcAffine =
+    { mutable Valid: int
+      mutable Lo: int
+      mutable Hi: int
+      mutable Remainder: int
+      mutable Count: int
+      mutable Dyadic: int
+      mutable Symbols: int array
+      mutable Coeffs: int array
+      mutable Bounds: int array }
 
-let ccAffAddTerm (aff: int array) (symH: int) (coeff: int) (bndAtto: int) : bool =
-    require (aff.Length >= CC_AFF_LEN)
-    if bndAtto < 0 then false
+let ccAffine () : CcAffine =
+    { Valid = 0; Lo = 0; Hi = 0; Remainder = 0; Count = 0; Dyadic = 0
+      Symbols = Array.zeroCreate 8; Coeffs = Array.zeroCreate 8; Bounds = Array.zeroCreate 8 }
+
+let ccAffAddTerm (aff: CcAffine) (symH: int) (coeff: int) (bndAtto: int) : bool =
+    if aff.Count < 0 || bndAtto < 0 then false
     elif coeff = 0 || bndAtto = 0 then true
-    elif symH = 0 || pkAbs coeff > 1000000 || bndAtto > 1000000000000 then false
+    elif symH = 0 || not (pkMagnitudeWithin coeff 1000000) || bndAtto > 1000000000000 then false
     else
-        let cnt = ccClampCnt aff.[4] CC_AFF_MAX_TERMS
+        let cnt = max 0 aff.Count
         let mutable hit = -1
         let mutable i = 0
-        while i < cnt && hit < 0 do
+        while i < cnt && hit = -1 do
             invariant (0 <= i && i <= cnt)
             decreases (cnt - i)
-            if aff.[6 + i] = symH then hit <- i
+            if i < 0 || i >= aff.Symbols.Length || i >= aff.Coeffs.Length || i >= aff.Bounds.Length then hit <- -2
+            else
+                if aff.Symbols.[i] = symH then hit <- i
             i <- i + 1
-        if hit >= 0 && hit < CC_AFF_MAX_TERMS then
-            let nc = aff.[14 + hit] + coeff
-            if pkAbs nc > 1000000 then false
+        if hit = -2 then false
+        elif hit >= 0 && hit < aff.Coeffs.Length && hit < aff.Bounds.Length then
+            let nc = aff.Coeffs.[hit] + coeff
+            if not (pkMagnitudeWithin nc 1000000) then false
             else
-                aff.[14 + hit] <- nc
-                if bndAtto > aff.[22 + hit] then aff.[22 + hit] <- bndAtto
+                aff.Coeffs.[hit] <- nc
+                if bndAtto > aff.Bounds.[hit] then aff.Bounds.[hit] <- bndAtto
                 true
-        elif cnt < CC_AFF_MAX_TERMS then
-            aff.[6 + cnt] <- symH
-            aff.[14 + cnt] <- coeff
-            aff.[22 + cnt] <- bndAtto
-            aff.[4] <- cnt + 1
-            true
-        else
-            let prod = pkAbs coeff * bndAtto
-            let nextRem = aff.[3] + prod
-            if nextRem > CC_ATTO_CAP then false
+        elif cnt >= 0 && cnt < 9223372036854775807 / 2 then
+            aff.Symbols <- ccPolyGrow aff.Symbols (cnt + 1)
+            aff.Coeffs <- ccPolyGrow aff.Coeffs (cnt + 1)
+            aff.Bounds <- ccPolyGrow aff.Bounds (cnt + 1)
+            if cnt >= aff.Symbols.Length || cnt >= aff.Coeffs.Length || cnt >= aff.Bounds.Length then false
             else
-                aff.[3] <- nextRem
+                aff.Symbols.[cnt] <- symH
+                aff.Coeffs.[cnt] <- coeff
+                aff.Bounds.[cnt] <- bndAtto
+                aff.Count <- cnt + 1
                 true
+        else false
 
-let ccAffTotalErrAtto (aff: int array) : int =
-    require (aff.Length >= CC_AFF_LEN)
+let ccAffTotalErrAtto (aff: CcAffine) : int =
     ensure fun r -> r >= -1
-    let cnt = ccClampCnt aff.[4] CC_AFF_MAX_TERMS
-    let mutable tot = aff.[3]
-    if tot < 0 || tot > CC_ATTO_CAP then -1
+    let cnt = max 0 aff.Count
+    let mutable tot = aff.Remainder
+    if aff.Count < 0 || tot < 0 || tot > CC_ATTO_CAP then -1
     else
         let mutable ok = true
         let mutable i = 0
         while i < cnt && ok do
             invariant (0 <= i && i <= cnt && 0 <= tot && tot <= CC_ATTO_CAP)
             decreases (cnt - i)
-            let c = pkAbs aff.[14 + i]
-            let b = aff.[22 + i]
-            if c > 1000000 || b < 0 || b > 1000000000000 then ok <- false
-            elif c > 0 && b > 0 then
-                let prod = c * b
-                let nextTot = tot + prod
-                if prod < 0 || nextTot < 0 || nextTot > CC_ATTO_CAP then ok <- false
-                else tot <- nextTot
+            if i < 0 || i >= aff.Symbols.Length || i >= aff.Coeffs.Length || i >= aff.Bounds.Length then ok <- false
+            else
+                let c = pkAbs aff.Coeffs.[i]
+                let b = aff.Bounds.[i]
+                if c > 1000000 || b < 0 || b > 1000000000000 then ok <- false
+                elif c > 0 && b > 0 then
+                    let prod = c * b
+                    let nextTot = tot + prod
+                    if prod < 0 || nextTot < 0 || nextTot > CC_ATTO_CAP then ok <- false
+                    else tot <- nextTot
             i <- i + 1
         if ok then tot else -1
 
@@ -561,11 +551,11 @@ let ccAffTotalErrAtto (aff: int array) : int =
 let ccTryTightenFloatLinearRange (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && subCnt >= 0 && outB.Length >= 2)
     let fv = fEnv.Var
-    let pT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let pT = ccPolyCreate ()
     let pC : int array = Array.zeroCreate 1
     if not (ccFloatPolyBuild nid src tok ast ex subParamH subArgNode subCnt pT pC 0) then false
     else
-        let cnt = ccClampCnt pC.[0] CC_POLY_MAX
+        let cnt = ccClampCnt pC.[0] (pT.Words.Length / 4)
         let mutable ok = true
         let mutable loSum = 0
         let mutable hiSum = 0
@@ -574,43 +564,43 @@ let ccTryTightenFloatLinearRange (nid: int) (src: int array) (tok: TokenSoA) (as
             invariant (0 <= i && i <= cnt)
             decreases (cnt - i)
             let o = i * 4
-            let cf = pT.[o]
-            let h1 = pT.[o + 1]
-            let h2 = pT.[o + 2]
-            let h3 = pT.[o + 3]
-            if cf <> 0 then
-                if h1 <> 0 || h2 <> 0 then ok <- false
-                elif h3 = 0 then
-                    if pkAbs cf > CC_FLOAT_ERR_MAG_CAP then ok <- false
-                    else
-                        loSum <- loSum + cf
-                        hiSum <- hiSum + cf
-                else
-                    // Find variable in `fEnv.Var` matching masked hash `h3`
-                    let vCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.VarCnt] (feTblCap fEnv.VarTbl)
-                    let mutable hitIdx = -1
-                    let mutable vi = 0
-                    while vi < vCnt && hitIdx < 0 do
-                        invariant (0 <= vi && vi <= vCnt)
-                        decreases (vCnt - vi)
-                        let hPos = fv.Hash.[vi] &&& 4611686018427387903
-                        let mh = if hPos = 0 then 1 else hPos
-                        if mh = h3 then hitIdx <- vi
-                        vi <- vi + 1
-                    if hitIdx < 0 || feHasLo fv hitIdx = 0 || feHasHi fv hitIdx = 0 then ok <- false
-                    else
-                        let vLo = fv.Lo.[hitIdx]
-                        let vHi = fv.Hi.[hitIdx]
-                        if vLo > vHi || pkAbs vLo > 100000000 || pkAbs vHi > 100000000 || pkAbs cf > 100000000 then ok <- false
+            if o < 0 || o + 3 >= pT.Words.Length then ok <- false
+            else
+                let cf = pT.Words.[o]
+                let h1 = pT.Words.[o + 1]
+                let h2 = pT.Words.[o + 2]
+                let h3 = pT.Words.[o + 3]
+                if cf <> 0 then
+                    if h1 <> 0 || h2 <> 0 then ok <- false
+                    elif h3 = 0 then
+                        if not (pkMagnitudeWithin cf CC_FLOAT_ERR_MAG_CAP) then ok <- false
                         else
-                            let p1 = (cf * vLo) / LRA_SCALE
-                            let p2 = (cf * vHi) / LRA_SCALE
-                            let tLo = (if p1 < p2 then p1 else p2) - 1
-                            let tHi = (if p1 > p2 then p1 else p2) + 1
-                            loSum <- loSum + tLo
-                            hiSum <- hiSum + tHi
+                            loSum <- loSum + cf
+                            hiSum <- hiSum + cf
+                    else
+                        // Look up the same resolved variable in the fact snapshot.
+                        let vCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.VarCnt] (feTblCap fEnv.VarTbl)
+                        let mutable hitIdx = -1
+                        let mutable vi = 0
+                        while vi < vCnt && hitIdx < 0 do
+                            invariant (0 <= vi && vi <= vCnt)
+                            decreases (vCnt - vi)
+                            if fv.Hash.[vi] = h3 then hitIdx <- vi
+                            vi <- vi + 1
+                        if hitIdx < 0 || feHasLo fv hitIdx = 0 || feHasHi fv hitIdx = 0 then ok <- false
+                        else
+                            let vLo = fv.Lo.[hitIdx]
+                            let vHi = fv.Hi.[hitIdx]
+                            if vLo > vHi || not (pkMagnitudeWithin vLo 100000000) || not (pkMagnitudeWithin vHi 100000000) || not (pkMagnitudeWithin cf 100000000) then ok <- false
+                            else
+                                let p1 = (cf * vLo) / LRA_SCALE
+                                let p2 = (cf * vHi) / LRA_SCALE
+                                let tLo = (if p1 < p2 then p1 else p2) - 1
+                                let tHi = (if p1 > p2 then p1 else p2) + 1
+                                loSum <- loSum + tLo
+                                hiSum <- hiSum + tHi
             i <- i + 1
-        if ok && loSum <= hiSum && pkAbs loSum <= CC_FLOAT_ERR_MAG_CAP && pkAbs hiSum <= CC_FLOAT_ERR_MAG_CAP then
+        if ok && loSum <= hiSum && pkMagnitudeWithin loSum CC_FLOAT_ERR_MAG_CAP && pkMagnitudeWithin hiSum CC_FLOAT_ERR_MAG_CAP then
             outB.[0] <- loSum
             outB.[1] <- hiSum
             true
@@ -618,70 +608,72 @@ let ccTryTightenFloatLinearRange (nid: int) (src: int array) (tok: TokenSoA) (as
 
 /// Wave 5 (Opt 8c): Correlated 1st-order affine IEEE-754 rounding error evaluator.
 /// Identical pure subexpressions share a canonical error symbol so `((x + 0.1) + y) - (x + 0.1)` cancels `delta(x + 0.1)`!
-let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outA: int array) (depth: int) : bool =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && subCnt >= 0 && 0 <= depth && depth <= 12 && outA.Length >= CC_AFF_LEN)
-    decreases (12 - depth)
-    outA.[0] <- 0; outA.[1] <- 0; outA.[2] <- 0; outA.[3] <- 0; outA.[4] <- 0; outA.[5] <- 0
-    if nid < 0 || depth = 12 then false
+let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outA: CcAffine) (depth: int) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && subCnt >= 0 && 0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    outA.Valid <- 0; outA.Lo <- 0; outA.Hi <- 0; outA.Remainder <- 0; outA.Count <- 0; outA.Dyadic <- 0
+    if nid < 0 || depth = ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
-        let symH = ccSymKeyHash nid src tok ast ex subParamH subArgNode subCnt 0
+        let symH = ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0
         if k = (int NodeKind.Float) then
             let fa : int array = Array.zeroCreate 4
             if not (ccParseFloatAttoNode o src tok ast fa) then false
             else
                 let v = fa.[3]
-                if pkAbs v > CC_FLOAT_ERR_MAG_CAP then false
+                if not (pkMagnitudeWithin v CC_FLOAT_ERR_MAG_CAP) then false
                 elif fa.[2] <> 0 then
-                    outA.[0] <- 1; outA.[1] <- v; outA.[2] <- v; outA.[5] <- 1
+                    outA.Valid <- 1; outA.Lo <- v; outA.Hi <- v; outA.Dyadic <- 1
                     true
                 else
                     let hu = ccFloatHalfUlpAtto (pkAbs v)
                     if hu < 0 then false
                     else
                         let err = if hu > 0 then hu else 1
-                        outA.[0] <- 1; outA.[1] <- v; outA.[2] <- v; outA.[5] <- 0
+                        outA.Valid <- 1; outA.Lo <- v; outA.Hi <- v; outA.Dyadic <- 0
                         if symH <> 0 then ccAffAddTerm outA symH 1 err
                         else
-                            outA.[3] <- err
+                            outA.Remainder <- err
                             true
         elif k = (int NodeKind.Var) || k = (int NodeKind.Field) || k = (int NodeKind.Index) then
             let bnd : int array = Array.zeroCreate 8
             ccEvalFloat nid src tok ast ex fEnv fMeta subParamH subArgNode subCnt bnd 0
             if bnd.[0] = 0 || bnd.[2] = 0 then false
-            elif pkAbs bnd.[1] > CC_FLOAT_ERR_MAG_CAP || pkAbs bnd.[3] > CC_FLOAT_ERR_MAG_CAP || bnd.[1] > bnd.[3] then false
+            elif not (pkMagnitudeWithin bnd.[1] CC_FLOAT_ERR_MAG_CAP) || not (pkMagnitudeWithin bnd.[3] CC_FLOAT_ERR_MAG_CAP) || bnd.[1] > bnd.[3] then false
             else
-                outA.[0] <- 1; outA.[1] <- bnd.[1]; outA.[2] <- bnd.[3]; outA.[5] <- 0
+                outA.Valid <- 1; outA.Lo <- bnd.[1]; outA.Hi <- bnd.[3]; outA.Dyadic <- 0
                 true
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
-            let subA : int array = Array.zeroCreate CC_AFF_LEN
+            let subA = ccAffine ()
             if not (ccEvalFloatAffineNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt subA (depth + 1)) then false
             else
-                outA.[0] <- 1
-                outA.[1] <- 0 - subA.[2]
-                outA.[2] <- 0 - subA.[1]
-                outA.[3] <- subA.[3]
-                outA.[4] <- 0
-                outA.[5] <- subA.[5]
-                let sc = ccClampCnt subA.[4] CC_AFF_MAX_TERMS
+                outA.Valid <- 1
+                outA.Lo <- 0 - subA.Hi
+                outA.Hi <- 0 - subA.Lo
+                outA.Remainder <- subA.Remainder
+                outA.Count <- 0
+                outA.Dyadic <- subA.Dyadic
+                let sc = max 0 subA.Count
                 let mutable ok = true
                 let mutable i = 0
                 while i < sc && ok do
                     invariant (0 <= i && i <= sc)
                     decreases (sc - i)
-                    ok <- ccAffAddTerm outA subA.[6 + i] (0 - subA.[14 + i]) subA.[22 + i]
+                    if i < 0 || i >= subA.Symbols.Length || i >= subA.Coeffs.Length || i >= subA.Bounds.Length then ok <- false
+                    else
+                        ok <- ccAffAddTerm outA subA.Symbols.[i] (0 - subA.Coeffs.[i]) subA.Bounds.[i]
                     i <- i + 1
                 ok
         elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus)) then
             let isSub = ast.F1.[o].Idx = (int TokenKind.Minus)
-            let lA : int array = Array.zeroCreate CC_AFF_LEN
-            let rA : int array = Array.zeroCreate CC_AFF_LEN
+            let lA = ccAffine ()
+            let rA = ccAffine ()
             if not (ccEvalFloatAffineNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lA (depth + 1)) then false
             elif not (ccEvalFloatAffineNode ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rA (depth + 1)) then false
             else
-                let mutable loR = if isSub then lA.[1] - rA.[2] else lA.[1] + rA.[1]
-                let mutable hiR = if isSub then lA.[2] - rA.[1] else lA.[2] + rA.[2]
+                let mutable loR = if isSub then lA.Lo - rA.Hi else lA.Lo + rA.Lo
+                let mutable hiR = if isSub then lA.Hi - rA.Lo else lA.Hi + rA.Hi
                 // Tighten real range via linear algebraic cancellation (e.g. `((x + 0.1) + y) - (x + 0.1) = y`)!
                 let tightB : int array = Array.zeroCreate 2
                 if isSub && ccTryTightenFloatLinearRange nid src tok ast ex fEnv fMeta subParamH subArgNode subCnt tightB then
@@ -691,55 +683,59 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                 let absHi = pkAbs hiR
                 let maxMag = if absLo > absHi then absLo else absHi
                 if loR > hiR || maxMag + 1 > CC_FLOAT_ERR_MAG_CAP then false
-                elif lA.[5] <> 0 && rA.[5] <> 0 && loR = hiR && (pkAbs loR % 15625) = 0 then
-                    outA.[0] <- 1; outA.[1] <- loR; outA.[2] <- hiR; outA.[5] <- 1
+                elif lA.Dyadic <> 0 && rA.Dyadic <> 0 && loR = hiR && (pkAbs loR % 15625) = 0 then
+                    outA.Valid <- 1; outA.Lo <- loR; outA.Hi <- hiR; outA.Dyadic <- 1
                     true
                 else
                     // Conservative +1 LRA tick (`1e-6`) absorbs rounding-induced binade crossing on `halfUlp`!
                     let hu = ccFloatHalfUlpAtto (maxMag + 1)
                     if hu < 0 then false
                     else
-                        let remSum = lA.[3] + rA.[3]
+                        let remSum = lA.Remainder + rA.Remainder
                         if remSum > CC_ATTO_CAP then false
                         else
-                            outA.[0] <- 1; outA.[1] <- loR; outA.[2] <- hiR; outA.[3] <- remSum; outA.[4] <- 0; outA.[5] <- 0
-                            let lc = ccClampCnt lA.[4] CC_AFF_MAX_TERMS
-                            let rc = ccClampCnt rA.[4] CC_AFF_MAX_TERMS
+                            outA.Valid <- 1; outA.Lo <- loR; outA.Hi <- hiR; outA.Remainder <- remSum; outA.Count <- 0; outA.Dyadic <- 0
+                            let lc = max 0 lA.Count
+                            let rc = max 0 rA.Count
                             let mutable ok = true
                             let mutable i = 0
                             while i < lc && ok do
                                 invariant (0 <= i && i <= lc)
                                 decreases (lc - i)
-                                ok <- ccAffAddTerm outA lA.[6 + i] lA.[14 + i] lA.[22 + i]
+                                if i < 0 || i >= lA.Symbols.Length || i >= lA.Coeffs.Length || i >= lA.Bounds.Length then ok <- false
+                                else
+                                    ok <- ccAffAddTerm outA lA.Symbols.[i] lA.Coeffs.[i] lA.Bounds.[i]
                                 i <- i + 1
                             let mutable j = 0
                             while j < rc && ok do
                                 invariant (0 <= j && j <= rc)
                                 decreases (rc - j)
-                                let sc = if isSub then 0 - rA.[14 + j] else rA.[14 + j]
-                                ok <- ccAffAddTerm outA rA.[6 + j] sc rA.[22 + j]
+                                if j < 0 || j >= rA.Symbols.Length || j >= rA.Coeffs.Length || j >= rA.Bounds.Length then ok <- false
+                                else
+                                    let sc = if isSub then 0 - rA.Coeffs.[j] else rA.Coeffs.[j]
+                                    ok <- ccAffAddTerm outA rA.Symbols.[j] sc rA.Bounds.[j]
                                 j <- j + 1
                             if ok && hu > 0 then
                                 if symH <> 0 then ok <- ccAffAddTerm outA symH 1 hu
-                                elif outA.[3] + hu <= CC_ATTO_CAP then outA.[3] <- outA.[3] + hu
+                                elif outA.Remainder + hu <= CC_ATTO_CAP then outA.Remainder <- outA.Remainder + hu
                                 else ok <- false
                             ok
         elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Star) then
-            let lA : int array = Array.zeroCreate CC_AFF_LEN
-            let rA : int array = Array.zeroCreate CC_AFF_LEN
+            let lA = ccAffine ()
+            let rA = ccAffine ()
             if not (ccEvalFloatAffineNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lA (depth + 1)) then false
             elif not (ccEvalFloatAffineNode ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rA (depth + 1)) then false
             else
                 let errL = ccAffTotalErrAtto lA
                 let errR = ccAffTotalErrAtto rA
-                let maxL = if pkAbs lA.[1] > pkAbs lA.[2] then pkAbs lA.[1] else pkAbs lA.[2]
-                let maxR = if pkAbs rA.[1] > pkAbs rA.[2] then pkAbs rA.[1] else pkAbs rA.[2]
+                let maxL = if pkAbs lA.Lo > pkAbs lA.Hi then pkAbs lA.Lo else pkAbs lA.Hi
+                let maxR = if pkAbs rA.Lo > pkAbs rA.Hi then pkAbs rA.Lo else pkAbs rA.Hi
                 if errL < 0 || errR < 0 || maxL > 100000000 || maxR > 100000000 || errL > 1000000000 || errR > 1000000000 then false
                 else
-                    let p1 = (lA.[1] * rA.[1]) / LRA_SCALE
-                    let p2 = (lA.[1] * rA.[2]) / LRA_SCALE
-                    let p3 = (lA.[2] * rA.[1]) / LRA_SCALE
-                    let p4 = (lA.[2] * rA.[2]) / LRA_SCALE
+                    let p1 = (lA.Lo * rA.Lo) / LRA_SCALE
+                    let p2 = (lA.Lo * rA.Hi) / LRA_SCALE
+                    let p3 = (lA.Hi * rA.Lo) / LRA_SCALE
+                    let p4 = (lA.Hi * rA.Hi) / LRA_SCALE
                     let mutable loR = p1
                     let mutable hiR = p1
                     if p2 < loR then loR <- p2
@@ -763,11 +759,11 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                             let totRem = t1 + t2 + t3
                             if totRem > CC_ATTO_CAP then false
                             else
-                                outA.[0] <- 1; outA.[1] <- loR; outA.[2] <- hiR; outA.[3] <- totRem; outA.[4] <- 0; outA.[5] <- 0
+                                outA.Valid <- 1; outA.Lo <- loR; outA.Hi <- hiR; outA.Remainder <- totRem; outA.Count <- 0; outA.Dyadic <- 0
                                 if hu > 0 then
                                     if symH <> 0 then ccAffAddTerm outA symH 1 hu
-                                    elif outA.[3] + hu <= CC_ATTO_CAP then
-                                        outA.[3] <- outA.[3] + hu
+                                    elif outA.Remainder + hu <= CC_ATTO_CAP then
+                                        outA.Remainder <- outA.Remainder + hu
                                         true
                                     else false
                                 else true
@@ -787,8 +783,8 @@ let ccEvalFloatErrorBound (aN: int) (bN: int) (epsN: int) (isStrict: bool) (src:
         if not (ccParseFloatAttoNode epsN src tok ast epsA) || epsA.[1] < 0 then (int ProofOutcome.Unsettled)
         else
             let epsAtto = epsA.[1]
-            let aAff : int array = Array.zeroCreate CC_AFF_LEN
-            let bAff : int array = Array.zeroCreate CC_AFF_LEN
+            let aAff = ccAffine ()
+            let bAff = ccAffine ()
             if not (ccEvalFloatAffineNode aN src tok ast ex fEnv fMeta subParamH subArgNode subCnt aAff 0) then (int ProofOutcome.Unsettled)
             elif not (ccEvalFloatAffineNode bN src tok ast ex fEnv fMeta subParamH subArgNode subCnt bAff 0) then (int ProofOutcome.Unsettled)
             else
@@ -796,31 +792,35 @@ let ccEvalFloatErrorBound (aN: int) (bN: int) (epsN: int) (isStrict: bool) (src:
                 let mutable realGapAtto = 0
                 let mutable gapOk = true
                 if not realEq then
-                    let d1 = pkAbs (aAff.[1] - bAff.[2])
-                    let d2 = pkAbs (aAff.[2] - bAff.[1])
+                    let d1 = pkAbs (aAff.Lo - bAff.Hi)
+                    let d2 = pkAbs (aAff.Hi - bAff.Lo)
                     let gapLra = if d1 > d2 then d1 else d2
                     if gapLra > 1000 then gapOk <- false
                     else realGapAtto <- gapLra * CC_ATTO_SCALE_PER_LRA
                 if not gapOk then (int ProofOutcome.Unsettled)
                 else
                     // Subtract correlated affine error forms (`aAff - bAff`) to cancel shared rounding sites!
-                    let diffAff : int array = Array.zeroCreate CC_AFF_LEN
-                    diffAff.[3] <- aAff.[3] + bAff.[3]
-                    diffAff.[4] <- 0
-                    let ac = ccClampCnt aAff.[4] CC_AFF_MAX_TERMS
-                    let bc = ccClampCnt bAff.[4] CC_AFF_MAX_TERMS
-                    let mutable okAff = diffAff.[3] <= CC_ATTO_CAP
+                    let diffAff = ccAffine ()
+                    diffAff.Remainder <- aAff.Remainder + bAff.Remainder
+                    diffAff.Count <- 0
+                    let ac = max 0 aAff.Count
+                    let bc = max 0 bAff.Count
+                    let mutable okAff = diffAff.Remainder <= CC_ATTO_CAP
                     let mutable i = 0
                     while i < ac && okAff do
                         invariant (0 <= i && i <= ac)
                         decreases (ac - i)
-                        okAff <- ccAffAddTerm diffAff aAff.[6 + i] aAff.[14 + i] aAff.[22 + i]
+                        if i < 0 || i >= aAff.Symbols.Length || i >= aAff.Coeffs.Length || i >= aAff.Bounds.Length then okAff <- false
+                        else
+                            okAff <- ccAffAddTerm diffAff aAff.Symbols.[i] aAff.Coeffs.[i] aAff.Bounds.[i]
                         i <- i + 1
                     let mutable j = 0
                     while j < bc && okAff do
                         invariant (0 <= j && j <= bc)
                         decreases (bc - j)
-                        okAff <- ccAffAddTerm diffAff bAff.[6 + j] (0 - bAff.[14 + j]) bAff.[22 + j]
+                        if j < 0 || j >= bAff.Symbols.Length || j >= bAff.Coeffs.Length || j >= bAff.Bounds.Length then okAff <- false
+                        else
+                            okAff <- ccAffAddTerm diffAff bAff.Symbols.[j] (0 - bAff.Coeffs.[j]) bAff.Bounds.[j]
                         j <- j + 1
                     let affErr = if okAff then ccAffTotalErrAtto diffAff else -1
                     if affErr < 0 then (int ProofOutcome.Unsettled)

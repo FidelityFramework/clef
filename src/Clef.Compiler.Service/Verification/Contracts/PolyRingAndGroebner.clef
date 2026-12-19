@@ -50,9 +50,9 @@ let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
         let isStrict = op = (int TokenKind.Gt) || op = (int TokenKind.Lt)
         let posN = if op = (int TokenKind.Ge) || op = (int TokenKind.Gt) then lN else rN
         let negN = if op = (int TokenKind.Ge) || op = (int TokenKind.Gt) then rN else lN
-        let pT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let pT = ccPolyCreate ()
         let pC : int array = Array.zeroCreate 1
-        let nT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let nT = ccPolyCreate ()
         let nC : int array = Array.zeroCreate 1
         if not (ccFloatPolyBuild posN src tok ast ex subParamH subArgNode subCnt pT pC 0) then (int ProofOutcome.Unsettled)
         elif not (ccFloatPolyBuild negN src tok ast ex subParamH subArgNode subCnt nT nC 0) then (int ProofOutcome.Unsettled)
@@ -61,7 +61,9 @@ let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
             let mutable j = 0
             while j < nC.[0] && ok do
                 let ro = j * 4
-                ok <- ccPolyAddTerm pT pC (0 - nT.[ro]) nT.[ro + 1] nT.[ro + 2] nT.[ro + 3]
+                if ro < 0 || ro + 3 >= nT.Words.Length then ok <- false
+                else
+                    ok <- ccPolyAddTerm pT pC (0 - nT.Words.[ro]) nT.Words.[ro + 1] nT.Words.[ro + 2] nT.Words.[ro + 3]
                 j <- j + 1
             if not ok then (int ProofOutcome.Unsettled)
             else
@@ -75,38 +77,40 @@ let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
                 let mutable i = 0
                 while i < cnt && safe do
                     let o = i * 4
-                    let c = pT.[o]
-                    let h1 = pT.[o + 1]
-                    let h2 = pT.[o + 2]
-                    let h3 = pT.[o + 3]
-                    if c <> 0 then
-                        if h1 <> 0 || pkAbs c > CC_FQUAD_COEFF_LIM then
-                            safe <- false
-                        elif h2 = 0 && h3 = 0 then
-                            c0 <- c
-                        else
-                            if not (h2 <> 0 && h2 = h3 && c > 0) then
-                                allPureSqNonNeg <- false
-                            if h2 <> 0 then
-                                if nVars = 0 then
-                                    v0 <- h2
-                                    nVars <- 1
-                                elif h2 <> v0 then
-                                    if nVars = 1 then
-                                        v1 <- h2
-                                        nVars <- 2
-                                    elif h2 <> v1 then
-                                        nVars <- 3
-                            if h3 <> 0 then
-                                if nVars = 0 then
-                                    v0 <- h3
-                                    nVars <- 1
-                                elif h3 <> v0 then
-                                    if nVars = 1 then
-                                        v1 <- h3
-                                        nVars <- 2
-                                    elif h3 <> v1 then
-                                        nVars <- 3
+                    if o < 0 || o + 3 >= pT.Words.Length then safe <- false
+                    else
+                        let c = pT.Words.[o]
+                        let h1 = pT.Words.[o + 1]
+                        let h2 = pT.Words.[o + 2]
+                        let h3 = pT.Words.[o + 3]
+                        if c <> 0 then
+                            if h1 <> 0 || not (pkMagnitudeWithin c CC_FQUAD_COEFF_LIM) then
+                                safe <- false
+                            elif h2 = 0 && h3 = 0 then
+                                c0 <- c
+                            else
+                                if not (h2 <> 0 && h2 = h3 && c > 0) then
+                                    allPureSqNonNeg <- false
+                                if h2 <> 0 then
+                                    if nVars = 0 then
+                                        v0 <- h2
+                                        nVars <- 1
+                                    elif h2 <> v0 then
+                                        if nVars = 1 then
+                                            v1 <- h2
+                                            nVars <- 2
+                                        elif h2 <> v1 then
+                                            nVars <- 3
+                                if h3 <> 0 then
+                                    if nVars = 0 then
+                                        v0 <- h3
+                                        nVars <- 1
+                                    elif h3 <> v0 then
+                                        if nVars = 1 then
+                                            v1 <- h3
+                                            nVars <- 2
+                                        elif h3 <> v1 then
+                                            nVars <- 3
                     i <- i + 1
                 if not safe then (int ProofOutcome.Unsettled)
                 elif allPureSqNonNeg && c0 >= 0 then
@@ -117,14 +121,16 @@ let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
                     let mutable k = 0
                     while k < cnt do
                         let o = k * 4
-                        let cf = pT.[o]
-                        let h2 = pT.[o + 2]
-                        let h3 = pT.[o + 3]
-                        if cf <> 0 then
-                            if h2 = v0 && h3 = v0 then a <- cf
-                            elif h2 = 0 && h3 = v0 then b <- cf
+                        if o < 0 || o + 3 >= pT.Words.Length then safe <- false
+                        else
+                            let cf = pT.Words.[o]
+                            let h2 = pT.Words.[o + 2]
+                            let h3 = pT.Words.[o + 3]
+                            if cf <> 0 then
+                                if h2 = v0 && h3 = v0 then a <- cf
+                                elif h2 = 0 && h3 = v0 then b <- cf
                         k <- k + 1
-                    if a > 0 && pkAbs a <= CC_FQUAD_COEFF_LIM && pkAbs b <= CC_FQUAD_COEFF_LIM && pkAbs c0 <= CC_FQUAD_COEFF_LIM then
+                    if safe && a > 0 && pkMagnitudeWithin a CC_FQUAD_COEFF_LIM && pkMagnitudeWithin b CC_FQUAD_COEFF_LIM && pkMagnitudeWithin c0 CC_FQUAD_COEFF_LIM then
                         let disc = b * b - 4 * a * c0
                         if disc < 0 then (int ProofOutcome.Proved)
                         elif disc <= 0 && not isStrict then (int ProofOutcome.Proved)
@@ -139,18 +145,20 @@ let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
                     let mutable k = 0
                     while k < cnt do
                         let o = k * 4
-                        let cf = pT.[o]
-                        let h2 = pT.[o + 2]
-                        let h3 = pT.[o + 3]
-                        if cf <> 0 then
-                            if h2 = v0 && h3 = v0 then a <- cf
-                            elif h2 = v1 && h3 = v1 then c <- cf
-                            elif (h2 = v0 && h3 = v1) || (h2 = v1 && h3 = v0) then b <- cf
-                            elif h2 = 0 && h3 = v0 then d <- cf
-                            elif h2 = 0 && h3 = v1 then e <- cf
+                        if o < 0 || o + 3 >= pT.Words.Length then safe <- false
+                        else
+                            let cf = pT.Words.[o]
+                            let h2 = pT.Words.[o + 2]
+                            let h3 = pT.Words.[o + 3]
+                            if cf <> 0 then
+                                if h2 = v0 && h3 = v0 then a <- cf
+                                elif h2 = v1 && h3 = v1 then c <- cf
+                                elif (h2 = v0 && h3 = v1) || (h2 = v1 && h3 = v0) then b <- cf
+                                elif h2 = 0 && h3 = v0 then d <- cf
+                                elif h2 = 0 && h3 = v1 then e <- cf
                         k <- k + 1
-                    if d = 0 && e = 0 && a > 0 && c > 0 && c0 >= 0 &&
-                       pkAbs a <= CC_FQUAD_COEFF_LIM && pkAbs b <= CC_FQUAD_COEFF_LIM && pkAbs c <= CC_FQUAD_COEFF_LIM then
+                    if safe && d = 0 && e = 0 && a > 0 && c > 0 && c0 >= 0 &&
+                       pkMagnitudeWithin a CC_FQUAD_COEFF_LIM && pkMagnitudeWithin b CC_FQUAD_COEFF_LIM && pkMagnitudeWithin c CC_FQUAD_COEFF_LIM then
                         let disc = b * b - 4 * a * c
                         if disc <= 0 && (not isStrict || c0 > 0) then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
                     else
@@ -171,15 +179,15 @@ let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
                         let cS = if swapXY then aN0 else cN0
                         let dS = if swapXY then eN0 else dN0
                         let eS = if swapXY then dN0 else eN0
-                        if aS > 0 && pkAbs aS <= 1000 && pkAbs bN0 <= 1000 && pkAbs cS <= 1000 &&
-                           pkAbs dS <= 1000 && pkAbs eS <= 1000 && pkAbs c0N <= 1000 then
+                        if aS > 0 && pkMagnitudeWithin aS 1000 && pkMagnitudeWithin bN0 1000 && pkMagnitudeWithin cS 1000 &&
+                           pkMagnitudeWithin dS 1000 && pkMagnitudeWithin eS 1000 && pkMagnitudeWithin c0N 1000 then
                             let a2 = 4 * aS * cS - bN0 * bN0
                             let b2 = 4 * aS * eS - 2 * bN0 * dS
                             let c2 = 4 * aS * c0N - dS * dS
                             if a2 = 0 && b2 = 0 then
                                 if c2 > 0 || (c2 >= 0 && not isStrict) then (int ProofOutcome.Proved)
                                 else (int ProofOutcome.Unsettled)
-                            elif a2 > 0 && pkAbs a2 <= 5000000 && pkAbs b2 <= 5000000 && pkAbs c2 <= 5000000 then
+                            elif a2 > 0 && pkMagnitudeWithin a2 5000000 && pkMagnitudeWithin b2 5000000 && pkMagnitudeWithin c2 5000000 then
                                 let disc2 = b2 * b2 - 4 * a2 * c2
                                 if disc2 < 0 || (disc2 <= 0 && not isStrict) then (int ProofOutcome.Proved)
                                 else (int ProofOutcome.Unsettled)
@@ -232,11 +240,11 @@ let ccEvalFloatCubicInterval (a3: int) (a2: int) (a1: int) (uLo: int) (uHi: int)
     else ccMulIntervalLra r1b r1a uLo uHi outB
 
 /// Collect up to 2 distinct scalar variables `(vPos, vRaw)` from arithmetic polynomial expression `nid`.
-/// Maps masked positive polynomial hash `vPos` back to raw `fEnv` key hash `vRaw`.
+/// Collect the full keys of variables appearing in the polynomial.
 let rec ccCollectPolyVarMap (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (vPos: int array) (vRaw: int array) (vCnt: int array) (depth: int) : bool =
-    require (subCnt >= 0 && depth >= 0 && depth <= 14 && vPos.Length >= 2 && vRaw.Length >= 2 && vCnt.Length >= 1)
-    decreases (14 - depth)
-    if nid < 0 || depth = 14 then false
+    require (subCnt >= 0 && depth >= 0 && depth <= ast.Kind.Length && vPos.Length >= 2 && vRaw.Length >= 2 && vCnt.Length >= 1)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || depth = ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -250,8 +258,7 @@ let rec ccCollectPolyVarMap (nid: int) (src: int array) (tok: TokenSoA) (ast: As
             let kh = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
             if kh = 0 then false
             else
-                let hp0 = kh &&& 4611686018427387903
-                let hp = if hp0 = 0 then 1 else hp0
+                let hp = kh
                 let c = vCnt.[0]
                 if c >= 1 && vPos.[0] = hp then true
                 elif c >= 2 && vPos.[1] = hp then true
@@ -272,10 +279,9 @@ let rec ccCollectPolyVarMap (nid: int) (src: int array) (tok: TokenSoA) (ast: As
 /// Writes `[exactMax, exactMax]` into `outR.[0..1]`; returns `false` on overflow.
 let ccExactPolyVarMaxInt (a3: int) (a2: int) (a1: int) (lo: int) (hi: int) (outR: int array) : bool =
     require (lo <= hi && outR.Length >= 2)
-    let m = if pkAbs lo > pkAbs hi then pkAbs lo else pkAbs hi
     let safe =
-        if a3 <> 0 then m <= 50000 && pkAbs a3 <= 10000 && pkAbs a2 <= 10000000 && pkAbs a1 <= 1000000000
-        else m <= 1000000 && pkAbs a2 <= 1000000 && pkAbs a1 <= 1000000000
+        if a3 <> 0 then lo >= -50000 && hi <= 50000 && pkMagnitudeWithin a3 10000 && pkMagnitudeWithin a2 10000000 && pkMagnitudeWithin a1 1000000000
+        else lo >= -1000000 && hi <= 1000000 && pkMagnitudeWithin a2 1000000 && pkMagnitudeWithin a1 1000000000
     if not safe then false
     else
         let vLo = ((a3 * lo + a2) * lo + a1) * lo
@@ -284,7 +290,7 @@ let ccExactPolyVarMaxInt (a3: int) (a2: int) (a1: int) (lo: int) (hi: int) (outR
         let cands : int array = Array.zeroCreate 12
         let mutable cc = 0
         if a3 = 0 && a2 <> 0 then
-            let q = (0 - a1) / (2 * a2)
+            let q = (0 - a1) / 2 / a2
             cands.[0] <- q - 1
             cands.[1] <- q
             cands.[2] <- q + 1
@@ -293,7 +299,7 @@ let ccExactPolyVarMaxInt (a3: int) (a2: int) (a1: int) (lo: int) (hi: int) (outR
             let A = 3 * a3
             let B = 2 * a2
             let C = a1
-            let xInf = (0 - B) / (2 * A)
+            let xInf = (0 - B) / 6 / a3
             cands.[0] <- xInf - 1
             cands.[1] <- xInf
             cands.[2] <- xInf + 1
@@ -356,8 +362,8 @@ let ccExactPolyVarMaxInt (a3: int) (a2: int) (a1: int) (lo: int) (hi: int) (outR
 /// over real `x in [lo/S, hi/S]` (`S = LRA_SCALE`). Exact zero-slack vertex for quadratics, 1e-6 micro-bracket for cubics.
 let ccExactPolyVarMaxFloat (a3: int) (a2: int) (a1: int) (lo: int) (hi: int) (outR: int array) : bool =
     require (lo <= hi && outR.Length >= 2)
-    if pkAbs lo > CC_POLYBOX_FLT_LIM || pkAbs hi > CC_POLYBOX_FLT_LIM ||
-       pkAbs a3 > CC_POLYBOX_FLT_LIM || pkAbs a2 > CC_POLYBOX_FLT_LIM || pkAbs a1 > CC_POLYBOX_FLT_LIM then
+    if not (pkMagnitudeWithin lo CC_POLYBOX_FLT_LIM) || not (pkMagnitudeWithin hi CC_POLYBOX_FLT_LIM) ||
+       not (pkMagnitudeWithin a3 CC_POLYBOX_FLT_LIM) || not (pkMagnitudeWithin a2 CC_POLYBOX_FLT_LIM) || not (pkMagnitudeWithin a1 CC_POLYBOX_FLT_LIM) then
         false
     else
         let ev : int array = Array.zeroCreate 2
@@ -404,10 +410,10 @@ let ccExactPolyVarMaxFloat (a3: int) (a2: int) (a1: int) (lo: int) (hi: int) (ou
             let Ap = A0 / g
             let Bp = B0 / g
             let Cp = C0 / g
-            if Ap = 0 || pkAbs Ap > 20000 || pkAbs Bp > 20000 || pkAbs Cp > 20000 then false
+            if Ap = 0 || not (pkMagnitudeWithin Ap 20000) || not (pkMagnitudeWithin Bp 20000) || not (pkMagnitudeWithin Cp 20000) then false
             else
                 let S2 = 1000000000000
-                let uInf = (0 - Bp * LRA_SCALE) / (2 * Ap)
+                let uInf = (0 - Bp * LRA_SCALE) / 2 / Ap
                 // Cover inflection micro-box `[uInf - 1, uInf + 1] cap [lo, hi]`
                 let iLo = if lo > uInf - 1 then lo else uInf - 1
                 let iHi = if hi < uInf + 1 then hi else uInf + 1
@@ -511,9 +517,9 @@ let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (isFloat: bool) (src: int 
                         let isStrict = op = (int TokenKind.Lt) || op = (int TokenKind.Gt)
                         let posN = if op = (int TokenKind.Le) || op = (int TokenKind.Lt) then lN else rN
                         let negN = if op = (int TokenKind.Le) || op = (int TokenKind.Lt) then rN else lN
-                        let pT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+                        let pT = ccPolyCreate ()
                         let pC : int array = Array.zeroCreate 1
-                        let nT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+                        let nT = ccPolyCreate ()
                         let nC : int array = Array.zeroCreate 1
                         let builtPos =
                             if isFloat then ccFloatPolyBuild posN src tok ast ex subParamH subArgNode subCnt pT pC 0
@@ -528,7 +534,9 @@ let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (isFloat: bool) (src: int 
                             let mutable j = 0
                             while j < nC.[0] && ok do
                                 let ro = j * 4
-                                ok <- ccPolyAddTerm pT pC (0 - nT.[ro]) nT.[ro + 1] nT.[ro + 2] nT.[ro + 3]
+                                if ro < 0 || ro + 3 >= nT.Words.Length then ok <- false
+                                else
+                                    ok <- ccPolyAddTerm pT pC (0 - nT.Words.[ro]) nT.Words.[ro + 1] nT.Words.[ro + 2] nT.Words.[ro + 3]
                                 j <- j + 1
                             if not ok then (int ProofOutcome.Unsettled)
                             else
@@ -547,19 +555,21 @@ let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (isFloat: bool) (src: int 
                                 let mutable i = 0
                                 while i < cnt && separable do
                                     let toff = i * 4
-                                    let cf = pT.[toff]
-                                    let h1 = pT.[toff + 1]
-                                    let h2 = pT.[toff + 2]
-                                    let h3 = pT.[toff + 3]
-                                    if cf <> 0 then
-                                        if h1 = 0 && h2 = 0 && h3 = 0 then c0 <- cf
-                                        elif h1 = 0 && h2 = 0 && h3 = vp0 then a1 <- cf
-                                        elif h1 = 0 && h2 = vp0 && h3 = vp0 then a2 <- cf
-                                        elif h1 = vp0 && h2 = vp0 && h3 = vp0 then a3 <- cf
-                                        elif nv = 2 && h1 = 0 && h2 = 0 && h3 = vp1 then b1 <- cf
-                                        elif nv = 2 && h1 = 0 && h2 = vp1 && h3 = vp1 then b2 <- cf
-                                        elif nv = 2 && h1 = vp1 && h2 = vp1 && h3 = vp1 then b3 <- cf
-                                        else separable <- false
+                                    if toff < 0 || toff + 3 >= pT.Words.Length then separable <- false
+                                    else
+                                        let cf = pT.Words.[toff]
+                                        let h1 = pT.Words.[toff + 1]
+                                        let h2 = pT.Words.[toff + 2]
+                                        let h3 = pT.Words.[toff + 3]
+                                        if cf <> 0 then
+                                            if h1 = 0 && h2 = 0 && h3 = 0 then c0 <- cf
+                                            elif h1 = 0 && h2 = 0 && h3 = vp0 then a1 <- cf
+                                            elif h1 = 0 && h2 = vp0 && h3 = vp0 then a2 <- cf
+                                            elif h1 = vp0 && h2 = vp0 && h3 = vp0 then a3 <- cf
+                                            elif nv = 2 && h1 = 0 && h2 = 0 && h3 = vp1 then b1 <- cf
+                                            elif nv = 2 && h1 = 0 && h2 = vp1 && h3 = vp1 then b2 <- cf
+                                            elif nv = 2 && h1 = vp1 && h2 = vp1 && h3 = vp1 then b3 <- cf
+                                            else separable <- false
                                     i <- i + 1
                                 if not separable then (int ProofOutcome.Unsettled)
                                 else
@@ -589,48 +599,56 @@ let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (isFloat: bool) (src: int 
                                             elif maxWitLo > 0 then (int ProofOutcome.Refuted)
                                             else (int ProofOutcome.Unsettled)
 
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.equivalence@0239
 /// Universal bitwise AC/idempotent/identity normalizer (`|||`, `&&&`, `^^^`) for `TK_EQ`.
-let rec ccBitCollect (nid: int) (bitOp: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (atoms: int array) (cntBox: int array) (constBox: int array) (depth: int) : bool =
+let ccBitCollect (nid: int) (bitOp: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (state: int array) : int array =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    require (subCnt >= 0 && depth >= 0)
-    if nid < 0 || depth > ast.Kind.Length then false
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Binop) && ast.F1.[o].Idx = bitOp then
-            ccBitCollect ast.F2.[o].Idx bitOp src tok ast ex fEnv fMeta subParamH subArgNode subCnt atoms cntBox constBox (depth + 1)
-            && ccBitCollect ast.F3.[o].Idx bitOp src tok ast ex fEnv fMeta subParamH subArgNode subCnt atoms cntBox constBox (depth + 1)
+    require (subCnt >= 0 && state.Length >= 2)
+    let mutable pending : int array = Array.zeroCreate 16
+    let mutable atoms : int array = Array.zeroCreate 16
+    let mutable top = 1
+    let mutable cnt = 0
+    let mutable ok = true
+    pending.[0] <- nid
+    while top > 0 && ok do
+        top <- top - 1
+        let o = pending.[top]
+        if o < 0 || o >= ast.Kind.Length then ok <- false
+        elif ast.Kind.[o] = NodeKind.Binop && ast.F1.[o].Idx = bitOp then
+            if top + 2 > pending.Length then
+                let more : int array = Array.zeroCreate (2 * pending.Length)
+                Array.blit pending 0 more 0 top
+                pending <- more
+            pending.[top] <- ast.F3.[o].Idx
+            pending.[top + 1] <- ast.F2.[o].Idx
+            top <- top + 2
         else
             let bnd : int array = Array.zeroCreate 8
-            ccEvalArith nid src tok ast fEnv fMeta subParamH subArgNode subCnt bnd 0
+            ccEvalArith o src tok ast fEnv fMeta subParamH subArgNode subCnt bnd 0
             if bnd.[0] <> 0 && bnd.[2] <> 0 && bnd.[1] = bnd.[3] then
                 let cv = bnd.[1]
-                if bitOp = (int TokenKind.Bor) then constBox.[0] <- constBox.[0] ||| cv
-                elif bitOp = (int TokenKind.Band) then constBox.[0] <- constBox.[0] &&& cv
-                else constBox.[0] <- constBox.[0] ^^^ cv
-                true
+                if bitOp = int TokenKind.Bor then state.[1] <- state.[1] ||| cv
+                elif bitOp = int TokenKind.Band then state.[1] <- state.[1] &&& cv
+                else state.[1] <- state.[1] ^^^ cv
             else
-                let h = ccSymKeyHash nid src tok ast ex subParamH subArgNode subCnt 0
-                if h = 0 then false
+                let h = ccSymbolicValue o src tok ast ex subParamH subArgNode subCnt 0
+                if h = 0 then ok <- false
                 else
-                    // Idempotence (`a ||| a = a`, `a &&& a = a`) and self-inverse (`a ^^^ a = 0`)
-                    let cnt = cntBox.[0]
                     let mutable i = 0
-                    let mutable found = -1
-                    while i < cnt && found < 0 do
-                        if atoms.[i] = h then found <- i
-                        i <- i + 1
-                    if found >= 0 then
-                        if bitOp = (int TokenKind.Bxor) then
-                            atoms.[found] <- atoms.[cnt - 1]
-                            cntBox.[0] <- cnt - 1
-                        true
-                    elif cnt < 16 then
+                    while i < cnt && i < atoms.Length && atoms.[i] <> h do i <- i + 1
+                    if i < cnt then
+                        if bitOp = int TokenKind.Bxor then
+                            atoms.[i] <- atoms.[cnt - 1]
+                            cnt <- cnt - 1
+                    else
+                        if cnt = atoms.Length then
+                            let more : int array = Array.zeroCreate (2 * atoms.Length)
+                            Array.blit atoms 0 more 0 cnt
+                            atoms <- more
                         atoms.[cnt] <- h
-                        cntBox.[0] <- cnt + 1
-                        true
-                    else false
-
+                        cnt <- cnt + 1
+    state.[0] <- if ok then cnt else -1
+    atoms
 let ccBitwiseEqual (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     let mutable bitOp = -1
@@ -638,23 +656,20 @@ let ccBitwiseEqual (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: As
         bitOp <- ast.F1.[lN].Idx
     elif rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Binop) && (ast.F1.[rN].Idx = (int TokenKind.Bor) || ast.F1.[rN].Idx = (int TokenKind.Band) || ast.F1.[rN].Idx = (int TokenKind.Bxor)) then
         bitOp <- ast.F1.[rN].Idx
-    if bitOp < 0 then false
+    if bitOp < 0 || subCnt < 0 then false
     else
-        let lA : int array = Array.zeroCreate 16
-        let lC : int array = Array.zeroCreate 1
-        let lK : int array = Array.zeroCreate 1
-        let rA : int array = Array.zeroCreate 16
-        let rC : int array = Array.zeroCreate 1
-        let rK : int array = Array.zeroCreate 1
-        let idVal = if bitOp = (int TokenKind.Band) then -1 else 0
-        lK.[0] <- idVal
-        rK.[0] <- idVal
-        if not (ccBitCollect lN bitOp src tok ast ex fEnv fMeta subParamH subArgNode subCnt lA lC lK 0) then false
-        elif not (ccBitCollect rN bitOp src tok ast ex fEnv fMeta subParamH subArgNode subCnt rA rC rK 0) then false
+        let lC : int array = Array.zeroCreate 2
+        let rC : int array = Array.zeroCreate 2
+        let idVal = if bitOp = int TokenKind.Band then -1 else 0
+        lC.[1] <- idVal
+        rC.[1] <- idVal
+        let lA = ccBitCollect lN bitOp src tok ast ex fEnv fMeta subParamH subArgNode subCnt lC
+        let rA = ccBitCollect rN bitOp src tok ast ex fEnv fMeta subParamH subArgNode subCnt rC
+        if lC.[0] < 0 || rC.[0] < 0 || lC.[0] > lA.Length || rC.[0] > rA.Length then false
         else
             // Absorbing element: `x &&& 0 = 0`, `x ||| -1 = -1`
-            if (bitOp = (int TokenKind.Band) && lK.[0] = 0 && rK.[0] = 0) || (bitOp = (int TokenKind.Bor) && lK.[0] = -1 && rK.[0] = -1) then true
-            elif lK.[0] <> rK.[0] || lC.[0] <> rC.[0] then false
+            if (bitOp = (int TokenKind.Band) && lC.[1] = 0 && rC.[1] = 0) || (bitOp = (int TokenKind.Bor) && lC.[1] = -1 && rC.[1] = -1) then true
+            elif lC.[1] <> rC.[1] || lC.[0] <> rC.[0] then false
             else
                 let cnt = lC.[0]
                 let mutable allMatch = true
@@ -672,6 +687,7 @@ let ccBitwiseEqual (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: As
 
 /// Check exact cancellation `(a * d) / d = a` or `-(num / d) = target` when `d > 0` via polynomial ring `num -/+ target * d = 0`.
 let ccCheckExactDivMul (divN: int) (targetN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (subCnt >= 0 && fMeta.Length >= FMETA_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     let mutable negSign = false
@@ -686,11 +702,11 @@ let ccCheckExactDivMul (divN: int) (targetN: int) (src: int array) (tok: TokenSo
         if not (ccCheckGe0Helper denN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
         else
             // Check whether polynomial `numN - targetN * denN = 0` (or `numN + targetN * denN = 0` when negated)!
-            let nT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let nT = ccPolyCreate ()
             let nC : int array = Array.zeroCreate 1
-            let tT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let tT = ccPolyCreate ()
             let tC : int array = Array.zeroCreate 1
-            let dT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let dT = ccPolyCreate ()
             let dC : int array = Array.zeroCreate 1
             if not (ccPolyBuild numN src tok ast ex fEnv fMeta subParamH subArgNode subCnt nT nC 0) then false
             elif not (ccPolyBuild targetN src tok ast ex fEnv fMeta subParamH subArgNode subCnt tT tC 0) then false
@@ -700,48 +716,28 @@ let ccCheckExactDivMul (divN: int) (targetN: int) (src: int array) (tok: TokenSo
                 let mutable i = 0
                 while i < tC.[0] && ok do
                     let toff = i * 4
-                    let tc = tT.[toff]
-                    let mutable j = 0
-                    while j < dC.[0] && ok do
-                        let doff = j * 4
-                        let dc = dT.[doff]
-                        if tc <> 0 && dc <> 0 then
-                            if pkAbs tc > PK_SAFE_LIM || pkAbs dc > PK_SAFE_LIM then ok <- false
+                    if toff < 0 || toff + 3 >= tT.Words.Length then ok <- false
+                    else
+                        let tc = tT.Words.[toff]
+                        let mutable j = 0
+                        while j < dC.[0] && ok do
+                            let doff = j * 4
+                            if doff < 0 || doff + 3 >= dT.Words.Length then ok <- false
                             else
-                                let degT = (if tT.[toff + 1] <> 0 then 1 else 0) + (if tT.[toff + 2] <> 0 then 1 else 0) + (if tT.[toff + 3] <> 0 then 1 else 0)
-                                let degD = (if dT.[doff + 1] <> 0 then 1 else 0) + (if dT.[doff + 2] <> 0 then 1 else 0) + (if dT.[doff + 3] <> 0 then 1 else 0)
-                                if degT + degD > 3 then ok <- false
-                                else
-                                    let fBuf : int array = Array.zeroCreate 4
-                                    let mutable fc = 0
-                                    if tT.[toff + 1] <> 0 then
-                                        fBuf.[fc] <- tT.[toff + 1]
-                                        fc <- fc + 1
-                                    if tT.[toff + 2] <> 0 then
-                                        fBuf.[fc] <- tT.[toff + 2]
-                                        fc <- fc + 1
-                                    if tT.[toff + 3] <> 0 then
-                                        fBuf.[fc] <- tT.[toff + 3]
-                                        fc <- fc + 1
-                                    if dT.[doff + 1] <> 0 then
-                                        fBuf.[fc] <- dT.[doff + 1]
-                                        fc <- fc + 1
-                                    if dT.[doff + 2] <> 0 then
-                                        fBuf.[fc] <- dT.[doff + 2]
-                                        fc <- fc + 1
-                                    if dT.[doff + 3] <> 0 then
-                                        fBuf.[fc] <- dT.[doff + 3]
-                                        fc <- fc + 1
-                                    let addC = if negSign then tc * dc else (0 - tc * dc)
-                                    ok <- ccPolyAddTerm nT nC addC fBuf.[0] fBuf.[1] fBuf.[2]
-                        j <- j + 1
+                                let dc = dT.Words.[doff]
+                                if tc <> 0 && dc <> 0 then
+                                    if not (pkMagnitudeWithin tc PK_SAFE_LIM) || not (pkMagnitudeWithin dc PK_SAFE_LIM) then ok <- false
+                                    else
+                                        let addC = if negSign then tc * dc else (0 - tc * dc)
+                                        ok <- ccPolyAddProduct nT nC addC tT.Words toff dT.Words doff
+                            j <- j + 1
                     i <- i + 1
                 if not ok then false
                 else
                     let mutable allZero = true
                     let mutable k = 0
                     while k < nC.[0] && allZero do
-                        if nT.[k * 4] <> 0 then allZero <- false
+                        if k * 4 < 0 || k * 4 >= nT.Words.Length || nT.Words.[k * 4] <> 0 then allZero <- false
                         k <- k + 1
                     allZero
 
@@ -750,23 +746,13 @@ let ccCheckExactDivMul (divN: int) (targetN: int) (src: int array) (tok: TokenSo
 // + Word-Level Bitvector Carry/Shift/Mod/Parity Identities (`bv-word`)
 // =========================================================================
 
-let literal CC_GB_MAX_RULES = 8
-let literal CC_GB_MAX_VARS = 6
-
-let ccMaskPolyHash (hRaw: int) : int =
-    ensure fun r -> r >= 0
-    if hRaw = 0 then 0
-    else
-        let hp = hRaw &&& 4611686018427387903
-        if hp = 0 then 1 else hp
-
 /// Pick largest unit-coefficient (`+-1`) variable in linear equation `r` as canonical lex pivot,
 /// and normalize equation `r` so pivot has coefficient `+1` (`pivot + sum(c_j * h_j) = rhs`).
-let ccGbOrientRule (r: int) (gbVCnt: int array) (gbRhs: int array) (gbH: int array) (gbC: int array) (gbPivot: int array) : unit =
-    require (0 <= r && r < CC_GB_MAX_RULES && gbVCnt.Length >= CC_GB_MAX_RULES && gbRhs.Length >= CC_GB_MAX_RULES && gbH.Length >= CC_GB_MAX_RULES * CC_GB_MAX_VARS && gbC.Length >= CC_GB_MAX_RULES * CC_GB_MAX_VARS && gbPivot.Length >= CC_GB_MAX_RULES)
-    let baseO = r * CC_GB_MAX_VARS
+let ccGbOrientRule (width: int) (r: int) (gbVCnt: int array) (gbRhs: int array) (gbH: int array) (gbC: int array) (gbPivot: int array) : unit =
+    require (width >= 2 && 0 <= r && r < gbVCnt.Length && gbRhs.Length >= gbVCnt.Length && gbH.Length >= gbVCnt.Length * width && gbC.Length >= gbVCnt.Length * width && gbPivot.Length >= gbVCnt.Length)
+    let baseO = r * width
     let rawVc = gbVCnt.[r]
-    let vc = if rawVc < 0 then 0 elif rawVc > CC_GB_MAX_VARS then CC_GB_MAX_VARS else rawVc
+    let vc = if rawVc < 0 then 0 elif rawVc > width then width else rawVc
     let mutable bestH = 0
     let mutable bestC = 0
     let mutable i = 0
@@ -775,12 +761,12 @@ let ccGbOrientRule (r: int) (gbVCnt: int array) (gbRhs: int array) (gbH: int arr
         decreases (vc - i)
         let h = gbH.[baseO + i]
         let c = gbC.[baseO + i]
-        if (c = 1 || c = -1) && h > bestH then
+        if (c = 1 || c = -1) && ccFactorAfter h bestH then
             bestH <- h
             bestC <- c
         i <- i + 1
     gbPivot.[r] <- bestH
-    if bestH > 0 && bestC = -1 then
+    if bestH <> 0 && bestC = -1 then
         gbRhs.[r] <- 0 - gbRhs.[r]
         i <- 0
         while i < vc do
@@ -790,14 +776,14 @@ let ccGbOrientRule (r: int) (gbVCnt: int array) (gbRhs: int array) (gbH: int arr
             i <- i + 1
 
 /// Add a linear equality term `(hPos, c)` into rule `r` (merging duplicates; dropping zero coeffs).
-let ccGbAddRuleTerm (r: int) (hPos: int) (coeff: int) (gbVCnt: int array) (gbH: int array) (gbC: int array) : bool =
-    require (0 <= r && r < CC_GB_MAX_RULES && gbVCnt.Length >= CC_GB_MAX_RULES && gbH.Length >= CC_GB_MAX_RULES * CC_GB_MAX_VARS && gbC.Length >= CC_GB_MAX_RULES * CC_GB_MAX_VARS)
-    if coeff = 0 || hPos <= 0 then true
-    elif pkAbs coeff > PK_SAFE_LIM then false
+let ccGbAddRuleTerm (width: int) (r: int) (hPos: int) (coeff: int) (gbVCnt: int array) (gbH: int array) (gbC: int array) : bool =
+    require (width >= 2 && 0 <= r && r < gbVCnt.Length && gbH.Length >= gbVCnt.Length * width && gbC.Length >= gbVCnt.Length * width)
+    if coeff = 0 || hPos = 0 then true
+    elif not (pkMagnitudeWithin coeff PK_SAFE_LIM) then false
     else
-        let baseO = r * CC_GB_MAX_VARS
+        let baseO = r * width
         let rawVc = gbVCnt.[r]
-        let vc = if rawVc < 0 then 0 elif rawVc > CC_GB_MAX_VARS then CC_GB_MAX_VARS else rawVc
+        let vc = if rawVc < 0 then 0 elif rawVc > width then width else rawVc
         let mutable hit = -1
         let mutable i = 0
         while i < vc && hit < 0 do
@@ -805,21 +791,35 @@ let ccGbAddRuleTerm (r: int) (hPos: int) (coeff: int) (gbVCnt: int array) (gbH: 
             decreases (vc - i)
             if gbH.[baseO + i] = hPos then hit <- i
             i <- i + 1
-        if hit >= 0 && hit < CC_GB_MAX_VARS then
+        if hit >= 0 && hit < width then
             let nc = gbC.[baseO + hit] + coeff
-            if pkAbs nc > PK_SAFE_LIM then false
+            if not (pkMagnitudeWithin nc PK_SAFE_LIM) then false
             else
                 gbC.[baseO + hit] <- nc
                 true
-        elif vc < CC_GB_MAX_VARS then
+        elif vc < width then
             gbH.[baseO + vc] <- hPos
             gbC.[baseO + vc] <- coeff
             gbVCnt.[r] <- vc + 1
             true
         else false
 
+/// Validate the physical layout before entering the unchecked row operations.
+/// An invalid row cannot contribute a premise or a reduction.
+let ccGbTryOrient (width: int) (r: int) (gbVCnt: int array) (gbRhs: int array) (gbH: int array) (gbC: int array) (gbPivot: int array) : bool =
+    if width >= 2 && gbVCnt.Length <= gbH.Length / width && gbVCnt.Length <= gbC.Length / width && 0 <= r && r < gbVCnt.Length && gbRhs.Length >= gbVCnt.Length && gbH.Length >= gbVCnt.Length * width && gbC.Length >= gbVCnt.Length * width && gbPivot.Length >= gbVCnt.Length then
+        ccGbOrientRule width r gbVCnt gbRhs gbH gbC gbPivot
+        true
+    else false
+
+let ccGbTryAdd (width: int) (r: int) (hPos: int) (coeff: int) (gbVCnt: int array) (gbH: int array) (gbC: int array) : bool =
+    if width >= 2 && gbVCnt.Length <= gbH.Length / width && gbVCnt.Length <= gbC.Length / width && 0 <= r && r < gbVCnt.Length && gbH.Length >= gbVCnt.Length * width && gbC.Length >= gbVCnt.Length * width then
+        ccGbAddRuleTerm width r hPos coeff gbVCnt gbH gbC
+    else false
+
 /// Degree-<=3 polynomial ideal membership modulo linear equality hypotheses (Groebner-lite).
-/// Builds a fully reduced Gauss-Jordan linear basis (<= 8 rules) from exact `relEnv`/`linEnv` equalities
+/// @spec-rule: rule.saturation.unbounded@0239
+/// Builds a fully reduced Gauss-Jordan linear basis from exact `relEnv`/`linEnv` equalities
 /// and reduces `lN - rN` to normal form (terminating, uncapped); fails closed (`false`) on degree > 3,
 /// coefficient overflow, or polynomial buffer capacity.
 let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
@@ -828,9 +828,9 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
     if (fMeta.[fmSlot FMetaSlot.RelCnt] <= 0 && fMeta.[fmSlot FMetaSlot.LinCnt] <= 0) || (not (ccExprHasMul lN ast 0) && not (ccExprHasMul rN ast 0)) then
         false
     else
-        let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let lT = ccPolyCreate ()
         let lC : int array = Array.zeroCreate 1
-        let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let rT = ccPolyCreate ()
         let rC : int array = Array.zeroCreate 1
         if not (ccPolyBuild lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt lT lC 0) then false
         elif not (ccPolyBuild rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rT rC 0) then false
@@ -839,36 +839,46 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
             let mutable j = 0
             while j < rC.[0] && ok do
                 let ro = j * 4
-                ok <- ccPolyAddTerm lT lC (0 - rT.[ro]) rT.[ro + 1] rT.[ro + 2] rT.[ro + 3]
+                if ro < 0 || ro + 3 >= rT.Words.Length then ok <- false
+                else
+                    ok <- ccPolyAddTerm lT lC (0 - rT.Words.[ro]) rT.Words.[ro + 1] rT.Words.[ro + 2] rT.Words.[ro + 3]
                 j <- j + 1
             if not ok then false
             else
                 // 1. Collect exact linear equality hypotheses from `relEnv` (`u = v + d`) and `LIN_BASE` (`L <= rhs && -L <= -rhs`)
-                let gbVCnt : int array = Array.zeroCreate CC_GB_MAX_RULES
-                let gbRhs : int array = Array.zeroCreate CC_GB_MAX_RULES
-                let gbH : int array = Array.zeroCreate (CC_GB_MAX_RULES * CC_GB_MAX_VARS)
-                let gbC : int array = Array.zeroCreate (CC_GB_MAX_RULES * CC_GB_MAX_VARS)
-                let gbPivot : int array = Array.zeroCreate CC_GB_MAX_RULES
-                let mutable ruleCnt = 0
+                // Each input can contribute at most one row. Elimination combines
+                // existing variables and never introduces a fresh variable.
                 let relLim = fmGetClamped fMeta FMetaSlot.RelCnt (feTblCap relEnv.EdgeTbl)
+                let linLim = fmGetClamped fMeta FMetaSlot.LinCnt (feTblCap relEnv.LinTbl / LIN_STRIDE)
+                let rows = max 0 (relLim + linLim)
+                let linWidth = linSlot LinSlot.CoeffBase - linSlot LinSlot.HashBase
+                let columns = 2 * relLim + linWidth * linLim
+                let width = if columns < 2 then 2 else columns
+                let cells = max 0 (rows * width)
+                let gbVCnt : int array = Array.zeroCreate rows
+                let gbRhs : int array = Array.zeroCreate rows
+                let gbH : int array = Array.zeroCreate cells
+                let gbC : int array = Array.zeroCreate cells
+                let gbPivot : int array = Array.zeroCreate rows
+                let mutable ruleCnt = 0
                 let mutable ri = 0
-                while ri < relLim && ruleCnt < CC_GB_MAX_RULES do
-                    invariant (0 <= ri && ri <= relLim && 0 <= ruleCnt && ruleCnt <= CC_GB_MAX_RULES)
+                while ri < relLim && ruleCnt < rows do
+                    invariant (0 <= ri && ri <= relLim && 0 <= ruleCnt && ruleCnt <= rows)
                     decreases (relLim - ri)
                     let mutable addRule = false
                     if rEdge.Tag.[ri] = 1 then
                         let u = rEdge.Lhs.[ri]
                         let v = rEdge.Rhs.[ri]
                         let d = rEdge.Delta.[ri]
-                        let pu = ccMaskPolyHash u
-                        let pv = ccMaskPolyHash v
-                        if pu > 0 && pv > 0 && pu <> pv && pkAbs d <= PK_SAFE_LIM && feCheckRelLe relEnv fMeta v u (0 - d) then
+                        let pu = u
+                        let pv = v
+                        if pu <> 0 && pv <> 0 && pu <> pv && pkMagnitudeWithin d PK_SAFE_LIM && feCheckRelLe relEnv fMeta v u (0 - d) then
                             let mutable dup = false
                             let mutable di = 0
                             while di < ruleCnt && not dup do
                                 invariant (0 <= di && di <= ruleCnt)
                                 decreases (ruleCnt - di)
-                                let db = di * CC_GB_MAX_VARS
+                                let db = di * width
                                 if gbVCnt.[di] = 2 && ((gbH.[db] = pu && gbH.[db + 1] = pv) || (gbH.[db] = pv && gbH.[db + 1] = pu)) then
                                     dup <- true
                                 di <- di + 1
@@ -876,14 +886,12 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                                 let rIdx = ruleCnt
                                 gbVCnt.[rIdx] <- 0
                                 gbRhs.[rIdx] <- d
-                                let _ = ccGbAddRuleTerm rIdx pu 1 gbVCnt gbH gbC
-                                let _ = ccGbAddRuleTerm rIdx pv (-1) gbVCnt gbH gbC
-                                ccGbOrientRule rIdx gbVCnt gbRhs gbH gbC gbPivot
-                                if gbPivot.[rIdx] > 0 then addRule <- true
+                                if ccGbTryAdd width rIdx pu 1 gbVCnt gbH gbC &&
+                                   ccGbTryAdd width rIdx pv (-1) gbVCnt gbH gbC &&
+                                   ccGbTryOrient width rIdx gbVCnt gbRhs gbH gbC gbPivot && gbPivot.[rIdx] <> 0 then addRule <- true
                     if addRule then ruleCnt <- ruleCnt + 1
                     ri <- ri + 1
                 // Linear-time canonical hash-bucket linear equality extraction (`L <= rhs` paired with `-L <= -rhs`)
-                let linLim = fmGetClamped fMeta FMetaSlot.LinCnt (feTblCap relEnv.LinTbl / LIN_STRIDE)
                 let linBkHead : int array = Array.zeroCreate 128
                 let linBkNext : int array = Array.zeroCreate linLim
                 let linRowHash : int array = Array.zeroCreate linLim
@@ -894,13 +902,13 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                     linBkHead.[bhI] <- -1
                     bhI <- bhI + 1
                 let mutable li = 0
-                while li < linLim && ruleCnt < CC_GB_MAX_RULES do
-                    invariant (0 <= li && li <= linLim && 0 <= ruleCnt && ruleCnt <= CC_GB_MAX_RULES)
+                while li < linLim && ruleCnt < rows do
+                    invariant (0 <= li && li <= linLim && 0 <= ruleCnt && ruleCnt <= rows)
                     decreases (linLim - li)
                     let lo1 = li * LIN_STRIDE
                     let vc1 = relEnv.Lin.[lo1]
                     let mutable addRule2 = false
-                    if relEnv.Lin.[lo1 + linSlot LinSlot.Active] <> 0 && vc1 >= 2 && vc1 <= CC_GB_MAX_VARS && pkAbs relEnv.Lin.[lo1 + linSlot LinSlot.Rhs] <= PK_SAFE_LIM then
+                    if relEnv.Lin.[lo1 + linSlot LinSlot.Kind] = 1 && vc1 >= 2 && vc1 <= linWidth && pkMagnitudeWithin relEnv.Lin.[lo1 + linSlot LinSlot.Rhs] PK_SAFE_LIM then
                         // Order-independent sign-invariant signature over `(varH, |coeff|)` + `|rhs|` + `vc1`
                         let mutable sigH = vc1 * 2654435761 + pkAbs relEnv.Lin.[lo1 + linSlot LinSlot.Rhs] * 40503
                         let mutable tk = 0
@@ -920,7 +928,7 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                             decreases (linLim - probeSteps)
                             if linRowHash.[cand] = sigH then
                                 let lo2 = cand * LIN_STRIDE
-                                if relEnv.Lin.[lo2 + linSlot LinSlot.Active] <> 0 && relEnv.Lin.[lo2] = vc1 && relEnv.Lin.[lo1 + linSlot LinSlot.Rhs] + relEnv.Lin.[lo2 + linSlot LinSlot.Rhs] = 0 then
+                                if relEnv.Lin.[lo2 + linSlot LinSlot.Kind] = 1 && relEnv.Lin.[lo2] = vc1 && relEnv.Lin.[lo1 + linSlot LinSlot.Rhs] + relEnv.Lin.[lo2 + linSlot LinSlot.Rhs] = 0 then
                                     let mutable allOpp = true
                                     let mutable t1 = 0
                                     while t1 < vc1 && allOpp do
@@ -952,13 +960,11 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                             while ti < vc1 && okR do
                                 invariant (0 <= ti && ti <= vc1)
                                 decreases (vc1 - ti)
-                                let hp = ccMaskPolyHash relEnv.Lin.[lo1 + 4 + ti]
-                                if hp <= 0 || not (ccGbAddRuleTerm rIdx hp relEnv.Lin.[lo1 + 12 + ti] gbVCnt gbH gbC) then
+                                let hp = relEnv.Lin.[lo1 + 4 + ti]
+                                if hp = 0 || not (ccGbTryAdd width rIdx hp relEnv.Lin.[lo1 + 12 + ti] gbVCnt gbH gbC) then
                                     okR <- false
                                 ti <- ti + 1
-                            if okR then
-                                ccGbOrientRule rIdx gbVCnt gbRhs gbH gbC gbPivot
-                                if gbPivot.[rIdx] > 0 then addRule2 <- true
+                            if okR && ccGbTryOrient width rIdx gbVCnt gbRhs gbH gbC gbPivot && gbPivot.[rIdx] <> 0 then addRule2 <- true
                     if addRule2 then ruleCnt <- ruleCnt + 1
                     li <- li + 1
                 if ruleCnt = 0 then false
@@ -971,18 +977,18 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                     while a < ruleCnt && ok do
                         invariant (0 <= a && a <= ruleCnt)
                         decreases (ruleCnt - a)
-                        ccGbOrientRule a gbVCnt gbRhs gbH gbC gbPivot
+                        ok <- ccGbTryOrient width a gbVCnt gbRhs gbH gbC gbPivot
                         let pa = gbPivot.[a]
-                        if pa > 0 then
-                            let baseA = a * CC_GB_MAX_VARS
-                            let vcA = if gbVCnt.[a] < 0 then 0 elif gbVCnt.[a] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[a]
+                        if pa <> 0 then
+                            let baseA = a * width
+                            let vcA = if gbVCnt.[a] < 0 then 0 elif gbVCnt.[a] > width then width else gbVCnt.[a]
                             let mutable b = 0
                             while b < ruleCnt && ok do
                                 invariant (0 <= b && b <= ruleCnt)
                                 decreases (ruleCnt - b)
                                 if b <> a then
-                                    let baseB = b * CC_GB_MAX_VARS
-                                    let vcB = if gbVCnt.[b] < 0 then 0 elif gbVCnt.[b] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[b]
+                                    let baseB = b * width
+                                    let vcB = if gbVCnt.[b] < 0 then 0 elif gbVCnt.[b] > width then width else gbVCnt.[b]
                                     let mutable coeffInB = 0
                                     let mutable kb = 0
                                     while kb < vcB && coeffInB = 0 do
@@ -994,7 +1000,7 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                                     if coeffInB <> 0 then
                                         // Eliminate `pa` from rule `b`: `rule_b <- rule_b - coeffInB * rule_a`
                                         let nr = gbRhs.[b] - coeffInB * gbRhs.[a]
-                                        if pkAbs coeffInB > PK_SAFE_LIM || pkAbs nr > PK_SAFE_LIM then ok <- false
+                                        if not (pkMagnitudeWithin coeffInB PK_SAFE_LIM) || not (pkMagnitudeWithin nr PK_SAFE_LIM) then ok <- false
                                         else
                                             let mutable ka = 0
                                             while ka < vcA && ok do
@@ -1002,25 +1008,25 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                                                 decreases (vcA - ka)
                                                 let ca = gbC.[baseA + ka]
                                                 if ca <> 0 then
-                                                    ok <- ccGbAddRuleTerm b gbH.[baseA + ka] (0 - coeffInB * ca) gbVCnt gbH gbC
+                                                    ok <- ccGbTryAdd width b gbH.[baseA + ka] (0 - coeffInB * ca) gbVCnt gbH gbC
                                                 ka <- ka + 1
                                             if ok then gbRhs.[b] <- nr
                                 b <- b + 1
                         a <- a + 1
                     // 2b. Certify the basis is fully reduced: pivots are distinct, unit (`+1`), and absent from every other
-                    //     rule. This makes step 3 terminate (each rewrite strictly lowers `sum (CC_GB_MAX_VARS + 2)^pivotOcc`).
+                    //     rule. This makes step 3 terminate (each rewrite strictly lowers `sum (width + 2)^pivotOcc`).
                     let mutable rA = 0
                     while rA < ruleCnt && ok do
                         invariant (0 <= rA && rA <= ruleCnt)
                         decreases (ruleCnt - rA)
                         let pA = gbPivot.[rA]
-                        if pA > 0 then
+                        if pA <> 0 then
                             let mutable rB = 0
                             while rB < ruleCnt && ok do
                                 invariant (0 <= rB && rB <= ruleCnt)
                                 decreases (ruleCnt - rB)
-                                let baseB = rB * CC_GB_MAX_VARS
-                                let vcB = if gbVCnt.[rB] < 0 then 0 elif gbVCnt.[rB] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[rB]
+                                let baseB = rB * width
+                                let vcB = if gbVCnt.[rB] < 0 then 0 elif gbVCnt.[rB] > width then width else gbVCnt.[rB]
                                 let mutable kb = 0
                                 while kb < vcB && ok do
                                     invariant (0 <= kb && kb <= vcB)
@@ -1033,7 +1039,7 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                         rA <- rA + 1
                     // 3. Reduce polynomial `lT` modulo the fully reduced linear basis. No step cap: every rewrite replaces
                     //    one pivot occurrence by non-pivot terms (basis certified reduced in 2b), so the weighted pivot-occurrence
-                    //    measure strictly decreases; fails closed only on `PK_SAFE_LIM` overflow or `CC_POLY_MAX` capacity.
+                    //    measure strictly decreases; fails closed only on `PK_SAFE_LIM` overflow or an unrepresentable term.
                     let mutable pChanged = true
                     while pChanged && ok do
                         pChanged <- false
@@ -1041,61 +1047,63 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                         let mutable ti = 0
                         while ti < curCnt && not pChanged && ok do
                             let toff = ti * 4
-                            let cf = lT.[toff]
-                            if cf <> 0 then
-                                let h1 = lT.[toff + 1]
-                                let h2 = lT.[toff + 2]
-                                let h3 = lT.[toff + 3]
-                                let mutable hitR = -1
-                                let mutable hitPos = 0
-                                let mutable rr = 0
-                                while rr < ruleCnt && hitR < 0 do
-                                    invariant (0 <= rr && rr <= ruleCnt)
-                                    decreases (ruleCnt - rr)
-                                    let p = gbPivot.[rr]
-                                    if p > 0 then
-                                        if h3 = p then
-                                            hitR <- rr
-                                            hitPos <- 3
-                                        elif h2 = p then
-                                            hitR <- rr
-                                            hitPos <- 2
-                                        elif h1 = p then
-                                            hitR <- rr
-                                            hitPos <- 1
-                                    rr <- rr + 1
-                                if hitR >= 0 && hitR < CC_GB_MAX_RULES then
-                                    let p = gbPivot.[hitR]
-                                    let rem1 = if hitPos = 1 then h2 else h1
-                                    let rem2 = if hitPos = 3 then h2 else h3
-                                    lT.[toff] <- 0
-                                    if pkAbs cf > PK_SAFE_LIM || pkAbs gbRhs.[hitR] > PK_SAFE_LIM then
-                                        ok <- false
-                                    else
-                                        // Add `cf * rhs * rem1 * rem2`
-                                        if gbRhs.[hitR] <> 0 then
-                                            ok <- ccPolyAddTerm lT lC (cf * gbRhs.[hitR]) 0 rem1 rem2
-                                        // Add `cf * (-c_k) * h_k * rem1 * rem2` for each non-pivot term in rule `hitR`
-                                        let baseR = hitR * CC_GB_MAX_VARS
-                                        let vcR = if gbVCnt.[hitR] < 0 then 0 elif gbVCnt.[hitR] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[hitR]
-                                        let mutable rk = 0
-                                        while rk < vcR && ok do
-                                            invariant (0 <= rk && rk <= vcR)
-                                            decreases (vcR - rk)
-                                            let hk = gbH.[baseR + rk]
-                                            let ck = gbC.[baseR + rk]
-                                            if ck <> 0 && hk <> p then
-                                                if pkAbs ck > PK_SAFE_LIM then ok <- false
-                                                else ok <- ccPolyAddTerm lT lC (cf * (0 - ck)) hk rem1 rem2
-                                            rk <- rk + 1
-                                        pChanged <- true
+                            if toff < 0 || toff + 3 >= lT.Words.Length then ok <- false
+                            else
+                                let cf = lT.Words.[toff]
+                                if cf <> 0 then
+                                    let h1 = lT.Words.[toff + 1]
+                                    let h2 = lT.Words.[toff + 2]
+                                    let h3 = lT.Words.[toff + 3]
+                                    let mutable hitR = -1
+                                    let mutable hitPos = 0
+                                    let mutable rr = 0
+                                    while rr < ruleCnt && hitR < 0 do
+                                        invariant (0 <= rr && rr <= ruleCnt)
+                                        decreases (ruleCnt - rr)
+                                        let p = gbPivot.[rr]
+                                        if p <> 0 then
+                                            if h3 = p then
+                                                hitR <- rr
+                                                hitPos <- 3
+                                            elif h2 = p then
+                                                hitR <- rr
+                                                hitPos <- 2
+                                            elif h1 = p then
+                                                hitR <- rr
+                                                hitPos <- 1
+                                        rr <- rr + 1
+                                    if hitR >= 0 && hitR < rows then
+                                        let p = gbPivot.[hitR]
+                                        let rem1 = if hitPos = 1 then h2 else h1
+                                        let rem2 = if hitPos = 3 then h2 else h3
+                                        lT.Words.[toff] <- 0
+                                        if not (pkMagnitudeWithin cf PK_SAFE_LIM) || not (pkMagnitudeWithin gbRhs.[hitR] PK_SAFE_LIM) then
+                                            ok <- false
+                                        else
+                                            // Add `cf * rhs * rem1 * rem2`
+                                            if gbRhs.[hitR] <> 0 then
+                                                ok <- ccPolyAddTerm lT lC (cf * gbRhs.[hitR]) 0 rem1 rem2
+                                            // Add `cf * (-c_k) * h_k * rem1 * rem2` for each non-pivot term in rule `hitR`
+                                            let baseR = hitR * width
+                                            let vcR = if gbVCnt.[hitR] < 0 then 0 elif gbVCnt.[hitR] > width then width else gbVCnt.[hitR]
+                                            let mutable rk = 0
+                                            while rk < vcR && ok do
+                                                invariant (0 <= rk && rk <= vcR)
+                                                decreases (vcR - rk)
+                                                let hk = gbH.[baseR + rk]
+                                                let ck = gbC.[baseR + rk]
+                                                if ck <> 0 && hk <> p then
+                                                    if not (pkMagnitudeWithin ck PK_SAFE_LIM) then ok <- false
+                                                    else ok <- ccPolyAddTerm lT lC (cf * (0 - ck)) hk rem1 rem2
+                                                rk <- rk + 1
+                                            pChanged <- true
                             ti <- ti + 1
                     if not ok then false
                     else
                         let mutable allZero = true
                         let mutable i = 0
                         while i < lC.[0] && allZero do
-                            if lT.[i * 4] <> 0 then allZero <- false
+                            if i * 4 < 0 || i * 4 >= lT.Words.Length || lT.Words.[i * 4] <> 0 then allZero <- false
                             i <- i + 1
                         allZero
 
@@ -1105,10 +1113,32 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
 // Exact integer pseudo-reduction over Z[x] (integral domain -> Q[x] ideal membership is 100% sound over Z!).
 // =========================================================================
 
-let literal CC_NLGB_MAX_BASIS = 32
-let literal CC_NLGB_MAX_PAIRS = 64
+/// A packed row store. The start column has one extra entry for the end
+/// of the last polynomial. A new leading term schedules all earlier partners.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.delta@0239
+type CcGbBasis =
+    { mutable Starts: int array
+      mutable Leading: int array
+      mutable Terms: int array }
 
-/// Degree-<=3 graded reverse lexicographical (`grevlex`) monomial comparison on sorted triples `0 <= a1 <= a2 <= a3`.
+let ccGbAppend (basis: CcGbBasis) (row: int) (poly: CcPolynomial) (count: int) (lt: int array) : bool =
+    if row < 0 || row >= basis.Starts.Length || count <= 0 || count > poly.Words.Length / 4 || lt.Length < 4 then false
+    else
+        let start = basis.Starts.[row]
+        let finish = start + count * 4
+        if start < 0 || start > basis.Terms.Length || finish <= start || row >= 9223372036854775807 / 4 then false
+        else
+            basis.Starts <- ccPolyGrow basis.Starts (row + 2)
+            basis.Leading <- ccPolyGrow basis.Leading ((row + 1) * 4)
+            basis.Terms <- ccPolyGrow basis.Terms finish
+            Array.blit lt 0 basis.Leading (row * 4) 4
+            Array.blit poly.Words 0 basis.Terms start (count * 4)
+            if row + 1 >= basis.Starts.Length then false
+            else
+                basis.Starts.[row + 1] <- finish
+                true
+
+/// Graded reverse lexicographical order over signed keys with leading zero padding.
 /// Returns `+1` if `a > b`, `-1` if `a < b`, `0` if equal.
 let ccPolyCompareGrevlex (a1: int) (a2: int) (a3: int) (b1: int) (b2: int) (b3: int) : int =
     let degA = (if a1 <> 0 then 1 else 0) + (if a2 <> 0 then 1 else 0) + (if a3 <> 0 then 1 else 0)
@@ -1147,11 +1177,11 @@ let ccMonomDivides (d1: int) (d2: int) (d3: int) (m1: int) (m2: int) (m3: int) (
         let mutable s1 = u1
         let mutable s2 = u2
         let mutable s3 = u3
-        if s1 > s2 then
+        if ccFactorAfter s1 s2 then
             let t = s1; s1 <- s2; s2 <- t
-        if s2 > s3 then
+        if ccFactorAfter s2 s3 then
             let t = s2; s2 <- s3; s3 <- t
-        if s1 > s2 then
+        if ccFactorAfter s1 s2 then
             let t = s1; s1 <- s2; s2 <- t
         outQ.[0] <- s1
         outQ.[1] <- s2
@@ -1193,11 +1223,11 @@ let ccMonomLcmDeg3 (a1: int) (a2: int) (a3: int) (b1: int) (b2: int) (b3: int) (
         let mutable s1 = fac.[0]
         let mutable s2 = fac.[1]
         let mutable s3 = fac.[2]
-        if s1 > s2 then
+        if ccFactorAfter s1 s2 then
             let t = s1; s1 <- s2; s2 <- t
-        if s2 > s3 then
+        if ccFactorAfter s2 s3 then
             let t = s2; s2 <- s3; s3 <- t
-        if s1 > s2 then
+        if ccFactorAfter s1 s2 then
             let t = s1; s1 <- s2; s2 <- t
         outL.[0] <- s1
         outL.[1] <- s2
@@ -1207,56 +1237,65 @@ let ccMonomLcmDeg3 (a1: int) (a2: int) (a3: int) (b1: int) (b2: int) (b3: int) (
 
 /// Compact zero terms, normalize primitive integer content (divide by GCD of coeffs), orient `grevlex` leading coeff > 0,
 /// and write leading term `(lc, h1, h2, h3)` into `outLt.[0..3]`. Returns `false` if zero polynomial.
-let ccPolyNormalizeGrevlex (pT: int array) (pC: int array) (outLt: int array) : bool =
-    require (pT.Length >= CC_POLY_MAX * 4 && pC.Length >= 1 && outLt.Length >= 4)
-    let rawCnt = ccClampCnt pC.[0] CC_POLY_MAX
+let ccPolyNormalizeGrevlex (pT: CcPolynomial) (pC: int array) (outLt: int array) : bool =
+    require (pT.Words.Length >= 4 && pC.Length >= 1 && outLt.Length >= 4)
+    let rawCnt = max 0 pC.[0]
+    let mutable ok = pC.[0] >= 0 && rawCnt <= pT.Words.Length / 4
     let mutable w = 0
     let mutable g = 0
     let mutable i = 0
-    while i < rawCnt do
+    while i < rawCnt && ok do
         invariant (0 <= i && i <= rawCnt && 0 <= w && w <= i)
         decreases (rawCnt - i)
-        let c = pT.[i * 4]
-        if c <> 0 then
-            pT.[w * 4] <- c
-            pT.[w * 4 + 1] <- pT.[i * 4 + 1]
-            pT.[w * 4 + 2] <- pT.[i * 4 + 2]
-            pT.[w * 4 + 3] <- pT.[i * 4 + 3]
-            let ac = pkAbs c
-            g <- if g = 0 then ac else pkGcd g ac
-            w <- w + 1
+        if i * 4 < 0 || i * 4 + 3 >= pT.Words.Length || w * 4 < 0 || w * 4 + 3 >= pT.Words.Length then ok <- false
+        else
+            let c = pT.Words.[i * 4]
+            if c <> 0 then
+                pT.Words.[w * 4] <- c
+                pT.Words.[w * 4 + 1] <- pT.Words.[i * 4 + 1]
+                pT.Words.[w * 4 + 2] <- pT.Words.[i * 4 + 2]
+                pT.Words.[w * 4 + 3] <- pT.Words.[i * 4 + 3]
+                let ac = pkAbs c
+                g <- if g = 0 then ac else pkGcd g ac
+                w <- w + 1
         i <- i + 1
-    pC.[0] <- w
-    if w = 0 then false
+    if ok then pC.[0] <- w
+    if not ok || w = 0 then false
     else
         let mutable bestIdx = 0
         let mutable bi = 1
         while bi < w do
             invariant (1 <= bi && bi <= w && 0 <= bestIdx && bestIdx < w)
             decreases (w - bi)
-            if ccPolyCompareGrevlex pT.[bi * 4 + 1] pT.[bi * 4 + 2] pT.[bi * 4 + 3] pT.[bestIdx * 4 + 1] pT.[bestIdx * 4 + 2] pT.[bestIdx * 4 + 3] > 0 then
-                bestIdx <- bi
+            if bi * 4 < 0 || bi * 4 + 3 >= pT.Words.Length || bestIdx * 4 < 0 || bestIdx * 4 + 3 >= pT.Words.Length then ok <- false
+            else
+                if ccPolyCompareGrevlex pT.Words.[bi * 4 + 1] pT.Words.[bi * 4 + 2] pT.Words.[bi * 4 + 3] pT.Words.[bestIdx * 4 + 1] pT.Words.[bestIdx * 4 + 2] pT.Words.[bestIdx * 4 + 3] > 0 then
+                    bestIdx <- bi
             bi <- bi + 1
         let divG = if g > 1 then g else 1
-        let flip = pT.[bestIdx * 4] < 0
-        let mutable ni = 0
-        while ni < w do
-            invariant (0 <= ni && ni <= w)
-            decreases (w - ni)
-            let v = pT.[ni * 4] / divG
-            pT.[ni * 4] <- if flip then 0 - v else v
-            ni <- ni + 1
-        outLt.[0] <- pT.[bestIdx * 4]
-        outLt.[1] <- pT.[bestIdx * 4 + 1]
-        outLt.[2] <- pT.[bestIdx * 4 + 2]
-        outLt.[3] <- pT.[bestIdx * 4 + 3]
-        true
+        if bestIdx * 4 < 0 || bestIdx * 4 + 3 >= pT.Words.Length || not ok then false
+        else
+            let flip = pT.Words.[bestIdx * 4] < 0
+            let mutable ni = 0
+            while ni < w do
+                invariant (0 <= ni && ni <= w)
+                decreases (w - ni)
+                if ni * 4 < 0 || ni * 4 + 3 >= pT.Words.Length then ok <- false
+                else
+                    let v = pT.Words.[ni * 4] / divG
+                    pT.Words.[ni * 4] <- if flip then 0 - v else v
+                ni <- ni + 1
+            outLt.[0] <- pT.Words.[bestIdx * 4]
+            outLt.[1] <- pT.Words.[bestIdx * 4 + 1]
+            outLt.[2] <- pT.Words.[bestIdx * 4 + 2]
+            outLt.[3] <- pT.Words.[bestIdx * 4 + 3]
+            ok
 
 /// Add `scale * (q1 * q2 * q3) * srcPoly` into `dstPoly`, failing closed on degree > 3 or coeff overflow.
-let ccPolyAddScaledMul (dstT: int array) (dstC: int array) (srcT: int array) (srcOff: int) (srcCnt: int) (scale: int) (q1: int) (q2: int) (q3: int) : bool =
-    require (dstT.Length >= CC_POLY_MAX * 4 && dstC.Length >= 1 && srcOff >= 0 && srcCnt >= 0 && srcCnt <= CC_POLY_MAX && srcOff + srcCnt * 4 <= srcT.Length)
+let ccPolyAddScaledMulChecked (dstT: CcPolynomial) (dstC: int array) (srcT: int array) (srcOff: int) (srcCnt: int) (scale: int) (q1: int) (q2: int) (q3: int) : bool =
+    require (dstT.Words.Length >= 4 && dstC.Length >= 1 && srcOff >= 0 && srcCnt >= 0 && srcCnt <= srcT.Length / 4 && srcOff <= srcT.Length - srcCnt * 4)
     if scale = 0 || srcCnt = 0 then true
-    elif pkAbs scale > PK_SAFE_LIM then false
+    elif not (pkMagnitudeWithin scale PK_SAFE_LIM) then false
     else
         let degQ = (if q1 <> 0 then 1 else 0) + (if q2 <> 0 then 1 else 0) + (if q3 <> 0 then 1 else 0)
         let mutable ok = true
@@ -1265,42 +1304,61 @@ let ccPolyAddScaledMul (dstT: int array) (dstC: int array) (srcT: int array) (sr
             invariant (0 <= i && i <= srcCnt)
             decreases (srcCnt - i)
             let so = srcOff + i * 4
-            let sc = srcT.[so]
-            if sc <> 0 then
-                if pkAbs sc > PK_SAFE_LIM then ok <- false
-                else
-                    let sh1 = srcT.[so + 1]
-                    let sh2 = srcT.[so + 2]
-                    let sh3 = srcT.[so + 3]
-                    let degS = (if sh1 <> 0 then 1 else 0) + (if sh2 <> 0 then 1 else 0) + (if sh3 <> 0 then 1 else 0)
-                    if degS + degQ > 3 then ok <- false
+            if so < 0 || so + 3 >= srcT.Length then ok <- false
+            else
+                let sc = srcT.[so]
+                if sc <> 0 then
+                    if not (pkMagnitudeWithin sc PK_SAFE_LIM) then ok <- false
                     else
-                        let fac : int array = Array.zeroCreate 3
-                        let mutable fc = 0
-                        if sh1 <> 0 && fc < 3 then fac.[fc] <- sh1; fc <- fc + 1
-                        if sh2 <> 0 && fc < 3 then fac.[fc] <- sh2; fc <- fc + 1
-                        if sh3 <> 0 && fc < 3 then fac.[fc] <- sh3; fc <- fc + 1
-                        if q1 <> 0 && fc < 3 then fac.[fc] <- q1; fc <- fc + 1
-                        if q2 <> 0 && fc < 3 then fac.[fc] <- q2; fc <- fc + 1
-                        if q3 <> 0 && fc < 3 then fac.[fc] <- q3; fc <- fc + 1
-                        ok <- ccPolyAddTerm dstT dstC (sc * scale) fac.[0] fac.[1] fac.[2]
+                        let sh1 = srcT.[so + 1]
+                        let sh2 = srcT.[so + 2]
+                        let sh3 = srcT.[so + 3]
+                        let degS = (if sh1 <> 0 then 1 else 0) + (if sh2 <> 0 then 1 else 0) + (if sh3 <> 0 then 1 else 0)
+                        if degS + degQ > 3 then ok <- false
+                        else
+                            let fac : int array = Array.zeroCreate 3
+                            let mutable fc = 0
+                            if sh1 <> 0 && fc < 3 then fac.[fc] <- sh1; fc <- fc + 1
+                            if sh2 <> 0 && fc < 3 then fac.[fc] <- sh2; fc <- fc + 1
+                            if sh3 <> 0 && fc < 3 then fac.[fc] <- sh3; fc <- fc + 1
+                            if q1 <> 0 && fc < 3 then fac.[fc] <- q1; fc <- fc + 1
+                            if q2 <> 0 && fc < 3 then fac.[fc] <- q2; fc <- fc + 1
+                            if q3 <> 0 && fc < 3 then fac.[fc] <- q3; fc <- fc + 1
+                            ok <- ccPolyAddTerm dstT dstC (sc * scale) fac.[0] fac.[1] fac.[2]
             i <- i + 1
         ok
 
-/// Exact integer pseudo-reduction of polynomial `p` modulo nonlinear basis `gbTerms.[0..basisCnt-1]` to normal form.
+let ccPolyAddScaledMul (dstT: CcPolynomial) (dstC: int array) (srcT: int array) (srcOff: int) (srcCnt: int) (scale: int) (q1: int) (q2: int) (q3: int) : bool =
+    if dstT.Words.Length >= 4 && dstC.Length >= 1 && srcOff >= 0 && srcCnt >= 0 && srcCnt <= srcT.Length / 4 && srcOff <= srcT.Length - srcCnt * 4 then
+        ccPolyAddScaledMulChecked dstT dstC srcT srcOff srcCnt scale q1 q2 q3
+    else false
+
+/// Validate the row interval before a pseudo-reduction reads it.
+let ccGbAddRow (dst: CcPolynomial) (cnt: int array) (basis: CcGbBasis) (row: int) (scale: int) (x: int) (y: int) (z: int) : bool =
+    if row < 0 || row >= basis.Starts.Length - 1 || cnt.Length < 1 then false
+    else
+        let first = basis.Starts.[row]
+        let last = basis.Starts.[row + 1]
+        let n = (last - first) / 4
+        if first < 0 || last <= first || last > basis.Terms.Length || n <= 0 || first + n * 4 <> last then false
+        else ccPolyAddScaledMul dst cnt basis.Terms first n scale x y z
+
+/// Exact integer pseudo-reduction of polynomial `p` modulo nonlinear basis `basis` to normal form.
 /// No step cap: each step cancels a term `t` divisible by some leading monomial and adds only `grevlex`-smaller terms
 /// (graded monomial order, Dickson's Lemma), so the term multiset strictly decreases. Fails closed only on
-/// `PK_SAFE_LIM` coefficient overflow, degree > 3, or `CC_POLY_MAX` buffer capacity.
-let ccGbReducePoly (pT: int array) (pC: int array) (gbTerms: int array) (gbLen: int array) (gbLt: int array) (basisCnt: int) : bool =
-    require (pT.Length >= CC_POLY_MAX * 4 && pC.Length >= 1 && gbTerms.Length >= CC_NLGB_MAX_BASIS * CC_POLY_MAX * 4 && gbLen.Length >= CC_NLGB_MAX_BASIS && gbLt.Length >= CC_NLGB_MAX_BASIS * 4 && 0 <= basisCnt && basisCnt <= CC_NLGB_MAX_BASIS)
+/// `PK_SAFE_LIM` coefficient overflow, degree > 3, or an unrepresentable row.
+let ccGbReduceRows (pT: CcPolynomial) (pC: int array) (basis: CcGbBasis) (basisCnt: int) : bool =
+    require (pT.Words.Length >= 4 && pC.Length >= 1 && basisCnt >= 0 && basisCnt < basis.Starts.Length && basisCnt <= basis.Leading.Length / 4)
+    let gbLt = basis.Leading
     let qBuf : int array = Array.zeroCreate 3
     let ltTmp : int array = Array.zeroCreate 4
     let mutable ok = true
     let mutable changed = true
     while changed && ok do
         changed <- false
-        if ccPolyNormalizeGrevlex pT pC ltTmp then
-            let curCnt = ccClampCnt pC.[0] CC_POLY_MAX
+        if pT.Words.Length < 4 then ok <- false
+        elif ccPolyNormalizeGrevlex pT pC ltTmp then
+            let curCnt = ccClampCnt pC.[0] (pT.Words.Length / 4)
             // Reduce highest-order reducible term (complete reduction!)
             let mutable bestT = -1
             let mutable bestB = -1
@@ -1311,70 +1369,80 @@ let ccGbReducePoly (pT: int array) (pC: int array) (gbTerms: int array) (gbLen: 
             while ti < curCnt do
                 invariant (0 <= ti && ti <= curCnt)
                 decreases (curCnt - ti)
-                let tc = pT.[ti * 4]
-                if tc <> 0 then
-                    let th1 = pT.[ti * 4 + 1]
-                    let th2 = pT.[ti * 4 + 2]
-                    let th3 = pT.[ti * 4 + 3]
-                    let betterTerm =
-                        bestT < 0 ||
-                        ccPolyCompareGrevlex th1 th2 th3 pT.[bestT * 4 + 1] pT.[bestT * 4 + 2] pT.[bestT * 4 + 3] > 0
-                    if betterTerm then
-                        let mutable bi = 0
-                        let mutable hitB = -1
-                        while bi < basisCnt && hitB < 0 do
-                            invariant (0 <= bi && bi <= basisCnt)
-                            decreases (basisCnt - bi)
-                            let glc = gbLt.[bi * 4]
-                            if glc <> 0 && ccMonomDivides gbLt.[bi * 4 + 1] gbLt.[bi * 4 + 2] gbLt.[bi * 4 + 3] th1 th2 th3 qBuf then
-                                hitB <- bi
-                            bi <- bi + 1
-                        if hitB >= 0 then
-                            bestT <- ti
-                            bestB <- hitB
-                            bestQ0 <- qBuf.[0]
-                            bestQ1 <- qBuf.[1]
-                            bestQ2 <- qBuf.[2]
-                ti <- ti + 1
-            if bestT >= 0 && bestB >= 0 && bestB < CC_NLGB_MAX_BASIS then
-                let tc = pT.[bestT * 4]
-                let glc = gbLt.[bestB * 4]
-                let d = pkGcd (pkAbs tc) (pkAbs glc)
-                let divD = if d > 1 then d else 1
-                let alpha = glc / divD
-                let beta = tc / divD
-                if pkAbs alpha > PK_SAFE_LIM || pkAbs beta > PK_SAFE_LIM then
-                    ok <- false
+                if ti * 4 < 0 || ti * 4 + 3 >= pT.Words.Length then ok <- false
                 else
-                    // Scale `p` by `alpha`
-                    let mutable si = 0
-                    while si < curCnt && ok do
-                        invariant (0 <= si && si <= curCnt)
-                        decreases (curCnt - si)
-                        if pkAbs pT.[si * 4] > PK_SAFE_LIM then ok <- false
-                        else pT.[si * 4] <- pT.[si * 4] * alpha
-                        si <- si + 1
-                    if ok then
-                        let gCnt = ccClampCnt gbLen.[bestB] CC_POLY_MAX
-                        ok <- ccPolyAddScaledMul pT pC gbTerms (bestB * CC_POLY_MAX * 4) gCnt (0 - beta) bestQ0 bestQ1 bestQ2
-                        if ok then changed <- true
-    if ok then
+                    let tc = pT.Words.[ti * 4]
+                    if tc <> 0 then
+                        let th1 = pT.Words.[ti * 4 + 1]
+                        let th2 = pT.Words.[ti * 4 + 2]
+                        let th3 = pT.Words.[ti * 4 + 3]
+                        let betterTerm =
+                            bestT < 0 || (bestT * 4 >= 0 && bestT * 4 + 3 < pT.Words.Length &&
+                            ccPolyCompareGrevlex th1 th2 th3 pT.Words.[bestT * 4 + 1] pT.Words.[bestT * 4 + 2] pT.Words.[bestT * 4 + 3] > 0)
+                        if betterTerm then
+                            let mutable bi = 0
+                            let mutable hitB = -1
+                            while bi < basisCnt && hitB < 0 do
+                                invariant (0 <= bi && bi <= basisCnt)
+                                decreases (basisCnt - bi)
+                                if bi * 4 < 0 || bi * 4 + 3 >= gbLt.Length then ok <- false
+                                else
+                                    let glc = gbLt.[bi * 4]
+                                    if glc <> 0 && ccMonomDivides gbLt.[bi * 4 + 1] gbLt.[bi * 4 + 2] gbLt.[bi * 4 + 3] th1 th2 th3 qBuf then
+                                        hitB <- bi
+                                bi <- bi + 1
+                            if hitB >= 0 then
+                                bestT <- ti
+                                bestB <- hitB
+                                bestQ0 <- qBuf.[0]
+                                bestQ1 <- qBuf.[1]
+                                bestQ2 <- qBuf.[2]
+                ti <- ti + 1
+            if bestT >= 0 && bestB >= 0 && bestB < basisCnt then
+                if bestT * 4 < 0 || bestT * 4 + 3 >= pT.Words.Length || bestB * 4 < 0 || bestB * 4 >= gbLt.Length then ok <- false
+                else
+                    let tc = pT.Words.[bestT * 4]
+                    let glc = gbLt.[bestB * 4]
+                    let d = pkGcd (pkAbs tc) (pkAbs glc)
+                    let divD = if d > 1 then d else 1
+                    let alpha = glc / divD
+                    let beta = tc / divD
+                    if not (pkMagnitudeWithin alpha PK_SAFE_LIM) || not (pkMagnitudeWithin beta PK_SAFE_LIM) then
+                        ok <- false
+                    else
+                        // Scale `p` by `alpha`
+                        let mutable si = 0
+                        while si < curCnt && ok do
+                            invariant (0 <= si && si <= curCnt)
+                            decreases (curCnt - si)
+                            if si * 4 < 0 || si * 4 >= pT.Words.Length || not (pkMagnitudeWithin pT.Words.[si * 4] PK_SAFE_LIM) then ok <- false
+                            else pT.Words.[si * 4] <- pT.Words.[si * 4] * alpha
+                            si <- si + 1
+                        if ok then
+                            ok <- ccGbAddRow pT pC basis bestB (0 - beta) bestQ0 bestQ1 bestQ2
+                            if ok then changed <- true
+    if ok && pT.Words.Length >= 4 then
         let _ = ccPolyNormalizeGrevlex pT pC ltTmp
         true
     else false
 
+let ccGbReducePoly (pT: CcPolynomial) (pC: int array) (basis: CcGbBasis) (basisCnt: int) : bool =
+    if pT.Words.Length >= 4 && pC.Length >= 1 && basisCnt >= 0 && basisCnt < basis.Starts.Length && basisCnt <= basis.Leading.Length / 4 then
+        ccGbReduceRows pT pC basis basisCnt
+    else false
+
 /// Convert an E-graph node `nid` into a degree-<=3 integer polynomial (fail-closed on mutated `VarGen` vars or non-poly ops).
-let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (pT: int array) (pC: int array) (depth: int) : bool =
-    require (relEnv.Raw.Length >= REL_ENV_LEN && pT.Length >= CC_POLY_MAX * 4 && pC.Length >= 1 && 0 <= depth && depth <= 10)
-    decreases (10 - depth)
+let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (pT: CcPolynomial) (pC: int array) (depth: int) : bool =
+    require (relEnv.Raw.Length >= REL_ENV_LEN && pT.Words.Length >= 4 && pC.Length >= 1 && 0 <= depth && depth <= relEnv.EgCore.Kind.Length)
+    decreases (relEnv.EgCore.Kind.Length - depth)
     let egCore = relEnv.EgCore
     let egCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] (feTblCap relEnv.EgCoreTbl)
-    if nid < 0 || nid >= egCnt || depth = 10 then false
+    if nid < 0 || nid >= egCnt || depth = relEnv.EgCore.Kind.Length then false
     else
         let k = egCore.Kind.[nid]
         let s = egCore.Sym.[nid]
         if k = (int EgNodeKind.Int) then
-            if pkAbs s > PK_SAFE_LIM then false
+            if not (pkMagnitudeWithin s PK_SAFE_LIM) then false
             else ccPolyAddTerm pT pC s 0 0 0
         elif k = (int EgNodeKind.Var) then
             // Fail closed if `s` belongs to a variable whose SSA generation was bumped by mutation!
@@ -1388,44 +1456,46 @@ let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (pT: int array) (pC: int
                 vi <- vi + 1
             if isMut then false
             else
-                let mh = ccMaskPolyHash s
-                if mh <= 0 then false
+                let mh = s
+                if mh = 0 then false
                 else ccPolyAddTerm pT pC 1 0 0 mh
         elif k = (int EgNodeKind.Unary) && s = (int TokenKind.Minus) then
-            let subT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let subT = ccPolyCreate ()
             let subC : int array = Array.zeroCreate 1
-            if not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv subT subC (depth + 1)) then false
+            if subT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv subT subC (depth + 1)) then false
             else
-                let sc = ccClampCnt subC.[0] CC_POLY_MAX
-                ccPolyAddScaledMul pT pC subT 0 sc (-1) 0 0 0
+                let sc = ccClampCnt subC.[0] (subT.Words.Length / 4)
+                ccPolyAddScaledMul pT pC subT.Words 0 sc (-1) 0 0 0
         elif k = (int EgNodeKind.BinOp) && (s = (int TokenKind.Plus) || s = (int TokenKind.Minus)) then
             let isSub = s = (int TokenKind.Minus)
-            if not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv pT pC (depth + 1)) then false
+            if pT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv pT pC (depth + 1)) then false
             else
-                let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+                let rT = ccPolyCreate ()
                 let rC : int array = Array.zeroCreate 1
-                if not (ccEgNodeToPoly egCore.Arg1.[nid] relEnv rT rC (depth + 1)) then false
+                if rT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg1.[nid] relEnv rT rC (depth + 1)) then false
                 else
-                    let rc = ccClampCnt rC.[0] CC_POLY_MAX
-                    ccPolyAddScaledMul pT pC rT 0 rc (if isSub then -1 else 1) 0 0 0
+                    let rc = ccClampCnt rC.[0] (rT.Words.Length / 4)
+                    ccPolyAddScaledMul pT pC rT.Words 0 rc (if isSub then -1 else 1) 0 0 0
         elif k = (int EgNodeKind.BinOp) && s = (int TokenKind.Star) then
-            let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let lT = ccPolyCreate ()
             let lC : int array = Array.zeroCreate 1
-            let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let rT = ccPolyCreate ()
             let rC : int array = Array.zeroCreate 1
-            if not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv lT lC (depth + 1)) then false
-            elif not (ccEgNodeToPoly egCore.Arg1.[nid] relEnv rT rC (depth + 1)) then false
+            if lT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv lT lC (depth + 1)) then false
+            elif rT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg1.[nid] relEnv rT rC (depth + 1)) then false
             else
-                let lc = ccClampCnt lC.[0] CC_POLY_MAX
-                let rc = ccClampCnt rC.[0] CC_POLY_MAX
+                let lc = ccClampCnt lC.[0] (lT.Words.Length / 4)
+                let rc = ccClampCnt rC.[0] (rT.Words.Length / 4)
                 let mutable ok = true
                 let mutable i = 0
                 while i < lc && ok do
                     invariant (0 <= i && i <= lc)
                     decreases (lc - i)
-                    let c = lT.[i * 4]
-                    if c <> 0 then
-                        ok <- ccPolyAddScaledMul pT pC rT 0 rc c lT.[i * 4 + 1] lT.[i * 4 + 2] lT.[i * 4 + 3]
+                    if i * 4 < 0 || i * 4 + 3 >= lT.Words.Length then ok <- false
+                    else
+                        let c = lT.Words.[i * 4]
+                        if c <> 0 then
+                            ok <- ccPolyAddScaledMul pT pC rT.Words 0 rc c lT.Words.[i * 4 + 1] lT.Words.[i * 4 + 2] lT.Words.[i * 4 + 3]
                     i <- i + 1
                 ok
         else false
@@ -1455,20 +1525,19 @@ let ccCheckGroebnerNonlinear (lN: int) (rN: int) (src: int array) (tok: TokenSoA
         if not hasStar then false
         else
             // Build target difference polynomial `goal = P(lN) - P(rN)`
-            let goalT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let goalT = ccPolyCreate ()
             let goalC : int array = Array.zeroCreate 1
-            let rhsT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let rhsT = ccPolyCreate ()
             let rhsC : int array = Array.zeroCreate 1
             if not (ccPolyBuild lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt goalT goalC 0) then false
             elif not (ccPolyBuild rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rhsT rhsC 0) then false
             else
-                let rc0 = ccClampCnt rhsC.[0] CC_POLY_MAX
-                if not (ccPolyAddScaledMul goalT goalC rhsT 0 rc0 (-1) 0 0 0) then false
+                let rc0 = ccClampCnt rhsC.[0] (rhsT.Words.Length / 4)
+                if not (ccPolyAddScaledMul goalT goalC rhsT.Words 0 rc0 (-1) 0 0 0) then false
                 else
                     // 1. Extract polynomial equality generators from E-graph classes!
-                    let gbTerms : int array = Array.zeroCreate (CC_NLGB_MAX_BASIS * CC_POLY_MAX * 4)
-                    let gbLen : int array = Array.zeroCreate CC_NLGB_MAX_BASIS
-                    let gbLt : int array = Array.zeroCreate (CC_NLGB_MAX_BASIS * 4)
+                    let basis = { Starts = Array.zeroCreate 2; Leading = Array.zeroCreate 4; Terms = Array.zeroCreate 4 }
+                    let mutable complete = true
                     let mutable basisCnt = 0
                     let classRep : int array = Array.zeroCreate egCnt
                     let mutable ci0 = 0
@@ -1497,14 +1566,14 @@ let ccCheckGroebnerNonlinear (lN: int) (rN: int) (src: int array) (tok: TokenSoA
                                     if k = (int EgNodeKind.Int) && rk <> (int EgNodeKind.Int) then classRep.[rt] <- ni
                                     elif k = (int EgNodeKind.Var) && rk <> (int EgNodeKind.Int) && rk <> (int EgNodeKind.Var) then classRep.[rt] <- ni
                         ni <- ni + 1
-                    let tmpT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+                    let tmpT = ccPolyCreate ()
                     let tmpC : int array = Array.zeroCreate 1
-                    let repT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+                    let repT = ccPolyCreate ()
                     let repC : int array = Array.zeroCreate 1
                     let ltBuf : int array = Array.zeroCreate 4
                     let mutable ei = 0
-                    while ei < egCnt && basisCnt < 16 do
-                        invariant (0 <= ei && ei <= egCnt && 0 <= basisCnt && basisCnt <= 16)
+                    while ei < egCnt && complete do
+                        invariant (0 <= ei && ei <= egCnt && 0 <= basisCnt && basisCnt <= ei)
                         decreases (egCnt - ei)
                         let rt = egFind relEnv ei
                         if rt >= 0 && rt < egCnt then
@@ -1512,105 +1581,91 @@ let ccCheckGroebnerNonlinear (lN: int) (rN: int) (src: int array) (tok: TokenSoA
                             if rep >= 0 && rep <> ei then
                                 tmpC.[0] <- 0
                                 repC.[0] <- 0
-                                if ccEgNodeToPoly ei relEnv tmpT tmpC 0 && ccEgNodeToPoly rep relEnv repT repC 0 then
-                                    let rc = ccClampCnt repC.[0] CC_POLY_MAX
-                                    if ccPolyAddScaledMul tmpT tmpC repT 0 rc (-1) 0 0 0 && ccPolyNormalizeGrevlex tmpT tmpC ltBuf then
-                                        let tc = ccClampCnt tmpC.[0] CC_POLY_MAX
-                                        let dstOff = basisCnt * CC_POLY_MAX * 4
-                                        Array.blit tmpT 0 gbTerms dstOff (tc * 4)
-                                        gbLen.[basisCnt] <- tc
-                                        gbLt.[basisCnt * 4] <- ltBuf.[0]
-                                        gbLt.[basisCnt * 4 + 1] <- ltBuf.[1]
-                                        gbLt.[basisCnt * 4 + 2] <- ltBuf.[2]
-                                        gbLt.[basisCnt * 4 + 3] <- ltBuf.[3]
-                                        basisCnt <- basisCnt + 1
+                                if tmpT.Words.Length >= 4 && ccEgNodeToPoly ei relEnv tmpT tmpC 0 && repT.Words.Length >= 4 && ccEgNodeToPoly rep relEnv repT repC 0 then
+                                    let rc = ccClampCnt repC.[0] (repT.Words.Length / 4)
+                                    if ccPolyAddScaledMul tmpT tmpC repT.Words 0 rc (-1) 0 0 0 && tmpT.Words.Length >= 4 && ccPolyNormalizeGrevlex tmpT tmpC ltBuf then
+                                        if ccGbAppend basis basisCnt tmpT tmpC.[0] ltBuf then basisCnt <- basisCnt + 1
+                                        else complete <- false
                             elif rep = ei && egU.IntHas.[rt] <> 0 && egCore.Kind.[ei] <> (int EgNodeKind.Int) then
                                 tmpC.[0] <- 0
-                                if ccEgNodeToPoly ei relEnv tmpT tmpC 0 && pkAbs egU.IntVal.[rt] <= PK_SAFE_LIM &&
-                                   ccPolyAddTerm tmpT tmpC (0 - egU.IntVal.[rt]) 0 0 0 && ccPolyNormalizeGrevlex tmpT tmpC ltBuf then
-                                    let tc = ccClampCnt tmpC.[0] CC_POLY_MAX
-                                    let dstOff = basisCnt * CC_POLY_MAX * 4
-                                    Array.blit tmpT 0 gbTerms dstOff (tc * 4)
-                                    gbLen.[basisCnt] <- tc
-                                    gbLt.[basisCnt * 4] <- ltBuf.[0]
-                                    gbLt.[basisCnt * 4 + 1] <- ltBuf.[1]
-                                    gbLt.[basisCnt * 4 + 2] <- ltBuf.[2]
-                                    gbLt.[basisCnt * 4 + 3] <- ltBuf.[3]
-                                    basisCnt <- basisCnt + 1
+                                if tmpT.Words.Length >= 4 && ccEgNodeToPoly ei relEnv tmpT tmpC 0 && pkMagnitudeWithin egU.IntVal.[rt] PK_SAFE_LIM &&
+                                   ccPolyAddTerm tmpT tmpC (0 - egU.IntVal.[rt]) 0 0 0 && tmpT.Words.Length >= 4 && ccPolyNormalizeGrevlex tmpT tmpC ltBuf then
+                                    if ccGbAppend basis basisCnt tmpT tmpC.[0] ltBuf then basisCnt <- basisCnt + 1
+                                    else complete <- false
                         ei <- ei + 1
-                    if basisCnt = 0 then false
+                    if not complete || basisCnt <= 0 then false
                     else
-                        // 2. Bounded Buchberger completion with Gebauer-Moller Product + Chain criteria (cap 32 polys, 64 S-pairs)!
+                        // Process pairs in increasing order of the newer row. A reduced
+                        // nonzero remainder adds a previously irreducible leading monomial.
+                        // There are finitely many cubic monomials over the input factors.
                         let lcmBuf : int array = Array.zeroCreate 4
                         let qA : int array = Array.zeroCreate 3
                         let qB : int array = Array.zeroCreate 3
-                        let sT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+                        let sT = ccPolyCreate ()
                         let sC : int array = Array.zeroCreate 1
-                        let mutable pairsChecked = 0
-                        let mutable pi = 0
-                        while pi < basisCnt && basisCnt < CC_NLGB_MAX_BASIS && pairsChecked < CC_NLGB_MAX_PAIRS do
-                            invariant (0 <= pi && pi <= basisCnt && basisCnt <= CC_NLGB_MAX_BASIS && 0 <= pairsChecked && pairsChecked <= CC_NLGB_MAX_PAIRS)
-                            decreases (CC_NLGB_MAX_BASIS - pi)
-                            let mutable pj = pi + 1
-                            while pj < basisCnt && basisCnt < CC_NLGB_MAX_BASIS && pairsChecked < CC_NLGB_MAX_PAIRS do
-                                invariant (pi + 1 <= pj && pj <= basisCnt && basisCnt <= CC_NLGB_MAX_BASIS && 0 <= pairsChecked && pairsChecked <= CC_NLGB_MAX_PAIRS)
-                                decreases (CC_NLGB_MAX_BASIS - pj)
-                                pairsChecked <- pairsChecked + 1
-                                let la1 = gbLt.[pi * 4 + 1]
-                                let la2 = gbLt.[pi * 4 + 2]
-                                let la3 = gbLt.[pi * 4 + 3]
-                                let lb1 = gbLt.[pj * 4 + 1]
-                                let lb2 = gbLt.[pj * 4 + 2]
-                                let lb3 = gbLt.[pj * 4 + 3]
-                                // Gebauer-Moller Product Criterion: skip if `deg(lcm) > 3` or `gcd(LT_i, LT_j) = 1` (`lcmBuf.[3] <> 0`)!
-                                if ccMonomLcmDeg3 la1 la2 la3 lb1 lb2 lb3 lcmBuf && lcmBuf.[3] = 0 then
-                                    // Gebauer-Moller Chain Criterion: skip if some `k < pi` has `LT_k | lcm(LT_i, LT_j)`!
-                                    let mutable chainSkip = false
-                                    let mutable pk = 0
-                                    while pk < pi && not chainSkip do
-                                        invariant (0 <= pk && pk <= pi)
-                                        decreases (pi - pk)
-                                        if ccMonomDivides gbLt.[pk * 4 + 1] gbLt.[pk * 4 + 2] gbLt.[pk * 4 + 3] lcmBuf.[0] lcmBuf.[1] lcmBuf.[2] qA then
-                                            chainSkip <- true
-                                        pk <- pk + 1
-                                    if not chainSkip &&
-                                       ccMonomDivides la1 la2 la3 lcmBuf.[0] lcmBuf.[1] lcmBuf.[2] qA &&
-                                       ccMonomDivides lb1 lb2 lb3 lcmBuf.[0] lcmBuf.[1] lcmBuf.[2] qB then
-                                        let ca = gbLt.[pi * 4]
-                                        let cb = gbLt.[pj * 4]
-                                        let d = pkGcd (pkAbs ca) (pkAbs cb)
-                                        let divD = if d > 1 then d else 1
-                                        let mulA = cb / divD
-                                        let mulB = ca / divD
-                                        sC.[0] <- 0
-                                        let cntA = ccClampCnt gbLen.[pi] CC_POLY_MAX
-                                        let cntB = ccClampCnt gbLen.[pj] CC_POLY_MAX
-                                        if ccPolyAddScaledMul sT sC gbTerms (pi * CC_POLY_MAX * 4) cntA mulA qA.[0] qA.[1] qA.[2] &&
-                                           ccPolyAddScaledMul sT sC gbTerms (pj * CC_POLY_MAX * 4) cntB (0 - mulB) qB.[0] qB.[1] qB.[2] &&
-                                           ccGbReducePoly sT sC gbTerms gbLen gbLt basisCnt &&
-                                           ccPolyNormalizeGrevlex sT sC ltBuf then
-                                            let sc = ccClampCnt sC.[0] CC_POLY_MAX
-                                            let dstOff = basisCnt * CC_POLY_MAX * 4
-                                            Array.blit sT 0 gbTerms dstOff (sc * 4)
-                                            gbLen.[basisCnt] <- sc
-                                            gbLt.[basisCnt * 4] <- ltBuf.[0]
-                                            gbLt.[basisCnt * 4 + 1] <- ltBuf.[1]
-                                            gbLt.[basisCnt * 4 + 2] <- ltBuf.[2]
-                                            gbLt.[basisCnt * 4 + 3] <- ltBuf.[3]
-                                            basisCnt <- basisCnt + 1
+                        let mutable firstNew = 1
+                        while complete && firstNew >= 1 && firstNew < basisCnt do
+                            let last = basisCnt
+                            let mutable pj = firstNew
+                            while pj < last && complete do
+                                invariant (1 <= firstNew && firstNew <= pj && pj <= last)
+                                decreases (last - pj)
+                                let mutable pi = 0
+                                while pi < pj && complete do
+                                    invariant (0 <= pi && pi <= pj && pj < last)
+                                    decreases (pj - pi)
+                                    let gbLt = basis.Leading
+                                    if pi * 4 < 0 || pi * 4 + 3 >= gbLt.Length || pj * 4 < 0 || pj * 4 + 3 >= gbLt.Length then complete <- false
+                                    else
+                                        let la1 = gbLt.[pi * 4 + 1]
+                                        let la2 = gbLt.[pi * 4 + 2]
+                                        let la3 = gbLt.[pi * 4 + 3]
+                                        let lb1 = gbLt.[pj * 4 + 1]
+                                        let lb2 = gbLt.[pj * 4 + 2]
+                                        let lb3 = gbLt.[pj * 4 + 3]
+                                        // Gebauer-Moller Product Criterion: skip if `deg(lcm) > 3` or `gcd(LT_i, LT_j) = 1` (`lcmBuf.[3] <> 0`)!
+                                        if ccMonomLcmDeg3 la1 la2 la3 lb1 lb2 lb3 lcmBuf && lcmBuf.[3] = 0 then
+                                            // Gebauer-Moller Chain Criterion: skip if some `k < pi` has `LT_k | lcm(LT_i, LT_j)`!
+                                            let mutable chainSkip = false
+                                            let mutable pk = 0
+                                            while pk < pi && not chainSkip do
+                                                invariant (0 <= pk && pk <= pi)
+                                                decreases (pi - pk)
+                                                if pk * 4 >= 0 && pk * 4 + 3 < gbLt.Length && ccMonomDivides gbLt.[pk * 4 + 1] gbLt.[pk * 4 + 2] gbLt.[pk * 4 + 3] lcmBuf.[0] lcmBuf.[1] lcmBuf.[2] qA then
+                                                    chainSkip <- true
+                                                pk <- pk + 1
+                                            if not chainSkip &&
+                                               ccMonomDivides la1 la2 la3 lcmBuf.[0] lcmBuf.[1] lcmBuf.[2] qA &&
+                                               ccMonomDivides lb1 lb2 lb3 lcmBuf.[0] lcmBuf.[1] lcmBuf.[2] qB then
+                                                let ca = gbLt.[pi * 4]
+                                                let cb = gbLt.[pj * 4]
+                                                let d = pkGcd (pkAbs ca) (pkAbs cb)
+                                                let divD = if d > 1 then d else 1
+                                                let mulA = cb / divD
+                                                let mulB = ca / divD
+                                                sC.[0] <- 0
+                                                if ccGbAddRow sT sC basis pi mulA qA.[0] qA.[1] qA.[2] &&
+                                                   ccGbAddRow sT sC basis pj (0 - mulB) qB.[0] qB.[1] qB.[2] &&
+                                                   ccGbReducePoly sT sC basis basisCnt &&
+                                                   sT.Words.Length >= 4 && ccPolyNormalizeGrevlex sT sC ltBuf then
+                                                    if ccGbAppend basis basisCnt sT sC.[0] ltBuf then basisCnt <- basisCnt + 1
+                                                    else complete <- false
+                                    pi <- pi + 1
                                 pj <- pj + 1
-                            pi <- pi + 1
+                            firstNew <- last
                         // 3. Reduce goal polynomial modulo completed Groebner basis!
-                        if ccGbReducePoly goalT goalC gbTerms gbLen gbLt basisCnt then
+                        if complete && ccGbReducePoly goalT goalC basis basisCnt then
                             goalC.[0] = 0
                         else false
 
-/// Collect GF(2) LSB parity signature of `nid` over `{+, -, ^^^, unary -, const}` into `(leaves.[0..7], cntBox.[0], constBit.[0])`.
-/// Duplicate leaves cancel mod 2 (`x + x == 0 (mod 2)`). Returns `false` if unsupported ops or > 8 leaves appear.
-let rec ccCollectParityGf2 (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (leaves: int array) (cntBox: int array) (constBit: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 12 && subCnt >= 0 && leaves.Length >= 8 && cntBox.Length >= 1 && constBit.Length >= 1)
-    decreases (12 - depth)
-    if nid < 0 || depth = 12 then false
+type CcParity = { mutable Keys: int array }
+
+/// Duplicate leaves cancel in GF(2). Grow for each new unmatched value.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.identity@0239
+let rec ccCollectParityGf2 (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (leaves: CcParity) (cntBox: int array) (constBit: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && cntBox.Length >= 1 && constBit.Length >= 1)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || depth = ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -1624,29 +1679,34 @@ let rec ccCollectParityGf2 (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
             ccCollectParityGf2 ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1) &&
             ccCollectParityGf2 ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1)
         else
-            let h = ccSymKeyHash nid src tok ast ex subParamH subArgNode subCnt 0
+            let h = ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0
             if h = 0 then false
             else
                 let rawC = cntBox.[0]
-                let c = if rawC < 0 then 0 elif rawC > 8 then 8 else rawC
+                let keys = leaves.Keys
+                let c = ccClampCnt rawC keys.Length
                 let mutable hit = -1
                 let mutable i = 0
                 while i < c && hit < 0 do
                     invariant (0 <= i && i <= c)
                     decreases (c - i)
-                    if leaves.[i] = h then hit <- i
+                    if i < keys.Length && keys.[i] = h then hit <- i
                     i <- i + 1
-                if hit >= 0 && hit < 8 then
+                if c <> rawC then false
+                elif hit >= 0 && hit < c && c <= keys.Length then
                     // Cancel duplicate mod 2 by swapping with last slot
-                    leaves.[hit] <- leaves.[c - 1]
-                    leaves.[c - 1] <- 0
+                    keys.[hit] <- keys.[c - 1]
+                    keys.[c - 1] <- 0
                     cntBox.[0] <- c - 1
                     true
-                elif c < 8 then
-                    leaves.[c] <- h
-                    cntBox.[0] <- c + 1
-                    true
-                else false
+                else
+                    let grown = ccPolyGrow keys (c + 1)
+                    if c < 0 || c >= grown.Length then false
+                    else
+                        grown.[c] <- h
+                        leaves.Keys <- grown
+                        cntBox.[0] <- c + 1
+                        true
 
 /// Strip `(&&& 1)` / `(1 &&& _)` parity mask from `nid`; returns inner node id or -1.
 let ccStripParityMask1 (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
@@ -1718,7 +1778,7 @@ let ccCheckBvWordEquiv (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast
             let pL = ccStripParityMask1 lN src tok ast
             let pR = ccStripParityMask1 rN src tok ast
             if pL >= 0 && pR >= 0 then
-                let leaves : int array = Array.zeroCreate 8
+                let leaves : CcParity = { Keys = Array.zeroCreate 8 }
                 let cntBox : int array = Array.zeroCreate 1
                 let cBit : int array = Array.zeroCreate 1
                 if ccCollectParityGf2 pL src tok ast ex subParamH subArgNode subCnt leaves cntBox cBit 0 &&
@@ -1740,7 +1800,7 @@ let ccCheckOddMod2Neq0 (modN: int) (zeroN: int) (src: int array) (tok: TokenSoA)
         if not (zB.[abSlot ArithBoundSlot.HasLo] <> 0 && zB.[abSlot ArithBoundSlot.HasHi] <> 0 && zB.[abSlot ArithBoundSlot.Lo] = 0 && zB.[abSlot ArithBoundSlot.Hi] = 0 &&
                 dB.[abSlot ArithBoundSlot.HasLo] <> 0 && dB.[abSlot ArithBoundSlot.HasHi] <> 0 && dB.[abSlot ArithBoundSlot.Lo] = 2 && dB.[abSlot ArithBoundSlot.Hi] = 2) then false
         else
-            let pT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let pT = ccPolyCreate ()
             let pC : int array = Array.zeroCreate 1
             if not (ccPolyBuild ast.F2.[modN].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt pT pC 0) then false
             else
@@ -1749,12 +1809,14 @@ let ccCheckOddMod2Neq0 (modN: int) (zeroN: int) (src: int array) (tok: TokenSoA)
                 let mutable i = 0
                 while i < pC.[0] && allEvenNonConst do
                     let off = i * 4
-                    let c = pT.[off]
-                    if c <> 0 then
-                        if pT.[off + 1] = 0 && pT.[off + 2] = 0 && pT.[off + 3] = 0 then
-                            if (c &&& 1) <> 0 then hasOddConst <- true
-                        elif (c &&& 1) <> 0 then
-                            allEvenNonConst <- false
+                    if off < 0 || off + 3 >= pT.Words.Length then allEvenNonConst <- false
+                    else
+                        let c = pT.Words.[off]
+                        if c <> 0 then
+                            if pT.Words.[off + 1] = 0 && pT.Words.[off + 2] = 0 && pT.Words.[off + 3] = 0 then
+                                if (c &&& 1) <> 0 then hasOddConst <- true
+                            elif (c &&& 1) <> 0 then
+                                allEvenNonConst <- false
                     i <- i + 1
                 allEvenNonConst && hasOddConst
 
@@ -1768,6 +1830,7 @@ let ccIsExactConst (nid: int) (want: int) (src: int array) (tok: TokenSoA) (ast:
 
 /// Helper: check `0 <= k <= 63` for sound 64-bit shift-and-extract bit algebra.
 let ccIsSafeBitIdx (kN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (fMeta.Length >= FMETA_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
@@ -1814,11 +1877,11 @@ let ccCheckSubMaskEq (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (a
         let lHas = ccExtractConstMask lhsN src tok ast fEnv fMeta subParamH subArgNode subCnt lp
         if not lHas then false
         else
-            let pSym = ccSymKeyHash lp.[0] src tok ast ex subParamH subArgNode subCnt 0
+            let pSym = ccSymbolicValue lp.[0] src tok ast ex subParamH subArgNode subCnt 0
             let mSub = lp.[1]
             let rHas = ccExtractConstMask rhsN src tok ast fEnv fMeta subParamH subArgNode subCnt rp
             if rHas && rp.[1] = mSub then
-                let wSym = ccSymKeyHash rp.[0] src tok ast ex subParamH subArgNode subCnt 0
+                let wSym = ccSymbolicValue rp.[0] src tok ast ex subParamH subArgNode subCnt 0
                 let mutable hit = false
                 let mutable i = 0
                 while i < bmCnt && not hit do
@@ -1828,7 +1891,7 @@ let ccCheckSubMaskEq (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (a
                     i <- i + 1
                 hit
             else
-                let wSym = ccSymKeyHash rhsN src tok ast ex subParamH subArgNode subCnt 0
+                let wSym = ccSymbolicValue rhsN src tok ast ex subParamH subArgNode subCnt 0
                 let mutable matched = false
                 let mutable i = 0
                 while i < bmCnt && not matched do
@@ -1847,6 +1910,7 @@ let ccCheckSubMaskEq (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (a
 /// (2) Bit-set extraction: `(((acc ||| (1 <<< k)) >>> k) &&& 1) = 1` and `(((1 <<< k) >>> k) &&& 1) = 1` (`0 <= k <= 62`).
 /// (3) Bit-OR shift-extract distribution: `(((a ||| b) >>> k) &&& 1) = (((a >>> k) &&& 1) ||| ((b >>> k) &&& 1))` (`0 <= k <= 62`).
 let ccCheckBitAlgebra (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (fMeta.Length >= FMETA_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
@@ -1941,6 +2005,7 @@ prove cc_odd_parity_sound =
 
 /// Check universal small-modulo reduction: `0 <= t < d => (t % d = t)` and `((t + d) % d = t)`.
 let ccCheckModSmall (modN: int) (targetN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (subCnt >= 0 && fMeta.Length >= FMETA_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     if modN < 0 || (int ast.Kind.[modN]) <> (int NodeKind.Binop) || ast.F1.[modN].Idx <> (int TokenKind.Mod) then false
@@ -2009,6 +2074,7 @@ let ccCheckAlignUpLe (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (a
 
 /// Check whether `sumN` equals `(n / d) * d + (n % d)` (in any commutative order) with `d > 0` and `n = targetN`.
 let ccCheckEuclidDivRem (sumN: int) (targetN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (fMeta.Length >= FMETA_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
@@ -2049,6 +2115,7 @@ let ccCheckEuclidDivRem (sumN: int) (targetN: int) (src: int array) (tok: TokenS
 
 /// Check whether `modN = (a * b) % d` with `d > 0` and `(a = d || b = d)`.
 let ccCheckMulModZero (modN: int) (zeroN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (fMeta.Length >= FMETA_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
@@ -2078,7 +2145,7 @@ prove cc_thm_probe_stride_bounds (bucket: int) (p: int) =
 
 /// O(1) 4-way SIMD SwissTable lookup in pooled SoA `PhgTheoremStore` inside `ccPool` (1024 buckets x 4 slots).
 /// Probes up to 16 cache-line-aligned 4-wide buckets (64 slots) via `Simd.matchEq4` + `Bits.ctz`.
-/// Returns `verdict` (`1..2`) on exact `(thmId, premiseFp, bodyFp)` hit (writing `THM_FLAGS` into `outFlags.[0]`), or `-1` on miss.
+/// Return a candidate verdict and slot. Only a successful replay counts as a hit.
 let ccThmLookup (ccPool: CcPoolStore) (thmId: int) (premiseFp: int) (bodyFp: int) (outFlags: int array) : int =
     require (outFlags.Length >= 1)
     ensure fun r -> r >= -1 && r <= (int ProofOutcome.Refuted)
@@ -2101,9 +2168,7 @@ let ccThmLookup (ccPool: CcPoolStore) (thmId: int) (premiseFp: int) (bodyFp: int
                     if idx < thm.Id.Length && thm.PremiseFp.[idx] = premiseFp && thm.BodyFp.[idx] = bodyFp then
                         let v = thm.Verdict.[idx]
                         if v >= 0 && v <= (int ProofOutcome.Refuted) then
-                            thm.Hits.[idx] <- thm.Hits.[idx] + 1
-                            ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr) + 1] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr) + 1] + 1
-                            outFlags.[0] <- thm.Flags.[idx]
+                            outFlags.[0] <- idx
                             found <- v
                 m <- m &&& (m - 1)
             p <- p + 1
@@ -2137,12 +2202,45 @@ let ccThmInsert (ccPool: CcPoolStore) (thmId: int) (premiseFp: int) (bodyFp: int
             if isNew then ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)] + 1
         else ()
 
-/// Alpha-normalized structural AST hash + variable-key collector for sound cross-function & cross-edit theorem-store keying.
-/// Replaces raw identifier hashes with canonical first-seen slots `0..15`, and hashes canonical callee names (never unstable `fi` ordinals!).
+/// Grow only when a new key or incidence exceeds the current allocation.
+/// @spec-rule: rule.saturation.unbounded@0239
+let ccThmReserve (store: ThmFrontier array) (used: int) (need: int) : bool =
+    if store.Length = 0 || used < 0 || need < used then false
+    else
+        let old = store.[0].Keys
+        if old.Length < used || old.Length = 0 then false
+        elif old.Length >= need then true
+        else
+            let mutable slots = old.Length
+            while slots < need && slots <= 4611686018427387903 do
+                slots <- slots * 2
+            if slots < need || slots <= 0 then false
+            else
+                let grown = ccCreateThmFrontier slots
+                Array.blit old 0 grown.Keys 0 used
+                store.[0] <- grown
+                true
+
+let ccThmInternKey (store: ThmFrontier array) (count: int array) (key: int) : int =
+    if store.Length = 0 || count.Length = 0 then -1
+    else
+        let used = count.[0]
+        let keys = store.[0].Keys
+        if used < 0 || used > keys.Length then -1
+        else
+            let slot = if used > 0 then Simd.findEq4 keys 0 used key else -1
+            if slot >= 0 then slot
+            elif not (ccThmReserve store used (used + 1)) then -1
+            else
+                store.[0].Keys.[used] <- key
+                count.[0] <- used + 1
+                used
+
+/// Alpha-normalized fingerprints select replay candidates only.
+/// Canonical slots are assigned on first use of each resolved key.
 /// Sets `kCnt.[1] <- 1` when the expression invokes a runtime `DeclFn` (for targeted theorem invalidation).
-/// Returns `false` (fail-closed, skips cache) on unsupported calls, deep trees, or > 16 keys.
-let rec ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (keys: int array) (kCnt: int array) (hAcc: int array) (depth: int) : bool =
-    require (subCnt >= 0 && depth >= 0 && keys.Length >= 16 && kCnt.Length >= 2 && hAcc.Length >= 2)
+let rec ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (keys: ThmFrontier array) (kCnt: int array) (hAcc: int array) (depth: int) : bool =
+    require (subCnt >= 0 && depth >= 0 && keys.Length >= 1 && kCnt.Length >= 2 && hAcc.Length >= 2)
     let _sFn = sym.Core.Fn
     let _sDuCase = sym.Core.DuCase
     if nid < 0 || depth > ast.Kind.Length then false
@@ -2152,7 +2250,7 @@ let rec ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
         if k = (int NodeKind.Var) && subCnt > 0 then
             let nt = ast.F1.[o].Idx
             if nt >= 0 then
-                let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let vh = pkTokenKey src tok nt
                 let mutable si = 0
                 let mutable hit = -1
                 while si < subCnt && hit < 0 do
@@ -2161,14 +2259,7 @@ let rec ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                 if hit >= 0 then
                     ccThmHashExpr hit src tok ast ex sym subParamH subArgNode 0 keys kCnt hAcc (depth + 1)
                 else
-                    let kc = kCnt.[0]
-                    let mutable slot = if kc > 0 then Simd.findEq4 keys 0 kc vh else -1
-                    if slot < 0 then
-                        if kc >= 0 && kc < 16 then
-                            keys.[kc] <- vh
-                            kCnt.[0] <- kc + 1
-                            slot <- kc
-                        else slot <- -1
+                    let slot = ccThmInternKey keys kCnt vh
                     if slot < 0 then false
                     else
                         hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + slot + 1)) * 1099511628211
@@ -2189,14 +2280,7 @@ let rec ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
             let kh = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
             if kh = 0 then false
             else
-                let kc = kCnt.[0]
-                let mutable slot = if kc > 0 then Simd.findEq4 keys 0 kc kh else -1
-                if slot < 0 then
-                    if kc >= 0 && kc < 16 then
-                        keys.[kc] <- kh
-                        kCnt.[0] <- kc + 1
-                        slot <- kc
-                    else slot <- -1
+                let slot = ccThmInternKey keys kCnt kh
                 if slot < 0 then false
                 else
                     hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + slot + 1)) * 1099511628211
@@ -2217,7 +2301,7 @@ let rec ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
             let ck = ast.F4.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
-            if (ck = (int CallKind.User) || ck = (int CallKind.CtorDu) || ck = (int CallKind.CtorSome) || ck = (int CallKind.CtorOk) || ck = (int CallKind.CtorErr)) && aCnt >= 0 && aCnt <= 4 then
+            if (ck = (int CallKind.User) || ck = (int CallKind.CtorDu) || ck = (int CallKind.CtorSome) || ck = (int CallKind.CtorOk) || ck = (int CallKind.CtorErr)) && aCnt >= 0 then
                 // Sound canonical identity: skip cache on monomorphized/witness specializations (`FN_AUX_MONO_TAG` or `sym.[fo + 7] < 0`),
                 // and mix owner module + return/param types into callee identity so distinct modules/overloads never collide!
                 let rawTag = ast.F5.[o]
@@ -2236,9 +2320,9 @@ let rec ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                             let pStartC = _sFn.ParamStart.[fo]
                             let pCntC = _sFn.ParamCnt.[fo]
                             let mutable piC = 0
-                            while piC < pCntC && piC < 8 do
-                                invariant (0 <= piC && piC <= 8)
-                                decreases (8 - piC)
+                            while piC < pCntC do
+                                invariant (0 <= piC)
+                                decreases (pCntC - piC)
                                 let pnC = ex.[pStartC + piC]
                                 if pnC >= 0 then
                                     hC <- (hC ^^^ (ast.Ty.[pnC].Idx + piC * 37 + 1)) * 1099511628211
@@ -2389,7 +2473,7 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
         let mutable li = 0
         while li < lCnt && vCnt < 8 do
             let lo = li * LIN_STRIDE
-            if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 then
+            if relEnv.Lin.[lo + linSlot LinSlot.Kind] <> 0 then
                 let lvc = relEnv.Lin.[lo]
                 let mutable k = 0
                 while k < lvc && vCnt < 8 do
@@ -2406,10 +2490,10 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
             let bRhsOff = (relSlot RelRegion.LiaBaseRhs)
             let mutable bCnt = 0
             let mutable vi = 0
-            while vi < vCnt && bCnt < 44 do
+            while vi >= 0 && vi < vars.Length && vi < vCnt && bCnt < 44 do
                 let idx = feFind fEnv fMeta vars.[vi]
                 if idx >= 0 then
-                    if (feHasLo fv (idx)) <> 0 && pkAbs fv.Lo.[idx] <= PK_SAFE_SUM then
+                    if (feHasLo fv (idx)) <> 0 && pkMagnitudeWithin fv.Lo.[idx] PK_SAFE_SUM then
                         let rowBase = bRowsOff + bCnt * 8
                         let mutable z = 0
                         while z < vCnt do
@@ -2418,7 +2502,7 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
                         relEnv.Raw.[rowBase + vi] <- -1
                         relEnv.Raw.[bRhsOff + bCnt] <- 0 - fv.Lo.[idx]
                         bCnt <- bCnt + 1
-                    if (feHasHi fv (idx)) <> 0 && pkAbs fv.Hi.[idx] <= PK_SAFE_SUM && bCnt < 44 then
+                    if (feHasHi fv (idx)) <> 0 && pkMagnitudeWithin fv.Hi.[idx] PK_SAFE_SUM && bCnt < 44 then
                         let rowBase = bRowsOff + bCnt * 8
                         let mutable z = 0
                         while z < vCnt do
@@ -2431,7 +2515,7 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
             let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
             let mutable ri = 0
             while ri < rCnt && bCnt < 44 do
-                if rEdge.Tag.[ri] <> 0 && pkAbs rEdge.Delta.[ri] <= PK_SAFE_SUM then
+                if rEdge.Tag.[ri] <> 0 && pkMagnitudeWithin rEdge.Delta.[ri] PK_SAFE_SUM then
                     let uIdx = Simd.findEq4 vars 0 vCnt rEdge.Lhs.[ri]
                     let wIdx = Simd.findEq4 vars 0 vCnt rEdge.Rhs.[ri]
                     if uIdx >= 0 && wIdx >= 0 && uIdx <> wIdx then
@@ -2448,7 +2532,7 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
             li <- 0
             while li < lCnt && bCnt < 46 do
                 let lo = li * LIN_STRIDE
-                if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Lin.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0 && pkAbs relEnv.Lin.[lo + linSlot LinSlot.Rhs] <= PK_SAFE_SUM then
+                if relEnv.Lin.[lo + linSlot LinSlot.Kind] = 1 && (relEnv.Lin.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0 && pkMagnitudeWithin relEnv.Lin.[lo + linSlot LinSlot.Rhs] PK_SAFE_SUM then
                     let lvc = relEnv.Lin.[lo]
                     let mutable allMapped = true
                     let mutable k = 0
@@ -2476,81 +2560,65 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
             if fmUnsat then true
             elif lCnt > 0 && relEnv.CutSatBase.Hdr.Length = PK_CS_HDR_LEN &&
                  (vCnt >= 5 || relEnv.Raw.[(relSlot RelRegion.NeqCnt)] > 0 || bCnt >= 44 || rCnt > 44 || lCnt > 44) then
-                let csVars : int array = Array.zeroCreate 512
                 let csArr = relEnv.CutSatBase
                 if csArr.Hdr.Length = PK_CS_HDR_LEN then
-                    let coreMask : int array = Array.zeroCreate 1
-                    let csVCnt = ccPopulateCutSat csArr csVars 0 fEnv relEnv fMeta
-                    csVCnt > 0 && ccCutSatSolveUnsatDispatch csArr csVCnt coreMask fEnv relEnv = 1
+                    ccCutSatRefutesSnapshot csArr fEnv relEnv fMeta
                 else false
             else false
 
-/// Opt 7a: Expand connected component of `goalKeys.[0..goalCnt-1]` over active `relEnv.Edge` & `fv.EqBase` (cap 32).
-/// Returns `false` (fail-closed: bypass theorem cache) if component exceeds 32 vertices.
-let ccThmCollectRelComponent (goalKeys: int array) (goalCnt: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (outComp: int array) (outCnt: int array) : bool =
-    require (goalCnt >= 0 && goalCnt <= goalKeys.Length && goalCnt <= 16 && outComp.Length >= 32 && outCnt.Length >= 1 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    let rEdge = relEnv.Edge
-    let fv = fEnv.Var
-    let mutable cCnt = 0
-    let mutable i = 0
-    while i < goalCnt && cCnt < 32 do
-        invariant (0 <= i && i <= goalCnt && 0 <= cCnt && cCnt <= 32)
-        decreases (goalCnt - i)
-        outComp.[cCnt] <- goalKeys.[i]
-        cCnt <- cCnt + 1
-        i <- i + 1
-    let mutable overflowed = false
-    let rCntRaw = fMeta.[fmSlot FMetaSlot.RelCnt]
-    let rCnt = ccClampCnt rCntRaw (feTblCap relEnv.EdgeTbl)
-    let mutable grew = true
-    let mutable round = 0
-    while grew && not overflowed && round < 32 do
-        invariant (0 <= round && round <= 32 && 0 <= cCnt && cCnt <= 32)
-        decreases (32 - round)
-        grew <- false
-        // Follow any `fv.EqBase` links from current component vertices
-        let mutable ci = 0
-        while ci < cCnt && not overflowed do
-            invariant (0 <= ci && ci <= cCnt && cCnt <= 32)
-            let fIdx = feFind fEnv fMeta outComp.[ci]
-            if fIdx >= 0 then
-                let eqB = fv.EqBase.[fIdx]
-                if eqB <> 0 && eqB <> -2 && Simd.findEq4 outComp 0 cCnt eqB < 0 then
-                    if cCnt < 32 then
-                        outComp.[cCnt] <- eqB
-                        cCnt <- cCnt + 1
-                        grew <- true
-                    else
-                        overflowed <- true
-            ci <- ci + 1
-        // Follow active relational edges touching current component
-        let mutable ri = 0
-        while ri < rCnt && not overflowed do
-            invariant (0 <= ri && ri <= rCnt && 0 <= cCnt && cCnt <= 32)
-            decreases (rCnt - ri)
-            if rEdge.Tag.[ri] <> 0 then
-                let lh = rEdge.Lhs.[ri]
-                let rh = rEdge.Rhs.[ri]
-                let ls = if cCnt > 0 then Simd.findEq4 outComp 0 cCnt lh else -1
-                let rs = if cCnt > 0 then Simd.findEq4 outComp 0 cCnt rh else -1
-                if ls >= 0 && rs < 0 then
-                    if cCnt < 32 then
-                        outComp.[cCnt] <- rh
-                        cCnt <- cCnt + 1
-                        grew <- true
-                    else
-                        overflowed <- true
-                elif rs >= 0 && ls < 0 then
-                    if cCnt < 32 then
-                        outComp.[cCnt] <- lh
-                        cCnt <- cCnt + 1
-                        grew <- true
-                    else
-                        overflowed <- true
-            ri <- ri + 1
-        round <- round + 1
-    outCnt.[0] <- cCnt
-    not overflowed
+/// Index the active relation snapshot once. Each endpoint occurs in one
+/// bucket. A bucket match always checks the endpoint key. Each discovered
+/// vertex is expanded once, including equality bases reached via a bridge.
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.closure@0239, rule.saturation.unbounded@0239
+let ccThmCollectRelComponent (store: ThmFrontier array) (count: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let edges = relEnv.Edge
+    let relations = fMeta.[fmSlot FMetaSlot.RelCnt]
+    let vars = fMeta.[fmSlot FMetaSlot.VarCnt]
+    if count.Length = 0 || relations < 0 || relations > feTblCap relEnv.EdgeTbl ||
+       vars < 0 || vars > feTblCap fEnv.VarTbl then false
+    else
+        // At most two endpoints per relation and one base per variable.
+        let need = count.[0] + 2 * relations + vars
+        if not (ccThmReserve store count.[0] need) then false
+        else
+            let work = store.[0]
+            let mask = work.First.Length - 1
+            let mutable cursor = 0
+            while cursor < work.First.Length do
+                work.First.[cursor] <- -1
+                cursor <- cursor + 1
+            cursor <- 0
+            while cursor < relations do
+                if edges.Tag.[cursor] <> 0 then
+                    let l = edges.Lhs.[cursor] &&& mask
+                    let r = edges.Rhs.[cursor] &&& mask
+                    let e = cursor * 2
+                    work.Next.[e] <- work.First.[l]
+                    work.First.[l] <- e
+                    work.Next.[e + 1] <- work.First.[r]
+                    work.First.[r] <- e + 1
+                cursor <- cursor + 1
+            cursor <- 0
+            let mutable ok = true
+            while ok && cursor < count.[0] do
+                let key = work.Keys.[cursor]
+                let vi = feFind fEnv fMeta key
+                if vi >= 0 then
+                    let baseKey = fEnv.Var.EqBase.[vi]
+                    if baseKey <> 0 && baseKey <> -2 then
+                        ok <- ccThmInternKey store count baseKey >= 0
+                let mutable edge = work.First.[key &&& mask]
+                while ok && edge >= 0 do
+                    let row = edge >>> 1
+                    let left = (edge &&& 1) = 0
+                    let fromKey = if left then edges.Lhs.[row] else edges.Rhs.[row]
+                    if fromKey = key then
+                        let toKey = if left then edges.Rhs.[row] else edges.Lhs.[row]
+                        ok <- ccThmInternKey store count toKey >= 0
+                    edge <- work.Next.[edge]
+                cursor <- cursor + 1
+            ok
 
 /// Returns `true` iff predicate `nid` contains any 1-arg `CallKind.User` call (so general-trigger quantifiers never get stale cache hits).
 let rec ccPredHasUserCall (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
@@ -2565,15 +2633,16 @@ let rec ccPredHasUserCall (nid: int) (ast: AstSoA) (ex: int array) (depth: int) 
             else
                 let aStart = ast.F2.[o].Idx
                 let aCnt = ast.F3.[o].Idx
-                let lim = if aCnt < 0 then 0 elif aCnt > 8 then 8 else aCnt
-                let mutable hit = false
-                let mutable i = 0
-                while i < lim && not hit do
-                    invariant (0 <= i && i <= lim)
-                    decreases (lim - i)
-                    if ccPredHasUserCall ex.[aStart + i] ast ex (depth + 1) then hit <- true
-                    i <- i + 1
-                hit
+                if aCnt < 0 || aStart < 0 || aStart > ex.Length - aCnt then true
+                else
+                    let mutable hit = false
+                    let mutable i = 0
+                    while i < aCnt && not hit do
+                        invariant (0 <= i && i <= aCnt)
+                        decreases (aCnt - i)
+                        if ccPredHasUserCall ex.[aStart + i] ast ex (depth + 1) then hit <- true
+                        i <- i + 1
+                    hit
         elif k = (int NodeKind.Binop) then
             ccPredHasUserCall ast.F2.[o].Idx ast ex (depth + 1) || ccPredHasUserCall ast.F3.[o].Idx ast ex (depth + 1)
         elif k = (int NodeKind.Unary) then
@@ -2605,27 +2674,25 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
     elif feHasIntervalContradiction fEnv fMeta || feHasNeqContradiction fEnv relEnv fMeta || feHasOctagonNegCycle relEnv fMeta then false
     elif fMeta.[fmSlot FMetaSlot.LinCnt] >= 1 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta then false
     else
-        let keys : int array = Array.zeroCreate 16
+        let keys = ccPool.Frontier
         let kCnt : int array = Array.zeroCreate 2
         let hAcc : int array = Array.zeroCreate 2
         kCnt.[0] <- 0
         kCnt.[1] <- 0
         hAcc.[0] <- 1469598103934665603
         hAcc.[1] <- 2166136261
-        let hashOk = ccThmHashExpr nid src tok ast ex sym subParamH subArgNode subCnt keys kCnt hAcc 0
+        let hashOk = keys.Length >= 1 && ccThmHashExpr nid src tok ast ex sym subParamH subArgNode subCnt keys kCnt hAcc 0
         if not hashOk then false
         else
-            let nKeysRaw = kCnt.[0]
-            let nKeys = if nKeysRaw < 0 then 0 elif nKeysRaw > 16 then 16 else nKeysRaw
-            let comp : int array = Array.zeroCreate 32
-            let compCntArr : int array = Array.zeroCreate 1
-            let compOk = ccThmCollectRelComponent keys nKeys fEnv relEnv fMeta comp compCntArr
-            if not compOk then false
+            let nKeys = kCnt.[0]
+            let compOk = ccThmCollectRelComponent keys kCnt fEnv relEnv fMeta
+            let comp = keys.[0].Keys
+            let cCnt = kCnt.[0]
+            if not compOk || cCnt < 0 || cCnt > comp.Length then false
             else
-                let cCntRaw = compCntArr.[0]
-                let cCnt = if cCntRaw < 0 then 0 elif cCntRaw > 32 then 32 else cCntRaw
                 // Bypass cache if ANY component vertex (goal OR bridge) has an active symbolic `FE_DEF` or `FE_BMEQ` binding.
                 let dCnt = fMeta.[fmSlot FMetaSlot.DefCnt]
+                let mutable relationalOnly = false
                 let mutable hasKeyDef = false
                 let mutable di = 0
                 let dCapK = feTblCap fEnv.DefTbl
@@ -2653,6 +2720,8 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                             hasKeyDef <- true
                         oik <- oik + 1
                 if not hasKeyDef && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
+                    // HasIndex describes array load/store terms. It says nothing
+                    // about the validity of singleton scalar equivalence classes.
                     let hasIdx = relEnv.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <> 0
                     let egIdx = relEnv.EgIdx
                     let egU = relEnv.EgU
@@ -2663,8 +2732,9 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         let eid = egLookupVar relEnv comp.[eci]
                         if eid >= 0 then
                             let er = egFind relEnv eid
-                            if not hasIdx || egIdx.ClassSize.[er] > 1 || egU.IntHas.[er] <> 0 then
+                            if er < 0 || er >= relEnv.Raw.[egHdrIdx EgHeaderSlot.Cnt] || egIdx.ClassSize.[er] <> 1 || egU.IntHas.[er] <> 0 then
                                 hasKeyDef <- true
+                            elif not hasIdx then relationalOnly <- true
                         eci <- eci + 1
                 if hasKeyDef then false
                 else
@@ -2678,7 +2748,7 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     let mutable compMask = 0
                     let mutable ki = 0
                     while ki < cCnt do
-                        invariant (0 <= ki && ki <= cCnt && cCnt <= 32)
+                        invariant (0 <= ki && ki <= cCnt && cCnt <= comp.Length)
                         decreases (cCnt - ki)
                         let kh = comp.[ki]
                         compMask <- compMask ||| feVarBit kh
@@ -2739,9 +2809,10 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         let mutable li = 0
                         while li < lCnt && li < (feTblCap relEnv.LinTbl / LIN_STRIDE) do
                             let lo = li * LIN_STRIDE
-                            if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Lin.[lo + linSlot LinSlot.VarMask64] &&& compMask) <> 0 then
+                            if relEnv.Lin.[lo + linSlot LinSlot.Kind] <> 0 && (relEnv.Lin.[lo + linSlot LinSlot.VarMask64] &&& compMask) <> 0 then
                                 let vc = relEnv.Lin.[lo]
                                 let mutable rH = (vc * 31 ^^^ relEnv.Lin.[lo + linSlot LinSlot.Rhs]) * 1099511628211
+                                rH <- (rH ^^^ relEnv.Lin.[lo + linSlot LinSlot.Kind]) * 1099511628211
                                 let mutable vi = 0
                                 while vi < vc && vi < 8 do
                                     let vh = relEnv.Lin.[lo + 4 + vi]
@@ -2773,11 +2844,11 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     let relCore = if relXor = 0 then 0 elif relCoreRaw = 0 then 2 else relCoreRaw
                     let ivCore = if not anyIvBound then 0 elif ivCoreFp = 0 then 3 else ivCoreFp
                     outKey.[0] <- if hAcc.[0] = 0 then 1 else hAcc.[0]
-                    outKey.[1] <- if pfp = 0 then 1 else pfp
+                    outKey.[1] <- if relationalOnly then 0 elif pfp = 0 then 1 else pfp
                     outKey.[2] <- if hAcc.[1] = 0 then 1 else hAcc.[1]
                     outKey.[3] <- kCnt.[1]
                     outKey.[4] <- relCore
-                    outKey.[5] <- ivCore
+                    outKey.[5] <- if relationalOnly then 0 else ivCore
                     outKey.[6] <- if relXor <> 0 && linXor = 0 && neqXor = 0 && not anyCompScalar then 1 else 0
                     outKey.[7] <- if anyIvBound && cCnt = nKeys && not anyEqBase && relXor = 0 && linXor = 0 && neqXor = 0 then 1 else 0
                     true
@@ -2815,7 +2886,7 @@ let ccGoalEntailedByRelCoreOnly (nid: int) (src: int array) (tok: TokenSoA) (ast
             let rh = rB.[abSlot ArithBoundSlot.BaseH]
             let lo = lB.[abSlot ArithBoundSlot.BaseOff]
             let ro = rB.[abSlot ArithBoundSlot.BaseOff]
-            if lh = 0 || rh = 0 || lh = rh || pkAbs lo > PK_SAFE_SUM || pkAbs ro > PK_SAFE_SUM then false
+            if lh = 0 || rh = 0 || lh = rh || not (pkMagnitudeWithin lo PK_SAFE_SUM) || not (pkMagnitudeWithin ro PK_SAFE_SUM) then false
             elif op = (int TokenKind.Le) then feCheckRelLe relEnv fMeta lh rh (ro - lo)
             elif op = (int TokenKind.Lt) then feCheckRelLe relEnv fMeta lh rh (ro - lo - 1)
             elif op = (int TokenKind.Ge) then feCheckRelLe relEnv fMeta rh lh (lo - ro)
@@ -3014,7 +3085,7 @@ let rec ccSatCollectAtoms (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
 /// Bit-parallel 64-bit truth-table evaluator for formulas with <= 6 canonical atoms (~50 ns).
 let rec ccSatEval64 (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (atomH: int array) (atomCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0 && atomH.Length >= 64 && 0 <= atomCnt && atomCnt <= 6)
-    if nid < 0 || depth > 64 then 0
+    if nid < 0 || depth > ast.Kind.Length then 0
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -3055,173 +3126,3 @@ let rec ccSatEval64 (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     i <- i + 1
                 let m = if idx >= 0 && idx < 6 then pkTtMask idx else 0
                 if pair.[1] <> 0 then ~~~m else m
-
-/// Tseitin-encode a propositional formula into fixed SoA clauses `(clL0, clL1, clL2)`. Returns 1-based signed root literal, or `0` on overflow.
-let rec ccSatTseitinEmit (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (atomH: int array) (atomCnt: int) (clL0: int array) (clL1: int array) (clL2: int array) (clCnt: int array) (nextVar: int array) (depth: int) : int =
-    require (subCnt >= 0 && depth >= 0 && atomH.Length >= 16 && 0 <= atomCnt && atomCnt <= 16 &&
-             clL0.Length >= PK_SAT_MAX_CLAUSES && clL1.Length >= PK_SAT_MAX_CLAUSES && clL2.Length >= PK_SAT_MAX_CLAUSES && clCnt.Length >= 1 && nextVar.Length >= 1)
-    if nid < 0 || depth > 24 then 0
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Bool) then
-            let v = nextVar.[0]
-            if v >= 1 && v <= PK_SAT_MAX_VARS then
-                nextVar.[0] <- v + 1
-                let ok = pkSatAddClause clL0 clL1 clL2 clCnt (if ast.F1.[o].Idx <> 0 then v else 0 - v) 0 0
-                if ok then v else 0
-            else 0
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
-            let iv = ccSatTseitinEmit ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt clL0 clL1 clL2 clCnt nextVar (depth + 1)
-            0 - iv
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.And) then
-            let lv = ccSatTseitinEmit ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt clL0 clL1 clL2 clCnt nextVar (depth + 1)
-            let rv = ccSatTseitinEmit ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt clL0 clL1 clL2 clCnt nextVar (depth + 1)
-            let v = nextVar.[0]
-            if lv <> 0 && rv <> 0 && v >= 1 && v <= PK_SAT_MAX_VARS then
-                nextVar.[0] <- v + 1
-                // v <=> (lv /\ rv): (~v \/ lv), (~v \/ rv), (v \/ ~lv \/ ~rv)
-                if pkSatAddClause clL0 clL1 clL2 clCnt (0 - v) lv 0 &&
-                   pkSatAddClause clL0 clL1 clL2 clCnt (0 - v) rv 0 &&
-                   pkSatAddClause clL0 clL1 clL2 clCnt v (0 - lv) (0 - rv) then v
-                else 0
-            else 0
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Or) then
-            let lv = ccSatTseitinEmit ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt clL0 clL1 clL2 clCnt nextVar (depth + 1)
-            let rv = ccSatTseitinEmit ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt clL0 clL1 clL2 clCnt nextVar (depth + 1)
-            let v = nextVar.[0]
-            if lv <> 0 && rv <> 0 && v >= 1 && v <= PK_SAT_MAX_VARS then
-                nextVar.[0] <- v + 1
-                // v <=> (lv \/ rv): (v \/ ~lv), (v \/ ~rv), (~v \/ lv \/ rv)
-                if pkSatAddClause clL0 clL1 clL2 clCnt v (0 - lv) 0 &&
-                   pkSatAddClause clL0 clL1 clL2 clCnt v (0 - rv) 0 &&
-                   pkSatAddClause clL0 clL1 clL2 clCnt (0 - v) lv rv then v
-                else 0
-            else 0
-        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Eq) || ast.F1.[o].Idx = (int TokenKind.Neq)) &&
-             ast.F2.[o].Idx >= 0 && ast.F3.[o].Idx >= 0 &&
-             ast.Ty.[ast.F2.[o].Idx].Idx = (int PrimType.Bool) && ast.Ty.[ast.F3.[o].Idx].Idx = (int PrimType.Bool) then
-            let lv = ccSatTseitinEmit ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt clL0 clL1 clL2 clCnt nextVar (depth + 1)
-            let rv = ccSatTseitinEmit ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt clL0 clL1 clL2 clCnt nextVar (depth + 1)
-            let v = nextVar.[0]
-            if lv <> 0 && rv <> 0 && v >= 1 && v <= PK_SAT_MAX_VARS then
-                nextVar.[0] <- v + 1
-                // v <=> (lv <=> rv)
-                if pkSatAddClause clL0 clL1 clL2 clCnt (0 - v) (0 - lv) rv &&
-                   pkSatAddClause clL0 clL1 clL2 clCnt (0 - v) lv (0 - rv) &&
-                   pkSatAddClause clL0 clL1 clL2 clCnt v (0 - lv) (0 - rv) &&
-                   pkSatAddClause clL0 clL1 clL2 clCnt v lv rv then
-                    if ast.F1.[o].Idx = (int TokenKind.Eq) then v else 0 - v
-                else 0
-            else 0
-        elif k = (int NodeKind.If) && ast.F3.[o].Idx >= 0 then
-            let cv = ccSatTseitinEmit ast.F1.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt clL0 clL1 clL2 clCnt nextVar (depth + 1)
-            let tv = ccSatTseitinEmit ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt clL0 clL1 clL2 clCnt nextVar (depth + 1)
-            let ev = ccSatTseitinEmit ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt clL0 clL1 clL2 clCnt nextVar (depth + 1)
-            let v = nextVar.[0]
-            if cv <> 0 && tv <> 0 && ev <> 0 && v >= 1 && v <= PK_SAT_MAX_VARS then
-                nextVar.[0] <- v + 1
-                // v <=> (cv ? tv : ev)
-                if pkSatAddClause clL0 clL1 clL2 clCnt (0 - v) (0 - cv) tv &&
-                   pkSatAddClause clL0 clL1 clL2 clCnt v (0 - cv) (0 - tv) &&
-                   pkSatAddClause clL0 clL1 clL2 clCnt (0 - v) cv ev &&
-                   pkSatAddClause clL0 clL1 clL2 clCnt v cv (0 - ev) then v
-                else 0
-            else 0
-        else
-            let pair : int array = Array.zeroCreate 2
-            if not (ccCanonBoolAtomKey nid src tok ast ex subParamH subArgNode subCnt pair) then 0
-            else
-                let ch = pair.[0]
-                let mutable idx = -1
-                let mutable i = 0
-                while i < atomCnt && idx < 0 do
-                    if atomH.[i] = ch then idx <- i
-                    i <- i + 1
-                if idx < 0 then 0
-                else
-                    let v = idx + 1
-                    if pair.[1] <> 0 then 0 - v else v
-
-/// Tseitin-encode a propositional formula directly into Kissat 2WL CDCL (`PK_CDCL_MAX_VARS = 256`, `<= 64` atoms).
-/// Returns 1-based signed root literal, or `0` on depth/variable/clause overflow.
-let rec ccSatTseitinEmitCdcl (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (atomH: int array) (atomCnt: int) (cdcl: int array) (nextVar: int array) (depth: int) : int =
-    require (subCnt >= 0 && depth >= 0 && atomH.Length >= 64 && 0 <= atomCnt && atomCnt <= 64 && cdcl.Length >= PK_CDCL_ALLOC_LEN && nextVar.Length >= 1)
-    if nid < 0 || depth > 64 then 0
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Bool) then
-            let v = nextVar.[0]
-            if v >= 1 && v <= PK_CDCL_MAX_VARS then
-                nextVar.[0] <- v + 1
-                if pkCdclAddClause3 cdcl (if ast.F1.[o].Idx <> 0 then v else 0 - v) 0 0 then v else 0
-            else 0
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
-            let iv = ccSatTseitinEmitCdcl ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
-            0 - iv
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.And) then
-            let lv = ccSatTseitinEmitCdcl ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
-            let rv = ccSatTseitinEmitCdcl ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
-            let v = nextVar.[0]
-            if lv <> 0 && rv <> 0 && v >= 1 && v <= PK_CDCL_MAX_VARS then
-                nextVar.[0] <- v + 1
-                if pkCdclAddClause3 cdcl (0 - v) lv 0 &&
-                   pkCdclAddClause3 cdcl (0 - v) rv 0 &&
-                   pkCdclAddClause3 cdcl v (0 - lv) (0 - rv) then v
-                else 0
-            else 0
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Or) then
-            let lv = ccSatTseitinEmitCdcl ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
-            let rv = ccSatTseitinEmitCdcl ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
-            let v = nextVar.[0]
-            if lv <> 0 && rv <> 0 && v >= 1 && v <= PK_CDCL_MAX_VARS then
-                nextVar.[0] <- v + 1
-                if pkCdclAddClause3 cdcl v (0 - lv) 0 &&
-                   pkCdclAddClause3 cdcl v (0 - rv) 0 &&
-                   pkCdclAddClause3 cdcl (0 - v) lv rv then v
-                else 0
-            else 0
-        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Eq) || ast.F1.[o].Idx = (int TokenKind.Neq)) &&
-             ast.F2.[o].Idx >= 0 && ast.F3.[o].Idx >= 0 &&
-             ast.Ty.[ast.F2.[o].Idx].Idx = (int PrimType.Bool) && ast.Ty.[ast.F3.[o].Idx].Idx = (int PrimType.Bool) then
-            let lv = ccSatTseitinEmitCdcl ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
-            let rv = ccSatTseitinEmitCdcl ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
-            let v = nextVar.[0]
-            if lv <> 0 && rv <> 0 && v >= 1 && v <= PK_CDCL_MAX_VARS then
-                nextVar.[0] <- v + 1
-                if pkCdclAddClause3 cdcl (0 - v) (0 - lv) rv &&
-                   pkCdclAddClause3 cdcl (0 - v) lv (0 - rv) &&
-                   pkCdclAddClause3 cdcl v (0 - lv) (0 - rv) &&
-                   pkCdclAddClause3 cdcl v lv rv then
-                    if ast.F1.[o].Idx = (int TokenKind.Eq) then v else 0 - v
-                else 0
-            else 0
-        elif k = (int NodeKind.If) && ast.F3.[o].Idx >= 0 then
-            let cv = ccSatTseitinEmitCdcl ast.F1.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
-            let tv = ccSatTseitinEmitCdcl ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
-            let ev = ccSatTseitinEmitCdcl ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
-            let v = nextVar.[0]
-            if cv <> 0 && tv <> 0 && ev <> 0 && v >= 1 && v <= PK_CDCL_MAX_VARS then
-                nextVar.[0] <- v + 1
-                if pkCdclAddClause3 cdcl (0 - v) (0 - cv) tv &&
-                   pkCdclAddClause3 cdcl v (0 - cv) (0 - tv) &&
-                   pkCdclAddClause3 cdcl (0 - v) cv ev &&
-                   pkCdclAddClause3 cdcl v cv (0 - ev) then v
-                else 0
-            else 0
-        else
-            let pair : int array = Array.zeroCreate 2
-            if not (ccCanonBoolAtomKey nid src tok ast ex subParamH subArgNode subCnt pair) then 0
-            else
-                let ch = pair.[0]
-                let mutable idx = -1
-                let mutable i = 0
-                while i < atomCnt && idx < 0 do
-                    if atomH.[i] = ch then idx <- i
-                    i <- i + 1
-                if idx < 0 then 0
-                else
-                    let v = idx + 1
-                    if pair.[1] <> 0 then 0 - v else v
-
