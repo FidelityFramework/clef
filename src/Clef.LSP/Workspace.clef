@@ -513,7 +513,7 @@ let lspCountFileStats (ast: AstSoA) (tok: TokenSoA) (phgHdr: int array) (phgObs:
                 outCounts.[1] <- outCounts.[1] + 1
         oi <- oi + 1
 
-let lspInitProjectEntry
+let lspInitProjectEntry (reportMissing: string -> string -> unit)
     (fidprojPath: string) (projIdx: int)
     (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA)
     (wsDepNames: string array) (wsCounters: int array) (ownSrcs: string array) (ownCnt: int array) : string =
@@ -542,8 +542,12 @@ let lspInitProjectEntry
     let mutable d = 0
     let mutable depSlot = wsCounters.[2]
     while d >= 0 && d < deps.Length && d < depCnt.[0] && depSlot >= 0 && depSlot < wsDepNames.Length do
-        wsDepNames.[depSlot] <- hostStemNoExt (basenameOfPath deps.[d])
-        depSlot <- depSlot + 1
+        let dependency = deps.[d]
+        if depKinds.[d] = HOST_DEP_PATH && (not (strEndsWith dependency ".fidproj") || not (hostFileExists dependency)) then
+            reportMissing normProj dependency
+        else
+            wsDepNames.[depSlot] <- hostStemNoExt (basenameOfPath dependency)
+            depSlot <- depSlot + 1
         d <- d + 1
     wsCounters.[2] <- depSlot
     wsProjs.DepCnt.[po] <- nodeIndex (wsCounters.[2] - dStartPool)
@@ -551,12 +555,12 @@ let lspInitProjectEntry
 
 /// Fast manifest-only workspace project indexing (< 1ms/project): registers project name, owned files, and dependency edges
 /// without synchronously compiling & proof-checking every workspace project during `initialized`.
-let lspIndexOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) : unit =
+let lspIndexOneProject (reportMissing: string -> string -> unit) (fidprojPath: string) (projIdx: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) : unit =
     require (projIdx >= 0 && projIdx < wsProjNames.Length && projIdx < wsProjPaths.Length && projIdx < wsProjDirs.Length && wsCounters.Length >= 8)
     let ownSrcs : string array = Array.zeroCreate 256
     let ownCnt : int array = Array.zeroCreate 1
     let fStartPool = wsCounters.[1]
-    let _ = lspInitProjectEntry fidprojPath projIdx wsProjNames wsProjPaths wsProjDirs wsProjs wsDepNames wsCounters ownSrcs ownCnt
+    let _ = lspInitProjectEntry reportMissing fidprojPath projIdx wsProjNames wsProjPaths wsProjDirs wsProjs wsDepNames wsCounters ownSrcs ownCnt
     let po = projIdx
     let mutable s = 0
     let mutable fi = wsCounters.[1]
@@ -578,13 +582,13 @@ let lspIndexOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string
     wsProjs.ViolCnt.[po] <- { Idx = 0 }
     wsProjs.ErrCnt.[po] <- { Idx = 0 }
 
-let lspCheckOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) : unit =
+let lspCheckOneProject (reportMissing: string -> string -> unit) (fidprojPath: string) (projIdx: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) : unit =
     require (projIdx >= 0 && projIdx < wsProjNames.Length && projIdx < wsProjPaths.Length && projIdx < wsProjDirs.Length && wsCounters.Length >= 8)
     // wsCounters: [0]=projCnt, [1]=filePoolTop, [2]=depPoolTop, [3]=totalNodes, [4]=totalObs, [5]=totalViol
     let ownSrcs : string array = Array.zeroCreate 256
     let ownCnt : int array = Array.zeroCreate 1
     let fStartPool = wsCounters.[1]
-    let normProj = lspInitProjectEntry fidprojPath projIdx wsProjNames wsProjPaths wsProjDirs wsProjs wsDepNames wsCounters ownSrcs ownCnt
+    let normProj = lspInitProjectEntry reportMissing fidprojPath projIdx wsProjNames wsProjPaths wsProjDirs wsProjs wsDepNames wsCounters ownSrcs ownCnt
     let po = projIdx
     // Collect transitive DAG sources and check full project
     let visPaths : string array = Array.zeroCreate 256

@@ -55,6 +55,16 @@ let lspAppendProjects (discProjs: string array) (count: int) (extraProjs: string
         e <- e + 1
     slot
 
+let lspReportMissingDependency (project: string) (path: string) : unit =
+    let msg : int array = Array.zeroCreate (256 + 6 * (project.Length + path.Length))
+    let pos : int array = Array.zeroCreate 1
+    bufEmitStr msg pos "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":1,\"message\":\""
+    bufEmitJsonEscStr msg pos project
+    bufEmitStr msg pos ": cannot resolve project dependency "
+    bufEmitJsonEscStr msg pos path
+    bufEmitStr msg pos "\"}}"
+    lspSendMessage msg pos.[0]
+
 /// Fast manifest-only workspace indexing (< 10ms total): discovers `.fidproj` manifests, owned files, and dependency edges
 /// without synchronously compiling and proof-checking every project on startup or file-watcher notifications.
 let lspIndexWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: string array) (extraCnt: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) (wsProjIfaceDigests: int array) (wsProjCheckCounts: int array) : unit =
@@ -74,7 +84,7 @@ let lspIndexWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: stri
     wsCounters.[5] <- 0
     let mutable pi = 0
     while pi >= 0 && pi < discProjs.Length && pi < wsProjNames.Length && pi < wsProjPaths.Length && pi < wsProjDirs.Length && pi < discCnt.[0] do
-        lspIndexOneProject discProjs.[pi] pi wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters
+        lspIndexOneProject lspReportMissingDependency discProjs.[pi] pi wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters
         if pi < wsProjIfaceDigests.Length then
             wsProjIfaceDigests.[pi] <- 0
         pi <- pi + 1
@@ -113,7 +123,7 @@ let lspRefreshWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: st
     wsCounters.[5] <- 0
     let mutable pi = 0
     while pi >= 0 && pi < discProjs.Length && pi < wsProjNames.Length && pi < wsProjPaths.Length && pi < wsProjDirs.Length && pi < discCnt.[0] do
-        lspCheckOneProject discProjs.[pi] pi wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters
+        lspCheckOneProject lspReportMissingDependency discProjs.[pi] pi wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters
         if pi < wsProjCheckCounts.Length then
             wsProjCheckCounts.[pi] <- wsProjCheckCounts.[pi] + 1
         if pi < wsProjIfaceDigests.Length then
