@@ -1,0 +1,8 @@
+module Probe
+
+/// @spec-test: rule.setting.word-size.agrees-with-platform@0006, rule.type-match.static-guard@0166
+let pick<'T when 'T : (int | string)> (x: 'T) : int =
+    match 'T with
+    | int when Platform.is64Bit && Platform.wordSize = 64 -> 64
+    | int when not Platform.is64Bit && Platform.wordSize = 32 -> 32
+    | string -> 0

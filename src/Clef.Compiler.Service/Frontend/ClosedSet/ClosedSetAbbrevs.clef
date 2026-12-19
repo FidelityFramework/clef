@@ -1958,8 +1958,8 @@ let rec csEvalStaticInt (en: int) (platMode: CsPlatMode) (valOut: int array) (sr
                     match platMode with
                     | CsPlatMode.Bits64 -> 64
                     | CsPlatMode.Bits32 -> 32
-                    | _ -> if st.[(stSlotIdx StateSlot.WordSize)] > 0 then st.[(stSlotIdx StateSlot.WordSize)] else 64
-                CsGuardVerdict.True
+                    | _ -> st.[stSlotIdx StateSlot.WordSize]
+                if valOut.[0] > 0 then CsGuardVerdict.True else CsGuardVerdict.Unknown
             else CsGuardVerdict.Unknown
         | NodeKind.Unary ->
             if ast.F1.[o].Idx = (int TokenKind.Minus) then
@@ -2018,8 +2018,10 @@ let rec csEvalStaticGuardRec (gn: int) (platMode: CsPlatMode) (valOut: int array
                 | CsPlatMode.Bits64 -> CsGuardVerdict.True
                 | CsPlatMode.Bits32 -> CsGuardVerdict.False
                 | _ ->
-                    let ws = if st.[(stSlotIdx StateSlot.WordSize)] > 0 then st.[(stSlotIdx StateSlot.WordSize)] else 64
-                    if ws >= 64 then CsGuardVerdict.True else CsGuardVerdict.False
+                    let ws = st.[stSlotIdx StateSlot.WordSize]
+                    if ws <= 0 then CsGuardVerdict.Unknown
+                    elif ws = 64 then CsGuardVerdict.True
+                    else CsGuardVerdict.False
             else CsGuardVerdict.Unknown
         | NodeKind.Unary ->
             if ast.F1.[o].Idx = (int TokenKind.Not) then

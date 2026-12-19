@@ -8862,7 +8862,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 csRecordDiag (if mTok >= 0 then tokStart tok mTok else 0) (if mTok >= 0 then tokLen tok mTok else 5) (int DiagKind.CsBadScrutinee) sym st
                 ty <- (int PrimType.Int)
             else
-                let platMode = if st.[(stSlotIdx StateSlot.WordSize)] = 32 then CsPlatMode.Bits32 else CsPlatMode.Bits64
+                let ws = st.[stSlotIdx StateSlot.WordSize]
+                let platMode = if ws = 32 then CsPlatMode.Bits32 elif ws = 64 then CsPlatMode.Bits64 else CsPlatMode.Any
                 let mutable chosenBody = -1
                 let mutable ai = 0
                 while ai < armCnt && chosenBody < 0 do
@@ -8877,7 +8878,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                     let gt = tcAstTok ast guardN 0
                                     csRecordDiag (if gt >= 0 then tokStart tok gt else 0) (if gt >= 0 then tokLen tok gt else 1) (int DiagKind.CsCoeffectGuard) sym st
                                     false
-                                else tcEvalConcreteGuard guardN platMode src tok ast ex sym st 0 = CsGuardVerdict.True
+                                else
+                                    let verdict = tcEvalConcreteGuard guardN platMode src tok ast ex sym st 0
+                                    if verdict = CsGuardVerdict.Unknown then
+                                        let gt = tcAstTok ast guardN 0
+                                        csRecordDiag (if gt >= 0 then tokStart tok gt else 0) (if gt >= 0 then tokLen tok gt else 1) (int DiagKind.CsCoeffectGuard) sym st
+                                    verdict = CsGuardVerdict.True
                             if guardOk then
                                 chosenBody <- ast.F3.[armN].Idx
                     ai <- ai + 1
