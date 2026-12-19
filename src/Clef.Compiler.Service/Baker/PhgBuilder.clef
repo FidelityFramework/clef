@@ -151,7 +151,7 @@ let rec phgIsOwnedHeapProducerRec (nid: int) (ast: AstSoA) (sym: SymStore) (dept
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Call) then
             match toCallKind ast.F4.[o].Idx with
-            | CallKind.ArrZero | CallKind.ArrCreate | CallKind.ArrCopy | CallKind.ArrSlice | CallKind.ViewToArray | CallKind.ArrTake | CallKind.ArrSkip | CallKind.StrTobytes | CallKind.StrFrombytes | CallKind.FmtInt | CallKind.FmtFloat | CallKind.FmtChar | CallKind.StrCat2 -> true
+            | CallKind.ArrInit | CallKind.ArrMap | CallKind.ArrFilter | CallKind.ArrZero | CallKind.ArrCreate | CallKind.ArrCopy | CallKind.ArrSlice | CallKind.ViewToArray | CallKind.ArrTake | CallKind.ArrSkip | CallKind.StrTobytes | CallKind.StrFrombytes | CallKind.FmtInt | CallKind.FmtFloat | CallKind.FmtChar | CallKind.StrCat2 -> true
             | CallKind.User | CallKind.FnLambda ->
                 let cfi = ast.F5.[o]
                 cfi >= 0 && cfi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[cfi] FnFlag.ReturnsFreshOwned
@@ -244,7 +244,7 @@ let rec phgIsFreshHeapNode (nid: int) (ast: AstSoA) (ex: int array) (sym: SymSto
         if isStackOrStatic then false
         elif k = (int NodeKind.Call) then
             match toCallKind ast.F4.[o].Idx with
-            | CallKind.ArrZero | CallKind.ArrCreate | CallKind.ArrCopy | CallKind.ArrSlice | CallKind.ViewToArray | CallKind.ArrTake | CallKind.ArrSkip | CallKind.StrTobytes | CallKind.StrFrombytes | CallKind.FmtInt | CallKind.FmtFloat | CallKind.FmtChar | CallKind.StrCat2 -> true
+            | CallKind.ArrInit | CallKind.ArrMap | CallKind.ArrFilter | CallKind.ArrZero | CallKind.ArrCreate | CallKind.ArrCopy | CallKind.ArrSlice | CallKind.ViewToArray | CallKind.ArrTake | CallKind.ArrSkip | CallKind.StrTobytes | CallKind.StrFrombytes | CallKind.FmtInt | CallKind.FmtFloat | CallKind.FmtChar | CallKind.StrCat2 -> true
             | CallKind.User | CallKind.FnLambda ->
                 let cfi = ast.F5.[o]
                 cfi >= 0 && cfi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[cfi] FnFlag.ReturnsFreshOwned
@@ -1757,7 +1757,7 @@ let rec phgTagNodeOwnerFn (nid: int) (ownerFi: int) (ast: AstSoA) (ex: int array
         | _ -> ()
 
 /// Batch single-pass escape collector for up to 240 local scratch array/record/view-borrow candidates simultaneously (O(N) vs O(K*N)).
-/// `cK.[i] = -1` marks an immutable local view-borrow `let`; its RHS is walked with `safeProjLeft = 9` and any escape propagates back to `candBorrowSrc`.
+/// `cK.[i] = -1` marks an immutable alias or view. Escapes propagate back to its source owners.
 /// `safeProjLeft`: `0` = unsafe, `1..9` = safe with `safeProjLeft - 1` nested borrow projections remaining (depth-8 cap).
 /// `outEsc.[0..3]` store 4 x 60-bit escape masks; `outEsc.[4]` is the fail-closed `allEscaped` flag (`0` = ok, `1` = all escape).
 let rec phgCollectLocalArrEscMask (nid: int) (cHashes: int array) (cLets: int array) (cK: int array) (cCnt: int) (safeProjLeft: int) (fnEscMask: int array) (fnCnt: int) (hoInfo: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outEsc: int array) (depth: int) : unit =
@@ -2010,7 +2010,8 @@ let phgUncoveredStackScope (stackScope: int) : int =
     if stackScope = -1 then -1 else -2
 
 /// Collect local owned-heap array/string/record/box `let` candidates (`candK > 0` stack-eligible, `candK = 0` dynamic scope-exit `memref.dealloc`)
-/// plus immutable local view-borrow `let` bindings (`candK = -1`, `candBorrowSrc.[2*c..2*c+1]` = up to 2 root var hashes).
+/// plus immutable array aliases and views (`candK = -1`, `candBorrowSrc.[2*c..2*c+1]` = up to 2 root var hashes).
+/// @spec-rule: rule.region.lifetime-containment@0167, rule.memory.hosted-dynamic-owner-drop@0222, rule.placement.general-four-point-lattice@0225
 let rec phgCollectStackArrCands (nid: int) (stackScope: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (candLets: int array) (candRhs: int array) (candK: int array) (candHashes: int array) (candBorrowSrc: int array) (candCnt: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && candCnt.Length >= 1 && candLets.Length >= 240 && candRhs.Length >= 240 && candK.Length >= 240 && candHashes.Length >= 240 && candBorrowSrc.Length >= 480)
     decreases (ast.Kind.Length - depth)
@@ -2032,7 +2033,8 @@ let rec phgCollectStackArrCands (nid: int) (stackScope: int) (src: int array) (t
             let isMut = ast.F2.[o].Idx
             let rhsN = ast.F4.[o].Idx
             let varTy = ast.F5.[o]
-            if isMut = 0 && vTok >= 0 && rhsN >= 0 then
+            // Reassignment and capture invalidate a local owner in phgCollectLocalArrEscMask.
+            if vTok >= 0 && rhsN >= 0 && (isMut = 0 || (isAnyArrTyPhg varTy && (ast.Aux.[o] &&& 1) = 0)) then
                 if phgIsAllocProducerTy varTy && phgIsOwnedHeapProducer rhsN ast sym then
                     let rawK = phgAllocConstCount rhsN src tok ast ex
                     let eb = phgArrElemBytes sym varTy
@@ -2069,6 +2071,19 @@ let rec phgCollectStackArrCands (nid: int) (stackScope: int) (src: int array) (t
                         candK.[c] <- 0
                         candHashes.[c] <- vh
                         candBorrowSrc.[c * 2] <- 0
+                        candBorrowSrc.[c * 2 + 1] <- 0
+                        candCnt.[0] <- c + 1
+                elif isMut = 0 && isAnyArrTyPhg varTy && ast.Kind.[rhsN] = NodeKind.Var && toVarKind ast.F4.[rhsN].Idx = VarKind.Local then
+                    let nt = ast.F1.[rhsN].Idx
+                    let vh = hashSlice src (tokStart tok vTok) (tokLen tok vTok) 7
+                    let source = if nt >= 0 then hashSlice src (tokStart tok nt) (tokLen tok nt) 7 else 0
+                    let c = candCnt.[0]
+                    if source <> 0 && vh <> 0 && c >= 0 && c < 240 then
+                        candLets.[c] <- nid
+                        candRhs.[c] <- rhsN
+                        candK.[c] <- -1
+                        candHashes.[c] <- vh
+                        candBorrowSrc.[c * 2] <- source
                         candBorrowSrc.[c * 2 + 1] <- 0
                         candCnt.[0] <- c + 1
                 elif isAnyViewTy varTy then
@@ -4676,7 +4691,7 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
                             d0 <- d0 + 1
                         phgCollectLocalArrEscMask bN candHashes candLets candK cc 0 fnEscMask fnCntAll curHoInfo src tok ast ex sym localEsc 0
                         if localEsc.[4] = 0 then
-                            // Monotone fixed-point propagation from escaping local view-borrow bindings (`candK = -1`) back to their source variable.
+                            // Propagate escaping aliases and views back to their owners.
                             let mutable pChg = true
                             let mutable pRnd = 0
                             while pChg && pRnd < cc do

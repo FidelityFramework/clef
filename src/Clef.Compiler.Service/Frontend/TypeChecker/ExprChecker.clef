@@ -4508,7 +4508,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             let ftI = tcAstTok ast ex.[argStart + 1] 0
                             checkAccessCompat fHint fTy (if ftI >= 0 then tokStart tok ftI else tokStart tok memT) (if ftI >= 0 then tokLen tok ftI else tokLen tok memT) sym st
                             tcCheckHofCallbackInContract ex.[argStart + 1] (if ftI >= 0 then tokStart tok ftI else tokStart tok memT) (if ftI >= 0 then tokLen tok ftI else tokLen tok memT) src tok ast ex sym st
-                            tcMarkEscapeExpr ex.[argStart + 1] ast ex sym st 0
+                            if phgArrayCallbackTarget ast sym ex.[argStart + 1] < 0 then tcMarkEscapeExpr ex.[argStart + 1] ast ex sym st 0
                             if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then
                                 let sigId = fTy - (int TypeRange.FnBase)
                                 _sFnSig.Flags.[sigId] <- 1
@@ -4532,7 +4532,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             let ptF = tcAstTok ast ex.[argStart] 0
                             checkAccessCompat pHint pTy (if ptF >= 0 then tokStart tok ptF else tokStart tok memT) (if ptF >= 0 then tokLen tok ptF else tokLen tok memT) sym st
                             tcCheckHofCallbackInContract ex.[argStart] (if ptF >= 0 then tokStart tok ptF else tokStart tok memT) (if ptF >= 0 then tokLen tok ptF else tokLen tok memT) src tok ast ex sym st
-                            tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
+                            if phgArrayCallbackTarget ast sym ex.[argStart] < 0 then tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
                             if pTy >= (int TypeRange.FnBase) && pTy < (int TypeRange.TvarBase) then
                                 let sigId = pTy - (int TypeRange.FnBase)
                                 _sFnSig.Flags.[sigId] <- 1
@@ -4571,7 +4571,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 if inElemTy <> (int PrimType.Unknown) && p0Chk <> (int PrimType.Unknown) then
                                     checkAccessCompat inElemTy p0Chk (if ftM >= 0 then tokStart tok ftM else tokStart tok memT) (if ftM >= 0 then tokLen tok ftM else tokLen tok memT) sym st
                             tcCheckHofCallbackInContract ex.[argStart] (if ftM >= 0 then tokStart tok ftM else tokStart tok memT) (if ftM >= 0 then tokLen tok ftM else tokLen tok memT) src tok ast ex sym st
-                            tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
+                            if phgArrayCallbackTarget ast sym ex.[argStart] < 0 then tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
                             if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then
                                 let sigId = fTy - (int TypeRange.FnBase)
                                 _sFnSig.Flags.[sigId] <- 1

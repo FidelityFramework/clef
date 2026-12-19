@@ -1,0 +1,44 @@
+module LocalArrays
+
+/// @spec-test: rule.placement.general-four-point-lattice@0225
+let alias (x: int) : int =
+    let t : int array = Array.create 4 (x + 300)
+    let u = t
+    u.[1]
+
+let chain (x: int) : int =
+    let t : int array = Array.create 4 (x + 300)
+    let u = t
+    let v = u
+    let w = View.ofArray v
+    w.[1]
+
+let mutableArray (x: int) : int =
+    let mutable t : int array = Array.create 4 (x + 300)
+    t.[1]
+
+/// @spec-test: rule.region.lifetime-containment@0167
+let escape (x: int) : int array =
+    let t : int array = Array.create 4 (x + 300)
+    let u = t
+    let v = u
+    v
+
+let escapeMutable (x: int) : int array =
+    let mutable t : int array = Array.create 4 (x + 300)
+    t
+
+/// @spec-test: rule.memory.hosted-dynamic-owner-drop@0222
+let large (n: int) (x: int) : int =
+    require (n >= 2)
+    let t : int array = Array.create n (x + 300)
+    let u = t
+    if u.Length > 1 then u.[1] else -1
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    let a = escape 7
+    let b = escapeMutable 8
+    let v = large 65536 6
+    if a.Length > 0 && b.Length > 0 && a.[0] = 307 && b.[0] = 308 &&
+       v = 306 && alias 3 = 303 && mutableArray 4 = 304 && chain 5 = 305 then 0 else 1

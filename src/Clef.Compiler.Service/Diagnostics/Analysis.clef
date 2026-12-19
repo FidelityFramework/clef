@@ -1820,7 +1820,8 @@ type OctScopeSoA : struct(alignment = CacheLine) =
     { Hash: View<int>
       Arr: View<NodeIndex>
       VK: View<SmallCount>
-      VS: View<NodeIndex> }
+      VS: View<NodeIndex>
+      CaptureId: int array }
     invariant (Arr.Length = Hash.Length && VK.Length = Hash.Length && VS.Length = Hash.Length && View.disjoint Hash Arr && View.disjoint Hash VK && View.disjoint Hash VS && View.disjoint Arr VK && View.disjoint Arr VS && View.disjoint VK VS)
 
 let octEdgeSoaCreate (space: int) : OctEdgeSoA =
@@ -1845,7 +1846,7 @@ let octScopeSoaCreate (space: int) : OctScopeSoA =
     let c1 : View<NodeIndex> = Arena.alloc a space
     let c2 : View<SmallCount> = Arena.alloc a space
     let c3 : View<NodeIndex> = Arena.alloc a space
-    { Hash = c0; Arr = c1; VK = c2; VS = c3 }
+    { Hash = c0; Arr = c1; VK = c2; VS = c3; CaptureId = Array.create SYM_CAP_CAP (-1) }
 
 let octAddEdge (octE: OctEdgeSoA array) (meta: int array) (s: int) (d: int) : unit =
     if s >= 0 && d >= 0 && s <> d then
@@ -2218,7 +2219,8 @@ let octOperand (ast: AstSoA) (ex: int array) (node: int) (slot: int) : int =
     | NodeKind.CeUse -> ast.F2.[node].Idx
     | _ -> phgValueOperand ast ex node slot
 
-/// `ctxMode`: 0 = unsafe position, 1 = safe non-tail position, >= 2 = tail position returning `retId = ctxMode - 2`.
+/// `ctxMode`: -1 = immediate array callback, 0 = unsafe, 1 = read, >= 2 = return ID + 2.
+/// @spec-rule: rule.for.enumerable.is-match@0065, rule.array-comprehension.is-array-expression@0069, rule.width-inference.from-range@0170
 let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnParamArr: int array) (fnRetArr: int array) (recFldArr: int array) (eligible: int array) (octE: OctEdgeSoA array) (octRw: OctRwSoA array) (meta: int array) (octSc: OctScopeSoA) (scTopArr: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
@@ -2311,7 +2313,11 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                         let co = cStart + ci
                         let scIdx = octFindSc octSc scTopArr.[0] (if _sCap.Off.[co] >= 0 then _sCap.Off.[co] + 1 else 1509949440 ^^^ _sCap.Off.[co])
                         if scIdx >= 0 && octSc.Arr.[scIdx].Idx > 0 then
-                            eligible.[octSc.Arr.[scIdx].Idx] <- 0
+                            let aid = octSc.Arr.[scIdx].Idx
+                            if ctxMode = -1 && _sCap.Ty.[co] = int PrimType.IntArr && (_sCap.Flags.[co] &&& 1) = 0 &&
+                               co >= 0 && co < octSc.CaptureId.Length && octSc.CaptureId.[co] = -1 then
+                                octSc.CaptureId.[co] <- aid
+                            else eligible.[aid] <- 0
                         ci <- ci + 1
         | NodeKind.Index ->
             if tailRet > 0 then eligible.[tailRet] <- 0
@@ -2456,7 +2462,19 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             let ck = ast.F4.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
-            if ck = (int CallKind.ArrLen) || ck = (int CallKind.ViewLength) || ck = (int CallKind.StrFrombytes) || ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) then
+            let callback = arrayCallbackOperand ck
+            if callback >= 0 && aCnt = 2 then
+                if tailRet > 0 then eligible.[tailRet] <- 0
+                let mutable ai = 0
+                while ai < aCnt do
+                    let an = ex.[aStart + ai]
+                    let mode =
+                        if ai = callback && an >= 0 && ast.Kind.[an] = NodeKind.Lambda then -1
+                        elif callback = 0 && ai = 1 && octResolveContainerId an src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0 >= 0 then 1
+                        else 0
+                    octScanExpr an mode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    ai <- ai + 1
+            elif ck = (int CallKind.ArrLen) || ck = (int CallKind.ViewLength) || ck = (int CallKind.StrFrombytes) || ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) then
                 if tailRet > 0 then eligible.[tailRet] <- 0
                 let mutable ai = 0
                 while ai < aCnt do
@@ -2601,7 +2619,11 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             scTopArr.[0] <- st1
         | NodeKind.For ->
             if tailRet > 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            let domain = ast.F2.[o].Idx
+            let rawMode = ast.F4.[o].Idx
+            let read = forLoopMode rawMode = ForLoopMode.ContigIn && forLoopSeqIdxPlus1 rawMode = 0 &&
+                       octResolveContainerId domain src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0 >= 0
+            octScanExpr domain (if read then 1 else 0) src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let st1 = scTopArr.[0]
             let vt = ast.F1.[o].Idx
@@ -2758,7 +2780,10 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             let c = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
             let mutable ei = 0
             while ei < c do
-                octScanExpr ex.[s + ei] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                let operand = ex.[s + ei]
+                let read = ei = 0 && toArrCompKind ast.F2.[o].Idx = ArrCompKind.ForIn &&
+                           octResolveContainerId operand src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0 >= 0
+                octScanExpr operand (if read then 1 else 0) src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 ei <- ei + 1
             scTopArr.[0] <- st1
         | NodeKind.Int | NodeKind.Bool | NodeKind.Str | NodeKind.Unit | NodeKind.Float | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.Forall ->
@@ -3264,7 +3289,7 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
         let isExt = hasFnFlag flags FnFlag.Extern
         let isLambda = hasFnFlag flags FnFlag.Lambda
         let isErased = hasFnFlag flags FnFlag.Erased
-        if not isLambda && not isErased then
+        if not isLambda && not isErased && not (hasFnFlag flags FnFlag.GenericTmpl) then
             let mutable pi = 0
             while pi < pCnt do
                 let pn = ex.[pStart + pi]
@@ -3317,14 +3342,32 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                         efi <- efi + 1
         fi <- fi + 1
 
-    // Pass 2: scan every non-extern, non-erased function body
+    // Only specializations have resolved callees. A template's zeroed call fields would alias function zero.
     let mutable fi2 = 0
     while fi2 < fnCnt do
         let fo = fi2
         let flags = _sFn.Flags.[fo]
         let dn = _sFn.DeclNode.[fo]
-        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && dn >= 0 then
+        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.GenericTmpl) && dn >= 0 then
             scTopArr.[0] <- 0
+            // Reuse the enclosing width ID so writes in a callback participate in the same closure.
+            if hasFnFlag flags FnFlag.Lambda then
+                let lid = _sFn.Aux.[fo]
+                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                    let start = sym.Ext.LamMeta.CapStart.[lid]
+                    let count = sym.Ext.LamMeta.CapCnt.[lid]
+                    let mutable ci = 0
+                    while ci < count do
+                        let co = start + ci
+                        if co >= 0 && co < octSc.CaptureId.Length then
+                            let aid = octSc.CaptureId.[co]
+                            if aid > 0 then
+                                let off = sym.Ext.Cap.Off.[co]
+                                let key = if off >= 0 then off + 1 else 1509949440 ^^^ off
+                                octPushSc octSc scTopArr meta key aid 0 (-1)
+                            else octSc.CaptureId.[co] <- 0
+                        else meta.[3] <- 1
+                        ci <- ci + 1
             let pStart = _sFn.ParamStart.[fo]
             let pCnt = _sFn.ParamCnt.[fo]
             let mutable pi = 0
@@ -3353,6 +3396,13 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     // Publish carrier widths only after dependency closure.
     if meta.[3] = 0 then
         octCloseWidths octE.[0] eligible meta sym.Journal
+        let mutable co = 0
+        while co < octSc.CaptureId.Length do
+            let aid = octSc.CaptureId.[co]
+            if aid > 0 && eligible.[aid] <> 0 then
+                sym.Ext.Cap.Ty.[co] <- int PrimType.OctetArr
+                st.[stSlotIdx StateSlot.UseBoxRef] <- 1
+            co <- co + 1
         let nRw = meta.[2]
         let mutable ri = 0
         while ri < nRw do

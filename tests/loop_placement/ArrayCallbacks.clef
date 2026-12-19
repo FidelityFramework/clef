@@ -1,0 +1,49 @@
+module ArrayCallbacks
+
+/// @spec-test: rule.for.enumerable.is-match@0065
+let totalOf (a: int array) : int =
+    let mutable total = 0
+    for x in a do total <- total + x
+    total
+
+let sumIn (a: int array) : int =
+    let mutable s = 0
+    for x in a do s <- s + x
+    s
+
+/// @spec-test: rule.array-comprehension.is-array-expression@0069
+let comp (a: int array) : int =
+    let b = [ for x in a -> x + 300 ]
+    totalOf b
+
+/// @spec-test: rule.application.is-match@0036, rule.closure.escape-lattice@0217
+let has (a: int array) : bool =
+    Array.exists (fun x -> x = 200) a
+
+let mapped (a: int array) : int =
+    let b = Array.map (fun x -> x + 300) a
+    totalOf b
+
+let filtered (a: int array) : int =
+    let b = Array.filter (fun x -> x > 127) a
+    totalOf b
+
+/// @spec-test: rule.closure.immutable-and-ref-capture@0217
+let copied (a: int array) : int =
+    let b = Array.init a.Length (fun i -> if i >= 0 && i < a.Length then a.[i] else 0)
+    totalOf b
+
+let dynamic (pred: int -> bool) (a: int array) : bool =
+    Array.exists pred a
+
+let limit (a: int array) (n: int) : bool =
+    Array.exists (fun x -> x > n) a
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    let a : int array = Array.create 4 200
+    let z : int array = Array.create 0 200
+    let expected = 800
+    if sumIn a = expected && has a && not (has z) && not (limit a 500) && limit a 199 && dynamic (fun x -> x = 200) a &&
+       mapped a = expected + 1200 && comp a = expected + 1200 &&
+       filtered a = expected && copied a = expected then 0 else 1
