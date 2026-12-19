@@ -1,0 +1,25 @@
+module ResolvedBuilderBindings
+
+type Acc = { mutable Sum: int }
+
+module Collect : ceBuilder, ceFlatYield, ceImplicitYield =
+    let Init () : Acc = { Sum = 0 }
+    let YieldInto (acc: Acc) (pair: int * int) : unit =
+        let (a, b) = pair
+        acc.Sum <- acc.Sum + a + b
+    let YieldInto (acc: Acc) (x: int) : unit =
+        acc.Sum <- acc.Sum + x * 10
+    let Run (acc: Acc) : int = acc.Sum
+
+/// @spec-test: rule.ce.type-directed-dispatch@0164, rule.scope.fixed-where-written@0046, rule.saturation.identity@0239
+let run () : int =
+    let a = Collect {
+        (1, 2)
+        (3, 4)
+        5
+    }
+    let b = Collect {
+        (6, 7)
+        8
+    }
+    a * 100 + b

@@ -2424,6 +2424,24 @@ let getFnTypeTag (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: in
         pi <- pi + 1
     internFnSigArr sym st pcSafe retTy ps
 
+/// The parser splits C (p, q) before the case is known. For a single
+/// tuple field the entire pattern matches that field, including its arity.
+/// @spec-rule: rule.pattern.union-case.matches@0053, rule.union-case.argument-count@0071, rule.pattern.tuple.matches@0042, rule.pattern.tuple.type@0042
+let tcGroupTuplePayload (site: int) (caseId: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let count = ast.F3.[site].Idx
+    if count > 1 && sym.Core.DuCase.PayCnt.[caseId] = 1 then
+        let ty = phgDuCasePayloadTy sym caseId 0
+        if ty >= int TypeRange.TupBase && ty < int TypeRange.OptBase then
+            let slot = st.[stSlotIdx StateSlot.ExCnt]
+            let tuple = allocAst ast st (int NodeKind.PatTup) ast.F2.[site].Idx count 0 0 0
+            if tuple >= 0 && slot >= 0 && slot < ex.Length then
+                ex.[slot] <- tuple
+                st.[stSlotIdx StateSlot.ExCnt] <- slot + 1
+                ast.F2.[site] <- nodeIndex slot
+                ast.F3.[site] <- nodeIndex 1
+            else
+                recordTypeDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+
 /// @spec-rule: rule.pattern.name-type@0042, rule.pattern.tuple.type@0042, rule.pattern.constant.type@0042, rule.pattern.record.type@0051, rule.pattern.union-case.type@0053, rule.pattern.cons.is-case-pattern@0059, rule.pattern.cons.enumerable-only@0060, rule.signature.abstract-type.opaque@0162
 /// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.or.matches@0042, rule.pattern.name-is-case@0087, rule.pattern.enumeration-constant@0057, rule.enumeration.constant-qualified@0077, rule.union-case.qualified@0073, rule.union-case.qualified.case-exists@0073, rule.pattern.name-is-literal@0087
 /// @spec-diag: CLEF3049@0183, CLEF4058@0073, CLEF6012@0162, CLEF6013@0169
@@ -2758,10 +2776,11 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                         ast.F4.[o] <- nodeIndex (int PatCtorKind.DuCase)
                         ast.F5.[o] <- _sDuCase.Tag.[co]
                         let payCnt = _sDuCase.PayCnt.[co]
+                        tcGroupTuplePayload o co ast ex sym st
                         let mutable i = 0
-                        while i < sCnt do
+                        while i < ast.F3.[o].Idx do
                             let pTy = if i < payCnt then phgDuCasePayloadTy sym co i else (int PrimType.Int)
-                            checkPattern ex.[sStart + i] pTy src tok ast ex sym strBuf st
+                            checkPattern ex.[ast.F2.[o].Idx + i] pTy src tok ast ex sym strBuf st
                             i <- i + 1
                     else
                         recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.BadPattern) sym st
@@ -2807,10 +2826,11 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                     ast.F4.[o] <- nodeIndex (int PatCtorKind.DuCase)
                     ast.F5.[o] <- _sDuCase.Tag.[co]
                     let payCnt = _sDuCase.PayCnt.[co]
+                    tcGroupTuplePayload o co ast ex sym st
                     let mutable i = 0
-                    while i < sCnt do
+                    while i < ast.F3.[o].Idx do
                         let pTy = if i < payCnt then phgDuCasePayloadTy sym co i else (int PrimType.Int)
-                        checkPattern ex.[sStart + i] pTy src tok ast ex sym strBuf st
+                        checkPattern ex.[ast.F2.[o].Idx + i] pTy src tok ast ex sym strBuf st
                         i <- i + 1
                 else
                     recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.BadPattern) sym st

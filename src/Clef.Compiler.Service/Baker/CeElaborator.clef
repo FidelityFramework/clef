@@ -1757,6 +1757,9 @@ let rec ceCloneBeta (nid: int) (subToks: int array) (subVals: int array) (subCnt
         | NodeKind.Let ->
             let rhs = ceCloneBeta ast.F4.[o].Idx subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
             allocAst ast st (int NodeKind.Let) ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx rhs 0
+        | NodeKind.LetTup ->
+            let rhs = ceCloneBeta ast.F3.[o].Idx subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st (int NodeKind.LetTup) ast.F1.[o].Idx ast.F2.[o].Idx rhs ast.F4.[o].Idx ast.F5.[o]
         | NodeKind.AssignVar ->
             let rhs = ceCloneBeta ast.F2.[o].Idx subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
             allocAst ast st (int NodeKind.AssignVar) ast.F1.[o].Idx rhs 0 0 0
@@ -2241,6 +2244,9 @@ let ceTryFuseSourceMatch (srcElabN: int) (bindBodyN: int) (bindParamTok: int) (c
 
 /// Try to beta-inline a call to builder op `fi` with value args `valArgs.[0..valCnt-1]` and optional continuation `(contPats, contPatCnt, contBodyN)`.
 /// If `fi` carries contracts (`require`/`ensure`) or has a hygiene collision, emits a clean direct `NK_CALL` instead!
+/// Repeated expansions share source tokens. Bind each generated read to
+/// its own let before the body can reuse that read on multiple paths.
+/// @spec-rule: rule.scope.fixed-where-written@0046, rule.saturation.dependencies@0239, rule.ce.type-directed-dispatch@0164
 let ceEmitOpCallOrInline (fi: int) (valArgs: int array) (valCnt: int) (hasCont: bool) (contPats: int array) (contPatCnt: int) (contBodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let _sFn = sym.Core.Fn
     let fo = fi
@@ -2291,8 +2297,10 @@ let ceEmitOpCallOrInline (fi: int) (valArgs: int array) (valCnt: int) (hasCont: 
                     subVals.[i] <- argN
                 elif pt >= 0 && not (ceExprUsesIdent argN (tokStart tok pt) (tokLen tok pt) src tok ast ex 0) && (not hasCont || not (ceExprUsesIdent contBodyN (tokStart tok pt) (tokLen tok pt) src tok ast ex 0)) then
                     bindStmts.[bCnt] <- allocAst ast st (int NodeKind.Let) pt 0 pTyNode argN 0
+                    let read = allocAst ast st (int NodeKind.Var) pt 0 0 0 0
+                    if read >= 0 then ast.Definition.[read] <- nodeIndex (bindStmts.[bCnt] + 1)
                     bCnt <- bCnt + 1
-                    subVals.[i] <- allocAst ast st (int NodeKind.Var) pt 0 0 0 0
+                    subVals.[i] <- read
                 else
                     // Direct substitution when parameter name collides with outer var in `contBodyN`
                     subVals.[i] <- argN
@@ -3668,6 +3676,7 @@ let ceElabTypestate (modId: int) (stateArgN: int) (bodyN: int) (src: int array) 
         flatStmts.[flatCnt] <- allocAst ast st (int NodeKind.Let) stTok 1 (-1) initExpr 0
         flatCnt <- flatCnt + 1
         curSt <- allocAst ast st (int NodeKind.Var) stTok 0 0 0 0
+        if curSt >= 0 then ast.Definition.[curSt] <- nodeIndex (flatStmts.[0] + 1)
     let mutable i = 0
     while i < cnt do
         let sn = stmts.[i]
@@ -3693,8 +3702,11 @@ let ceElabTypestate (modId: int) (stateArgN: int) (bodyN: int) (src: int array) 
                         let stepExpr = ceEmitOpCallOrInline fi args (aCnt + 1) false emptyP 0 (-1) src tok ast ex sym st
                         if stTok >= 0 then
                             flatStmts.[flatCnt] <- allocAst ast st (int NodeKind.AssignVar) stTok stepExpr 0 0 0
+                            let write = flatStmts.[flatCnt]
+                            if write >= 0 then ast.Definition.[write] <- nodeIndex (flatStmts.[0] + 1)
                             flatCnt <- flatCnt + 1
                             curSt <- allocAst ast st (int NodeKind.Var) stTok 0 0 0 0
+                            if curSt >= 0 then ast.Definition.[curSt] <- nodeIndex (flatStmts.[0] + 1)
                         else
                             curSt <- stepExpr
                     elif fi = -2 then
@@ -5158,6 +5170,7 @@ let ceElaborateExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             let bs = st.[(stSlotIdx StateSlot.ExCnt)]
             if needBindAcc && accBindTok >= 0 then
                 ex.[bs] <- allocAst ast st (int NodeKind.Let) accBindTok 0 (-1) accInitN 0
+                if accExprN >= 0 then ast.Definition.[accExprN] <- nodeIndex (ex.[bs] + 1)
                 ex.[bs + 1] <- bodyElab
                 ex.[bs + 2] <- runExpr
                 st.[(stSlotIdx StateSlot.ExCnt)] <- bs + 3

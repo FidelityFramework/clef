@@ -1065,6 +1065,7 @@ let rec csFindWidthNamedInTypeAst (tyN: int) (src: int array) (tok: TokenSoA) (a
         | _ -> -1
 
 /// Scan a type AST node for anonymous `_`, SRTP `^ident`, or concrete dimensional measure `float<m>` (returns offending token or -1 -> CCS8511).
+/// @spec-rule: rule.constraint.closed-set.same-type-decides@0027, rule.constraint.closed-set.member-required@0027
 let rec csFindInvalidMemberInTypeAst (tyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : int =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)
@@ -1072,6 +1073,7 @@ let rec csFindInvalidMemberInTypeAst (tyN: int) (src: int array) (tok: TokenSoA)
     else
         let o = tyN
         match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.TyWild -> ast.F1.[o].Idx
         | NodeKind.TyNamed ->
             let nt = ast.F1.[o].Idx
             if nt >= 0 && (tokEqLit src tok nt "_" || tokKind tok nt = (int TokenKind.Caret)) then nt
@@ -1217,6 +1219,21 @@ let csArrElemNode (tyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
             ex.[ast.F2.[o].Idx]
         else -1
 
+/// Measures on types and literals are token spans. An incomparable overlap
+/// needs the same complete measure on both sides, including each operator.
+/// @spec-rule: rule.type-match.overlap-gluing@0150, rule.numeric.measure-mismatch@0024
+/// @spec-diag: CLEF4005@0150
+let csSameMeasureTokens (a: int) (b: int) (count: int) (src: int array) (tok: TokenSoA) : bool =
+    let mutable equal = count >= 0 && a >= 0 && b >= 0 && a <= tok.Kind.Length - count && b <= tok.Kind.Length - count
+    let mutable i = 0
+    while i < count && equal do
+        invariant (i >= 0)
+        decreases (count - i)
+        equal <- tok.Kind.[a + i] = tok.Kind.[b + i] &&
+                 bytesEq src (tokStart tok (a + i)) (tokLen tok (a + i)) src (tokStart tok (b + i)) (tokLen tok (b + i))
+        i <- i + 1
+    equal
+
 /// Canonical normalized nominal AST equality (normalizing `Option`/`option`/`NK_TY_OPT` and `array`/`NK_TY_ARR`, treating rigid typars as distinct symbols).
 let rec csTyAstEq (a: int) (b: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
     require (0 <= depth && depth <= 32)
@@ -1267,14 +1284,7 @@ let rec csTyAstEq (a: int) (b: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                     let mutable i = 0
                     let mutable eq = true
                     if ma <> 0 then
-                        while i < aca && eq do
-                            invariant (0 <= i)
-                            decreases (aca - i)
-                            let tka = sa + i
-                            let tkb = sb + i
-                            if tka < 0 || tkb < 0 || tka >= tok.Kind.Length || tkb >= tok.Kind.Length then eq <- false
-                            elif not (bytesEq src (tokStart tok tka) (tokLen tok tka) src (tokStart tok tkb) (tokLen tok tkb)) then eq <- false
-                            i <- i + 1
+                        eq <- csSameMeasureTokens sa sb aca src tok
                     else
                         while i < aca && eq do
                             invariant (0 <= i)
@@ -2188,13 +2198,14 @@ let rec csExprStructEq (a: int) (b: int) (src: int array) (tok: TokenSoA) (ast: 
         if ka <> (int ast.Kind.[ob]) then false
         else
             match toNodeKind (ka) with
-            | NodeKind.Int ->
-                tokKind tok ast.F1.[oa].Idx = tokKind tok ast.F1.[ob].Idx &&
-                parseIntVal src tok ast.F1.[oa].Idx = parseIntVal src tok ast.F1.[ob].Idx
-            | NodeKind.Float ->
-                bytesEq src (tokStart tok ast.F1.[oa].Idx) (tokLen tok ast.F1.[oa].Idx) src (tokStart tok ast.F1.[ob].Idx) (tokLen tok ast.F1.[ob].Idx) &&
-                ast.F3.[oa].Idx = ast.F3.[ob].Idx &&
-                (if ast.F3.[oa].Idx <= 0 then true else bytesEq src ast.F2.[oa].Idx ast.F3.[oa].Idx src ast.F2.[ob].Idx ast.F3.[ob].Idx)
+            | NodeKind.Int | NodeKind.Float ->
+                let ta = ast.F1.[oa].Idx
+                let tb = ast.F1.[ob].Idx
+                let count = ast.F3.[oa].Idx
+                count = ast.F3.[ob].Idx && csSameMeasureTokens ast.F2.[oa].Idx ast.F2.[ob].Idx count src tok &&
+                tokKind tok ta = tokKind tok tb &&
+                (if ka = int NodeKind.Int then parseIntVal src tok ta = parseIntVal src tok tb
+                 else bytesEq src (tokStart tok ta) (tokLen tok ta) src (tokStart tok tb) (tokLen tok tb))
             | NodeKind.Bool -> ast.F1.[oa].Idx = ast.F1.[ob].Idx
             | NodeKind.Unit -> true
             | NodeKind.Str ->
@@ -3377,7 +3388,7 @@ let rec csPromoteAbbrevInTypeAst (tyN: int) (ownerKind: CsOwnerKind) (ownerId: i
                                 let instArg = args.[abIdx]
                                 let mutable isRelAb = false
                                 let mutable hasMetaInRel = false
-                                let instArgAnon = instArg >= 0 && (int ast.Kind.[instArg]) = (int NodeKind.TyNamed) && tokEqLit src tok ast.F1.[instArg].Idx "_"
+                                let instArgAnon = instArg >= 0 && ast.Kind.[instArg] = NodeKind.TyWild
                                 let subMems : int array = Array.zeroCreate (if cMemCnt > 0 then cMemCnt else 1)
                                 let mutable mi = 0
                                 while mi < cMemCnt do
@@ -3390,7 +3401,7 @@ let rec csPromoteAbbrevInTypeAst (tyN: int) (ownerKind: CsOwnerKind) (ownerId: i
                                     let sm = csExpandAbbrevTypeNode smRaw src tok ast ex sym st 0
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScP
                                     subMems.[mi] <- sm
-                                    if sm >= 0 && (int ast.Kind.[sm]) = (int NodeKind.TyNamed) && tokEqLit src tok ast.F1.[sm].Idx "_" then
+                                    if sm >= 0 && ast.Kind.[sm] = NodeKind.TyWild then
                                         hasMetaInRel <- true
                                     mi <- mi + 1
                                 if isRelAb && (instArgAnon || hasMetaInRel) then
