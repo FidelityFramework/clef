@@ -660,8 +660,9 @@ let rec phgMarkModuleValueDuCtors (nid: int) (ast: AstSoA) (ex: int array) (sym:
             ok
         else false
 
-/// Fail-closed escape predicate: returns `true` if variable `varHash` appears in ANY non-scrutinee
-/// position (return, call arg, array/record/tuple/ctor store, alias, reassignment, lambda capture, or depth >= 48).
+/// A scrutinee is local only when every arm merely destructures it. A whole-value
+/// pattern can carry the backing storage out through a different name.
+/// @spec-rule: rule.pattern.variable.binds@0061, rule.pattern.as.matches@0042
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.placement.general-four-point-lattice@0225
 let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length)
@@ -681,7 +682,7 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
                 else false
             else false
         | NodeKind.Match ->
-            if phgVarEscapes ast.F1.[o].Idx varHash true src tok ast ex sym (depth + 1) then true
+            if phgVarEscapes ast.F1.[o].Idx varHash (phgMatchArmsOnlyDestructure o ast ex) src tok ast ex sym (depth + 1) then true
             else
                 let aStart = ast.F2.[o].Idx
                 let aCnt = ast.F3.[o].Idx
@@ -814,6 +815,7 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
         | _ -> true
 
 /// Scan function body for local non-escaping payload-DU bindings and direct match scrutinees; promote to `PLC_STACK`.
+/// @spec-rule: rule.placement.general-four-point-lattice@0225, rule.pattern.variable.binds@0061
 let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgHdr: int array) (phgNodes: PhgNodesSoA) (ctorIds: int array) (ctorCnt: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
@@ -853,7 +855,7 @@ let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: TokenS
             phgScanFnStackDus rhsN fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
         | NodeKind.Match ->
             let scrutN = ast.F1.[o].Idx
-            if scrutN >= 0 && phgIsPayloadDuTy sym ast.Ty.[scrutN].Idx then
+            if scrutN >= 0 && phgIsPayloadDuTy sym ast.Ty.[scrutN].Idx && phgMatchArmsOnlyDestructure o ast ex then
                 ctorCnt.[0] <- 0
                 if phgCollectDuCtors scrutN ast ex sym ctorIds ctorCnt 0 && ctorCnt.[0] > 0 then
                     let mutable ci = 0

@@ -4070,7 +4070,8 @@ let anIsOctetScanIndex (nid: int) (idxTok: int) (src: int array) (tok: TokenSoA)
                 anTokEq src tok ast.F1.[bufOut.[0]].Idx arrTok
 
 /// Check if `nid` is a pure loop-invariant scalar operand (`NK_INT` in `0..255` or `TY_INT` `NK_VAR` != `idxTok`).
-let anIsScanRhs (nid: int) (idxTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+/// @spec-rule: rule.while.is-conditional@0041, rule.saturation.projection@0239
+let anIsScanRhs (nid: int) (idxTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) : bool =
     require (ast.Kind.Length >= 0 && tok.Kind.Length >= 0)
     if nid < 0 then false
     else
@@ -4079,12 +4080,14 @@ let anIsScanRhs (nid: int) (idxTok: int) (src: int array) (tok: TokenSoA) (ast: 
             let v = parseIntVal src tok ast.F1.[nid].Idx
             v >= 0 && v <= 255
         elif k = (int NodeKind.Var) then
-            ast.Ty.[nid].Idx = (int PrimType.Int) && not (anTokEq src tok ast.F1.[nid].Idx idxTok)
+            let vk = toVarKind ast.F4.[nid].Idx
+            ast.Ty.[nid].Idx = (int PrimType.Int) && not (anTokEq src tok ast.F1.[nid].Idx idxTok) &&
+            (vk = VarKind.Local || vk = VarKind.ConstLit || phgScanModuleLiteral ast sym nid >= 0)
         else false
 
 /// Validate that `nid` (skipping the leftmost bound check `ltN`) is a pure vectorizable byte-predicate tree
 /// over `buf.[idx]` using `&&`, `||`, `not`, and `=`/`<>`/`<`/`<=`/`>`/`>=`.
-let rec anCheckScanPred (nid: int) (ltN: int) (idxTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (bufOut: int array) (leafCnt: int array) (depth: int) : bool =
+let rec anCheckScanPred (nid: int) (ltN: int) (idxTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (bufOut: int array) (leafCnt: int array) (depth: int) : bool =
     require (bufOut.Length >= 1 && leafCnt.Length >= 1 && 0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
     if nid = ltN then true
@@ -4093,19 +4096,19 @@ let rec anCheckScanPred (nid: int) (ltN: int) (idxTok: int) (src: int array) (to
         let o = nid
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
-            anCheckScanPred ast.F2.[o].Idx ltN idxTok src tok ast bufOut leafCnt (depth + 1)
+            anCheckScanPred ast.F2.[o].Idx ltN idxTok src tok ast sym bufOut leafCnt (depth + 1)
         elif k = (int NodeKind.Binop) then
             let op = ast.F1.[o].Idx
             let lN = ast.F2.[o].Idx
             let rN = ast.F3.[o].Idx
             if op = (int TokenKind.And) || op = (int TokenKind.Or) then
-                anCheckScanPred lN ltN idxTok src tok ast bufOut leafCnt (depth + 1) &&
-                anCheckScanPred rN ltN idxTok src tok ast bufOut leafCnt (depth + 1)
+                anCheckScanPred lN ltN idxTok src tok ast sym bufOut leafCnt (depth + 1) &&
+                anCheckScanPred rN ltN idxTok src tok ast sym bufOut leafCnt (depth + 1)
             elif op = (int TokenKind.Eq) || op = (int TokenKind.Neq) || op = (int TokenKind.Lt) || op = (int TokenKind.Le) || op = (int TokenKind.Gt) || op = (int TokenKind.Ge) then
-                if anIsOctetScanIndex lN idxTok src tok ast bufOut && anIsScanRhs rN idxTok src tok ast then
+                if anIsOctetScanIndex lN idxTok src tok ast bufOut && anIsScanRhs rN idxTok src tok ast sym then
                     leafCnt.[0] <- leafCnt.[0] + 1
                     true
-                elif anIsOctetScanIndex rN idxTok src tok ast bufOut && anIsScanRhs lN idxTok src tok ast then
+                elif anIsOctetScanIndex rN idxTok src tok ast bufOut && anIsScanRhs lN idxTok src tok ast sym then
                     leafCnt.[0] <- leafCnt.[0] + 1
                     true
                 else false
@@ -4181,7 +4184,7 @@ let anTryClassifyByteScanLoop (aid: int) (src: int array) (tok: TokenSoA) (ast: 
                         bufOut.[0] <- -1
                         let leafCnt : int array = Array.zeroCreate 1
                         leafCnt.[0] <- 0
-                        if anCheckScanPred condN ltN idxTok src tok ast bufOut leafCnt 0 && bufOut.[0] >= 0 then
+                        if anCheckScanPred condN ltN idxTok src tok ast sym bufOut leafCnt 0 && bufOut.[0] >= 0 then
                             let lc = leafCnt.[0]
                             if lc > 0 && lc <= 12 then
                                 let pSlot = anAllocMatchPlan sym
@@ -4202,10 +4205,11 @@ type LoopScanFlag =
     | HasSimd = 1
     | HasDivergentMatch = 2
     | HasMutAssign = 4
-    | HasSoaViewStride1 = 8
 
+/// Without a byte-scan plan only explicit SIMD operations count.
+/// @spec-rule: rule.saturation.projection@0239
 let anStampLoopPlan (phgHdr: int array) (phgNodes: PhgNodesSoA) (aid: int) (lf: int) : unit =
-    if (lf &&& (int LoopScanFlag.HasSimd)) <> 0 || ((lf &&& (int LoopScanFlag.HasSoaViewStride1)) <> 0 && (lf &&& (int LoopScanFlag.HasDivergentMatch)) = 0) then
+    if (lf &&& (int LoopScanFlag.HasSimd)) <> 0 then
         anStampDispatchPlan phgNodes aid (int DispatchPlanKind.LoopSimd4) (int DispatchFallbackReason.None) 0 0
         phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopSimd4)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopSimd4)] + 1
     else
@@ -4258,10 +4262,7 @@ let rec anScanLoopBody (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNo
         | NodeKind.AssignIdx ->
             let tgtArrN = ast.F1.[o].Idx
             let idxN = ast.F2.[o].Idx
-            if tgtArrN >= 0 && isAnyViewTy ast.Ty.[tgtArrN].Idx && idxN >= 0 && (int ast.Kind.[idxN]) = (int NodeKind.Var) then
-                flags.[0] <- flags.[0] ||| (int LoopScanFlag.HasSoaViewStride1)
-            else
-                flags.[0] <- flags.[0] ||| (int LoopScanFlag.HasMutAssign)
+            flags.[0] <- flags.[0] ||| (int LoopScanFlag.HasMutAssign)
             anScanLoopBody tgtArrN ast ex phgNodes flags (depth + 1)
             anScanLoopBody idxN ast ex phgNodes flags (depth + 1)
             anScanLoopBody ast.F3.[o].Idx ast ex phgNodes flags (depth + 1)
@@ -4289,11 +4290,7 @@ let rec anScanLoopBody (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNo
                 anScanLoopBody effPred ast ex phgNodes flags (depth + 1)
                 anScanLoopBody ast.F3.[o].Idx ast ex phgNodes flags (depth + 1)
                 anScanLoopBody ast.F4.[o].Idx ast ex phgNodes flags (depth + 1)
-        | NodeKind.While ->
-            anScanLoopBody ast.F1.[o].Idx ast ex phgNodes flags (depth + 1)
-            anScanLoopBody ast.F2.[o].Idx ast ex phgNodes flags (depth + 1)
-        | NodeKind.For ->
-            anScanLoopBody ast.F5.[o] ast ex phgNodes flags (depth + 1)
+        | NodeKind.While | NodeKind.For -> ()
         | NodeKind.Field ->
             anScanLoopBody ast.F1.[o].Idx ast ex phgNodes flags (depth + 1)
         | NodeKind.Index ->
@@ -4386,6 +4383,7 @@ let runDispatchPlanAnalysisFrom (startAst: int) (src: int array) (tok: TokenSoA)
                 let aid = i + lane
                 if aid >= 0 && not (anTryClassifyByteScanLoop aid src tok ast ex sym phgHdr phgNodes) then
                     lflags.[0] <- 0
+                    anScanLoopBody ast.F1.[aid].Idx ast ex phgNodes lflags 0
                     anScanLoopBody ast.F2.[aid].Idx ast ex phgNodes lflags 0
                     anStampLoopPlan phgHdr phgNodes aid lflags.[0]
             mF <- Simd.matchEq4 ast.Kind i (int NodeKind.For)
@@ -4404,6 +4402,7 @@ let runDispatchPlanAnalysisFrom (startAst: int) (src: int array) (tok: TokenSoA)
             elif k = (int NodeKind.While) then
                 if i >= 0 && not (anTryClassifyByteScanLoop i src tok ast ex sym phgHdr phgNodes) then
                     lflags.[0] <- 0
+                    anScanLoopBody ast.F1.[i].Idx ast ex phgNodes lflags 0
                     anScanLoopBody ast.F2.[i].Idx ast ex phgNodes lflags 0
                     anStampLoopPlan phgHdr phgNodes i lflags.[0]
             elif k = (int NodeKind.For) then

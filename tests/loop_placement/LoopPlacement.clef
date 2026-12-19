@@ -1,0 +1,37 @@
+module LoopPlacement
+
+type Packet =
+    | Data of int * int * int
+    | End
+
+/// @spec-test: rule.pattern.variable.binds@0061, rule.placement.general-four-point-lattice@0225
+let relay (n: int) : Packet =
+    let packet = Data (n, n, n)
+    match packet with
+    | End -> End
+    | whole -> whole
+
+let delimiter = 10
+
+/// @spec-test: rule.saturation.projection@0239, rule.while.is-conditional@0041
+let scan (bytes: int array) (n: int) : int =
+    require (0 <= n && n <= bytes.Length)
+    let mutable i = 0
+    while i < n && bytes.[i] <> delimiter do i <- i + 1
+    i
+
+/// @spec-test: rule.memory.deterministic-region-lifecycle@0222, rule.for.range.demand@0041
+let count (v: View<int>) (k: int) (n: int) : unit =
+    for i in 0 .. n - 1 do
+        v.[k] <- v.[k] + (match i % 2 = 0 with | true -> 1 | false -> 2)
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    let packet = relay 7
+    let bytes : int array = Array.create 67 65
+    bytes.[49] <- 10
+    let totals : int array = Array.zeroCreate 3
+    count (View.ofArray totals) 1 100000
+    match packet with
+    | Data (a, b, c) -> if a + b + c = 21 && totals.[1] = 150000 && scan bytes 67 = 49 then 0 else 1
+    | End -> 2
