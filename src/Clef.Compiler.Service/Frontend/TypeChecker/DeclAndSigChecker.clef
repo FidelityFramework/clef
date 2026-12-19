@@ -1273,7 +1273,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                     pCnt <> 1 || (arg <> int PrimType.StrArr && arg <> int PrimType.Unit) ||
                     (retTy <> int PrimType.Int && retTy <> int PrimType.Unknown)) then
                     reportOblDiagAt "CLEF6010 [InvalidEntryPoint]: duplicate or incompatible entry point" fNs fNl (int DiagKind.InvalidEntryPoint) sym st
-                elif ownerModId < 0 && dk = int NodeKind.DeclFn && (isEntry = 1 || (not explicitEntry && tokEqLit src tok nt "main")) then
+                elif ownerModId < 0 && dk = int NodeKind.DeclFn && isEntry = 1 then
                     st.[stSlotIdx StateSlot.EntryFn] <- fi
                     st.[stSlotIdx StateSlot.UseArgv] <- if arg = int PrimType.StrArr then 1 else 0
                     if arg = int PrimType.StrArr then st.[stSlotIdx StateSlot.UseBoxRef] <- 1

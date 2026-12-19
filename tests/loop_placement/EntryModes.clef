@@ -1,0 +1,7 @@
+module Probe
+
+/// @spec-test: rule.entry-point.implicit-or-explicit@0206, rule.entry-point.library-conflict@0206, rule.entry-point.jsir-module-export@0206
+let main () : int = 53
+
+/// @spec-test: rule.entry-point.placement-and-type@0206, rule.startup.eager-frontiers-ordered@0206
+do Console.writeln "hello"

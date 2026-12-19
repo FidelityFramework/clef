@@ -1,5 +1,6 @@
 module Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.Directives
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -3238,27 +3239,33 @@ let reachMarkFn (fi: int) (fnCnt: int) (reachBits: int array) (qBuf: int array) 
 /// and soft-delete unreachable functions (works for both executables and C-ABI shared/static libraries).
 /// @spec-rule: rule.entry.stated-by-platform-description@0007
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.projection@0239
+/// @spec-rule: rule.startup.eager-frontiers-ordered@0206, rule.entry-point.implicit-or-explicit@0206
 let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: PhgNodesSoA) (nodeBits: int array) : unit =
     let _sFn = sym.Core.Fn
     let entryFi = st.[(stSlotIdx StateSlot.EntryFn)]
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let mutable hasCExportRoot = false
-    if entryFi < 0 && fnCnt > 0 then
+    let mutable hasStartup = false
+    if fnCnt > 0 then
         let mutable ci = 0
-        while ci < fnCnt && not hasCExportRoot do
+        while ci < fnCnt && not hasStartup do
+            invariant (0 <= ci && ci <= fnCnt)
+            decreases (fnCnt - ci)
             let cfl = _sFn.Flags.[ci]
             if (cfl &&& (int FnFlag.CExport)) <> 0 && (cfl &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 then
                 hasCExportRoot <- true
+            if (entryFi >= 0 || entryFi = ENTRY_IMPLICIT_NATIVE) && hasFnFlag cfl FnFlag.Eager then hasStartup <- true
             ci <- ci + 1
-    if (entryFi >= 0 || hasCExportRoot) && fnCnt > 0 then
+    if (entryFi >= 0 || hasCExportRoot || hasStartup) && fnCnt > 0 then
         let words = (fnCnt + 63) / 64 + 1
         let reachBits : int array = Array.zeroCreate (max 0 words)
         let qBuf : int array = Array.zeroCreate (fnCnt + 1)
         let qTail : int array = Array.zeroCreate 1
         if entryFi >= 0 then
             reachMarkFn entryFi fnCnt reachBits qBuf qTail sym.Journal (-1) _sFn.DeclNode.[entryFi]
-        // Explicit module-level `let x = eager expr` startup frontiers and `FnFlag.CExport`
-        // C-ABI entrypoints are unconditional reachability roots.
+        let fileCount = if hasStartup then max 1 sym.Dir.FileCnt.[0] else 0
+        let pending = Array.create (max 0 fileCount) (-1)
+        let next = Array.create (if hasStartup then fnCnt else 0) (-1)
         let mutable eiRoot = 0
         while eiRoot < fnCnt do
             let efo = eiRoot
@@ -3266,7 +3273,15 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
             let isEagerRoot = (efl &&& (int FnFlag.Eager)) <> 0 && _sFn.ParamCnt.[efo] = 0
             let isCExportRoot = (efl &&& (int FnFlag.CExport)) <> 0
             if (isEagerRoot || isCExportRoot) && (efl &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 then
-                reachMarkFn eiRoot fnCnt reachBits qBuf qTail sym.Journal (-1) _sFn.DeclNode.[eiRoot]
+                if isCExportRoot then
+                    reachMarkFn eiRoot fnCnt reachBits qBuf qTail sym.Journal (-1) _sFn.DeclNode.[eiRoot]
+                elif hasStartup then
+                    let file = dirFindFileIdx sym.Dir _sFn.NameOff.[efo]
+                    if file = fileCount - 1 then
+                        reachMarkFn eiRoot fnCnt reachBits qBuf qTail sym.Journal (-1) _sFn.DeclNode.[eiRoot]
+                    elif file >= 0 && file < pending.Length && eiRoot < next.Length then
+                        next.[eiRoot] <- pending.[file]
+                        pending.[file] <- eiRoot
             eiRoot <- eiRoot + 1
         let mutable qHead = 0
         while qHead < qTail.[0] do
@@ -3277,6 +3292,15 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
             let flags = _sFn.Flags.[fo]
             let dn = _sFn.DeclNode.[fo]
             if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && dn >= 0 then
+                if hasStartup then
+                    let file = dirFindFileIdx sym.Dir _sFn.NameOff.[fo]
+                    if file >= 0 && file < pending.Length then
+                        let mutable action = pending.[file]
+                        pending.[file] <- -1
+                        while action >= 0 && action < next.Length do
+                            let previous = next.[action]
+                            reachMarkFn action fnCnt reachBits qBuf qTail sym.Journal fi dn
+                            action <- previous
                 let mutable site = ast.FirstUse.[dn]
                 while site >= 0 do
                     if not ast.Erased.[site] then

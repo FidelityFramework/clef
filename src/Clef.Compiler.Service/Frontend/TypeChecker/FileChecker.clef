@@ -7,6 +7,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.Directives
 open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser
 open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
@@ -2870,6 +2871,48 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 if adn >= 0 then
                     tcApplyInterprocEscapes ast.F5.[adn] 0
             afi <- afi + 1
+
+/// @spec-rule: rule.entry-point.implicit-or-explicit@0206, rule.entry-point.placement-and-type@0206, rule.entry-point.library-conflict@0206, rule.entry-point.jsir-module-export@0206
+/// @spec-diag: CLEF6010@0206, CLEF6011@0206
+let tcCheckEntryMode (mode: EntryMode) (prelude: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let fi = st.[stSlotIdx StateSlot.EntryFn]
+    let exported = mode = EntryMode.Library || mode = EntryMode.ModuleExport
+    let first = st.[stSlotIdx StateSlot.DeclStart]
+    let count = st.[stSlotIdx StateSlot.DeclCnt]
+    let files = sym.Dir.FileCnt.[0]
+    let fns = sym.Core.Fn
+    if fi >= 0 && fi < fns.Flags.Length then
+        let off = fns.NameOff.[fi]
+        let len = fns.NameLen.[fi]
+        if exported then
+            recordTypeDiag off len (int DiagKind.EntryModeConflict) sym st
+        else
+            let last = if first >= 0 && count > 0 && first <= ex.Length - count then ex.[first + count - 1] else -1
+            let finalFile = files <= 1 || dirFindFileIdx sym.Dir off = files - 1
+            let hostedArg = mode <> EntryMode.Hosted || st.[stSlotIdx StateSlot.UseArgv] = 1
+            if last <> fns.DeclNode.[fi] || not finalFile || not hostedArg then
+                recordTypeDiag off len (int DiagKind.InvalidEntryPoint) sym st
+    elif mode = EntryMode.Hosted then
+        st.[stSlotIdx StateSlot.EntryFn] <- ENTRY_IMPLICIT_NATIVE
+    if files > 0 && files <= sym.Dir.FileStart.Length && files <= sym.Dir.FileEnd.Length && first >= 0 && count >= 0 && first <= ex.Length - count then
+        let hasHeader : bool array = Array.zeroCreate files
+        let mutable i = 0
+        while i < count do
+            invariant (0 <= i && i <= count)
+            decreases (count - i)
+            let dn = ex.[first + i]
+            if dn >= 0 && dn < ast.Kind.Length && ast.Kind.[dn] = NodeKind.DeclModHdr then
+                let file = dirFindFileIdx sym.Dir (tokStart tok ast.F1.[dn].Idx)
+                if file >= 0 && file < files then hasHeader.[file] <- true
+            i <- i + 1
+        let mutable j = 0
+        while j < files do
+            invariant (0 <= j && j <= files)
+            decreases (files - j)
+            let start = sym.Dir.FileStart.[j]
+            if (exported || j < files - 1) && sym.Dir.FileEnd.[j] > prelude && not hasHeader.[j] then
+                recordTypeDiag start 1 (int DiagKind.InvalidEntryPoint) sym st
+            j <- j + 1
 
 let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let zeroPfx : int array = Array.zeroCreate 10

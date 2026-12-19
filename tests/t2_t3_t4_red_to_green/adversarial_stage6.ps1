@@ -554,7 +554,8 @@ let countSimd (arr: int array) (n: int) (needle: int) : int =
         i <- i + 1
     cnt
 
-let main () : int =
+[<EntryPoint>]
+let main (_argv: string array) : int =
     let arr : int array = [| 7; 1; 7; 2; 7; 3; 7; 4; 7; 7; 0; 0 |]
     let mutable ok = 0
     if countSimd arr 0 7 = 0 then ok <- ok + 1
