@@ -1653,8 +1653,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         csRecordDiag mOff mLen (int DiagKind.CsResourceBudget) sym st
                         rowCnt <- 0
                     else
-                        let csUnivArena = Arena.create (CS_UNIV_STORE_LEN + 64)
-                        let csUniv = phgCsUnivSoaCreate csUnivArena
+                        let csUniv = phgCsUnivSoaCreate ()
                         let univCntBox : int array = Array.zeroCreate 1
                         let mutable u = 0
                         while u < rowCnt && u < CS_MAX_ROWS do

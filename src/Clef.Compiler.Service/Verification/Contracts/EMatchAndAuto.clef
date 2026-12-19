@@ -643,7 +643,16 @@ let rec ccResolveViewProvExpr (nid0: int) (src: int array) (tok: TokenSoA) (ast:
                 outP.[4] <- ex.[aStart]
                 outP.[5] <- ex.[aStart + 1]
 
-/// RFC 0007 §4.4: 4 sound ghost discharge rules for `View.disjoint a b` (zero runtime checks).
+/// A shared backing alone does not imply a shared bump cursor.
+/// @spec-rule: rule.view.disjoint.supplied@0154, rule.arena.alloc-capacity-required@0223
+let ccAllocationCursor (ast: AstSoA) (ex: int array) (seq: int) : int =
+    let site = seq - 1
+    if site >= 0 && site < ast.Kind.Length && ast.Kind.[site] = NodeKind.Call &&
+       allocationCountOperand ast.F4.[site].Idx = 1 && ast.F3.[site].Idx >= 2 then
+        phgArenaOrigin ast ex.[ast.F2.[site].Idx]
+    else -1
+
+/// Discharge only from an established predicate or storage relationship.
 let ccEvalViewDisjoint (arg0: int) (arg1: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (suppressTy: int) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && subCnt >= 0)
     let fv = fEnv.Var
@@ -659,13 +668,10 @@ let ccEvalViewDisjoint (arg0: int) (arg1: int) (src: int array) (tok: TokenSoA) 
     let seq1 = p1.[2]
     let sb0 = p0.[3]
     let sb1 = p1.[3]
-    let et0 = p0.[6]
-    let et1 = p1.[6]
-    // Rule 1: Distinct element types (no raw pointer punning in Clef!)
-    if et0 <> (int PrimType.Unknown) && et1 <> (int PrimType.Unknown) && et0 <> et1 then
-        int ProofOutcome.Proved
-    // Rule 4: Assumed `View.disjoint` / projection inheritance from Tier-2 struct (including sub-slices)
-    elif h0 <> 0 && h1 <> 0 && feAreAssumedDisjoint relEnv h0 h1 then
+    // Read-only columns may alias, and two Arena.fromArray cursors
+    // can expose different element widths over one backing allocation.
+    // @spec-rule: rule.view.disjoint.supplied@0154
+    if h0 <> 0 && h1 <> 0 && feAreAssumedDisjoint relEnv h0 h1 then
         int ProofOutcome.Proved
     // Rule 4b: Lazy O(1) Tier-2 `DisjointColumns` column-distinctness directly from same settled SoA base
     // (NEVER fires under substitution `subCnt > 0`, on a Skolem `Param`, or when `baseTy = suppressTy`!).
@@ -688,7 +694,9 @@ let ccEvalViewDisjoint (arg0: int) (arg1: int) (src: int array) (tok: TokenSoA) 
         int ProofOutcome.Proved
     // Rule 3a: Distinct allocations from the same Arena (`[p_1, p_1+s_1)` vs `[p_2, p_2+s_2)`)
     elif r0 > 0 && r0 = r1 && seq0 > 0 && seq1 > 0 && seq0 <> seq1 then
-        int ProofOutcome.Proved
+        let cursor = ccAllocationCursor ast ex seq0
+        if cursor >= 0 && cursor = ccAllocationCursor ast ex seq1 then int ProofOutcome.Proved
+        else int ProofOutcome.Unsettled
     // Rule 3b: Non-overlapping `View.slice lo hi base` inclusive sub-ranges `[lo, hi]` over the same base in `QF_LIA`
     elif p0.[4] >= 0 && p0.[5] >= 0 && p1.[4] >= 0 && p1.[5] >= 0 && ((sb0 <> 0 && sb0 = sb1) || (r0 > 0 && r0 = r1 && seq0 = seq1)) then
         let lo0B : int array = Array.zeroCreate 8

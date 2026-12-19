@@ -2338,7 +2338,9 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
                 outB.[outOff + abSlot ArithBoundSlot.Lo] <- 0
                 outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
-                outB.[outOff + abSlot ArithBoundSlot.Hi] <- 64
+                // A nonzero signed word has at most 63 trailing zeros.
+                // A nonnegative signed word has at most 63 set bits.
+                outB.[outOff + abSlot ArithBoundSlot.Hi] <- 63
             elif callCk = (int CallKind.StrLen) then
                 outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
                 outB.[outOff + abSlot ArithBoundSlot.Lo] <- 0
@@ -3161,16 +3163,15 @@ let feDropArenaAllocs (relEnv: RelEnvStore) (arenaH: int) : unit =
     let ap = feFindVProv relEnv arenaH
     if ap >= 0 then
         let oldRoot = rVp.RootId.[ap]
-        let newRoot = feNextVProvSeq relEnv
-        rVp.RootId.[ap] <- newRoot
-        // Invalidate previous allocations from `oldRoot` so post-reset allocs cannot alias-bypass
+        // Reset preserves the backing identity, including other cursors
+        // wrapping the same array. Discard only allocation evidence.
         let rawCnt = relEnv.Raw.[relSlot RelRegion.VProvCnt]
         let cnt = ccClampCnt (ccClampCnt rawCnt (feTblCap relEnv.VProvTbl)) rVp.KeyH.Length
         let mutable i = 0
         while i < cnt do
             invariant (0 <= i && i <= cnt)
             decreases (cnt - i)
-            if rVp.RootId.[i] = oldRoot then
+            if rVp.RootId.[i] = oldRoot && rVp.AllocSeq.[i] > 0 then
                 rVp.RootId.[i] <- 0
                 rVp.AllocSeq.[i] <- 0
             i <- i + 1

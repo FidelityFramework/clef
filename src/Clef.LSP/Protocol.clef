@@ -412,6 +412,7 @@ let lspObKindName (k: int) : string =
     | ObligationKind.ContractCheck -> "ContractCheck"
     | ObligationKind.AxisShape -> "AxisShape"
     | ObligationKind.BitsDomain -> "BitsDomain"
+    | ObligationKind.ArenaCapacity -> "ArenaCapacity"
     | _ -> "Obligation"
 
 let lspObStatusName (st: int) : string =

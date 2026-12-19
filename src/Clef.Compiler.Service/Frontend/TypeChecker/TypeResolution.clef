@@ -1933,65 +1933,6 @@ let tcUnwrapArenaArg (argN: int) (ast: AstSoA) : int =
         ast.F2.[argN].Idx
     else argN
 
-/// Record `Arena` alignment provenance & demand in `ArenaAlignMaskBase` / `PhgRootIdBase` (O(1) bitwise OR).
-let tcTrackLetArenaBinding (nameTok: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
-    if nameTok >= 0 && rhsN >= 0 && rhsN < ast.Kind.Length && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
-        let vh = hashSlice src (tokStart tok nameTok) (tokLen tok nameTok) 1
-        let rck = toCallKind ast.F4.[rhsN].Idx
-        if rck = CallKind.ArenaCreate || rck = CallKind.ArenaCreateWithFloor then
-            let slot = arenaAlignSlot vh
-            if (symSlot SymRegion.ArenaAlignMaskBase) + slot < sym.Raw.Length then
-                sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + slot] <- int ArenaAlignFlag.Natural
-        elif rck = CallKind.ArenaFromArray then
-            let slot = arenaAlignSlot vh
-            if (symSlot SymRegion.ArenaAlignMaskBase) + slot < sym.Raw.Length then
-                sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + slot] <- (int ArenaAlignFlag.Natural) ||| (int ArenaAlignFlag.FromArray)
-        elif (rck = CallKind.ArenaAlloc || rck = CallKind.ArenaAllocFill || rck = CallKind.ArenaAllocInit || rck = CallKind.ArenaAllocAligned || rck = CallKind.ArenaTryAlloc || rck = CallKind.ArenaTryAllocFill || rck = CallKind.ArenaTryAllocInit || rck = CallKind.ArenaTryAllocAligned) && ast.F3.[rhsN].Idx >= 1 then
-            let arArg = tcUnwrapArenaArg ex.[ast.F2.[rhsN].Idx] ast
-            if arArg >= 0 && (int ast.Kind.[arArg]) = (int NodeKind.Var) && ast.F1.[arArg].Idx >= 0 then
-                let aTok = ast.F1.[arArg].Idx
-                let aSlot = arenaAlignSlot (hashSlice src (tokStart tok aTok) (tokLen tok aTok) 1)
-                let rootIdx = (symSlot SymRegion.PhgRootIdBase) + (vh &&& 4095)
-                if rootIdx < sym.Raw.Length then
-                    sym.Raw.[rootIdx] <- aSlot + 1
-
-/// Propagate `struct` alignment demand from a record construction back to backing arenas.
-/// @spec-rule: rule.arena.backing-alignment@0167
-/// @spec-diag: CLEF7026@0167
-let tcPropagateRecArenaAlign (recId: int) (fStart: int) (fCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let ak = recLayoutAlignKind sym recId
-    if ak = AlignmentKind.CacheLine || ak = AlignmentKind.Page then
-        let aFlag = arenaAlignFlagForKind ak
-        let mutable reported = false
-        let mutable i = 0
-        while i < fCnt do
-            let fTok = ex.[fStart + i * 2]
-            let vExpr = ex.[fStart + i * 2 + 1]
-            let mutable aSlot = -1
-            if vExpr >= 0 && vExpr < ast.Kind.Length then
-                let vk = toNodeKind (int ast.Kind.[vExpr])
-                if vk = NodeKind.Var && ast.F1.[vExpr].Idx >= 0 then
-                    let vt = ast.F1.[vExpr].Idx
-                    let vh = hashSlice src (tokStart tok vt) (tokLen tok vt) 1
-                    let rootIdx = (symSlot SymRegion.PhgRootIdBase) + (vh &&& 4095)
-                    if rootIdx < sym.Raw.Length && sym.Raw.[rootIdx] > 0 then
-                        aSlot <- sym.Raw.[rootIdx] - 1
-                elif vk = NodeKind.Call && ast.F3.[vExpr].Idx >= 1 then
-                    let vck = toCallKind ast.F4.[vExpr].Idx
-                    if vck = CallKind.ArenaAlloc || vck = CallKind.ArenaAllocFill || vck = CallKind.ArenaAllocInit || vck = CallKind.ArenaAllocAligned then
-                        let arArg = tcUnwrapArenaArg ex.[ast.F2.[vExpr].Idx] ast
-                        if arArg >= 0 && (int ast.Kind.[arArg]) = (int NodeKind.Var) && ast.F1.[arArg].Idx >= 0 then
-                            let aTok = ast.F1.[arArg].Idx
-                            aSlot <- arenaAlignSlot (hashSlice src (tokStart tok aTok) (tokLen tok aTok) 1)
-            if aSlot >= 0 && aSlot < SYM_ARENA_ALIGN_CAP && (symSlot SymRegion.ArenaAlignMaskBase) + aSlot < sym.Raw.Length then
-                let curM = sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + aSlot]
-                let nxtM = curM ||| aFlag
-                sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + aSlot] <- nxtM
-                if not reported && (nxtM &&& (int ArenaAlignFlag.FromArray)) <> 0 then
-                    reported <- true
-                    reportOblDiagAt "CCS8534 [ArenaAlignmentInsufficient]: Arena.fromArray wraps an under-aligned external array for aligned struct allocation" (if fTok >= 0 then tokStart tok fTok else 0) (if fTok >= 0 then tokLen tok fTok else 1) (int DiagKind.ArenaAlignmentInsufficient) sym st
-            i <- i + 1
-
 let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int) : int =
     if tokEqLit src tok modT "Array" then
         if tokEqLit src tok memT "zeroCreate" then (int CallKind.ArrZero)

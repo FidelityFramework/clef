@@ -2544,7 +2544,7 @@ let rec phgExprReturnsFreshOwned (nid: int) (curFi: int) (retTy: int) (fnRetFres
 /// Attach once to the lexical tree. Other references keep their own incidence
 /// edges. A node is queued exactly when its owner becomes known.
 let phgAttach (child: int) (parent: int) (scope: int) (owner: int) (erased: bool) (ast: AstSoA) (nodes: PhgNodesSoA) (work: int array) (tail: int array) : unit =
-    if child >= 0 && child < work.Length && child <> parent && ast.Owner.[child] < 0 then
+    if child >= 0 && child < work.Length && child <> parent && ast.Owner.[child] = -1 then
         ast.Owner.[child] <- owner
         ast.Erased.[child] <- erased
         ast.Control.[child] <- parent
@@ -2711,7 +2711,7 @@ let phgIndexArithmetic (ast: AstSoA) (site: int) : unit =
         ast.Arithmetic.[0] <- site + 1
 
 /// @spec-rule: rule.saturation.authority@0239, rule.saturation.dependencies@0239, rule.saturation.delta@0239
-let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (nodes: PhgNodesSoA) (defs: PhgBindingIndex) : unit =
+let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recCnt: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (nodes: PhgNodesSoA) (defs: PhgBindingIndex) : unit =
     let uses = ast
     let fns = sym.Core.Fn
     let work : int array = Array.zeroCreate (max 0 astCnt)
@@ -2772,6 +2772,15 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (tok:
         sym.Matches.Current <- phgControlFlow astCnt armCount logicalCount
     else
         sym.Journal.State.[7] <- 1
+    // Type invariants are erased roots outside any function. Their calls
+    // need the same purity closure as function-local contract predicates.
+    // @spec-rule: rule.invariant.type.premise-eliminate@0159, rule.saturation.dependencies@0239
+    let mutable ri = 0
+    while ri < recCnt do
+        let inv = recInvBlk sym ri
+        if inv >= startAst && inv < astCnt then
+            phgAttach inv (-1) (inv + 1) (-2) true ast nodes work tail
+        ri <- ri + 1
     let mutable root = startFn
     while root < fnCnt do
         let dn = fns.DeclNode.[root]
@@ -2980,7 +2989,7 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (tok:
             phgAttach ast.F4.[o].Idx o scope fi true ast nodes work tail
         | _ -> ()
         if target >= 0 && target < fnCnt then
-            let dn = fns.DeclNode.[fi]
+            let dn = if fi >= 0 && fi < fnCnt then fns.DeclNode.[fi] else -1
             let td = fns.DeclNode.[target]
             uses.Target.[o] <- target
             if hasAnyForeignFnFlag fns.Flags.[target] || td < 0 || td >= astCnt || hasFnFlag fns.Flags.[target] FnFlag.GenericTmpl || (td < startAst && not uses.Pure.[td]) then
@@ -3003,8 +3012,9 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (tok:
                                 checkedUse <- ty >= 0 && ast.Kind.[ty] = NodeKind.TyRfn
                             ai <- ai + 1
                 uses.Escapes.[o] <- not checkedUse
-            uses.NextUse.[o] <- uses.FirstUse.[dn]
-            uses.FirstUse.[dn] <- o
+            if dn >= 0 && dn < astCnt then
+                uses.NextUse.[o] <- uses.FirstUse.[dn]
+                uses.FirstUse.[dn] <- o
             if td >= 0 && td < astCnt then
                 nodes.Core.RefTgt.[o + 1] <- nodeIndex (td + 1)
                 uses.NextCaller.[o] <- uses.FirstCaller.[td]
@@ -3447,6 +3457,68 @@ let phgIndexWrite (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (eff
         | _ -> ()
     | _ -> ()
 
+/// Capacity is attached to the storage producer. Only transparent bindings
+/// with stable storage can transfer ownership of the same cursor.
+/// @spec-rule: rule.arena.alloc-capacity-required@0223, rule.saturation.dependencies@0239
+let phgProducerCall (ast: AstSoA) (arg: int) : int =
+    let mutable node = arg
+    let mutable root = -1
+    let mutable left = ast.Kind.Length
+    while node >= 0 && node < ast.Kind.Length && left > 0 do
+        left <- left - 1
+        let k = ast.Kind.[node]
+        if k = NodeKind.Var then
+            let d = ast.Definition.[node].Idx - 1
+            node <- if d >= 0 && d < ast.Kind.Length && ast.Kind.[d] = NodeKind.Let && ast.FirstWrite.[d] < 0 then ast.F4.[d].Idx else -1
+        elif k = NodeKind.TyAnnot then node <- ast.F1.[node].Idx
+        elif k = NodeKind.Unary && ast.F1.[node].Idx = int TokenKind.Amp then node <- ast.F2.[node].Idx
+        else
+            if k = NodeKind.Call && ast.F3.[node].Idx > 0 then root <- node
+            node <- -1
+    root
+
+let phgArenaOrigin (ast: AstSoA) (arg: int) : int =
+    let root = phgProducerCall ast arg
+    if root < 0 then -1
+    else
+        let ck = ast.F4.[root].Idx
+        if ck = int CallKind.ArenaCreate || ck = int CallKind.ArenaCreateWithFloor || ck = int CallKind.ArenaFromArray then root
+        else -1
+
+/// Resolve each demand through the view producer and the arena definition.
+/// @spec-rule: rule.arena.backing-alignment@0167, rule.arena.alloc-aligned@0223, rule.ntu.alignment-resolution@0232
+/// @spec-diag: CLEF7026@0167
+let phgArenaDemand (ast: AstSoA) (ex: int array) (sym: SymStore) (tok: TokenSoA) (st: int array) (site: int) (flag: int) : unit =
+    if site >= 0 && ast.F3.[site].Idx > 0 then
+        let ck = ast.F4.[site].Idx
+        if allocationCountOperand ck = 1 || ck = int CallKind.ArenaTryAllocAligned then
+            let root = phgArenaOrigin ast ex.[ast.F2.[site].Idx]
+            if root >= 0 then
+                if ast.F4.[root].Idx = int CallKind.ArenaFromArray then
+                    let t = tcAstTok ast site 0
+                    reportOblDiagAt "CCS8534 [ArenaAlignmentInsufficient]: external backing cannot satisfy the allocation alignment" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.ArenaAlignmentInsufficient) sym st
+                else ast.Aux.[root] <- ast.Aux.[root] ||| flag
+
+let phgArenaLayout (ast: AstSoA) (ex: int array) (sym: SymStore) (tok: TokenSoA) (st: int array) (first: int) (count: int) : unit =
+    let mutable site = first
+    while site < count do
+        let kind = ast.Kind.[site]
+        if kind = NodeKind.Call && (ast.F4.[site].Idx = int CallKind.ArenaAllocAligned || ast.F4.[site].Idx = int CallKind.ArenaTryAllocAligned) then
+            if ast.Aux.[site] = int ArenaAlignFlag.CacheLine || ast.Aux.[site] = int ArenaAlignFlag.Page then
+                phgArenaDemand ast ex sym tok st site ast.Aux.[site]
+        elif kind = NodeKind.Record then
+            let ty = ast.Ty.[site].Idx
+            if ty >= int TypeRange.RecBase && ty < int TypeRange.DuBase then
+                let ak = recLayoutAlignKind sym (ty - int TypeRange.RecBase)
+                if ak = AlignmentKind.CacheLine || ak = AlignmentKind.Page then
+                    let mutable f = 0
+                    while f < ast.F3.[site].Idx do
+                        let field = ex.[ast.F2.[site].Idx + 2 * f + 1]
+                        let producer = phgProducerCall ast field
+                        phgArenaDemand ast ex sym tok st producer (arenaAlignFlagForKind ak)
+                        f <- f + 1
+        site <- site + 1
+
 /// Size every PHG column after elaboration. Keep the original boundary for
 /// escape checks that distinguish source expressions from generated carriers.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.identity@0239
@@ -3709,13 +3781,19 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
             ()
 
         // @spec-rule: rule.array.operations.supplied@0216, rule.arena.alloc-capacity-required@0223, rule.saturation.projection@0239
+        if k = int NodeKind.Call && ast.F4.[ao].Idx = int CallKind.ArenaCreateWithFloor && ast.F3.[ao].Idx = 2 then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArenaCapacity) (int ObligationStatus.Pending) 0 0 ao
+            ()
         let countArg = if k = int NodeKind.Call then allocationCountOperand ast.F4.[ao].Idx else -1
         if countArg >= 0 && ast.F3.[ao].Idx > countArg then
             let length = ex.[ast.F2.[ao].Idx + countArg]
             let known = length >= 0 && length < astCnt && ast.Kind.[length] = NodeKind.Int && parseIntVal src tok ast.F1.[length].Idx >= 0
             let status = if known then ObligationStatus.Static else ObligationStatus.Pending
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RangeBounds) (int status) 0 0 length
-            ()
+            if countArg = 1 then
+                let arena = ex.[ast.F2.[ao].Idx]
+                let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArenaCapacity) (int ObligationStatus.Pending) 0 0 arena
+                ()
 
         // Array indexing, slicing, and contiguous cons/match bounds obligations (`ArrayIndexBounds`)
         if k = (int NodeKind.Index) || k = (int NodeKind.AssignIdx) then
@@ -3842,7 +3920,7 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
         { Heads = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.SrcLen] + 1))
           Count = Array.zeroCreate 1
           Rows = Array.create 1 { Decl = Array.zeroCreate 16; Previous = Array.zeroCreate 16 } }
-    phgIndexUses startAst startFn astCnt fnCnt tok ast ex sym phgNodes defs
+    phgIndexUses startAst startFn astCnt fnCnt st.[stSlotIdx StateSlot.RecCnt] tok ast ex sym phgNodes defs
     phgSettlePurityRequests ast sym st
     let storage = phgEmptyFrontier sym.Journal startAst astCnt
     let effects = phgNodes.ParamWrites
@@ -4012,6 +4090,7 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
             ()
         site <- site + 1
     phgCloseWrites effects writeWork
+    phgArenaLayout ast ex sym tok st startAst astCnt
     sym.Writes.Current <- effects
     sym.Writes.Closed <- false
     while storage.Count.[0] > 0 do

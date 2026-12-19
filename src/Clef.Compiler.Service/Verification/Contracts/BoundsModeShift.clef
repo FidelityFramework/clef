@@ -1928,6 +1928,251 @@ let ccCallerFieldBounds (w: ExtentWork) (site: int) (src: int array) (tok: Token
             elif proved > 0 && proved = ast.DirectCalls.[dn] then 1
             else 0
 
+/// A sparse affine balance in bytes, keyed by PHG definition. Slot n is
+/// the constant. The signed balance is checked before each update.
+type ArenaBalance =
+    { Delta: int array
+      Touched: int array
+      Known: bool array
+      Marked: bool array
+      mutable Used: int
+      mutable Position: int
+      mutable Padding: int }
+
+let ccArenaClear (q: ArenaBalance) : unit =
+    while q.Used > 0 do
+        q.Used <- q.Used - 1
+        let d = q.Touched.[q.Used]
+        q.Delta.[d] <- 0
+        q.Known.[d] <- false
+        q.Marked.[d] <- false
+    q.Position <- 0
+    q.Padding <- 0
+
+let ccArenaTerm (q: ArenaBalance) (key: int) (amount: int) (known: bool) : bool =
+    let old = q.Delta.[key]
+    if ccIntegerOverflows (int TokenKind.Plus) false old amount then false
+    else
+        if not q.Marked.[key] then
+            q.Marked.[key] <- true
+            q.Touched.[q.Used] <- key
+            q.Used <- q.Used + 1
+        if known then q.Known.[key] <- true
+        q.Delta.[key] <- old + amount
+        true
+
+let ccArenaNumber (w: ExtentWork) (node: int) : int =
+    if node >= 0 && node < w.Size.Length && w.Need.[node] = 0 && w.External.[node] = 0 &&
+       w.Stable.[node] <> 0 && w.Change.[node] = -2 && not w.Minimum.[node] && not w.FromElement.[node] &&
+       w.Negative.[node] < 0 && w.Unsettled.[node] < 0 && w.Size.[node] >= 0 then w.Size.[node]
+    else -1
+
+/// Normalize positive sums and constant products. A count standing alone
+/// also gives a nonnegative premise through its separate length obligation.
+let rec ccArenaAffine (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (node: int) (scale: int) (known: bool) : bool =
+    let n = w.Size.Length
+    let value = ccArenaNumber w node
+    if node < 0 || node >= n || ast.Ty.[node].Idx <> int PrimType.Int then false
+    elif value >= 0 then
+        not (ccIntegerOverflows (int TokenKind.Star) false value scale) && ccArenaTerm q n (value * scale) true
+    elif ast.Kind.[node] = NodeKind.Var then
+        let d = ast.Definition.[node].Idx - 1
+        d >= 0 && d < n && (ast.Kind.[d] = NodeKind.Param ||
+         (ast.Kind.[d] = NodeKind.Let && ast.F2.[d].Idx = 0 && ast.FirstWrite.[d] < 0)) &&
+         ccArenaTerm q d scale known
+    elif ast.Kind.[node] = NodeKind.TyAnnot then ccArenaAffine q w ast ast.F1.[node].Idx scale known
+    elif ast.Kind.[node] = NodeKind.Binop then
+        let op = ast.F1.[node].Idx
+        let a = ast.F2.[node].Idx
+        let b = ast.F3.[node].Idx
+        if op = int TokenKind.Plus then ccArenaAffine q w ast a scale false && ccArenaAffine q w ast b scale false
+        elif op = int TokenKind.Star then
+            let x = ccArenaNumber w a
+            let factor = if x >= 0 then x else ccArenaNumber w b
+            factor >= 0 && not (ccIntegerOverflows op false factor scale) &&
+                ccArenaAffine q w ast (if x >= 0 then b else a) (factor * scale) false
+        else false
+    else false
+
+let ccArenaStart (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (root: int) : bool =
+    ccArenaClear q
+    let ck = ast.F4.[root].Idx
+    let start = ast.F2.[root].Idx
+    let size = ex.[start]
+    let n = w.Size.Length
+    if ck = int CallKind.ArenaFromArray then
+        let stride = containerStrideBytes sym ast.Ty.[size].Idx
+        let count = ccArenaNumber w size
+        count >= 0 && not (ccIntegerOverflows (int TokenKind.Star) false stride count) && ccArenaTerm q n (count * stride) true
+    elif not (ccArenaAffine q w ast size 8 false) then false
+    elif ck = int CallKind.ArenaCreateWithFloor then
+        let floor = if ast.F3.[root].Idx = 2 then ccArenaNumber w ex.[start + 1] else -1
+        if floor < 0 || floor > 1152921504606846975 then false
+        else
+            q.Position <- floor * 8
+            q.Padding <- (0 - q.Position) &&& (arenaAlignBytesOfMask ast.Aux.[root] - 1)
+            ccArenaTerm q n (0 - q.Position) true
+    else true
+
+/// Charge alignment padding only between requests. Alex rounds the
+/// cursor after each request, but only the last payload must fit.
+let ccArenaSpend (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (root: int) (site: int) : bool =
+    let n = w.Size.Length
+    let start = ast.F2.[site].Idx
+    let count = ex.[start + 1]
+    let stride = containerStrideBytes sym ast.Ty.[site].Idx
+    let alignment = if ast.F4.[root].Idx = int CallKind.ArenaFromArray then 8 else arenaAlignBytesOfMask ast.Aux.[root]
+    let requested = if ast.F4.[site].Idx = int CallKind.ArenaAllocAligned then ccArenaNumber w ex.[start + 2] else alignment
+    if requested <= 0 || requested > alignment || (requested &&& (requested - 1)) <> 0 then false
+    else
+        let mask = alignment - 1
+        let padding = q.Padding
+        let value = ccArenaNumber w count
+        if not (ccArenaTerm q n (0 - padding) true && ccArenaAffine q w ast count (0 - stride) true) then false
+        elif value < 0 then
+            q.Padding <- alignment - stride
+            true
+        elif value > 9223372036854775807 / stride || q.Position > 9223372036854775807 - padding - value * stride then false
+        else
+            q.Position <- q.Position + padding + value * stride
+            q.Padding <- (0 - value * stride) &&& mask
+            true
+
+/// Group all uses of the same storage by enclosing statement. Nested
+/// alternatives are charged cumulatively. Only an unconditional reset
+/// in the creation block can restore the floor.
+type ArenaUses : struct =
+    { Done: bool array
+      Aliases: int array
+      Head: int array
+      Next: int array }
+
+let ccArenaParent (ast: AstSoA) (node: int) : int =
+    let mutable p = ast.Control.[node]
+    while p >= 0 && (ast.Kind.[p] = NodeKind.TyAnnot || (ast.Kind.[p] = NodeKind.Unary && ast.F1.[p].Idx = int TokenKind.Amp)) do
+        p <- ast.Control.[p]
+    p
+
+let ccArenaIndex (u: ArenaUses) (ast: AstSoA) (ex: int array) (root: int) (decl: int) (block: int) : unit =
+    let mutable read = 0
+    let mutable used = 1
+    u.Aliases.[0] <- decl
+    while read < used do
+        let binding = u.Aliases.[read]
+        let mutable refN = ast.FirstUse.[binding]
+        while refN >= 0 do
+            let p = ccArenaParent ast refN
+            if p >= 0 && not ast.Erased.[p] then
+                if ast.Kind.[p] = NodeKind.Let && ast.FirstWrite.[p] < 0 && phgArenaOrigin ast ast.F4.[p].Idx = root then
+                    u.Aliases.[used] <- p
+                    used <- used + 1
+                else
+                    let mutable stmt = p
+                    while stmt >= 0 && ast.Control.[stmt] <> block do
+                        stmt <- ast.Control.[stmt]
+                    if stmt >= 0 then
+                        u.Next.[refN] <- u.Head.[stmt]
+                        u.Head.[stmt] <- refN + 1
+            refN <- ast.NextUse.[refN]
+        read <- read + 1
+
+let ccArenaFits (q: ArenaBalance) : bool =
+    let mutable i = 0
+    let mutable ok = true
+    while i < q.Used && ok do
+        let d = q.Touched.[i]
+        ok <- q.Delta.[d] = 0 || (q.Delta.[d] > 0 && q.Known.[d])
+        i <- i + 1
+    ok
+
+/// A trailing reset dominates the loop back edge. Charging the body once
+/// against the incoming balance covers the first iteration and later
+/// iterations from the floor. Keep the charge for the zero-trip join.
+let ccArenaLoopReset (ast: AstSoA) (ex: int array) (root: int) (site: int) (stmt: int) : bool =
+    let loop = ast.LoopOwner.[site]
+    if loop < 0 || loop <> stmt || ast.Kind.[loop] <> NodeKind.For then false
+    else
+        let body = ast.F5.[loop]
+        if body < 0 || ast.Kind.[body] <> NodeKind.Block || ast.F2.[body].Idx <= 0 then false
+        else
+            let last = ex.[ast.F1.[body].Idx + ast.F2.[body].Idx - 1]
+            last >= 0 && ast.Kind.[last] = NodeKind.Call && ast.F4.[last].Idx = int CallKind.ArenaReset &&
+            ast.F3.[last].Idx = 1 && phgArenaOrigin ast ex.[ast.F2.[last].Idx] = root
+
+/// @spec-rule: rule.arena.alloc-capacity-required@0223, rule.arena.floor-sentinel@0223, rule.saturation.closure@0239
+let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (root: int) (phgHdr: int array) (obs: PhgObsSoA) : unit =
+    let decl = ccArenaParent ast root
+    let block = if decl >= 0 && ast.Kind.[decl] = NodeKind.Let then ast.Control.[decl] else -1
+    if block >= 0 && ast.Kind.[block] = NodeKind.Block && ast.FirstWrite.[decl] < 0 then
+        ccArenaIndex u ast ex root decl block
+        let mutable valid = ccArenaStart q w ast ex sym root
+        let mutable i = 0
+        while i < ast.F2.[block].Idx do
+            let stmt = ex.[ast.F1.[block].Idx + i]
+            let mutable item = u.Head.[stmt]
+            u.Head.[stmt] <- 0
+            let mutable pending = 0
+            let mutable leastPadding = 4096
+            while item > 0 do
+                let refN = item - 1
+                let site = ccArenaParent ast refN
+                let ck = ast.F4.[site].Idx
+                if ast.Kind.[site] <> NodeKind.Call || ast.F3.[site].Idx < 1 ||
+                   phgArenaOrigin ast ex.[ast.F2.[site].Idx] <> root || ast.Owner.[site] <> ast.Owner.[root] then valid <- false
+                elif ck = int CallKind.ArenaReset then
+                    if site = stmt then valid <- ccArenaStart q w ast ex sym root
+                elif allocationCountOperand ck = 1 && ast.F3.[site].Idx >= 2 then
+                    let oi = ccCondFindOblIdx (site + 1) (int ObligationKind.ArenaCapacity) phgHdr obs
+                    let li = ccCondFindOblIdx (site + 1) (int ObligationKind.RangeBounds) phgHdr obs
+                    if oi < 0 || li < 0 || obs.Status.[li] = ObligationStatus.Pending || obs.Status.[li] = ObligationStatus.Violated ||
+                       (ast.LoopOwner.[site] <> ast.LoopOwner.[root] && not (ccArenaLoopReset ast ex root site stmt)) then valid <- false
+                    elif valid then
+                        valid <- ccArenaSpend q w ast ex sym root site
+                        leastPadding <- min leastPadding q.Padding
+                        u.Next.[site] <- pending
+                        pending <- oi + 1
+                elif ck <> int CallKind.ArenaRemaining && ck <> int CallKind.ArenaFloor then valid <- false
+                item <- u.Next.[refN]
+            // Sibling uses have no evaluation order in the reverse index.
+            // Exclude only the smallest possible final padding from the sum.
+            if valid && pending > 0 && q.Padding > leastPadding then
+                let extra = q.Padding - leastPadding
+                valid <- q.Position <= 9223372036854775807 - extra && ccArenaTerm q w.Size.Length (0 - extra) true
+                if valid then q.Position <- q.Position + extra
+                q.Padding <- leastPadding
+            if valid && pending > 0 && ccArenaFits q then
+                while pending > 0 do
+                    let oi = pending - 1
+                    let site = obs.Site.[oi].Idx - 1
+                    obs.Status.[oi] <- ObligationStatus.Static
+                    phgRecord sym.Journal PhgInference.ExtentDischarge site root oi q.Delta.[w.Size.Length]
+                    pending <- u.Next.[site]
+            i <- i + 1
+
+let ccCloseArenaCapacity (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgHdr: int array) (obs: PhgObsSoA) : unit =
+    let n = w.Size.Length
+    let count = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+    let q : ArenaBalance =
+        { Delta = Array.zeroCreate (n + 1); Touched = Array.zeroCreate (n + 1); Known = Array.zeroCreate (n + 1)
+          Marked = Array.zeroCreate (n + 1); Used = 0; Position = 0; Padding = 0 }
+    let u : ArenaUses =
+        { Done = Array.zeroCreate n; Aliases = Array.zeroCreate n; Head = Array.zeroCreate n; Next = Array.zeroCreate n }
+    let mutable i = 0
+    while i < count do
+        if obs.Kind.[i] = ObligationKind.ArenaCapacity then
+            let root = phgArenaOrigin ast obs.Aux.[i].Idx
+            if root >= 0 && root < n && root = obs.Site.[i].Idx - 1 && ast.F4.[root].Idx = int CallKind.ArenaCreateWithFloor then
+                let start = ast.F2.[root].Idx
+                let cap = ccArenaNumber w ex.[start]
+                let floor = ccArenaNumber w ex.[start + 1]
+                if cap >= 0 && cap <= 1152921504606846975 && floor >= 0 && floor <= cap then
+                    obs.Status.[i] <- ObligationStatus.Static
+                    phgRecord sym.Journal PhgInference.ExtentDischarge root ex.[start + 1] cap floor
+            elif root >= 0 && root < n && not u.Done.[root] then
+                u.Done.[root] <- true
+                ccArenaRegion q u w ast ex sym root phgHdr obs
+        i <- i + 1
+
 /// @spec-rule: rule.saturation.authority@0239, rule.saturation.delta@0239, rule.index.required@0062
 let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) : unit =
     let n = max 0 st.[stSlotIdx StateSlot.AstCnt]
@@ -1947,6 +2192,7 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
           ReturnBranch = Array.create (max 0 st.[stSlotIdx StateSlot.FnCnt]) (-1)
           Edges = Array.create 1 initial; Count = Array.zeroCreate 3; Order = Array.zeroCreate n }
     let mutable oi = 0
+    let mutable arenas = false
     while oi < cnt do
         let site = phgObs.Site.[oi].Idx - 1
         if site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.ArrBounds &&
@@ -1962,6 +2208,19 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.BitsDomain &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ast.Kind.[site] = NodeKind.Call && ast.F3.[site].Idx = 1 then
             ccExtentDemand w phgObs.Aux.[oi].Idx
+        elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.ArenaCapacity then
+            phgObs.Status.[oi] <- ObligationStatus.Pending
+            let root = phgArenaOrigin ast phgObs.Aux.[oi].Idx
+            if root >= 0 && root < n then
+                arenas <- true
+                let mutable k = 0
+                while k < ast.F3.[root].Idx do
+                    ccExtentDemand w ex.[ast.F2.[root].Idx + k]
+                    k <- k + 1
+                k <- 1
+                while k < ast.F3.[site].Idx && k <= (if ast.F4.[site].Idx = int CallKind.ArenaAllocAligned then 2 else 1) do
+                    ccExtentDemand w ex.[ast.F2.[site].Idx + k]
+                    k <- k + 1
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.RangeBounds &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ccLengthSite ast site then
             ccExtentDemand w ex.[ast.F2.[site].Idx + allocationCountOperand ast.F4.[site].Idx]
@@ -2179,6 +2438,7 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                 phgObs.Status.[oi] <- ObligationStatus.Static
                 phgRecord sym.Journal PhgInference.LengthDischarge site d oi w.Size.[d]
         oi <- oi + 1
+    if arenas then ccCloseArenaCapacity w ast ex sym phgHdr phgObs
 
 /// Commit shared PHG results before any consumer rewrites expressions for emission.
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.projection@0239
@@ -2199,6 +2459,8 @@ let ccRejectExtentConflicts (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: i
         if site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.ArrBounds &&
            phgObs.Status.[i] = ObligationStatus.Pending && ast.BoundsConflict.[site] then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: a required array index has an unresolved out-of-bounds input" tok ast site (int DiagKind.ProofUnsettled) PROOF_INDEX_UNSETTLED sym st
+        elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.ArenaCapacity && phgObs.Status.[i] <> ObligationStatus.Static then
+            ccReportDiagAtAux "CCS8483 [ArenaCapacityUnsettled]: remaining capacity required" tok ast site (int DiagKind.ProofUnsettled) PROOF_ARENA_CAPACITY_UNSETTLED sym st
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.BitsDomain &&
              phgObs.Status.[i] <> ObligationStatus.Static && phgObs.Status.[i] <> ObligationStatus.Solver then
             let reason = if ast.F4.[site].Idx = int CallKind.BitsCtz then PROOF_CTZ_UNSETTLED else PROOF_POPCOUNT_UNSETTLED
@@ -2388,7 +2650,7 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
             let ck = toCallKind ast.F4.[rhsN].Idx
             let aStart = phgValueArgs ast rhsN
             let aCnt = ast.F3.[rhsN].Idx
-            if ck = CallKind.ArenaCreate || ck = CallKind.ArenaFromArray || ck = CallKind.ArrZero || ck = CallKind.ArrCreate || ck = CallKind.ArrInit || ck = CallKind.ArrCopy || ck = CallKind.ArrMap || ck = CallKind.ArrFilter || ck = CallKind.ViewToArray then
+            if ck = CallKind.ArenaCreate || ck = CallKind.ArenaCreateWithFloor || ck = CallKind.ArrZero || ck = CallKind.ArrCreate || ck = CallKind.ArrInit || ck = CallKind.ArrCopy || ck = CallKind.ArrMap || ck = CallKind.ArrFilter || ck = CallKind.ViewToArray then
                 let rid = feNextVProvSeq relEnv
                 feSetVProv relEnv vh rid 0 0 (-1) (-1)
                 if (ck = CallKind.ArrZero || ck = CallKind.ArrCreate || ck = CallKind.ArrInit) && aCnt >= 1 then
@@ -2406,20 +2668,18 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
                         feAddEq fEnv fMeta lh cntB.[abSlot ArithBoundSlot.BaseH] cntB.[abSlot ArithBoundSlot.BaseOff]
                         feAddRelLe relEnv fMeta lh cntB.[abSlot ArithBoundSlot.BaseH] cntB.[abSlot ArithBoundSlot.BaseOff]
                         feAddRelLe relEnv fMeta cntB.[abSlot ArithBoundSlot.BaseH] lh (-cntB.[abSlot ArithBoundSlot.BaseOff])
-            elif (ck = CallKind.ArenaAlloc || ck = CallKind.ArenaAllocFill || ck = CallKind.ArenaAllocInit) && aCnt >= 1 then
+            elif ck = CallKind.ArenaFromArray && aCnt >= 1 then
+                let backing = ccKeyHash ex.[aStart] src tok ast emptyP emptyP 0 0
+                let entry = if backing <> 0 then feFindVProv relEnv backing else -1
+                let root = if entry >= 0 then rVp.RootId.[entry] else 0
+                feSetVProv relEnv vh root 0 0 (-1) (-1)
+            elif allocationCountOperand (int ck) = 1 && aCnt >= 2 then
                 let arArg = tcUnwrapArenaArg ex.[aStart] ast
                 let arH = ccKeyHash arArg src tok ast emptyP emptyP 0 0
-                let mutable arRoot = 0
-                if arH <> 0 then
-                    let ap = feFindVProv relEnv arH
-                    if ap >= 0 then arRoot <- rVp.RootId.[ap]
-                    else
-                        arRoot <- feNextVProvSeq relEnv
-                        feSetVProv relEnv arH arRoot 0 0 (-1) (-1)
-                else
-                    arRoot <- feNextVProvSeq relEnv
-                let aSeq = feNextVProvSeq relEnv
-                feSetVProv relEnv vh arRoot aSeq 0 (-1) (-1)
+                let ap = if arH <> 0 then feFindVProv relEnv arH else -1
+                let arRoot = if ap >= 0 then rVp.RootId.[ap] else 0
+                // Record the allocation site independently of the backing identity.
+                feSetVProv relEnv vh arRoot (rhsN + 1) 0 (-1) (-1)
                 let lh = pkProjection ast.Values vh ".Length"
                 feAddLo fEnv fMeta lh 0
                 if aCnt >= 2 then
@@ -2549,6 +2809,8 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
                 // Never fabricate a fresh positive RootId for an unknown-provenance parameter base (soundness: two slices of unknown bases cannot falsely trigger Rule 2!).
                 let bRoot = baseP.[1]
                 feSetVProv relEnv vh bRoot baseP.[2] baseKey loN hiN
+        elif rk = NodeKind.Var && rTy = int PrimType.Arena then
+            feCopyVProv relEnv vh (ccKeyHash rhsN src tok ast emptyP emptyP 0 0)
         elif (rk = NodeKind.Var || rk = NodeKind.Field) && isContiguousTy rTy then
             let srcH = ccKeyHash rhsN src tok ast emptyP emptyP 0 0
             if srcH <> 0 then

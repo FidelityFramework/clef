@@ -2783,7 +2783,6 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                         let lbT = ast.F5.[o]
                         let errT = if lbT >= 0 then lbT elif fCnt > 0 then ex.[fStart] else -1
                         recordTypeDiag (if errT >= 0 then tokStart tok errT else 0) (if errT >= 0 then tokLen tok errT else 1) (int DiagKind.MissingRecField) sym st
-                tcPropagateRecArenaAlign recId fStart fCnt src tok ast ex sym st
                 ty <- (int TypeRange.RecBase) + recId
             else
                 if not qualConflict then
@@ -4250,17 +4249,20 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             ast.F5.[o] <- ex.[argStart]
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 1
                         ty <- (int PrimType.Int)
-                    | CallKind.ArenaCreate ->
-                        if argCnt >= 1 then
-                            checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
-                        st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
-                        st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
-                        ty <- (int PrimType.Arena)
-                    | CallKind.ArenaCreateWithFloor ->
-                        if argCnt >= 1 then
-                            checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
-                        if argCnt >= 2 then
-                            checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                    // @spec-rule: rule.arena.floor-sentinel@0223, rule.arena.alloc-capacity-required@0223
+                    | CallKind.ArenaCreate | CallKind.ArenaCreateWithFloor ->
+                        let expected = if bi = int CallKind.ArenaCreateWithFloor then 2 else 1
+                        if argCnt <> expected then
+                            reportOblDiagAt "CCS0001 [ArityMismatch]: invalid number of arena creation arguments" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                        else
+                            let mutable k = 0
+                            while k < argCnt do
+                                let arg = ex.[argStart + k]
+                                checkAccessCompat (int PrimType.Int) ast.Ty.[arg].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                                let words = evalConstIntScoped arg src tok ast ex sym st
+                                if st.[stSlotIdx StateSlot.ConstEvalOk] <> 0 && (words < 0 || words > 1152921504606846975) then
+                                    reportOblDiagAt "CCS8350 [ArrayIndexBounds]: arena word count must fit a nonnegative byte extent" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
+                                k <- k + 1
                         st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                         st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
                         ty <- (int PrimType.Arena)
@@ -4342,18 +4344,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
                                 if av <= 0 || (av &&& (av - 1)) <> 0 then
                                     reportOblDiagAt "CCS8350 [ArrayIndexBounds]: Arena.allocAligned requires a positive power-of-two byte alignment" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
-                                elif av > 8 && argCnt >= 1 then
-                                    let arArgA = tcUnwrapArenaArg ex.[argStart] ast
-                                    if arArgA >= 0 && (int ast.Kind.[arArgA]) = (int NodeKind.Var) && ast.F1.[arArgA].Idx >= 0 then
-                                        let aTokA = ast.F1.[arArgA].Idx
-                                        let aSlotA = arenaAlignSlot (hashSlice src (tokStart tok aTokA) (tokLen tok aTokA) 1)
-                                        if aSlotA >= 0 && aSlotA < SYM_ARENA_ALIGN_CAP && (symSlot SymRegion.ArenaAlignMaskBase) + aSlotA < sym.Raw.Length then
-                                            let aFlagA = if av >= 4096 then int ArenaAlignFlag.Page else int ArenaAlignFlag.CacheLine
-                                            let curMA = sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + aSlotA]
-                                            let nxtMA = curMA ||| aFlagA
-                                            sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + aSlotA] <- nxtMA
-                                            if (nxtMA &&& (int ArenaAlignFlag.FromArray)) <> 0 then
-                                                reportOblDiagAt "CCS8534 [ArenaAlignmentInsufficient]: Arena.fromArray wraps an under-aligned external array for aligned allocation" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ArenaAlignmentInsufficient) sym st
+                                elif av > 4096 then
+                                    reportOblDiagAt "CCS8534 [ArenaAlignmentInsufficient]: requested alignment exceeds the backing alignment" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ArenaAlignmentInsufficient) sym st
+                                else
+                                    ast.Aux.[o] <- if av > 64 then int ArenaAlignFlag.Page elif av > 8 then int ArenaAlignFlag.CacheLine else int ArenaAlignFlag.Natural
+                            else
+                                reportOblDiagAt "CCS8483 [ArenaCapacityUnsettled]: a proved power-of-two backing alignment is required" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ProofUnsettled) sym st
                         let expViewTy =
                             if isTryAl && expectedTy >= (int TypeRange.OptBase) && expectedTy < (int TypeRange.ResBase) then
                                 sym.Raw.[(symSlot SymRegion.OptBase) + (expectedTy - (int TypeRange.OptBase))]
@@ -7282,7 +7278,6 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                     if finalTy >= (int TypeRange.FnBase) && finalTy < (int TypeRange.TvarBase) then
                         tcMarkEscapeExpr rhsN ast ex sym st 0
                 pushLocalTokenEx tok sym st nameTok finalTy isMut cFlags cVal
-                tcTrackLetArenaBinding nameTok rhsN src tok ast ex sym
             elif nameTok <= -2 then
                 let sFlags = if isMut <> 0 then int LocKind.MutLocal else 0
                 let sVal = if isMut <> 0 then nid else 0

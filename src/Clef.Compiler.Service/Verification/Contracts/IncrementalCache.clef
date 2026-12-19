@@ -682,7 +682,7 @@ let ccAlignUp4 (n: int) : int =
 
 /// RFC 0007 §§4.4 & 5.3: Vectorized Two-Tier `StructOfArrays` Coeffect Settlement.
 /// Uses `relEnv` octagon equality closure + 4-wide `Simd.matchEq4` over `PhgLenClassBase` for Tier 1 (`SharedLength`,
-/// completely order-independent / Cardinal Sin #9-safe), and writable-masked pairwise `View.disjoint` for Tier 2 (`DisjointColumns`).
+/// completely order-independent / Cardinal Sin #9-safe), and pairwise `View.disjoint` for Tier 2 (`DisjointColumns`).
 let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let _sRec = sym.Core.Rec
@@ -692,7 +692,6 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else rawRecCnt
     let colH : int array = Array.zeroCreate 64
     let colLenH : int array = Array.zeroCreate 64
-    let colTy : int array = Array.zeroCreate 64
     let mutable ri = 0
     while ri < recLim do
         invariant (0 <= ri && ri <= recLim)
@@ -712,8 +711,6 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     let fo = gFld
                     if fo >= _sRecFld.NameOff.Length || isRecFldMutable sym gFld || not (isContiguousTy _sRecFld.Ty.[fo]) then
                         allImmViews <- false
-                    else
-                        colTy.[fi] <- _sRecFld.Ty.[fo]
                     fi <- fi + 1
                 if allImmViews then
                     let spSoa = ccPoolPush ccPool fEnv relEnv fMeta
@@ -793,20 +790,14 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                                         invariant (0 <= a && a <= fCnt)
                                         decreases (fCnt - a)
                                         let keyA = colH.[a]
-                                        let aRo = isRoViewTy colTy.[a]
-                                        let etA = contiguousElemTy sym colTy.[a]
                                         let mutable b = a + 1
                                         while b < fCnt && allDisj do
                                             invariant (a + 1 <= b && b <= fCnt)
                                             decreases (fCnt - b)
                                             let keyB = colH.[b]
-                                            let bRo = isRoViewTy colTy.[b]
-                                            // Two `ReadOnlyView` columns may safely alias under shared fractional reads!
-                                            if not (aRo && bRo) then
-                                                let etB = contiguousElemTy sym colTy.[b]
-                                                let distinctTy = etA <> (int PrimType.Unknown) && etB <> (int PrimType.Unknown) && etA <> etB
-                                                if not distinctTy && not (feAreAssumedDisjoint relEnv keyA keyB) then
-                                                    allDisj <- false
+                                            // Read permission and element type do not identify storage.
+                                            // @spec-rule: rule.view.disjoint.supplied@0154
+                                            if not (feAreAssumedDisjoint relEnv keyA keyB) then allDisj <- false
                                             b <- b + 1
                                         a <- a + 1
                                     let tierV = if allDisj then (int SoaTier.DisjointColumns) else (int SoaTier.SharedLength)
