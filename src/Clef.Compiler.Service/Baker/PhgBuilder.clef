@@ -3386,6 +3386,12 @@ let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: i
                 i <- i + 1
         | _ -> ()
 
+let phgCursorArgument (arg: int) (ast: AstSoA) (sym: SymStore) : bool =
+    if arg < 0 || arg >= ast.Ty.Length then false
+    else
+        let ty = ast.Ty.[arg].Idx
+        ty = int PrimType.Arena || (isPassingRefTy ty && passingRefElemTy sym ty = int PrimType.Arena)
+
 /// Resolve alternatives on the value path, following immutable definitions
 /// only. Unknown producers force conservative writes on mutable arguments.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.closure@0239
@@ -3396,7 +3402,7 @@ let phgIndirectWrites (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
     let mutable relevant = false
     while i < count do
         let arg = ex.[args + i]
-        if arg >= 0 && isContiguousTy ast.Ty.[arg].Idx then relevant <- true
+        if arg >= 0 && (isContiguousTy ast.Ty.[arg].Idx || phgCursorArgument arg ast sym) then relevant <- true
         i <- i + 1
     if relevant then
         let paths = phgVisitCreate effects.Written.Length
@@ -3441,6 +3447,7 @@ let phgIndirectWrites (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
             while i < count do
                 let arg = ex.[args + i]
                 if arg >= 0 && isContiguousTy ast.Ty.[arg].Idx then phgMarkWrite effects work (arg + 1) site 0
+                if phgCursorArgument arg ast sym then phgMarkCursor effects work (arg + 1) site 0 (CURSOR_RESET ||| CURSOR_ADVANCE)
                 i <- i + 1
 
 /// A write through a projection, branch result or local binding may reach
@@ -3484,9 +3491,17 @@ let phgIndexWrite (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (eff
             let fi = ast.Target.[site]
             let mutable i = 0
             while i < c do
-                phgForwardWrite effects (phgFormal sym ex fi i) (ex.[b + i] + 1) site
+                let formal = phgFormal sym ex fi i
+                let arg = ex.[b + i]
+                phgForwardWrite effects formal (arg + 1) site
+                if (formal = 0 || hasAnyForeignFnFlag sym.Core.Fn.Flags.[fi]) && phgCursorArgument arg ast sym then
+                    phgMarkCursor effects work (arg + 1) site 0 (CURSOR_RESET ||| CURSOR_ADVANCE)
                 i <- i + 1
         | CallKind.FnIndirect -> phgIndirectWrites site ast ex sym effects work
+        | CallKind.ArenaReset ->
+            if c > 0 then phgMarkCursor effects work (ex.[b] + 1) site 0 CURSOR_RESET
+        | CallKind.ArenaAlloc | CallKind.ArenaAllocFill | CallKind.ArenaAllocInit | CallKind.ArenaAllocAligned | CallKind.ArenaTryAlloc | CallKind.ArenaTryAllocFill | CallKind.ArenaTryAllocInit | CallKind.ArenaTryAllocAligned | CallKind.ArenaArray ->
+            if c > 0 then phgMarkCursor effects work (ex.[b] + 1) site 0 CURSOR_ADVANCE
         | CallKind.ViewOfArray ->
             if c > 0 then phgForwardWrite effects id (ex.[b] + 1) site
         | CallKind.ViewSlice ->
@@ -3497,6 +3512,48 @@ let phgIndexWrite (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (eff
             if c > 0 then phgMarkWrite effects work (ex.[b] + 1) site 0
         | _ -> ()
     | _ -> ()
+
+/// The early lifetime pass sees primitive resets. Revisit a caller only when
+/// saturation has supplied a reset through a formal or a callback target.
+/// @spec-rule: rule.arena.reset-invalidates-views@0223, rule.saturation.closure@0239, rule.saturation.dependencies@0239
+/// @spec-diag: CLEF7027@0223
+let phgReplayCursorResets (cursor: int array) (first: int) (count: int) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let revisit : bool array = Array.zeroCreate (max 0 fnCnt)
+    let mutable any = false
+    let mutable site = first
+    while site < count do
+        decreases (count - site)
+        let owner = ast.Owner.[site]
+        if owner >= 0 && owner < fnCnt && not revisit.[owner] && ast.Kind.[site] = NodeKind.Call && not ast.Erased.[site] then
+            let ck = ast.F4.[site].Idx
+            if ck = int CallKind.User || ck = int CallKind.FnLambda || ck = int CallKind.FnIndirect then
+                let mutable i = 0
+                while i < ast.F3.[site].Idx && not revisit.[owner] do
+                    invariant (i >= 0)
+                    decreases (ast.F3.[site].Idx - i)
+                    let arg = ex.[ast.F2.[site].Idx + i]
+                    if arg >= 0 && arg < cursor.Length - 1 && (cursor.[arg + 1] &&& CURSOR_RESET) <> 0 then
+                        revisit.[owner] <- true
+                        any <- true
+                    i <- i + 1
+        site <- site + 1
+    if any then
+        let size = max 0 count
+        let vars : int array = Array.zeroCreate size
+        let arenas : int array = Array.zeroCreate size
+        let invalid : int array = Array.zeroCreate size
+        let used : int array = Array.zeroCreate 1
+        let mutable fi = 0
+        while fi < fnCnt do
+            invariant (fi >= 0)
+            decreases (fnCnt - fi)
+            if revisit.[fi] then
+                let dn = sym.Core.Fn.DeclNode.[fi]
+                if dn >= 0 && dn < count then
+                    let body = if hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.Lambda then ast.F3.[dn].Idx else ast.F5.[dn]
+                    used.[0] <- 0
+                    tcArenaCheckExpr cursor body vars arenas invalid used src tok ast ex sym st 0
+            fi <- fi + 1
 
 /// Capacity is attached to the storage producer. Only transparent bindings
 /// with stable storage can transfer ownership of the same cursor.
@@ -3985,6 +4042,7 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
     let effects = phgNodes.ParamWrites
     let slots = phgNodes.Core.Kind.Length
     effects.Written <- Array.zeroCreate slots
+    effects.Cursor <- Array.zeroCreate slots
     effects.Head <- Array.create slots (-1)
     effects.Source <- Array.create slots (-1)
     effects.Used <- 0
@@ -4159,6 +4217,7 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
             ()
         site <- site + 1
     phgCloseWrites effects writeWork
+    phgReplayCursorResets effects.Cursor startAst astCnt fnCnt src tok ast ex sym st
     phgArenaLayout ast ex sym tok st startAst astCnt
     sym.Writes.Current <- effects
     sym.Writes.Closed <- false

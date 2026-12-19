@@ -2747,34 +2747,55 @@ let tcArenaInvalidate (arH: int) (arenaH: int array) (invalid: int array) (cnt: 
             if arenaH.[i] = arH then invalid.[i] <- 1
             i <- i + 1
 
-let rec tcArenaCollectResets (nid: int) (varH: int array) (arenaH: int array) (invalid: int array) (cnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : unit =
+/// @spec-rule: rule.arena.reset-invalidates-views@0223, rule.saturation.dependencies@0239
+let tcArenaCallResets (cursor: int array) (site: int) (varH: int array) (arenaH: int array) (invalid: int array) (cnt: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : unit =
+    require (cnt >= 0 && cnt <= varH.Length && varH.Length = arenaH.Length && arenaH.Length = invalid.Length)
+    let ck = ast.F4.[site].Idx
+    let direct = ck = int CallKind.ArenaReset
+    if direct || (cursor.Length > 0 && (ck = int CallKind.User || ck = int CallKind.FnLambda || ck = int CallKind.FnIndirect)) then
+        let start = ast.F2.[site].Idx
+        let count = ast.F3.[site].Idx
+        let mutable i = 0
+        while i < count && start >= 0 && start < ex.Length - i do
+            invariant (i >= 0)
+            decreases (count - i)
+            let arg = ex.[start + i]
+            if (direct && i = 0) || (arg >= 0 && arg < cursor.Length - 1 && (cursor.[arg + 1] &&& CURSOR_RESET) <> 0) then
+                let ar = tcUnwrapArenaArg arg ast
+                if ar >= 0 && ar < ast.Kind.Length && ast.Kind.[ar] = NodeKind.Var && ast.F1.[ar].Idx >= 0 then
+                    tcArenaInvalidate (tcArenaCursorKey tok ast.F1.[ar].Idx varH arenaH cnt) arenaH invalid cnt
+                else
+                    // The effect is known, but this argument may select more than one cursor.
+                    let mutable j = 0
+                    while j < cnt do
+                        invariant (j >= 0)
+                        decreases (cnt - j)
+                        if arenaH.[j] > 0 then invalid.[j] <- 1
+                        j <- j + 1
+            i <- i + 1
+
+let rec tcArenaCollectResets (cursor: int array) (nid: int) (varH: int array) (arenaH: int array) (invalid: int array) (cnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && cnt >= 0 && cnt <= arenaH.Length && varH.Length = arenaH.Length && arenaH.Length = invalid.Length)
     decreases (ast.Kind.Length - depth)
     if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length then
         match toNodeKind (int ast.Kind.[nid]) with
         | NodeKind.Call ->
-            if ast.F4.[nid].Idx = (int CallKind.ArenaReset) && ast.F3.[nid].Idx >= 1 then
-                let aS = ast.F2.[nid].Idx
-                if aS >= 0 && aS < ex.Length then
-                    let arN = tcUnwrapArenaArg ex.[aS] ast
-                    if arN >= 0 && arN < ast.Kind.Length && (int ast.Kind.[arN]) = (int NodeKind.Var) && ast.F1.[arN].Idx >= 0 then
-                        let at = ast.F1.[arN].Idx
-                        tcArenaInvalidate (tcArenaCursorKey tok at varH arenaH cnt) arenaH invalid cnt
+            tcArenaCallResets cursor nid varH arenaH invalid cnt tok ast ex
         | NodeKind.Block ->
             let bS = ast.F1.[nid].Idx
             let bC = ast.F2.[nid].Idx
             let mutable i = 0
             while i < bC do
                 if bS >= 0 && bS + i < ex.Length then
-                    tcArenaCollectResets ex.[bS + i] varH arenaH invalid cnt src tok ast ex (depth + 1)
+                    tcArenaCollectResets cursor ex.[bS + i] varH arenaH invalid cnt src tok ast ex (depth + 1)
                 i <- i + 1
         | NodeKind.If ->
-            tcArenaCollectResets ast.F2.[nid].Idx varH arenaH invalid cnt src tok ast ex (depth + 1)
-            tcArenaCollectResets ast.F3.[nid].Idx varH arenaH invalid cnt src tok ast ex (depth + 1)
+            tcArenaCollectResets cursor ast.F2.[nid].Idx varH arenaH invalid cnt src tok ast ex (depth + 1)
+            tcArenaCollectResets cursor ast.F3.[nid].Idx varH arenaH invalid cnt src tok ast ex (depth + 1)
         | NodeKind.While ->
-            tcArenaCollectResets ast.F2.[nid].Idx varH arenaH invalid cnt src tok ast ex (depth + 1)
+            tcArenaCollectResets cursor ast.F2.[nid].Idx varH arenaH invalid cnt src tok ast ex (depth + 1)
         | NodeKind.For ->
-            tcArenaCollectResets ast.F5.[nid] varH arenaH invalid cnt src tok ast ex (depth + 1)
+            tcArenaCollectResets cursor ast.F5.[nid] varH arenaH invalid cnt src tok ast ex (depth + 1)
         | NodeKind.Match ->
             let aS = ast.F2.[nid].Idx
             let aC = ast.F3.[nid].Idx
@@ -2783,7 +2804,7 @@ let rec tcArenaCollectResets (nid: int) (varH: int array) (arenaH: int array) (i
                 if aS >= 0 && aS + i < ex.Length then
                     let armN = ex.[aS + i]
                     if armN >= 0 && armN < ast.Kind.Length then
-                        tcArenaCollectResets ast.F3.[armN].Idx varH arenaH invalid cnt src tok ast ex (depth + 1)
+                        tcArenaCollectResets cursor ast.F3.[armN].Idx varH arenaH invalid cnt src tok ast ex (depth + 1)
                 i <- i + 1
         | _ -> ()
 
@@ -2791,7 +2812,7 @@ let rec tcArenaCollectResets (nid: int) (varH: int array) (arenaH: int array) (i
 /// referencing a `View` / borrow allocated from an `Arena` after `Arena.reset` (`CLEF7027`, Set 0223).
 /// @spec-rule: rule.arena.reset-invalidates-views@0223
 /// @spec-diag: CLEF7027@0223
-let rec tcArenaCheckExpr (nid: int) (varH: int array) (arenaH: int array) (invalid: int array) (cntRef: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
+let rec tcArenaCheckExpr (cursor: int array) (nid: int) (varH: int array) (arenaH: int array) (invalid: int array) (cntRef: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && cntRef.Length >= 1 && varH.Length = arenaH.Length && arenaH.Length = invalid.Length)
     decreases (ast.Kind.Length - depth)
     if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length then
@@ -2811,11 +2832,11 @@ let rec tcArenaCheckExpr (nid: int) (varH: int array) (arenaH: int array) (inval
             let mutable i = 0
             while i < bC do
                 if bS >= 0 && bS + i < ex.Length then
-                    tcArenaCheckExpr ex.[bS + i] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                    tcArenaCheckExpr cursor ex.[bS + i] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
                 i <- i + 1
         | NodeKind.Let ->
             let rhsN = ast.F4.[nid].Idx
-            tcArenaCheckExpr rhsN varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor rhsN varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             let nt = ast.F1.[nid].Idx
             if nt >= 0 then
                 let cL0 = cntRef.[0]
@@ -2825,7 +2846,7 @@ let rec tcArenaCheckExpr (nid: int) (varH: int array) (arenaH: int array) (inval
                 tcArenaBindVar vh arH varH arenaH invalid cntRef
         | NodeKind.AssignVar ->
             let rhsN = ast.F2.[nid].Idx
-            tcArenaCheckExpr rhsN varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor rhsN varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             let nt = ast.F1.[nid].Idx
             if nt >= 0 then
                 let cA0 = cntRef.[0]
@@ -2834,24 +2855,19 @@ let rec tcArenaCheckExpr (nid: int) (varH: int array) (arenaH: int array) (inval
                 let vh = tcArenaBindingKey tok nt
                 tcArenaBindVar vh arH varH arenaH invalid cntRef
         | NodeKind.Call ->
-            let ck = ast.F4.[nid].Idx
             let aS = ast.F2.[nid].Idx
             let aC = ast.F3.[nid].Idx
-            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             let mutable i = 0
             while i < aC do
                 if aS >= 0 && aS + i < ex.Length then
-                    tcArenaCheckExpr ex.[aS + i] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                    tcArenaCheckExpr cursor ex.[aS + i] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
                 i <- i + 1
-            if ck = (int CallKind.ArenaReset) && aC >= 1 && aS >= 0 && aS < ex.Length then
-                let arN = tcUnwrapArenaArg ex.[aS] ast
-                if arN >= 0 && arN < ast.Kind.Length && (int ast.Kind.[arN]) = (int NodeKind.Var) && ast.F1.[arN].Idx >= 0 then
-                    let at = ast.F1.[arN].Idx
-                    let cR0 = cntRef.[0]
-                    let cR = if cR0 < 0 then 0 elif cR0 <= varH.Length then cR0 else varH.Length
-                    tcArenaInvalidate (tcArenaCursorKey tok at varH arenaH cR) arenaH invalid cR
+            let raw = cntRef.[0]
+            let count = if raw < 0 then 0 elif raw <= varH.Length then raw else varH.Length
+            tcArenaCallResets cursor nid varH arenaH invalid count tok ast ex
         | NodeKind.If ->
-            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             let savedCnt = cNow
             let savedInv : int array = Array.zeroCreate savedCnt
             let mutable si = 0
@@ -2860,7 +2876,7 @@ let rec tcArenaCheckExpr (nid: int) (varH: int array) (arenaH: int array) (inval
                 decreases (savedCnt - si)
                 savedInv.[si] <- invalid.[si]
                 si <- si + 1
-            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             let thenInv : int array = Array.zeroCreate savedCnt
             si <- 0
             while si < savedCnt do
@@ -2870,7 +2886,7 @@ let rec tcArenaCheckExpr (nid: int) (varH: int array) (arenaH: int array) (inval
                 invalid.[si] <- savedInv.[si]
                 si <- si + 1
             cntRef.[0] <- savedCnt
-            tcArenaCheckExpr ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             si <- 0
             while si < savedCnt do
                 invariant (0 <= si && si <= savedCnt)
@@ -2879,23 +2895,23 @@ let rec tcArenaCheckExpr (nid: int) (varH: int array) (arenaH: int array) (inval
                 si <- si + 1
             cntRef.[0] <- savedCnt
         | NodeKind.While ->
-            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             let preCnt0 = cntRef.[0]
             let preCnt = if preCnt0 < 0 then 0 elif preCnt0 <= varH.Length then preCnt0 else varH.Length
-            tcArenaCollectResets ast.F2.[nid].Idx varH arenaH invalid preCnt src tok ast ex 0
-            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCollectResets cursor ast.F2.[nid].Idx varH arenaH invalid preCnt src tok ast ex 0
+            tcArenaCheckExpr cursor ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             cntRef.[0] <- preCnt
         | NodeKind.For ->
-            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
-            tcArenaCheckExpr ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             let preCnt0 = cntRef.[0]
             let preCnt = if preCnt0 < 0 then 0 elif preCnt0 <= varH.Length then preCnt0 else varH.Length
-            tcArenaCollectResets ast.F5.[nid] varH arenaH invalid preCnt src tok ast ex 0
-            tcArenaCheckExpr ast.F5.[nid] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCollectResets cursor ast.F5.[nid] varH arenaH invalid preCnt src tok ast ex 0
+            tcArenaCheckExpr cursor ast.F5.[nid] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             cntRef.[0] <- preCnt
         | NodeKind.Match ->
             let scrutN = ast.F1.[nid].Idx
-            tcArenaCheckExpr scrutN varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor scrutN varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             let cM0 = cntRef.[0]
             let cM = if cM0 < 0 then 0 elif cM0 <= varH.Length then cM0 else varH.Length
             let scrutArH = tcArenaSourceOfExpr scrutN varH arenaH cM src tok ast ex 0
@@ -2936,8 +2952,8 @@ let rec tcArenaCheckExpr (nid: int) (varH: int array) (arenaH: int array) (inval
                                 elif pk = NodeKind.PatVar && ast.F4.[patN].Idx = (int PatVarKind.Bind) && ast.F1.[patN].Idx >= 0 then
                                     let pt = ast.F1.[patN].Idx
                                     tcArenaBindVar (tcArenaBindingKey tok pt) scrutArH varH arenaH invalid cntRef
-                        tcArenaCheckExpr ast.F2.[armN].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
-                        tcArenaCheckExpr ast.F3.[armN].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                        tcArenaCheckExpr cursor ast.F2.[armN].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                        tcArenaCheckExpr cursor ast.F3.[armN].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
                         si <- 0
                         while si < cM do
                             invariant (0 <= si && si <= cM)
@@ -2953,38 +2969,38 @@ let rec tcArenaCheckExpr (nid: int) (varH: int array) (arenaH: int array) (inval
                 si <- si + 1
             cntRef.[0] <- cM
         | NodeKind.Index ->
-            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
-            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
         | NodeKind.Binop ->
-            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
-            tcArenaCheckExpr ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
         | NodeKind.AssignIdx | NodeKind.Slice ->
-            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
-            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
-            tcArenaCheckExpr ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
         | NodeKind.Unary ->
-            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
         | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot ->
-            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
         | NodeKind.AssignField ->
-            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
-            tcArenaCheckExpr ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
         | NodeKind.Tuple | NodeKind.ArrLit ->
             let eS = ast.F1.[nid].Idx
             let eC = ast.F2.[nid].Idx
             let mutable i = 0
             while i < eC do
                 if eS >= 0 && eS + i < ex.Length then
-                    tcArenaCheckExpr ex.[eS + i] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                    tcArenaCheckExpr cursor ex.[eS + i] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
                 i <- i + 1
         | NodeKind.Record ->
-            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr cursor ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
             let fS = ast.F2.[nid].Idx
             let fC = ast.F3.[nid].Idx
             let mutable i = 0
             while i < fC do
                 if fS >= 0 && fS + i * 2 + 1 < ex.Length then
-                    tcArenaCheckExpr ex.[fS + i * 2 + 1] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                    tcArenaCheckExpr cursor ex.[fS + i * 2 + 1] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
                 i <- i + 1
         | _ -> ()
 
@@ -2999,6 +3015,6 @@ let tcCheckArenaResetInvalidation (bodyNode: int) (src: int array) (tok: TokenSo
         let arenaH : int array = Array.zeroCreate capacity
         let invalid : int array = Array.zeroCreate capacity
         let cntRef : int array = Array.zeroCreate 1
-        tcArenaCheckExpr bodyNode varH arenaH invalid cntRef src tok ast ex sym st 0
+        tcArenaCheckExpr (Array.zeroCreate 0) bodyNode varH arenaH invalid cntRef src tok ast ex sym st 0
 
 

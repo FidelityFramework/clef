@@ -2113,6 +2113,33 @@ let ccArenaLoopReset (ast: AstSoA) (ex: int array) (root: int) (site: int) (stmt
             last >= 0 && ast.Kind.[last] = NodeKind.Call && ast.F4.[last].Idx = int CallKind.ArenaReset &&
             ast.F3.[last].Idx = 1 && phgArenaOrigin ast ex.[ast.F2.[last].Idx] = root
 
+/// Only a chain of unconditional tail calls forwarding the same formal to
+/// reset restores capacity. A possible reset still invalidates old views.
+/// @spec-rule: rule.arena.floor-sentinel@0223, rule.arena.alloc-capacity-required@0223, rule.saturation.identity@0239
+let ccArenaEndsInReset (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    let mutable call = site
+    let mutable left = ast.Kind.Length
+    let mutable reset = false
+    while call >= 0 && call < ast.Kind.Length && left > 0 && not reset do
+        invariant (left >= 0)
+        decreases left
+        left <- left - 1
+        let fi = ast.Target.[call]
+        if ast.F4.[call].Idx = int CallKind.ArenaReset then reset <- true
+        elif ast.F4.[call].Idx <> int CallKind.User || fi < 0 || fi >= sym.Core.Fn.ParamCnt.Length ||
+             sym.Core.Fn.ParamCnt.[fi] <> 1 || ast.F3.[call].Idx <> 1 then call <- -1
+        else
+            let dn = sym.Core.Fn.DeclNode.[fi]
+            let formal = phgFormal sym ex fi 0
+            let mutable tail = if dn >= 0 && dn < ast.Kind.Length then ast.F5.[dn] else -1
+            if tail >= 0 && tail < ast.Kind.Length && ast.Kind.[tail] = NodeKind.Block && ast.F2.[tail].Idx > 0 then
+                tail <- ex.[ast.F1.[tail].Idx + ast.F2.[tail].Idx - 1]
+            if formal <= 0 || tail < 0 || tail >= ast.Kind.Length || ast.Kind.[tail] <> NodeKind.Call || ast.F3.[tail].Idx <> 1 then call <- -1
+            else
+                let arg = tcUnwrapArenaArg ex.[ast.F2.[tail].Idx] ast
+                call <- if arg >= 0 && ast.Kind.[arg] = NodeKind.Var && ast.Definition.[arg].Idx = formal && ast.FirstWrite.[formal - 1] < 0 then tail else -1
+    reset
+
 /// @spec-rule: rule.arena.alloc-capacity-required@0223, rule.arena.floor-sentinel@0223, rule.saturation.closure@0239
 let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (root: int) (phgHdr: int array) (obs: PhgObsSoA) : unit =
     let decl = ccArenaParent ast root
@@ -2151,6 +2178,16 @@ let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA)
                         leastPadding <- min leastPadding q.Padding
                         u.Next.[site] <- pending
                         pending <- oi + 1
+                elif ck = int CallKind.User || ck = int CallKind.FnLambda then
+                    let cursor = sym.Writes.Current.Cursor
+                    let ty = ast.Ty.[site].Idx
+                    if refN + 1 >= cursor.Length || ast.Target.[site] < 0 ||
+                       (ty <> int PrimType.Unit && ty <> int PrimType.Int && ty <> int PrimType.Bool) then valid <- false
+                    else
+                        let bits = cursor.[refN + 1]
+                        if (bits &&& CURSOR_ADVANCE) <> 0 then valid <- false
+                        elif bits = CURSOR_RESET && site = stmt && ccArenaEndsInReset site ast ex sym then
+                            valid <- ccArenaStart q w ast ex sym root
                 elif ck <> int CallKind.ArenaRemaining && ck <> int CallKind.ArenaFloor then valid <- false
                 item <- u.Next.[refN]
             while q.Branches > 0 do
