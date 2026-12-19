@@ -167,6 +167,8 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.ContractImpure -> "CCS8480"
     | DiagKind.ContractUndef -> "CCS8481"
     | DiagKind.RangeOverflow -> "CCS8012"
+    | DiagKind.AbiRangeOverflow -> "CLEF3064"
+    | DiagKind.AbiRangeUnbounded -> "CLEF3065"
     | DiagKind.StructEscape -> "CCS8023"
     | DiagKind.CeNoOverload -> "CCS8490"
     | DiagKind.CeCustomOpCtx -> "CCS8491"
@@ -459,6 +461,8 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.LemmaTotal -> "LemmaNotTotal"
     | DiagKind.DecreasesWf -> "DecreasesNotWellFounded"
     | DiagKind.RangeOverflow -> "RangeOverflow"
+    | DiagKind.AbiRangeOverflow -> "AbiRangeOverflow"
+    | DiagKind.AbiRangeUnbounded -> "AbiRangeUnbounded"
     | DiagKind.StructEscape -> "StructDuEscape"
     | DiagKind.CeNoOverload -> "CeNoMatchingOverload"
     | DiagKind.CeCustomOpCtx -> "CeCustomOpInvalidContext"
@@ -607,6 +611,8 @@ let diagMessageStr (diagId: int) (aux: int) : string =
         | DecreasesErrKind.RecNonNeg -> "Recursive decreases measure must be provably >= 0"
         | _ -> "Recursive prove lemma call does not strictly decrease its termination measure"
     | DiagKind.RangeOverflow -> "Value is provably outside the statically-derived carrier range"
+    | DiagKind.AbiRangeOverflow -> "The integer argument does not fit the declared external parameter"
+    | DiagKind.AbiRangeUnbounded -> "The integer argument needs bounds within the external parameter range"
     | DiagKind.StructEscape -> "`: struct` payload DU cannot escape its stack frame (box-free guarantee)"
     | DiagKind.CeNoOverload -> "Computation expression builder has no matching operation overload for this operand type"
     | DiagKind.CeCustomOpCtx -> "Computation expression custom operation is not valid in this builder or context"
@@ -1060,6 +1066,7 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
                 | ObligationKind.DivNonZero -> int DiagKind.OblDiv0
                 | ObligationKind.ArrBounds -> int DiagKind.OblBounds
                 | ObligationKind.BitwiseBounds -> int DiagKind.OblShift
+                | ObligationKind.AbiArgument -> int DiagKind.AbiRangeOverflow
                 | _ -> int DiagKind.OblBounds
             diagPushDedup off len cid (int ok) diags cntRef cap
         oi <- oi + 1

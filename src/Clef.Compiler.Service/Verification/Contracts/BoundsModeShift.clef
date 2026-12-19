@@ -2485,6 +2485,13 @@ let ccRejectExtentConflicts (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: i
         if site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.ArrBounds &&
            phgObs.Status.[i] = ObligationStatus.Pending && ast.BoundsConflict.[site] then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: a required array index has an unresolved out-of-bounds input" tok ast site (int DiagKind.ProofUnsettled) PROOF_INDEX_UNSETTLED sym st
+        // @spec-rule: rule.width-inference.boundary-coverage@0170, rule.width-inference.unbounded-refused@0170
+        elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.AbiArgument && phgObs.Status.[i] <> ObligationStatus.Static then
+            let both = ABI_HAS_LO ||| ABI_HAS_HI
+            if (phgObs.Aux.[i].Idx &&& both) = both then
+                ccReportDiagAt "CLEF3064 [AbiRangeOverflow]: external parameter must cover the argument range" tok ast site (int DiagKind.AbiRangeOverflow) sym st
+            else
+                ccReportDiagAt "CLEF3065 [AbiRangeUnbounded]: bound the external integer argument" tok ast site (int DiagKind.AbiRangeUnbounded) sym st
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.ArenaCapacity && phgObs.Status.[i] <> ObligationStatus.Static then
             ccReportDiagAtAux "CCS8483 [ArenaCapacityUnsettled]: remaining capacity required" tok ast site (int DiagKind.ProofUnsettled) PROOF_ARENA_CAPACITY_UNSETTLED sym st
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.BitsDomain &&

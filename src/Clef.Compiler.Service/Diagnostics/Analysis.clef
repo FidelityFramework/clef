@@ -3249,7 +3249,7 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     fnParamArr.[fnParamArr.[fi] + pi] <- 0
                 elif pck <> 0 then
                     let pAttr = ast.F3.[pn].Idx
-                    let extU8Ok = (not isExt) || ((pck = 1 || pck = 2 || pck = 3) && ((pAttr &&& 2) <> 0 || pck = 2 || pck = 3) && (((pAttr >>> 4) &&& 15) = 5))
+                    let extU8Ok = (not isExt) || ((pck = 1 || pck = 2 || pck = 3) && ((pAttr &&& 2) <> 0 || pck = 2 || pck = 3) && ((paramAbiTag pAttr) = 5))
                     if extU8Ok then
                         if isExt && (pck = 2 || pck = 3) then
                             fnParamArr.[fnParamArr.[fi] + pi] <- 0

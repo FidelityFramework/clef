@@ -1479,7 +1479,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     let ptyRawE = ast.Ty.[pnExt].Idx
                     let ptyUnwE = if isPassingRefTy ptyRawE then passingRefElemTy sym ptyRawE else ptyRawE
                     let ptyRepE = phgRepTy sym ptyUnwE
-                    let abiTagE = (ast.F3.[pnExt].Idx >>> 4) &&& 15
+                    let abiTagE = paramAbiTag ast.F3.[pnExt].Idx
                     if isAnyViewTy ptyRepE && abiTagE <> 0 then
                         let expBitsE = if abiTagE = 5 || abiTagE = 6 then 8 elif abiTagE = 1 || abiTagE = 2 then 32 elif abiTagE = 3 || abiTagE = 4 then 64 else 0
                         if expBitsE = 0 || containerStorageBits sym ptyRepE <> expBitsE then

@@ -3066,27 +3066,67 @@ let ccCollectFnClauses (bodyN: int) (ast: AstSoA) (ex: int array) (reqOut: int a
             ensOut.[0] <- bodyN
             counts.[1] <- 1
 
+/// Recover the return carrier of a direct external call through immutable PHG
+/// definitions only. An alias with a different canonical return type gives no evidence.
+/// @spec-rule: rule.width-inference.boundary-coverage@0170, rule.saturation.identity@0239
+let ccAbiReturnTag (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) : int =
+    let mutable cur = node
+    let mutable remaining = ast.Kind.Length
+    let mutable result = 0
+    while cur >= 0 && cur < ast.Kind.Length && remaining > 0 do
+        decreases remaining
+        remaining <- remaining - 1
+        if ast.Kind.[cur] = NodeKind.Var && ast.F4.[cur].Idx = int VarKind.Local then
+            let d = ast.Definition.[cur].Idx - 1
+            cur <- if d >= 0 && d < ast.Kind.Length && ast.Kind.[d] = NodeKind.Let && ast.F2.[d].Idx = 0 then ast.F4.[d].Idx else -1
+        elif ast.Kind.[cur] = NodeKind.TyAnnot then cur <- ast.F1.[cur].Idx
+        else
+            if ast.Kind.[cur] = NodeKind.Call && ast.F4.[cur].Idx = int CallKind.User then
+                let fi = ast.F5.[cur]
+                if fi >= 0 && fi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.Extern then
+                    let canon = findCanonicalExternFi fi src tok sym
+                    let raw = externRetAbiOf sym.Core.Fn.Flags.[fi]
+                    if raw = externRetAbiOf sym.Core.Fn.Flags.[canon] then
+                        if raw = int AbiRetKind.I32 then result <- 1
+                        elif raw = int AbiRetKind.U32 then result <- 2
+                        elif raw = int AbiRetKind.I64 then result <- 3
+                        elif raw = int AbiRetKind.U8 then result <- 5
+                        elif raw = int AbiRetKind.I8 then result <- 6
+                        elif raw = int AbiRetKind.I16 then result <- 7
+                        elif raw = int AbiRetKind.U16 then result <- 8
+            cur <- -1
+    result
+
 let ccAbiBoundsForFlag (abiTag: int) (boundsOut: int array) : bool =
-    // abiTag in Parser.clef: 1=Sint32, 2=Uint32, 3=Sint64, 4=Uint64, 5=Uint8
+    require (boundsOut.Length >= 2)
+    // Tag 3 is the full signed host integer. Only fixed subranges need a proof.
     if abiTag = 5 then
         boundsOut.[0] <- 0
         boundsOut.[1] <- 255
-        boundsOut.[2] <- 8
+        true
+    elif abiTag = 6 then
+        boundsOut.[0] <- -128
+        boundsOut.[1] <- 127
+        true
+    elif abiTag = 7 then
+        boundsOut.[0] <- -32768
+        boundsOut.[1] <- 32767
+        true
+    elif abiTag = 8 then
+        boundsOut.[0] <- 0
+        boundsOut.[1] <- 65535
         true
     elif abiTag = 1 then
         boundsOut.[0] <- -2147483648
         boundsOut.[1] <- 2147483647
-        boundsOut.[2] <- 32 ||| 0x100
         true
     elif abiTag = 2 then
         boundsOut.[0] <- 0
         boundsOut.[1] <- 4294967295
-        boundsOut.[2] <- 32
         true
     elif abiTag = 4 then
         boundsOut.[0] <- 0
         boundsOut.[1] <- 9223372036854775807
-        boundsOut.[2] <- 64
         true
     else false
 

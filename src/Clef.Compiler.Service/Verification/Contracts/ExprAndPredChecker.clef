@@ -3774,25 +3774,36 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let pStart = _sFn.ParamStart.[fo]
                 let pCnt = _sFn.ParamCnt.[fo]
                 if hasFnFlag flags FnFlag.Extern then
-                    // Extern FFI call: check `[<Abi(Uint8|Sint32|Uint32|Uint64)>]` RangeBounds obligations!
+                    // A carrier on a referenced buffer describes its elements, not a scalar argument.
+                    // @spec-rule: rule.width-inference.boundary-coverage@0170, rule.width-inference.unbounded-refused@0170
+                    // @spec-diag: CLEF3064@0170, CLEF3065@0170
                     let mutable pi = 0
-                    let bnds : int array = Array.zeroCreate 4
+                    let bnds : int array = Array.zeroCreate 2
                     while pi < pCnt && pi < aCnt do
                         let pn = ex.[pStart + pi]
-                        let abiTag = (ast.F3.[pn].Idx >>> 8) &&& 15
-                        if ccAbiBoundsForFlag abiTag bnds then
+                        let abiTag = paramAbiTag ast.F3.[pn].Idx
+                        let pty = ast.Ty.[pn].Idx
+                        if (pty = int PrimType.Int || isIntDimType pty) && ccAbiBoundsForFlag abiTag bnds then
                             let argN = ex.[aStart + pi]
                             let aB : int array = Array.zeroCreate 8
                             ccEvalArith argN src tok ast fEnv fMeta emptyP emptyA 0 aB 0
-                            let loOk = aB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.Lo] >= bnds.[0]
-                            let hiOk = aB.[abSlot ArithBoundSlot.HasHi] <> 0 && aB.[abSlot ArithBoundSlot.Hi] <= bnds.[1]
+                            let ret = ccAbiReturnTag argN src tok ast sym
+                            let retBounds : int array = Array.zeroCreate 2
+                            let bounded = ccAbiBoundsForFlag ret retBounds
+                            let loFact = aB.[abSlot ArithBoundSlot.HasLo] <> 0
+                            let hiFact = aB.[abSlot ArithBoundSlot.HasHi] <> 0
+                            let hasLo = loFact || bounded
+                            let hasHi = hiFact || bounded || ret = 3
+                            let lo = if bounded && (not loFact || aB.[abSlot ArithBoundSlot.Lo] < retBounds.[0]) then retBounds.[0] elif loFact then aB.[abSlot ArithBoundSlot.Lo] else 0
+                            let hi = if bounded && (not hiFact || aB.[abSlot ArithBoundSlot.Hi] > retBounds.[1]) then retBounds.[1] elif hiFact then aB.[abSlot ArithBoundSlot.Hi] elif ret = 3 then 9223372036854775807 else 0
                             let obSt =
-                                if loOk && hiOk then (int ObligationStatus.Static)
-                                elif (aB.[abSlot ArithBoundSlot.HasHi] <> 0 && aB.[abSlot ArithBoundSlot.Hi] < bnds.[0]) || (aB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.Lo] > bnds.[1]) then (int ObligationStatus.Violated)
-                                else (int ObligationStatus.Pending)
-                            let _ = phgAddObligation phgHdr phgObs (nid + 1) (int ObligationKind.RangeBounds) obSt (if aB.[abSlot ArithBoundSlot.HasLo] <> 0 then aB.[abSlot ArithBoundSlot.Lo] else 1) (if aB.[abSlot ArithBoundSlot.HasHi] <> 0 then aB.[abSlot ArithBoundSlot.Hi] else 0) bnds.[2]
-                            if obSt = (int ObligationStatus.Violated) then
-                                ccReportDiag "CCS8012 [RangeOverflow]: extern ABI argument provably outside carrier bounds" st
+                                if hasLo && hasHi && lo <= hi && lo >= bnds.[0] && hi <= bnds.[1] then ObligationStatus.Static
+                                elif (hasHi && hi < bnds.[0]) || (hasLo && lo > bnds.[1]) then ObligationStatus.Violated
+                                else ObligationStatus.Pending
+                            let carrier = abiTag ||| (if hasLo then ABI_HAS_LO else 0) ||| (if hasHi then ABI_HAS_HI else 0)
+                            let _ = phgAddObligation phgHdr phgObs (argN + 1) (int ObligationKind.AbiArgument) (int obSt) lo hi carrier
+                            if obSt = ObligationStatus.Violated then
+                                ccReportDiagAt "CLEF3064 [AbiRangeOverflow]: external argument outside carrier bounds" tok ast argN (int DiagKind.AbiRangeOverflow) sym st
                         pi <- pi + 1
                     // Verify declared `require` preconditions & inline `ensure` bounds on `[<FidelityExtern>] val` (`erasable-contracts.md` §2.2, §5.4)!
                     let extBlk = if fi >= 0 && fi < SYM_FN_CAP then sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] - 1 else -1

@@ -1544,7 +1544,7 @@ let parseParam (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (s
                                 elif tokEqLit src tok abiTok "Uint16" then abiTag <- 8
                                 elif tokEqLit src tok abiTok "Float32" then abiTag <- 9
                                 elif tokEqLit src tok abiTok "Float64" then abiTag <- 10
-                                attrFlags <- attrFlags ||| (abiTag <<< 4)
+                                attrFlags <- setParamAbiTag attrFlags abiTag
                             let mutable abiPDepth = 1
                             while abiPDepth > 0 && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
                                 if curKind tok st = (int TokenKind.Lparen) then abiPDepth <- abiPDepth + 1

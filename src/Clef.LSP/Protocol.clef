@@ -58,7 +58,7 @@ let readStdinExact (dst: int array) (count: int) : int =
     while got < count && ok do
         let rem = count - got
         let want = if rem < 4096 then rem else 4096
-        let n = c_read 0 chunk want
+        let n = if want > 0 && want <= 4096 then c_read 0 chunk want else -1
         if n <= 0 then ok <- false
         else
             Array.blit chunk 0 dst got n
@@ -414,6 +414,7 @@ let lspObKindName (k: int) : string =
     | ObligationKind.BitsDomain -> "BitsDomain"
     | ObligationKind.ArenaCapacity -> "ArenaCapacity"
     | ObligationKind.EnumConstant -> "EnumConstant"
+    | ObligationKind.AbiArgument -> "AbiArgument"
     | _ -> "Obligation"
 
 let lspObStatusName (st: int) : string =

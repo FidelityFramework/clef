@@ -1233,7 +1233,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                         let pn = ex.[pStart + pi2]
                         if (ast.F3.[pn].Idx &&& 1) <> 0 then
                             st.[(stSlotIdx StateSlot.UseCStr)] <- 1
-                        let pAbi = (ast.F3.[pn].Idx >>> 4) &&& 15
+                        let pAbi = paramAbiTag ast.F3.[pn].Idx
                         let pTyRawE = ast.Ty.[pn].Idx
                         let pTyE = phgRepTy sym pTyRawE
                         if (pAbi = 5 || pAbi = 6) then
