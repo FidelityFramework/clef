@@ -435,6 +435,8 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
         elif aux = PROOF_DIVISOR_UNSETTLED then "DivisorNonZeroUnsettled"
         elif aux = PROOF_MATCH_UNSETTLED then "MatchCoverageUnsettled"
         elif aux = PROOF_SHIFT_UNSETTLED then "ShiftCountUnsettled"
+        elif aux = PROOF_CTZ_UNSETTLED then "CtzArgumentUnsettled"
+        elif aux = PROOF_POPCOUNT_UNSETTLED then "PopcountArgumentUnsettled"
         elif aux = PROOF_LENGTH_UNSETTLED then "ArrayLengthUnsettled"
         elif aux = PROOF_CAPACITY_UNSETTLED then "ProofStorageExhausted"
         else
@@ -533,7 +535,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.ContractPure -> "Invalid contract clause placement (must appear in preamble, Contract.old only in ensure, check...else needs continuation)"
     | DiagKind.ContractRuntime -> "Erased contract construct cannot be referenced in runtime code"
     | DiagKind.ContractImpure -> "Impure expression (mutation, loop, mutable binding, or FFI call) is forbidden inside erased contracts"
-    | DiagKind.ContractUndef -> "Unguarded partial operation (division, modulo, or indexing) inside contract predicate"
+    | DiagKind.ContractUndef -> "Unguarded partial operation inside contract predicate"
     | DiagKind.BadLength -> ".Length is only defined on array or string types"
     | DiagKind.WidthNamedType -> "Width-named primitive types are forbidden in Pure-NTU Clef; use int or float"
     | DiagKind.UnitMismatch -> "Incompatible units of measure in arithmetic or comparison"
@@ -567,6 +569,8 @@ let diagMessageStr (diagId: int) (aux: int) : string =
         elif aux = PROOF_DIVISOR_UNSETTLED then "The divisor or range step could not be proved nonzero"
         elif aux = PROOF_MATCH_UNSETTLED then "The match may select no arm"
         elif aux = PROOF_SHIFT_UNSETTLED then "The shift count could not be proved in range"
+        elif aux = PROOF_CTZ_UNSETTLED then "The argument of Bits.ctz could not be proved nonzero"
+        elif aux = PROOF_POPCOUNT_UNSETTLED then "The argument of Bits.popcount could not be proved nonnegative"
         elif aux = PROOF_LENGTH_UNSETTLED then "The requested array length could not be proved nonnegative"
         elif aux = PROOF_CAPACITY_UNSETTLED then "PHG storage was exhausted before all required obligations were recorded"
         else
@@ -772,6 +776,8 @@ let diagHintStr (diagId: int) (aux: int) : string =
         elif aux = PROOF_DIVISOR_UNSETTLED then "Prove the divisor or range step is nonzero at its current storage version"
         elif aux = PROOF_MATCH_UNSETTLED then "Cover the remaining values or prove that the scrutinee is restricted to covered values"
         elif aux = PROOF_SHIFT_UNSETTLED then "Prove the shift count is nonnegative and within the operand width"
+        elif aux = PROOF_CTZ_UNSETTLED then "Guard the call with x <> 0"
+        elif aux = PROOF_POPCOUNT_UNSETTLED then "Guard the call with x >= 0"
         elif aux = PROOF_LENGTH_UNSETTLED then "Prove the length is nonnegative before allocating the array"
         elif aux = PROOF_CAPACITY_UNSETTLED then "Check the proof storage configuration and available memory"
         else

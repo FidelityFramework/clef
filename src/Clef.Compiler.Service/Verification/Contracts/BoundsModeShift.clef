@@ -1959,6 +1959,9 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
         elif site >= 0 && site < n && (phgObs.Kind.[oi] = ObligationKind.DivNonZero || phgObs.Kind.[oi] = ObligationKind.BitwiseBounds) &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ast.Kind.[site] = NodeKind.Binop then
             ccExtentDemand w ast.F3.[site].Idx
+        elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.BitsDomain &&
+             phgObs.Status.[oi] = ObligationStatus.Pending && ast.Kind.[site] = NodeKind.Call && ast.F3.[site].Idx = 1 then
+            ccExtentDemand w phgObs.Aux.[oi].Idx
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.RangeBounds &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ccLengthSite ast site then
             ccExtentDemand w ex.[ast.F2.[site].Idx + allocationCountOperand ast.F4.[site].Idx]
@@ -2156,6 +2159,19 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                  not w.Minimum.[d] && w.Size.[d] <= -3 && w.Signed.[-3 - w.Size.[d]] > 0 then
                 phgObs.Status.[oi] <- ObligationStatus.Static
                 phgRecord sym.Journal PhgInference.FloatDivisor site d oi w.Signed.[-3 - w.Size.[d]]
+        // @spec-rule: rule.bits.ctz.required@0140, rule.bits.popcount.required@0140
+        elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.BitsDomain &&
+             phgObs.Status.[oi] = ObligationStatus.Pending && ast.Kind.[site] = NodeKind.Call && ast.F3.[site].Idx = 1 then
+            let d = phgObs.Aux.[oi].Idx
+            if d >= 0 && d < n && d = ex.[ast.F2.[site].Idx] && ast.Ty.[d].Idx = int PrimType.Int &&
+               w.Need.[d] = 0 && w.External.[d] = 0 && w.Stable.[d] <> 0 && w.Change.[d] = -2 &&
+               w.Negative.[d] < 0 && w.Unsettled.[d] < 0 && not w.Minimum.[d] && not w.FromElement.[d] &&
+               ccExtentInteger w w.Size.[d] then
+                let value = ccExtentScalar w w.Size.[d]
+                let ck = ast.F4.[site].Idx
+                if (ck = int CallKind.BitsCtz && value <> 0) || (ck = int CallKind.BitsPopcount && value >= 0) then
+                    phgObs.Status.[oi] <- ObligationStatus.Static
+                    phgRecord sym.Journal PhgInference.ExtentDischarge site d oi value
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.RangeBounds &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ccLengthSite ast site then
             let d = ex.[ast.F2.[site].Idx + allocationCountOperand ast.F4.[site].Idx]
@@ -2183,6 +2199,10 @@ let ccRejectExtentConflicts (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: i
         if site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.ArrBounds &&
            phgObs.Status.[i] = ObligationStatus.Pending && ast.BoundsConflict.[site] then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: a required array index has an unresolved out-of-bounds input" tok ast site (int DiagKind.ProofUnsettled) PROOF_INDEX_UNSETTLED sym st
+        elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.BitsDomain &&
+             phgObs.Status.[i] <> ObligationStatus.Static && phgObs.Status.[i] <> ObligationStatus.Solver then
+            let reason = if ast.F4.[site].Idx = int CallKind.BitsCtz then PROOF_CTZ_UNSETTLED else PROOF_POPCOUNT_UNSETTLED
+            ccReportDiagAtAux "CCS8483 [ProofUnsettled]: bit operation requires a proved operand" tok ast site (int DiagKind.ProofUnsettled) reason sym st
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.AxisShape && phgObs.Status.[i] <> ObligationStatus.Static then
             ccReportDiagAt "CCS8560 [AxisMismatch]: a reachable tensor operation requires a closed row of axes" tok ast site (int DiagKind.AxisMismatch) sym st
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.MatchExhaustive && phgObs.Status.[i] = ObligationStatus.Pending then

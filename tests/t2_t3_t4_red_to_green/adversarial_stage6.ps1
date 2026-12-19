@@ -567,13 +567,15 @@ let main () : int =
     if countSimd arr 8 7 = 4 then ok <- ok + 1
     if countSimd arr 9 7 = 5 then ok <- ok + 1
     let bit63 = 1 <<< 63
-    if Bits.ctz bit63 = 63 && Bits.popcount bit63 = 1 then ok <- ok + 1
+    let sign = if bit63 < 0 then 1 else 0
+    let count = sign + Bits.popcount (bit63 &&& 0x7FFFFFFFFFFFFFFF)
+    if Bits.ctz bit63 = 63 && count = 1 && Bits.popcount (bit63 >>> 62 &&& 2) = 1 then ok <- ok + 1
     ok
 "@
 $c13File = Join-Path $tmpDir 'C13_PhgSimdTailRuntime.clef'
 $c13Exe = Join-Path $tmpDir 'C13_PhgSimdTailRuntime.exe'
 [System.IO.File]::WriteAllText($c13File, $c13Src)
-& $ClefExe compile $c13File -o $c13Exe 2>&1 | Out-Null
+$c13Log = & $ClefExe compile $c13File -o $c13Exe 2>&1 | Out-String
 if ($LASTEXITCODE -eq 0 -and (Test-Path $c13Exe)) {
     & $c13Exe
     $e13 = $LASTEXITCODE
@@ -585,7 +587,7 @@ if ($LASTEXITCODE -eq 0 -and (Test-Path $c13Exe)) {
         $broken++
     }
 } else {
-    Write-Host "[BROKEN!]  C13_PhgSimdTailRuntime :: compile failed"
+    Write-Host "[BROKEN!]  C13_PhgSimdTailRuntime :: compile failed $c13Log"
     $broken++
 }
 

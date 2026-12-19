@@ -411,6 +411,7 @@ let lspObKindName (k: int) : string =
     | ObligationKind.RealRange -> "RealRangeBounds"
     | ObligationKind.ContractCheck -> "ContractCheck"
     | ObligationKind.AxisShape -> "AxisShape"
+    | ObligationKind.BitsDomain -> "BitsDomain"
     | _ -> "Obligation"
 
 let lspObStatusName (st: int) : string =

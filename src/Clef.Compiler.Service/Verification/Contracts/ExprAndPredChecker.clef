@@ -3411,6 +3411,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ccReportDiag "CCS8350 [ArrayIndexBounds]: Simd.barrett*4 bounds, disjointness, or parameter precondition could not be proved statically" st
                 if aCnt >= 1 then
                     ccSimdInvalidateDst ex.[aStart] src tok ast fEnv relEnv fMeta
+            if (ck = int CallKind.BitsCtz || ck = int CallKind.BitsPopcount) && aCnt = 1 &&
+               ccBitsDomain ck ex.[aStart] src tok ast fEnv relEnv fMeta emptyP emptyA 0 then
+                ccDischargeOblAtSite (nid + 1) (int ObligationKind.BitsDomain) (int ObligationStatus.Static) phgHdr phgObs
             let countArg = allocationCountOperand ck
             if countArg >= 0 && aCnt > countArg then
                 let length = ex.[aStart + countArg]

@@ -3666,6 +3666,13 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
                 phgNodes.Ana.Esc.[nid] <- EscapeKind.Return
                 phgNodes.Ana.Plc.[nid] <- PlacementKind.Heap
 
+        // @spec-rule: rule.partial.obligation@0032, rule.bits.ctz.required@0140, rule.bits.popcount.required@0140
+        if k = int NodeKind.Call && ast.F3.[ao].Idx = 1 &&
+           (ast.F4.[ao].Idx = int CallKind.BitsCtz || ast.F4.[ao].Idx = int CallKind.BitsPopcount) then
+            let operand = ex.[ast.F2.[ao].Idx]
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.BitsDomain) (int ObligationStatus.Pending) 1 0 operand
+            ()
+
         // Division / modulo obligation (`DivisorNonZero`)
         if k = (int NodeKind.Binop) && (ast.F1.[ao].Idx = (int TokenKind.Slash) || ast.F1.[ao].Idx = (int TokenKind.Mod)) then
             let rhsN = ast.F3.[ao].Idx

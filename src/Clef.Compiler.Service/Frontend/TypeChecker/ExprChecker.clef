@@ -4834,14 +4834,19 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + biChk]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                             biChk <- biChk + 1
                         ty <- (int PrimType.Bool)
+                    // @spec-rule: rule.bits.select.type@0140, rule.bits.ctz.type@0140, rule.bits.popcount.type@0140
                     | CallKind.BitsCtz | CallKind.BitsPopcount | CallKind.BitsSelect ->
+                        let selecting = bi = int CallKind.BitsSelect
+                        if argCnt <> (if selecting then 3 else 1) then
+                            reportOblDiagAt "CCS0013 [WrongArity]: invalid argument count for Bits operation" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
                         let mutable biChk = 0
                         while biChk < argCnt do
                             let bArgT = ast.Ty.[ex.[argStart + biChk]].Idx
                             if tcIsOpaqueNominalOutside bArgT sym st then
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Bits builtin cannot inspect opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                             else
-                                checkAccessCompat (int PrimType.Int) bArgT (tokStart tok memT) (tokLen tok memT) sym st
+                                let expected = if selecting && biChk = 0 then int PrimType.Bool else int PrimType.Int
+                                checkAccessCompat expected bArgT (tokStart tok memT) (tokLen tok memT) sym st
                             biChk <- biChk + 1
                         ty <- (int PrimType.Int)
                     | CallKind.SimdMatchEq4 | CallKind.SimdMatchEq16 | CallKind.SimdMatchEq32 | CallKind.SimdAnyNz4 | CallKind.SimdFindEq4 ->

@@ -8,10 +8,11 @@ let countActiveBits (words: int array) : int =
             let mutable lane = 0
             while lane < 4 do
                 let mutable v = words.[w + lane]
-                total <- total + Bits.popcount v
+                let count = if v < 0 then 1 + Bits.popcount (v &&& 0x7FFFFFFFFFFFFFFF) else Bits.popcount v
+                total <- total + count
                 while v <> 0 do
                     let bit = Bits.ctz v
-                    v <- v &&& (v - 1)
+                    v <- if bit = 63 then 0 else v &&& (v - 1)
                 lane <- lane + 1
         w <- w + 4
     total

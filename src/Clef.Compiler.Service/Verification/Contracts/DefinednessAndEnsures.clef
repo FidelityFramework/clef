@@ -100,6 +100,21 @@ let ccSettleCoverage (site: int) (covered: bool) (tok: TokenSoA) (ast: AstSoA) (
         if covered then ccDischargeOblAtSite (site + 1) (int ObligationKind.MatchExhaustive) (int ObligationStatus.Static) hdr obs
         else ccReportDiagAtAux "CCS8483 [MatchCoverageUnsettled]: the match may select no arm" tok ast site (int DiagKind.ProofUnsettled) PROOF_MATCH_UNSETTLED sym st
 
+/// The same operand domain applies at runtime sites and in erased predicates.
+/// @spec-rule: rule.bits.ctz.partial@0140, rule.bits.popcount.partial@0140, rule.contract.partial-proved@0032
+let ccBitsDomain (ck: int) (operand: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN)
+    let b : int array = Array.zeroCreate 8
+    ccEvalArith operand src tok ast fEnv fMeta subParamH subArgNode subCnt b 0
+    let hasLo = b.[abSlot ArithBoundSlot.HasLo] <> 0
+    let lo = b.[abSlot ArithBoundSlot.Lo]
+    if ck = int CallKind.BitsPopcount then hasLo && lo >= 0
+    else
+        b.[abSlot ArithBoundSlot.Neq0] <> 0 || (hasLo && lo > 0) ||
+        (b.[abSlot ArithBoundSlot.HasHi] <> 0 && b.[abSlot ArithBoundSlot.Hi] < 0) ||
+        (b.[abSlot ArithBoundSlot.BaseH] <> 0 && b.[abSlot ArithBoundSlot.BaseOff] = 0 &&
+         feHasNeq relEnv b.[abSlot ArithBoundSlot.BaseH] 0 0)
+
 /// Left-to-right guarded definedness checker for erased contract expressions (`erasable-contracts.md` §3.2, `CCS8481`).
 /// Verifies every `/`, `%`, and `arr.[i]` is statically guarded by preceding conjuncts/conditions or in-scope facts.
 /// @spec-rule: rule.contract.partial-proved@0032, rule.contract.total@0032, rule.partial.obligation@0032, rule.shortcut.and@0030, rule.shortcut.or@0030
@@ -312,7 +327,12 @@ let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                 while i < aCnt do
                     ccCheckDefinedness ex.[aStart + i] src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs subParamH subArgNode subCnt (depth + 1)
                     i <- i + 1
-                if ck = (int CallKind.BitsShrU) && aCnt >= 2 then
+                if (ck = int CallKind.BitsCtz || ck = int CallKind.BitsPopcount) && aCnt = 1 then
+                    if ccBitsDomain ck ex.[aStart] src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt then
+                        ccDischargeOblAtSite (nid + 1) (int ObligationKind.BitsDomain) (int ObligationStatus.Static) phgHdr phgObs
+                    else
+                        ccReportDiagAt "CCS8481 [ContractUndefinedOperation]: bit operation outside its proved domain" tok ast nid (int DiagKind.ContractUndef) sym st
+                elif ck = (int CallKind.BitsShrU) && aCnt >= 2 then
                     let sB : int array = Array.zeroCreate 8
                     ccEvalArith ex.[aStart + 1] src tok ast fEnv fMeta subParamH subArgNode subCnt sB 0
                     let shGe0 = (sB.[abSlot ArithBoundSlot.HasLo] <> 0 && sB.[abSlot ArithBoundSlot.Lo] >= 0) || ccCheckGe0Helper ex.[aStart + 1] false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt
