@@ -457,7 +457,7 @@ let dsmCtor (ctorTok: int) (v: int) (ast: AstSoA) (ex: int array) (st: int array
         else allocAst ast st (int NodeKind.Call) cv at 1 0 0
 
 let dsmFid (c: DsmCtx) (ast: AstSoA) (st: int array) : int =
-    dsmVar c.Tk.[DSM_TK_FID] ast st
+    if c.Tk.Length > DSM_TK_FID then dsmVar c.Tk.[DSM_TK_FID] ast st else -1
 
 /// Reload of scalar slot `slot` at type `ty` (`int` as stored, `bool` as `<> 0`).
 let dsmLoad (c: DsmCtx) (slot: int) (ty: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
@@ -1521,9 +1521,10 @@ let rec dsmRewriteTree (c: DsmCtx) (origN: int) (cloneN: int) (rem: int) (src: i
                             if ni >= 0 && ni < DSM_NAME_CAP && c.NmSlot.[ni] >= 0 then needExpand <- needExpand + 1
                             j <- j + 1
                     i <- i + 1
-                if needExpand > 0 then
-                    let tot = bc + needExpand
-                    let items : int array = Array.create tot (-1)
+                let expandCnt = needExpand
+                if expandCnt > 0 then
+                    let tot = bc + expandCnt
+                    let items : int array = Array.create (bc + expandCnt) (-1)
                     let mutable outI = 0
                     let mutable si = 0
                     while si < bc do
@@ -1819,7 +1820,7 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dBindIdx: int) (dTok:
             let kOk : int array = Array.create 1 1
             let k = acConst a0 kOk src tok ast ex sym st
             let cuts = c.W.[DSM_CUTS]
-            if ast.F3.[cn].Idx <> 2 || kOk.[0] = 0 || k < 1 || k > cuts || dsmCut a1 src tok ast ex sym st || ((c.W.[DSM_CUT_SEEN] >>> k) &&& 1) <> 0 then dsmFail c
+            if ast.F3.[cn].Idx <> 2 || kOk.[0] = 0 || k < 1 || k > cuts || k >= DSM_STATE_CAP || c.Tk.Length < DSM_TK_CNT || dsmCut a1 src tok ast ex sym st || ((c.W.[DSM_CUT_SEEN] >>> k) &&& 1) <> 0 then dsmFail c
             else
                 c.W.[DSM_CUT_SEEN] <- c.W.[DSM_CUT_SEEN] ||| (1 <<< k)
                 let v = dsmCutFree c a1 src tok ast ex sym st

@@ -481,7 +481,7 @@ let tfGate (c: TfCtx) (n: int) (ty: int) (src: int array) (tok: TokenSoA) (ast: 
             let bc = if bcRaw > 0 then bcRaw else 0
             let p = tfClauseCnt bs bc ast ex
             if p >= bc then n
-            elif p = 0 then tfIf c tick n zero ty ast st
+            elif p <= 0 then tfIf c tick n zero ty ast st
             else
                 let rest = tfNode c (int NodeKind.Block) (bs + p) (bc - p) 0 0 0 ty ast st
                 let keep : int array = Array.zeroCreate (p + 1)

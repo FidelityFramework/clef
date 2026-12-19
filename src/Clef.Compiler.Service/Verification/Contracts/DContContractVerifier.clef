@@ -282,7 +282,8 @@ let rec ccEntryValueAt (n: int) (scope: int) (lo: int) (loop: int) (ok: int arra
 /// `budget <= CC_BUDGET_CAP` and `inner` is first clamped to `budget + 1`, so no step can overflow.
 let ccFuelMul (iters: int) (inner: int) (budget: int) : int =
     require (iters >= 0 && inner >= 0 && budget >= 0 && budget <= CC_BUDGET_CAP)
-    let per = (if inner > budget then budget + 1 else inner) + 1
+    let capped = if inner > budget then budget + 1 else inner
+    let per = capped + 1
     if iters > budget / per then budget + 1
     else
         let p = iters * per

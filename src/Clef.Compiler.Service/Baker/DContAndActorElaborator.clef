@@ -148,7 +148,7 @@ let dkNullaryCase (caseId: int) (ty: int) (anchorTok: int) (ast: AstSoA) (st: in
 /// Rewrites call `o` into the pass-through of its `argIdx`-th argument, sequencing any non-trivial dropped args.
 let dkSetId (o: int) (argIdx: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
     let a = ast.F2.[o].Idx
-    if argIdx < 0 || argIdx >= ast.F3.[o].Idx || a < 0 || a + argIdx >= ex.Length then false
+    if argIdx < 0 || argIdx > 62 || argIdx >= ast.F3.[o].Idx || a < 0 || a + argIdx >= ex.Length then false
     else
         let kept = ex.[a + argIdx]
         let drops : int array = Array.zeroCreate 8
