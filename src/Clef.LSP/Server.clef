@@ -1292,10 +1292,10 @@ let cmdLsp () : int =
     let mutable phgCts = phgCtsSoaCreate 16384
     // Persistent Incremental Proof Engine buffers (allocated ONCE per LSP session — zero 40 MB/keystroke alloc!)
     let ccPool = ccPoolStoreCreate ()
-    let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+    let fEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let relEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
     let fMeta : int array = Array.zeroCreate FMETA_LEN
-    let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+    let modFEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let modRelEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
     let modFMeta : int array = Array.zeroCreate FMETA_LEN
     let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
@@ -1393,7 +1393,8 @@ let cmdLsp () : int =
             tokCacheMeta.[0] <- -1
             prefixSnap.Meta.[0] <- 0
         if ast.Kind.Length < needAst then
-            ast <- astSoaCreate needAst
+            let resized = astSoaCreate needAst
+            ast <- { resized with Values = ast.Values }
             prefixSnap.Meta.[0] <- 0
         if ex.Length < needEx then
             ex <- Array.zeroCreate needEx

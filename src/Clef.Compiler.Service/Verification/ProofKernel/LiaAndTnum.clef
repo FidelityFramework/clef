@@ -249,10 +249,11 @@ type FeVarSlot =
     | Hi = 3
     | EqBase = 4
     | EqOff = 5
+    | Version = 6
 
 let feVarSlotOff (s: FeVarSlot) : int =
-    require (int s >= 0 && int s <= 5)
-    ensure fun r -> r >= 0 && r <= 5
+    require (int s >= 0 && int s < FE_STRIDE)
+    ensure fun r -> r >= 0 && r < FE_STRIDE
     int s
 
 /// Static proof that packed `FeVarSoA.Flags` (`HasLo` bits 0..1, `HasHi` bits 2..3, `Neq0` bits 4..5) round-trips losslessly.
@@ -265,7 +266,7 @@ prove fe_flags_pack_roundtrip =
                 ((((lo ||| (hi <<< 2) ||| (nz <<< 4)) >>> 4) &&& 3) = nz)
 
 /// RFC 0007 Dogfooding (T10): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned)
-/// over the 6 strided FactEnv variable columns of `FEnvStore.VarTbl` (`FE_VAR_VSPACE` virtual slots each, live prefix `FMetaSlot.VarCnt`).
+/// over the strided FactEnv variable columns of `FEnvStore.VarTbl` (`FE_VAR_VSPACE` virtual slots each, live prefix `FMetaSlot.VarCnt`).
 /// `Flags.[i]` packs `HasLo` (bits 0..1), `HasHi` (bits 2..3), and `Neq0` (bit 4).
 type FeVarSoA : struct(alignment = CacheLine) = {
     Hash   : View<int>
@@ -274,13 +275,16 @@ type FeVarSoA : struct(alignment = CacheLine) = {
     Hi     : View<int>
     EqBase : View<int>
     EqOff  : View<int>
+    Version: View<int>
 } invariant (
     Flags.Length = Hash.Length && Lo.Length = Hash.Length && Hi.Length = Hash.Length &&
     EqBase.Length = Hash.Length && EqOff.Length = Hash.Length &&
     View.disjoint Hash Flags && View.disjoint Hash Lo && View.disjoint Hash Hi && View.disjoint Hash EqBase && View.disjoint Hash EqOff &&
     View.disjoint Flags Lo && View.disjoint Flags Hi && View.disjoint Flags EqBase && View.disjoint Flags EqOff &&
     View.disjoint Lo Hi && View.disjoint Lo EqBase && View.disjoint Lo EqOff &&
-    View.disjoint Hi EqBase && View.disjoint Hi EqOff && View.disjoint EqBase EqOff
+    View.disjoint Hi EqBase && View.disjoint Hi EqOff && View.disjoint EqBase EqOff &&
+    Version.Length = Hash.Length && View.disjoint Version Hash && View.disjoint Version Flags &&
+    View.disjoint Version Lo && View.disjoint Version Hi && View.disjoint Version EqBase && View.disjoint Version EqOff
 )
 
 let feHasLo (fv: FeVarSoA) (idx: int) : int =
@@ -369,13 +373,15 @@ let literal FE_IDX_VSPACE = 262144
 let literal FE_QBND_VSPACE = 65536
 let literal FE_ARR_EG_VSPACE = 262144
 let literal FE_OR_VSPACE = 65536
+let literal FE_CLAUSE_STRIDE = 5
 let literal FE_WARM_ELEMS = 512
 /// Size of the reusable `DefH`/`DefN` scratch arrays; larger def sets take the allocating path.
 let literal FE_DEF_SCRATCH = 512
 
 prove fe_vspace_layout_valid =
     ensure (
-        FE_STRIDE = 6 && FE_WARM_ELEMS = VM_PAGE_ELEMS
+        FE_STRIDE = 7 && int FeVarSlot.Version + 1 = FE_STRIDE && FE_WARM_ELEMS = VM_PAGE_ELEMS
+        && FE_CLAUSE_STRIDE = 5 && FE_CLAUSE_STRIDE * FE_OR_VSPACE <= 16777216
         && FE_VAR_VSPACE >= VM_GROW_MIN_ELEMS && FE_VAR_VSPACE % VM_GROW_MIN_ELEMS = 0 && FE_STRIDE * FE_VAR_VSPACE <= 16777216
         && FE_DEF_VSPACE >= VM_GROW_MIN_ELEMS && FE_DEF_VSPACE % VM_GROW_MIN_ELEMS = 0
         && FE_MUT_VSPACE >= VM_GROW_MIN_ELEMS && FE_MUT_VSPACE % VM_GROW_MIN_ELEMS = 0
@@ -449,7 +455,7 @@ type FieldTrackSoA : struct(alignment = CacheLine) = {
     Names : View<int>
 } invariant (Names.Length = Keys.Length && View.disjoint Keys Names)
 
-/// Slices the 6 `FeVarSoA` columns ONCE from a `FE_STRIDE`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
+/// Slices the `FeVarSoA` columns ONCE from a `FE_STRIDE`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
 let feVarSoaOfTbl (t: VmSoaTable) : FeVarSoA =
     if t.ColVSpaceElems = FE_VAR_VSPACE && t.Backing.Length = FE_STRIDE * FE_VAR_VSPACE then
         let c0 = View.slice (0 * FE_VAR_VSPACE) (1 * FE_VAR_VSPACE - 1) t.Backing
@@ -458,7 +464,8 @@ let feVarSoaOfTbl (t: VmSoaTable) : FeVarSoA =
         let c3 = View.slice (3 * FE_VAR_VSPACE) (4 * FE_VAR_VSPACE - 1) t.Backing
         let c4 = View.slice (4 * FE_VAR_VSPACE) (5 * FE_VAR_VSPACE - 1) t.Backing
         let c5 = View.slice (5 * FE_VAR_VSPACE) (6 * FE_VAR_VSPACE - 1) t.Backing
-        { Hash = c0; Flags = c1; Lo = c2; Hi = c3; EqBase = c4; EqOff = c5 }
+        let version = View.slice (6 * FE_VAR_VSPACE) (FE_STRIDE * FE_VAR_VSPACE - 1) t.Backing
+        { Hash = c0; Flags = c1; Lo = c2; Hi = c3; EqBase = c4; EqOff = c5; Version = version }
     else
         let e0 : int array = Array.zeroCreate 0
         let e1 : int array = Array.zeroCreate 0
@@ -466,7 +473,8 @@ let feVarSoaOfTbl (t: VmSoaTable) : FeVarSoA =
         let e3 : int array = Array.zeroCreate 0
         let e4 : int array = Array.zeroCreate 0
         let e5 : int array = Array.zeroCreate 0
-        { Hash = View.ofArray e0; Flags = View.ofArray e1; Lo = View.ofArray e2; Hi = View.ofArray e3; EqBase = View.ofArray e4; EqOff = View.ofArray e5 }
+        let e6 : int array = Array.zeroCreate 0
+        { Hash = View.ofArray e0; Flags = View.ofArray e1; Lo = View.ofArray e2; Hi = View.ofArray e3; EqBase = View.ofArray e4; EqOff = View.ofArray e5; Version = View.ofArray e6 }
 
 /// Slices the 2 `FeDefSoA` columns ONCE from a `2`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
 let feDefSoaOfTbl (t: VmSoaTable) : FeDefSoA =
@@ -583,6 +591,7 @@ let feTblEnsure (t: VmSoaTable) (needElems: int) : bool =
 /// Writers MUST `feTblEnsure <tbl> (cnt + 1)` before writing row `cnt`; readers stay below the live count.
 type FEnvStore : struct =
     { Raw: int array
+      Values: PhgValueTable array
       VarTbl: VmSoaTable
       Var: FeVarSoA
       DefTbl: VmSoaTable
@@ -604,6 +613,10 @@ type FEnvStore : struct =
       ArrEg: FeArrEgSoA
       OrTbl: VmSoaTable
       Or: View<int>
+      SeenBound: View<int>
+      SeenRelation: View<int>
+      SeenNeq: View<int>
+      StableClause: View<int>
       ArithStk: int array
       DefH: int array
       DefN: int array
@@ -611,7 +624,7 @@ type FEnvStore : struct =
 
 /// Reserves all 10 FactEnv tables (warm floor `FE_WARM_ELEMS` per column) and slices every column exactly once.
 /// A failed reservation leaves that table retired over 0-length columns, so every later `feTblEnsure` fails closed.
-let fEnvStoreCreate (cap: int) : FEnvStore =
+let fEnvStoreCreate (values: PhgValueTable array) (cap: int) : FEnvStore =
     ensure fun r -> r.Raw.Length >= CC_POOL_FENV_LEN && r.ArithStk.Length >= 320 && r.DefH.Length >= FE_DEF_SCRATCH && r.DefN.Length >= FE_DEF_SCRATCH && r.FoldMask.Length >= 2
     let n = if cap >= CC_POOL_FENV_LEN then cap else CC_POOL_FENV_LEN
     let raw : int array = Array.zeroCreate n
@@ -629,8 +642,10 @@ let fEnvStoreCreate (cap: int) : FEnvStore =
     let idxTbl = vmTableCreate FE_IDX_STRIDE FE_IDX_VSPACE FE_WARM_ELEMS
     let qBndTbl = vmTableCreate FE_QBND_STRIDE FE_QBND_VSPACE FE_WARM_ELEMS
     let arrEgTbl = vmTableCreate 2 FE_ARR_EG_VSPACE FE_WARM_ELEMS
-    let orTbl = vmTableCreate 1 FE_OR_VSPACE FE_WARM_ELEMS
+    let orTbl = vmTableCreate FE_CLAUSE_STRIDE FE_OR_VSPACE FE_WARM_ELEMS
+    let clauses = orTbl.ColCnt = FE_CLAUSE_STRIDE && orTbl.Backing.Length = FE_CLAUSE_STRIDE * FE_OR_VSPACE
     { Raw = raw
+      Values = values
       VarTbl = varTbl
       Var = feVarSoaOfTbl varTbl
       DefTbl = defTbl
@@ -651,7 +666,11 @@ let fEnvStoreCreate (cap: int) : FEnvStore =
       ArrEgTbl = arrEgTbl
       ArrEg = feArrEgSoaOfTbl arrEgTbl
       OrTbl = orTbl
-      Or = feTblSoleCol orTbl FE_OR_VSPACE
+      Or = if clauses then View.slice 0 (FE_OR_VSPACE - 1) orTbl.Backing else View.ofArray emptyMut
+      SeenBound = if clauses then View.slice FE_OR_VSPACE (2 * FE_OR_VSPACE - 1) orTbl.Backing else View.ofArray emptyMut
+      SeenRelation = if clauses then View.slice (2 * FE_OR_VSPACE) (3 * FE_OR_VSPACE - 1) orTbl.Backing else View.ofArray emptyMut
+      SeenNeq = if clauses then View.slice (3 * FE_OR_VSPACE) (4 * FE_OR_VSPACE - 1) orTbl.Backing else View.ofArray emptyMut
+      StableClause = if clauses then View.slice (4 * FE_OR_VSPACE) (FE_CLAUSE_STRIDE * FE_OR_VSPACE - 1) orTbl.Backing else View.ofArray emptyMut
       ArithStk = Array.zeroCreate 320
       DefH = Array.zeroCreate FE_DEF_SCRATCH
       DefN = Array.zeroCreate FE_DEF_SCRATCH

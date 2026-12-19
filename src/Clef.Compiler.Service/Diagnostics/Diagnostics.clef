@@ -981,7 +981,7 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
     while oi < obCnt do
         invariant (0 <= oi && oi <= obCnt)
         decreases (obCnt - oi)
-        if phgObs.Status.[oi] = ObligationStatus.Violated then
+        if phgObs.Status.[oi] = ObligationStatus.Violated && phgObs.Kind.[oi] <> ObligationKind.ContractCheck then
             let siteN = phgObs.Site.[oi].Idx
             let (off, len) = diagAstSpan tok ast (siteN - 1)
             let ok = phgObs.Kind.[oi]

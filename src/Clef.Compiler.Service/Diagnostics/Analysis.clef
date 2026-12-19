@@ -4399,7 +4399,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
     let accCnt : int array = Array.zeroCreate 2
     let linTbl = linTblSoaCreate sites
     let linCnt : int array = Array.zeroCreate 1
-    let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+    let fEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let relEnv = relEnvStoreWithJournal sym.Journal REL_ENV_LEN
     let fMeta : int array = Array.zeroCreate FMETA_LEN
     let emptyP : int array = Array.zeroCreate 1

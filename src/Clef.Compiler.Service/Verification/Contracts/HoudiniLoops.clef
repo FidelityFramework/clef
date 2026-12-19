@@ -269,8 +269,10 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
             if vt >= 0 && rhsN >= 0 && ast.WriteCount.[rhsN] = 0 then
                 let vh = pkTokenKey src tok vt
                 let rB : int array = Array.zeroCreate 8
-                ccEvalArith rhsN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
-                let rhsSafeL = not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0
+                let mayWrite = (ast.StorageEffects.[rhsN] >>> STORAGE_WRITE_SHIFT) <> 0
+                if mayWrite then ccHavocAssigned rhsN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                else ccEvalArith rhsN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
+                let rhsSafeL = not mayWrite && (not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0)
                 if feFind fEnv fMeta vh >= 0 then feDropVar fEnv relEnv fMeta vh
                 if rhsSafeL then
                     if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh rB.[abSlot ArithBoundSlot.Lo]
@@ -286,9 +288,11 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
             if vt >= 0 && rhsN >= 0 && ast.WriteCount.[rhsN] = 0 then
                 let vh = pkTokenKey src tok vt
                 let rB : int array = Array.zeroCreate 8
-                ccEvalArith rhsN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
+                let mayWrite = (ast.StorageEffects.[rhsN] >>> STORAGE_WRITE_SHIFT) <> 0
+                if mayWrite then ccHavocAssigned rhsN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                else ccEvalArith rhsN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
                 // Mandatory 64-bit signed-integer overflow guard (blocks `i + 4` overflow under `i < arr.Length`!)
-                let rhsSafe = not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0
+                let rhsSafe = not mayWrite && (not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0)
                 let rLim = ccClampCnt fMeta.[fmSlot FMetaSlot.RelCnt] (feTblCap relEnv.EdgeTbl)
                 let svRhs : int array = Array.zeroCreate rLim
                 let svOff : int array = Array.zeroCreate rLim
@@ -343,7 +347,12 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
             let condN = ast.F1.[o].Idx
             let thenN = ast.F2.[o].Idx
             let elseN = ast.F3.[o].Idx
-            if not (ccSynthHasAssignVar thenN ast) && (elseN < 0 || not (ccSynthHasAssignVar elseN ast)) then
+            // Preserve independent scalar invariants across calls. A writing test
+            // invalidates its footprint before either branch can use the state.
+            let mayWrite = condN >= 0 && condN < ast.Kind.Length && (ast.StorageEffects.[condN] >>> STORAGE_WRITE_SHIFT) <> 0
+            if mayWrite then ccHavocAssigned condN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+            if condN < 0 || condN >= ast.Kind.Length || ast.WriteCount.[condN] <> 0 then false
+            elif not (ccSynthHasAssignVar thenN ast) && (elseN < 0 || not (ccSynthHasAssignVar elseN ast)) then
                 ccHavocAssigned thenN src tok ast ex sym fEnv relEnv fMeta ccPool 0
                 if elseN >= 0 then ccHavocAssigned elseN src tok ast ex sym fEnv relEnv fMeta ccPool 0
                 true
@@ -352,7 +361,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
               if spS < 0 then false
               else
                 // Branch 1: `condN = true`
-                ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                if not mayWrite then ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                 let okT = ccSynthStepBody thenN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
                 if not okT then
                     ccPoolPop ccPool spS fEnv relEnv fMeta
@@ -406,7 +415,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                         vi <- vi + 1
                     // Branch 2: `condN = false`
                     ccPoolRestore ccPool spS fEnv relEnv fMeta
-                    ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                    if not mayWrite then ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                     let okE =
                         if elseN >= 0 then ccSynthStepBody elseN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
                         else true
@@ -757,7 +766,7 @@ let ccApplyForLoopBounds (vh: int) (loN: int) (hiN: int) (loB: int array) (hiB: 
 /// Proposes entry-verified unary bounds, external relational bounds, loop-index relational bounds (`acc <= forIdxH + off`),
 /// and clamp bounds; verifies every candidate across `lo <= forIdxH <= hi` and `forIdxH_next = forIdxH + 1`.
 /// Soundness: overflow-checked via `ccSynthStepBody` (`ccIsRuntimeArithSafe`); unbounded `for i in 0 .. n` with `acc + 1` fails closed.
-let ccSynthForLoopInvariants (forIdxH: int) (loN: int) (hiN: int) (loB: int array) (hiB: int array) (bodyN: int) (asgnV: int array) (asgnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (cVarH: int array) (cKind: int array) (cVal: int array) (cOff: int array) (cAct: int array) (didHavoc: int array) : int =
+let ccSynthForLoopInvariants (forIdxH: int) (elementH: int) (loN: int) (hiN: int) (loB: int array) (hiB: int array) (bodyN: int) (asgnV: int array) (asgnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (cVarH: int array) (cKind: int array) (cVal: int array) (cOff: int array) (cAct: int array) (didHavoc: int array) : int =
     require (asgnCnt >= 0 && asgnCnt <= asgnV.Length && loB.Length >= 8 && hiB.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN && cVarH.Length >= CC_SYNTH_MAX_CANDS && cKind.Length >= CC_SYNTH_MAX_CANDS && cVal.Length >= CC_SYNTH_MAX_CANDS && cOff.Length >= CC_SYNTH_MAX_CANDS && cAct.Length >= CC_SYNTH_MAX_CANDS && didHavoc.Length >= 1)
     ensure fun r -> 0 <= r && r <= cVarH.Length && r <= cKind.Length && r <= cVal.Length && r <= cOff.Length && r <= cAct.Length
     didHavoc.[0] <- 0
@@ -823,6 +832,7 @@ let ccSynthForLoopInvariants (forIdxH: int) (loN: int) (hiN: int) (loB: int arra
                     anyDropped <- false
                     anyActive <- false
                     if round > 0 then ccPoolRestore ccPool spPostHav fEnv relEnv fMeta
+                    if elementH <> 0 then feDropVar fEnv relEnv fMeta elementH
                     ccApplyForLoopBounds forIdxH loN hiN loB hiB src tok ast ex sym st fEnv relEnv fMeta
                     let mutable ci = 0
                     while ci < totC do

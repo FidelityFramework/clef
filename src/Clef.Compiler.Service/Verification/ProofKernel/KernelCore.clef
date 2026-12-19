@@ -102,14 +102,28 @@ let pkHashAppendLit (baseH: int) (lit: string) : int =
         i <- i + 1
     if h = 0 then 1 else h
 
-let pkHashAppendSlice (baseH: int) (src: int array) (off: int) (len: int) : int =
-    ensure fun r -> r <> 0
-    let mutable h = pkHashStep baseH 46 // '.'
+/// @spec-rule: rule.saturation.identity@0239
+/// Roots carry the resolved storage identity. Intern the full projection,
+/// including every byte of a field name and the entire signed index.
+let pkProjection (values: PhgValueTable array) (baseH: int) (lit: string) : int =
+    let mutable key = baseH
+    // Snapshot keys denote a frozen value, independent of later writes.
+    let op = if lit.Length > 0 && lit.[0] = '#' then -26 else -20
     let mutable i = 0
-    while i < len do
-        h <- pkHashStep h src.[off + i]
+    while i < lit.Length && key <> 0 do
+        key <- phgInternValue values op 0 key (int lit.[i])
         i <- i + 1
-    if h = 0 then 1 else h
+    key
+
+let pkFieldKey (values: PhgValueTable array) (baseH: int) (src: int array) (off: int) (len: int) : int =
+    if baseH = 0 || len <= 0 || off < 0 || off > src.Length - len then 0
+    else
+        let mutable h = baseH
+        let mutable i = off
+        while i < off + len && i >= 0 && i < src.Length && h <> 0 do
+            h <- phgInternValue values (-21) 0 h src.[i]
+            i <- i + 1
+        if h = 0 then 0 else phgInternValue values (-22) 0 h 0
 
 /// Resolved binder nodes occupy the negative half of the key space.
 /// @spec-rule: rule.saturation.identity@0239
@@ -124,41 +138,15 @@ let literal PK_HASH_RBRACK = 93
 let literal PK_HASH_PLUS = 43
 let literal PK_BYTE_MASK = 255
 
-let pkHashIdxConst (arrH: int) (iv: int) : int =
-    ensure fun r -> r <> 0
-    let h0 = pkHashStep arrH PK_HASH_LBRACK
-    let h1 = pkHashStep h0 (iv &&& PK_BYTE_MASK)
-    let h2 = pkHashStep h1 ((iv >>> 8) &&& PK_BYTE_MASK)
-    let h3 = pkHashStep h2 ((iv >>> 16) &&& PK_BYTE_MASK)
-    let h4 = pkHashStep h3 ((iv >>> 24) &&& PK_BYTE_MASK)
-    let h5 = pkHashStep h4 ((iv >>> 32) &&& PK_BYTE_MASK)
-    let h6 = pkHashStep h5 ((iv >>> 40) &&& PK_BYTE_MASK)
-    let h7 = pkHashStep h6 ((iv >>> 48) &&& PK_BYTE_MASK)
-    let h8 = pkHashStep (pkHashStep h7 ((iv >>> 56) &&& PK_BYTE_MASK)) PK_HASH_RBRACK
-    if h8 = 0 then 1 else h8
+let pkIndexConst (values: PhgValueTable array) (arrH: int) (iv: int) : int =
+    if arrH = 0 then 0 else phgInternValue values (-23) 0 arrH iv
 
-let pkHashIdxSym (arrH: int) (idxH: int) : int =
-    ensure fun r -> r <> 0
-    let h1 = pkHashStep arrH PK_HASH_LBRACK
-    let h2 = (h1 ^^^ idxH) * PK_FNV_PRIME
-    if h2 = 0 then 1 else h2
+let pkIndexSym (values: PhgValueTable array) (arrH: int) (idxH: int) : int =
+    if arrH = 0 || idxH = 0 then 0 else phgInternValue values (-24) 0 arrH idxH
 
-let pkHashIdxSymOff (arrH: int) (baseH: int) (offV: int) : int =
-    ensure fun r -> r <> 0
-    if offV = 0 then pkHashIdxSym arrH baseH
-    else
-        let h1 = pkHashStep arrH PK_HASH_LBRACK
-        let h2 = (h1 ^^^ baseH) * PK_FNV_PRIME
-        let h3 = pkHashStep h2 PK_HASH_PLUS
-        let h4 = pkHashStep h3 (offV &&& PK_BYTE_MASK)
-        let h5 = pkHashStep h4 ((offV >>> 8) &&& PK_BYTE_MASK)
-        let h6 = pkHashStep h5 ((offV >>> 16) &&& PK_BYTE_MASK)
-        let h7 = pkHashStep h6 ((offV >>> 24) &&& PK_BYTE_MASK)
-        let h8 = pkHashStep h7 ((offV >>> 32) &&& PK_BYTE_MASK)
-        let h9 = pkHashStep h8 ((offV >>> 40) &&& PK_BYTE_MASK)
-        let h10 = pkHashStep h9 ((offV >>> 48) &&& PK_BYTE_MASK)
-        let h11 = pkHashStep h10 ((offV >>> 56) &&& PK_BYTE_MASK)
-        if h11 = 0 then 1 else h11
+let pkIndexOffset (values: PhgValueTable array) (arrH: int) (baseH: int) (offV: int) : int =
+    let indexed = pkIndexSym values arrH baseH
+    if indexed = 0 || offV = 0 then indexed else phgInternValue values (-25) 0 indexed offV
 
 /// Pure declaration-local constant integer evaluator for canonical index keys (shared across ProofKernel & ContractChecker).
 let rec pkTryConstIndex (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outVal: int array) (depth: int) : bool =
@@ -228,7 +216,216 @@ let rec pkTryConstIndex (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             else false
         | _ -> false
 
-/// Canonical FNV-1a key hash for a variable, field, `.Length`, or indexed read with formal-to-actual substitution.
+/// Intern the operator, representation and exact child keys. Order only
+/// total commutative operands, leaving ordered operations directional.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.equivalence@0239
+let ccSymPair (ast: AstSoA) (op: int) (ty: int) (a: int) (b: int) (commute: bool) : int =
+    if a = 0 || b = 0 then 0
+    elif commute && a > b then phgInternValue ast.Values op ty b a
+    else phgInternValue ast.Values op ty a b
+
+let ccSymText (src: int array) (tok: TokenSoA) (ast: AstSoA) (ti: int) : int =
+    let off = tokStart tok ti
+    let len = tokLen tok ti
+    if off < 0 || len < 1 || off > src.Length - len then 0
+    else
+        let mutable key = 0
+        let mutable i = off
+        while i >= 0 && i < src.Length && i < off + len do
+            key <- phgInternValue ast.Values (-1) 0 key src.[i]
+            i <- i + 1
+        key
+
+let rec ccSymbolicValue (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    require (subCnt >= 0 && depth >= 0)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then 0
+    else
+        let o = nid
+        let ty = ast.Ty.[o].Idx
+        match ast.Kind.[o] with
+        | NodeKind.Call ->
+            match toCallKind (ast.F4.[o].Idx) with
+            | CallKind.Min | CallKind.Max ->
+                let first = ast.F2.[o].Idx
+                if ast.F3.[o].Idx <> 2 || first < 0 || first >= ex.Length - 1 then 0
+                else
+                    let left = ccSymbolicValue ex.[first] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                    let right = ccSymbolicValue ex.[first + 1] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                    ccSymPair ast (if ast.F4.[o].Idx = int CallKind.Min then -26 else -27) ty left right (ty = int PrimType.Int)
+            | CallKind.Abs ->
+                if ast.F3.[o].Idx < 1 then 0
+                else
+                    let inn = ex.[ast.F2.[o].Idx]
+                    if inn >= 0 && ast.Kind.[inn] = NodeKind.Binop && ast.F1.[inn].Idx = int TokenKind.Minus then
+                        let ah = ccSymbolicValue ast.F2.[inn].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                        let bh = ccSymbolicValue ast.F3.[inn].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                        ccSymPair ast (-2) ty ah bh true
+                    else
+                        let ih = ccSymbolicValue inn src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                        if ih = 0 then 0 else phgInternValue ast.Values (-3) ty ih 0
+            | CallKind.CastInt | CallKind.ContractOld ->
+                let ih = ccSymbolicValue ast.F5.[o] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                if ih = 0 then 0 else phgInternValue ast.Values (-4) ty ast.F4.[o].Idx ih
+            | CallKind.ArrLen | CallKind.ViewLength | CallKind.ListLen ->
+                let parent = ccSymbolicValue ast.F5.[o] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                if parent = 0 then 0 else phgInternValue ast.Values (-14) ty parent 0
+            | CallKind.User ->
+                if ast.F5.[o] < 0 || ast.F3.[o].Idx < 1 || not ast.Pure.[o] || ast.StorageEffects.[o] <> 0 then 0
+                else
+                    let first = ast.F2.[o].Idx
+                    let count = ast.F3.[o].Idx
+                    let mutable arg = 0
+                    let mutable i = 0
+                    while i < count && first >= 0 && first <= ex.Length - count && (i = 0 || arg <> 0) do
+                        let item = ccSymbolicValue ex.[first + i] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                        arg <- if i = 0 then item else ccSymPair ast (-30) i arg item false
+                        i <- i + 1
+                    if i <> count || arg = 0 then 0 else phgInternValue ast.Values (-15) ty ast.F5.[o] arg
+            | _ -> 0
+        | NodeKind.If ->
+            let test = ccSymbolicValue ast.F1.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            let yes = ccSymbolicValue ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            let no = ccSymbolicValue ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            ccSymPair ast (-28) ty test (ccSymPair ast (-29) ty yes no false) false
+        | NodeKind.Binop ->
+            let op = ast.F1.[o].Idx
+            let ah = ccSymbolicValue ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            let bh = ccSymbolicValue ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            let commute = ty = int PrimType.Int && (op = int TokenKind.Star || op = int TokenKind.Plus || op = int TokenKind.Band || op = int TokenKind.Bor || op = int TokenKind.Bxor)
+            ccSymPair ast op ty ah bh commute
+        | NodeKind.Unary ->
+            let ih = ccSymbolicValue ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            if ih = 0 then 0 else phgInternValue ast.Values (-5) ty ast.F1.[o].Idx ih
+        | NodeKind.Bool -> phgInternValue ast.Values (-6) ty ast.F1.[o].Idx 0
+        | NodeKind.Int -> phgInternValue ast.Values (-7) ty (parseIntVal src tok ast.F1.[o].Idx) 0
+        | NodeKind.Float ->
+            let ft = ast.F1.[o].Idx
+            if ft >= 0 then
+                let txt = ccSymText src tok ast ft
+                if txt = 0 then 0 else phgInternValue ast.Values (-8) ty txt 0
+            elif ft <= -2 then phgInternValue ast.Values (-9) ty ast.Aux.[o] 0
+            else 0
+        | NodeKind.Var ->
+            let vk = toVarKind ast.F4.[o].Idx
+            if vk = VarKind.ConstLit && (ty = int PrimType.Int || ty = int PrimType.Char) then
+                phgInternValue ast.Values (-7) ty ast.Aux.[o] 0
+            elif vk = VarKind.NullaryDu then phgInternValue ast.Values (-10) ty ast.F5.[o] 0
+            elif vk = VarKind.ZeroArgFn then 0
+            elif vk = VarKind.FnRef then phgInternValue ast.Values (-16) ty ast.F5.[o] 0
+            else
+                let h = pkTokenKey src tok ast.F1.[o].Idx
+                let mutable i = 0
+                while i < subCnt && i < subParamH.Length && subParamH.[i] <> h do
+                    i <- i + 1
+                if i < subCnt && i < subParamH.Length && i < subArgNode.Length then ccSymbolicValue subArgNode.[i] src tok ast ex subParamH subArgNode 0 (depth + 1)
+                else h
+        | NodeKind.Field ->
+            if toFieldKind ast.F4.[o].Idx = FieldKind.EnumMember then phgInternValue ast.Values (-7) ty ast.F5.[o] 0
+            elif toFieldKind ast.F4.[o].Idx = FieldKind.ModZeroArgFn then 0
+            elif toFieldKind ast.F4.[o].Idx = FieldKind.ModFnRef then phgInternValue ast.Values (-16) ty ast.F5.[o] 0
+            else
+                let parent = ccSymbolicValue ast.F1.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                let field = ccSymText src tok ast ast.F2.[o].Idx
+                ccSymPair ast (-11) ty parent field false
+        | NodeKind.Qname ->
+            let root = pkTokenKey src tok ast.F1.[o].Idx
+            let mutable q = 0
+            while q < subCnt && q < subParamH.Length && subParamH.[q] <> root do
+                q <- q + 1
+            let parent =
+                if q < subCnt && q < subParamH.Length && q < subArgNode.Length then ccSymbolicValue subArgNode.[q] src tok ast ex subParamH subArgNode 0 (depth + 1)
+                else root
+            let field = ccSymText src tok ast ast.F2.[o].Idx
+            ccSymPair ast (-11) ty parent field false
+        | NodeKind.EnumCast ->
+            let ih = ccSymbolicValue ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            if ih = 0 then 0 else phgInternValue ast.Values (-12) ty ih 0
+        | NodeKind.Index ->
+            let parent = ccSymbolicValue ast.F1.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            let ix = ccSymbolicValue ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            ccSymPair ast (-13) ty parent ix false
+        | NodeKind.ArrLength ->
+            let parent = ccSymbolicValue ast.F1.[o].Idx src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            if parent = 0 then 0 else phgInternValue ast.Values (-14) ty parent 0
+        | NodeKind.Forall | NodeKind.Param | NodeKind.Invariant -> pkSkolemKey nid
+        | _ -> 0
+
+/// Only immutable operands may outlive a transfer without a version edge.
+/// The PHG conservatively marks intrinsics as reading indexed storage, so
+/// check the actual operands of scalar extrema and abs independently.
+/// @spec-rule: rule.saturation.identity@0239
+let pkStableAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (subCnt >= 0)
+    if nid < 0 || nid >= ast.Kind.Length || ast.Ty.[nid].Idx <> int PrimType.Int then 0
+    else
+        let kind = ast.Kind.[nid]
+        let mutable stable = ast.StorageEffects.[nid] = 0
+        if kind = NodeKind.Call then
+            let ck = ast.F4.[nid].Idx
+            if ck = int CallKind.Min || ck = int CallKind.Max || ck = int CallKind.Abs then
+                let first = ast.F2.[nid].Idx
+                let count = ast.F3.[nid].Idx
+                stable <- first >= 0 && count > 0 && first <= ex.Length - count
+                let mutable i = 0
+                while stable && i < count do
+                    let arg = ex.[first + i]
+                    stable <- arg >= 0 && arg < ast.Kind.Length && ast.StorageEffects.[arg] = 0
+                    i <- i + 1
+            elif ck <> int CallKind.User then stable <- false
+        elif kind <> NodeKind.Binop && kind <> NodeKind.Unary && kind <> NodeKind.If then stable <- false
+        let mutable j = 0
+        while stable && j < subCnt do
+            let actual = subArgNode.[j]
+            stable <- actual >= 0 && actual < ast.Kind.Length && ast.StorageEffects.[actual] = 0
+            j <- j + 1
+        if stable then ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0 else 0
+
+/// A singleton interval describes the current index, but reassignment can
+/// change its structural key's meaning. Follow the actual projection operands.
+/// A zero change key asks whether computing the address reads another element.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+let rec pkAddressDepends (table: PhgValueTable) (key: int) (changed: int) (outer: bool) (remaining: int) : bool =
+    require (remaining >= 0)
+    decreases remaining
+    let row = phgValueRow table key
+    if changed <> 0 && key = changed then true
+    elif row < 0 then false
+    elif remaining = 0 || row + 3 >= table.Rows.Length then true
+    else
+        let op = table.Rows.[row]
+        let lhs = table.Rows.[row + 2]
+        let rhs = table.Rows.[row + 3]
+        if op = -25 then pkAddressDepends table lhs changed outer (remaining - 1)
+        elif op = -23 || op = -24 then
+            (changed = 0 && not outer) ||
+            pkAddressDepends table lhs changed false (remaining - 1) ||
+            (op = -24 && pkAddressDepends table rhs changed false (remaining - 1))
+        elif op = -20 || op = -21 || op = -22 then pkAddressDepends table lhs changed false (remaining - 1)
+        else false
+
+/// Repeated index arithmetic can use the same scalar keys without an
+/// argument arena. Calls and loads require separate effect tracking.
+/// @spec-rule: rule.saturation.identity@0239
+let rec pkIndexOperand (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (remaining: int) : int =
+    require (remaining >= 0)
+    decreases remaining
+    if remaining = 0 || nid < 0 || nid >= ast.Kind.Length || ast.StorageEffects.[nid] <> 0 || ast.Ty.[nid].Idx <> int PrimType.Int then 0
+    else
+        let ty = ast.Ty.[nid].Idx
+        match ast.Kind.[nid] with
+        | NodeKind.Int -> phgInternValue ast.Values (-7) ty (parseIntVal src tok ast.F1.[nid].Idx) 0
+        | NodeKind.Var ->
+            if ast.F4.[nid].Idx = int VarKind.ConstLit then phgInternValue ast.Values (-7) ty ast.Aux.[nid] 0
+            elif ast.F4.[nid].Idx = int VarKind.Local then pkTokenKey src tok ast.F1.[nid].Idx
+            else 0
+        | NodeKind.Binop ->
+            let op = ast.F1.[nid].Idx
+            let left = pkIndexOperand ast.F2.[nid].Idx src tok ast (remaining - 1)
+            let right = pkIndexOperand ast.F3.[nid].Idx src tok ast (remaining - 1)
+            ccSymPair ast op ty left right (op = int TokenKind.Star || op = int TokenKind.Plus || op = int TokenKind.Band || op = int TokenKind.Bor || op = int TokenKind.Bxor)
+        | _ -> 0
+
+/// Resolved structural key for a variable, field, `.Length`, or indexed read with formal-to-actual substitution.
 /// Single source of truth shared between ProofKernel and ContractChecker (zero T2/T3 key-hash drift!).
 let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0)
@@ -258,13 +455,13 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                 if bh = 0 then 0
                 else
                     let ft = ast.F2.[o].Idx
-                    pkHashAppendSlice bh src (tokStart tok ft) (tokLen tok ft)
+                    pkFieldKey ast.Values bh src (tokStart tok ft) (tokLen tok ft)
         | NodeKind.EnumCast ->
             pkKeyHash ast.F3.[o].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
         | NodeKind.ArrLength ->
             let bh = pkKeyHash ast.F1.[o].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
             if bh = 0 then 0
-            else pkHashAppendLit bh ".Length"
+            else pkProjection ast.Values bh ".Length"
         | NodeKind.Qname ->
             let q1 = ast.F1.[o].Idx
             let q2 = ast.F2.[o].Idx
@@ -278,7 +475,7 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                 if found >= 0 then pkKeyHash subArgNode.[found] src tok ast subParamH subArgNode 0 (depth + 1)
                 else h1
             if baseH = 0 then 0
-            else pkHashAppendSlice baseH src (tokStart tok q2) (tokLen tok q2)
+            else pkFieldKey ast.Values baseH src (tokStart tok q2) (tokLen tok q2)
         | NodeKind.Index ->
             let arrH = pkKeyHash ast.F1.[o].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
             let mutable idxN = ast.F2.[o].Idx
@@ -296,11 +493,11 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
             elif (int ast.Kind.[idxN]) = (int NodeKind.Var) && toVarKind ast.F4.[idxN].Idx <> VarKind.ConstLit then
                 let it = ast.F1.[idxN].Idx
                 let idxH = pkTokenKey src tok it
-                pkHashIdxSym arrH idxH
+                pkIndexSym ast.Values arrH idxH
             else
                 let cOut : int array = Array.zeroCreate 1
                 if pkTryConstIndex idxN src tok ast subParamH subArgNode subCnt cOut 0 then
-                    pkHashIdxConst arrH cOut.[0]
+                    pkIndexConst ast.Values arrH cOut.[0]
                 elif (int ast.Kind.[idxN]) = (int NodeKind.Binop) && (ast.F1.[idxN].Idx = (int TokenKind.Plus) || ast.F1.[idxN].Idx = (int TokenKind.Minus)) then
                     let bo = idxN
                     let bop = ast.F1.[bo].Idx
@@ -319,12 +516,18 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                         if baseH <> 0 then
                             offV <- cOut.[0]
                             okOff <- true
-                    if not okOff then 0
-                    else pkHashIdxSymOff arrH baseH offV
+                    if not okOff then
+                        if subCnt = 0 && ast.StorageEffects.[idxN] = 0 then
+                            pkIndexSym ast.Values arrH (pkIndexOperand idxN src tok ast ast.Kind.Length)
+                        else 0
+                    else pkIndexOffset ast.Values arrH baseH offV
                 else
-                    let idxH = pkKeyHash idxN src tok ast subParamH subArgNode subCnt (depth + 1)
+                    let idxH =
+                        if ast.Kind.[idxN] = NodeKind.Binop && subCnt = 0 && ast.StorageEffects.[idxN] = 0 then
+                            pkIndexOperand idxN src tok ast ast.Kind.Length
+                        else pkKeyHash idxN src tok ast subParamH subArgNode subCnt (depth + 1)
                     if idxH = 0 then 0
-                    else pkHashIdxSym arrH idxH
+                    else pkIndexSym ast.Values arrH idxH
         | NodeKind.Call ->
             match toCallKind (ast.F4.[o].Idx) with
             | CallKind.CastInt ->
@@ -333,18 +536,18 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
             | CallKind.ContractOld ->
                 if ast.F5.[o] >= 0 then
                     let ih = pkKeyHash ast.F5.[o] src tok ast subParamH subArgNode subCnt (depth + 1)
-                    if ih = 0 then 0 else pkHashAppendLit ih "#old"
+                    if ih = 0 then 0 else pkProjection ast.Values ih "#old"
                 else 0
             | CallKind.ArrLen | CallKind.ViewLength | CallKind.ListLen ->
                 if ast.F5.[o] >= 0 then
                     let bh = pkKeyHash ast.F5.[o] src tok ast subParamH subArgNode subCnt (depth + 1)
-                    if bh = 0 then 0 else pkHashAppendLit bh ".Length"
+                    if bh = 0 then 0 else pkProjection ast.Values bh ".Length"
                 else 0
             | CallKind.User ->
-                if ast.F5.[o] >= 0 && ast.Aux.[o] <= -2 then
+                if ast.F5.[o] >= 0 && ast.Aux.[o] <= -2 && ast.Pure.[o] && ast.StorageEffects.[o] = 0 then
                     let a0N = -2 - ast.Aux.[o]
                     let a0H = pkKeyHash a0N src tok ast subParamH subArgNode subCnt (depth + 1)
-                    if a0H = 0 then 0 else ((a0H ^^^ ((ast.F5.[o] + 1) * 2654435761)) * 1099511628211)
+                    if a0H = 0 then 0 else phgInternValue ast.Values (-15) ast.Ty.[o].Idx ast.F5.[o] a0H
                 else 0
             | CallKind.ViewSlice | CallKind.ViewOfArray | CallKind.ViewAsRo ->
                 1371784000000 ^^^ (nid + 1)
@@ -516,9 +719,11 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                             if not (pkMagnitudeWithin ns PK_SAFE_LIM) then meta.[0] <- 0
                             else pkAccumLinear lN ns src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
                     else
-                        meta.[0] <- 0
+                        let key = pkStableAtom nid src tok ast ex subParamH subArgNode subCnt
+                        if key <> 0 then pkAddTerm terms meta key scale else meta.[0] <- 0
             | _ ->
-                meta.[0] <- 0
+                let key = pkStableAtom nid src tok ast ex subParamH subArgNode subCnt
+                if key <> 0 then pkAddTerm terms meta key scale else meta.[0] <- 0
         | NodeKind.Call ->
             match toCallKind (ast.F4.[o].Idx) with
             | CallKind.CastInt ->
@@ -610,13 +815,14 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                         meta.[0] <- 0
                 else
                     meta.[0] <- 0
-                if not committed && meta.[0] = 0 && ast.F4.[o].Idx = (int CallKind.User) && ast.F5.[o] >= 0 && ast.Aux.[o] <= -2 then
-                    let khU = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
+                if not committed && meta.[0] = 0 && ast.F4.[o].Idx = int CallKind.User then
+                    let khU = pkStableAtom nid src tok ast ex subParamH subArgNode subCnt
                     if khU <> 0 then
                         meta.[0] <- 1
                         pkAddTerm terms meta khU scale
             | _ ->
-                meta.[0] <- 0
+                let key = pkStableAtom nid src tok ast ex subParamH subArgNode subCnt
+                if key <> 0 then pkAddTerm terms meta key scale else meta.[0] <- 0
         | NodeKind.Var ->
             if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then
                 let v = ast.Aux.[o]
@@ -688,6 +894,9 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                                 meta.[0] <- 0
                         else
                             pkAddTerm terms meta vh scale
+        | NodeKind.If ->
+            let key = pkStableAtom nid src tok ast ex subParamH subArgNode subCnt
+            if key <> 0 then pkAddTerm terms meta key scale else meta.[0] <- 0
         | NodeKind.ArrLength | NodeKind.Qname | NodeKind.Index | NodeKind.Forall | NodeKind.Param | NodeKind.Invariant ->
             let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
             if kh <> 0 then pkAddTerm terms meta kh scale

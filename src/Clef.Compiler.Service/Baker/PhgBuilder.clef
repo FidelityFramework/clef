@@ -54,6 +54,12 @@ let phgIsOwnedHeapCarrierTy (sym: SymStore) (ty: int) : bool =
 let phgIsTrackedEscTy (sym: SymStore) (ty: int) : bool =
     phgIsOwnedHeapCarrierTy sym ty || isAnyViewTy ty
 
+/// A borrowed array still needs its callee's escape summary. Unknown callees
+/// and escaping uses retain the conservative mask.
+/// @spec-rule: rule.memory.no-dynamic-on-heap-free@0222, rule.borrow.no-escape@0168
+let phgTracksParamEscape (sym: SymStore) (ty: int) : bool =
+    phgIsTrackedEscTy sym ty || (isPassingRefTy ty && isAnyArrTyPhg (passingRefElemTy sym ty))
+
 /// True iff every arm pattern of `NodeKind.Match` only tests/destructures the scrutinee (`PatCtor`, `PatWild`, `PatTup`, `PatLit`,
 /// `PatOr` of safe patterns) and NEVER binds the whole scrutinee itself (`PatVar` Bind / `PatAnd`).
 let rec phgPatOnlyDestructures (pid: int) (ast: AstSoA) (depth: int) : bool =
@@ -1321,7 +1327,8 @@ let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pBorrowLets: int
             phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt strSafeB fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
             phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt strSafeB fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.Unary ->
-            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            let safe = if ast.F1.[o].Idx = int TokenKind.Amp then safeProjLeft else 0
+            phgCollectParamEscMask ast.F2.[o].Idx pHashes pBorrowLets pCnt totCnt safe fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.EnumCast ->
             phgCollectParamEscMask ast.F3.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NodeKind.Field ->
@@ -1844,7 +1851,8 @@ let rec phgCollectLocalArrEscMask (nid: int) (cHashes: int array) (cLets: int ar
             phgCollectLocalArrEscMask ast.F2.[o].Idx cHashes cLets cK cCnt strSafeL fnEscMask fnCnt hoInfo src tok ast ex sym outEsc (depth + 1)
             phgCollectLocalArrEscMask ast.F3.[o].Idx cHashes cLets cK cCnt strSafeL fnEscMask fnCnt hoInfo src tok ast ex sym outEsc (depth + 1)
         | NodeKind.Unary ->
-            phgCollectLocalArrEscMask ast.F2.[o].Idx cHashes cLets cK cCnt 0 fnEscMask fnCnt hoInfo src tok ast ex sym outEsc (depth + 1)
+            let safe = if ast.F1.[o].Idx = int TokenKind.Amp then safeProjLeft else 0
+            phgCollectLocalArrEscMask ast.F2.[o].Idx cHashes cLets cK cCnt safe fnEscMask fnCnt hoInfo src tok ast ex sym outEsc (depth + 1)
         | NodeKind.EnumCast ->
             phgCollectLocalArrEscMask ast.F3.[o].Idx cHashes cLets cK cCnt 0 fnEscMask fnCnt hoInfo src tok ast ex sym outEsc (depth + 1)
         | NodeKind.Field ->
@@ -2620,10 +2628,12 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (tok:
     let work : int array = Array.zeroCreate (max 0 astCnt)
     let tail : int array = Array.zeroCreate 1
     uses.Arithmetic.[0] <- 0
+    let mutable armCount = 0
     // Reverse links into the retained prefix may still name the previous suffix.
     // Reindex the retained targets before reusing any suffix storage.
     let mutable i = 0
     while i < startAst do
+        if uses.Kind.[i] = NodeKind.Match then armCount <- armCount + uses.F3.[i].Idx
         uses.FirstCaller.[i] <- -1
         uses.FirstWrite.[i] <- -1
         uses.DirectCalls.[i] <- 0
@@ -2641,6 +2651,7 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (tok:
     while i < astCnt do
         // The frontend resolved the sealed member. Seed its signature
         // alongside the implementation so nested calls share effect facts.
+        if uses.Kind.[i] = NodeKind.Match then armCount <- armCount + uses.F3.[i].Idx
         let owner = if ast.Kind.[i] = NodeKind.SigElem then uses.Owner.[i] else -1
         uses.Owner.[i] <- -1
         uses.Target.[i] <- -1
@@ -2665,6 +2676,10 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (tok:
         if owner >= 0 && owner < fnCnt then
             phgAttach i (-1) (i + 1) owner true ast nodes work tail
         i <- i + 1
+    if astCnt >= 0 && armCount >= 0 then
+        sym.Matches.Current <- phgMatchFlow astCnt armCount
+    else
+        sym.Journal.State.[7] <- 1
     let mutable root = startFn
     while root < fnCnt do
         let dn = fns.DeclNode.[root]
@@ -3702,6 +3717,8 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
     sym.Writes.GlobalRoots <- globals
     sym.Writes.GlobalCount <- 0
     let mutable valueHead = -1
+    let flow = sym.Matches.Current
+    let mutable armRow = 0
     let mutable site = 0
     while site < astCnt do
         let id = site + 1
@@ -3709,6 +3726,29 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         // Count resolved PHG calls. Transparent bindings retain the target,
         // while partial applications and other value uses open the set.
         let kind = ast.Kind.[site]
+        if kind = NodeKind.Match then
+            let first = ast.F2.[site].Idx
+            let count = ast.F3.[site].Idx
+            flow.Slot.[site] <- armRow
+            let mutable pos = count
+            let mutable nextGuard = -1
+            while pos > 0 do
+                decreases pos
+                pos <- pos - 1
+                let row = armRow + pos
+                let arm = ex.[first + pos]
+                flow.Slot.[arm] <- row
+                flow.MatchSite.[row] <- site
+                flow.Previous.[row] <- if pos > 0 then ex.[first + pos - 1] else -1
+                flow.Arm.[row] <- arm
+                flow.Pattern.[row] <- ast.F1.[arm].Idx
+                flow.Guard.[row] <- ast.F2.[arm].Idx
+                flow.Selected.[row] <- ast.F3.[arm].Idx
+                flow.Rejected.[row] <- if pos + 1 < count then ex.[first + pos + 1] else -1
+                flow.NextGuard.[row] <- nextGuard
+                if flow.Guard.[row] >= 0 then nextGuard <- flow.Guard.[row]
+                flow.FirstGuard.[row] <- nextGuard
+            armRow <- armRow + count
         let direct = kind = NodeKind.Call && (ast.F4.[site].Idx = int CallKind.User || ast.F4.[site].Idx = int CallKind.FnLambda)
         let valueRef = (kind = NodeKind.Var && ast.F4.[site].Idx = int VarKind.FnRef) ||
                        (kind = NodeKind.Field && ast.F4.[site].Idx = int FieldKind.ModFnRef)
@@ -3810,6 +3850,41 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         while caller >= startAst do
             phgJoinStorage storage ast sym.Journal caller changed delta
             caller <- ast.NextCaller.[caller]
+    // Each guard indexes its scalar writes through WriteStart/WriteCount.
+    // Definition and FirstWrite give the reverse path from a cell to its
+    // guards. The closed mask also includes indirect, field and index effects.
+    // @spec-rule: rule.saturation.dependencies@0239, rule.saturation.delta@0239
+    let mutable row = 0
+    let mutable version = 0
+    while row < armRow && row < flow.Arm.Length do
+        invariant (row >= 0)
+        decreases (armRow - row)
+        let guard = flow.Guard.[row]
+        let arm = flow.Arm.[row]
+        if flow.Previous.[row] < 0 then version <- 0
+        flow.Incoming.[row] <- version
+        if guard >= 0 then
+            flow.Effects.[row] <- ast.StorageEffects.[guard]
+            let post = phgGuardVersion flow row
+            if sym.Journal.State.[0] <> 0 then
+                phgRecord sym.Journal PhgInference.GuardFlow arm guard flow.Selected.[row] flow.Rejected.[row]
+                phgRecord sym.Journal PhgInference.GuardVersion arm guard version post
+                let firstWrite = ast.WriteStart.[guard]
+                let writeCount = ast.WriteCount.[guard]
+                if firstWrite < 0 || writeCount < 0 || firstWrite > ast.WriteSites.Length - writeCount then
+                    sym.Journal.State.[7] <- 1
+                else
+                    let mutable wi = 0
+                    while wi < writeCount do
+                        invariant (wi >= 0 && wi <= writeCount)
+                        decreases (writeCount - wi)
+                        let write = ast.WriteSites.[firstWrite + wi]
+                        if write < 0 || write >= ast.Definition.Length then sym.Journal.State.[7] <- 1
+                        else phgRecord sym.Journal PhgInference.GuardWrite arm write guard ast.Definition.[write].Idx
+                        wi <- wi + 1
+            if post <> version then version <- arm + 1
+        row <- row + 1
+    if row <> armRow then sym.Journal.State.[7] <- 1
     while valueHead >= 0 do
         let call = valueHead
         valueHead <- -1 - ast.ValueArgs.[call]
@@ -3917,7 +3992,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 let mutable pi = 0
                 while pi < pCnt do
                     let pn = ex.[pStart + pi]
-                    if pn < 0 || not (phgIsTrackedEscTy sym ast.Ty.[pn].Idx) then
+                    if pn < 0 || not (phgTracksParamEscape sym ast.Ty.[pn].Idx) then
                         m <- m ||| (1 <<< pi)
                     pi <- pi + 1
                 fnEscMask.[fni0] <- m
@@ -3950,7 +4025,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                         if ((oldM >>> pi) &&& 1) = 0 then
                             let pn = ex.[pStart + pi]
                             let pnt = ast.F1.[pn].Idx
-                            if pnt < 0 || not (phgIsTrackedEscTy sym ast.Ty.[pn].Idx) then
+                            if pnt < 0 || not (phgTracksParamEscape sym ast.Ty.[pn].Idx) then
                                 pHashes.[pi] <- 0
                                 initM <- initM ||| (1 <<< pi)
                             else
