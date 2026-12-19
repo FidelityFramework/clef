@@ -5821,7 +5821,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                         let pLa1 = curTok st
                         let akLa1 = accessModKindAt src tok pLa1
                         let nkLa1 = tokKind tok (pLa1 + 1)
-                        if akLa1 <> 0 && (nkLa1 = (int TokenKind.Ident) || nkLa1 = (int TokenKind.Rec)) then
+                        if akLa1 <> 0 && (nkLa1 = (int TokenKind.Ident) || nkLa1 = (int TokenKind.Rec) || nkLa1 = (int TokenKind.Mutable)) then
                             let _ = advance tok st
                             if akLa1 = 1 then letAccFlag <- int FnFlag.Private
                             elif akLa1 = 2 then letAccFlag <- int FnFlag.Internal
@@ -5864,6 +5864,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                                 let _ = advance tok st
                                 if akLa2 = 1 then letAccFlag <- int FnFlag.Private
                                 elif akLa2 = 2 then letAccFlag <- int FnFlag.Internal
+                        let mutTok = if curKind tok st = int TokenKind.Mutable then advance tok st else -1
                         let mutable nameTok = -1
                         let mutable opDefFlags = 0
                         let mutable apCaseStart = 0
@@ -5914,6 +5915,9 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                             pushStk stk st pNode
                         let pCnt = st.[(stSlotIdx StateSlot.StkTop)] - pBase
                         let pStart = flushStkToEx stk ex st pBase
+                        if mutTok >= 0 && (pCnt <> 0 || hdrOut.[1] <> 0 || opDefFlags <> 0 || apCaseCnt <> 0) then
+                            let _ = recordParseErrAst ast (tokStart tok mutTok) (tokLen tok mutTok) (int DiagKind.SyntaxExpr) st
+                            ()
                         let mutable retTyNode = -1
                         if curKind tok st = (int TokenKind.Colon) then
                             let _ = advance tok st
@@ -5945,6 +5949,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                             ||| (if isInlineDecl <> 0 && isRec = 0 then (int FnFlag.Inline) else 0)
                             ||| opDefFlags
                             ||| (if pCnt = 0 && isDirectEagerExpr bodyNode ast ex 0 then (int FnFlag.Eager) else 0)
+                            ||| (if mutTok >= 0 then int FnFlag.ModuleMutable else 0)
                             ||| letAccFlag
                         let d = allocAst ast st (int NodeKind.DeclFn) nameTok pStart pCnt retTyNode bodyNode
                         ast.Ty.[d] <- nodeIndex (if jsMetaTok >= 0 then jsMetaTok + 1 else 0)

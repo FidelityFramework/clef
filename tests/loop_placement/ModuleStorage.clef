@@ -1,0 +1,39 @@
+module ModuleStorage
+
+/// @spec-test: rule.mutable-variable.initial-value@0040, rule.mutable-storage.read@0040, rule.mutable-storage.reads-same-value@0040
+let mutable count = 1
+let private mutable starts : int = 0
+
+let start () : int =
+    starts <- starts + 1
+    10
+
+/// @spec-test: rule.startup.lazy-by-default@0206, rule.placement.general-four-point-lattice@0225, rule.memory.deterministic-region-lifecycle@0222
+let mutable total = start ()
+
+module Counter =
+    let mutable value : int = 2
+    let read () : int = value
+
+/// @spec-test: rule.assignment.demand@0040, rule.assignment.same-type@0040, rule.assignment.type-is-unit@0040
+let tick () : int =
+    count <- count + 1
+    count
+
+let shadow () : int =
+    let mutable count = 40
+    count <- count + 2
+    count
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    let before = count
+    let a = tick ()
+    let b = tick ()
+    let lazyBefore = starts
+    total <- total + 2
+    let first = Counter.read ()
+    Counter.value <- 9
+    if before = 1 && a = 2 && b = 3 && shadow () = 42 && count = 3 &&
+       first = 2 && Counter.read () = 9 && Counter.value = 9 &&
+       lazyBefore = 0 && total = 12 && starts = 1 then 0 else 1

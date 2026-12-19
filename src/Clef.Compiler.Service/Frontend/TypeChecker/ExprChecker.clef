@@ -1006,6 +1006,80 @@ let tcErasedBackEdge (target: int) (ast: AstSoA) (sym: SymStore) (st: int array)
     hit
 
 
+/// @spec-rule: rule.mutable-storage.read@0040, rule.mutable-storage.reads-same-value@0040, rule.ref-cell.deref@0207
+let tcReadModuleCell (o: int) (elemTy: int) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    if o >= 0 && o < ast.Kind.Length then
+        let fi = ast.F5.[o]
+        if fi >= 0 && fi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.ModuleMutable then
+            let cellTy = internRefRecType elemTy sym st
+            if isRefRecTy sym cellTy then
+                let cell = allocAst ast st (int ast.Kind.[o]) ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx fi
+                ast.Ty.[cell] <- nodeIndex cellTy
+                ast.Aux.[cell] <- ast.Aux.[o]
+                ast.Definition.[cell] <- ast.Definition.[o]
+                ast.Kind.[o] <- NodeKind.Field
+                ast.F1.[o] <- nodeIndex cell
+                ast.F2.[o] <- nodeIndex (-1)
+                ast.F3.[o] <- nodeIndex 0
+                ast.F4.[o] <- nodeIndex (int FieldKind.RecordField)
+                ast.F5.[o] <- 0
+                ast.Aux.[o] <- 0
+            else
+                st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+
+/// @spec-rule: rule.scope.innermost@0046, rule.assignment.mutable-only@0061
+let tcModuleStoreTarget (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    let lhs = ast.F1.[o].Idx
+    let mutable fi = -1
+    if ast.Kind.[o] = NodeKind.AssignVar then
+        if lhs >= 0 && lhs < tok.Kind.Length && findLocal src sym st (tokStart tok lhs) (tokLen tok lhs) < 0 then
+            fi <- findFn src sym st (tokStart tok lhs) (tokLen tok lhs)
+    elif lhs >= 0 && lhs < ast.Kind.Length && ast.Kind.[lhs] = NodeKind.Var then
+        let mt = ast.F1.[lhs].Idx
+        let ft = ast.F2.[o].Idx
+        if mt >= 0 && mt < tok.Kind.Length && ft >= 0 && ft < tok.Kind.Length && findLocal src sym st (tokStart tok mt) (tokLen tok mt) < 0 then
+            let mid = findMod src sym st (tokStart tok mt) (tokLen tok mt)
+            if mid >= 0 then fi <- findFnInMod src sym st mid (tokStart tok ft) (tokLen tok ft)
+    if fi >= 0 && fi < sym.Core.Fn.ParamCnt.Length && sym.Core.Fn.ParamCnt.[fi] = 0 then fi else -1
+
+/// Resolve the left side through ordinary name lookup so signatures and access modifiers still apply.
+/// @spec-rule: rule.assignment.demand@0040, rule.assignment.type-is-unit@0040, rule.assignment.same-type@0040, rule.assignment.mutable-only@0061, rule.contract.pure@0031
+/// @spec-diag: CLEF3049@0183, CLEF4029@0180, CLEF5003@0031
+let tcStoreModuleCell (o: int) (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
+    let qualified = ast.Kind.[o] = NodeKind.AssignField
+    let ti = if qualified then ast.F2.[o].Idx else ast.F1.[o].Idx
+    let rhs = if qualified then ast.F3.[o].Idx else ast.F2.[o].Idx
+    let off = tokStart tok ti
+    let len = tokLen tok ti
+    if st.[stSlotIdx StateSlot.InContract] >= int ContractTier.Proof && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+        reportOblDiagAt "CCS8480 [ContractImpureExpression]: module assignment is forbidden inside erased contracts" off len (int DiagKind.ContractImpure) sym st
+    let target =
+        if qualified then allocAst ast st (int NodeKind.Field) ast.F1.[o].Idx ti 0 0 0
+        else allocAst ast st (int NodeKind.Var) ti 0 0 0 0
+    let elemTy = checkExpr target (int PrimType.Unknown) src tok ast ex sym strBuf st
+    let rhsTy = checkExpr rhs elemTy src tok ast ex sym strBuf st
+    let cell = ast.F1.[target].Idx
+    if not (hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.ModuleMutable) then
+        recordTypeDiag off len (int DiagKind.ModuleAssignmentImmutable) sym st
+    elif ast.Kind.[target] <> NodeKind.Field || ast.F2.[target].Idx <> -1 || cell < 0 || cell >= ast.Kind.Length || ast.F5.[cell] <> fi || not (isRefRecTy sym ast.Ty.[cell].Idx) then
+        recordTypeDiag off len (int DiagKind.UndefIdent) sym st
+    else
+        if not (tcTypesTupleCompat elemTy rhsTy false sym 0) && not (sameAccessFamily elemTy rhsTy) then
+            recordTypeDiag off len (int DiagKind.ModuleAssignmentType) sym st
+        else
+            checkAccessCompat elemTy rhsTy off len sym st
+        tcCheckNoCopyImplicit rhs rhsTy off len ast sym st
+        if rhsTy >= int TypeRange.FnBase && rhsTy < int TypeRange.TvarBase then
+            tcMarkEscapeExpr rhs ast ex sym st 0
+        noteBoxNeed sym elemTy st
+        ast.Kind.[o] <- NodeKind.AssignField
+        ast.F1.[o] <- nodeIndex cell
+        ast.F2.[o] <- nodeIndex (-1)
+        ast.F3.[o] <- nodeIndex rhs
+        ast.F4.[o] <- nodeIndex 0
+        ast.F5.[o] <- elemTy
+        ast.Aux.[o] <- ti
+
 /// @spec-rule: rule.literal.octet.character-type@0084, rule.type-application.adjacent@0122, rule.type-application.listed-only@0122, rule.type-application.argument-count@0122, rule.inline.operand-generic@0123, rule.inline.requirement-carries@0123, rule.inline.not-recursive@0137, rule.active-pattern.single-case@0141, rule.active-pattern.partial@0141, rule.active-pattern.multi-case@0141, rule.active-pattern.must-be-pure@0141, rule.member.instance.call@0146, rule.member.static.call@0146, rule.member.no-field-or-case-clash@0146, rule.member.names-differ@0146, rule.operator-member.binary@0151, rule.operator-member.unary@0151, rule.operator-member.excluded@0152, rule.operator-member.lookup@0151, rule.operator-member.unambiguous@0151, rule.custom-equality.defines-eq@0152, rule.custom-equality.member-required@0152, rule.custom-equality.semantics@0152, rule.custom-comparison.member-required@0152, rule.custom-comparison.semantics@0152, rule.custom-comparison.supplies-equality@0152, rule.comparison-traits.valid-combinations@0152, rule.member-constraint.direct-call@0153, rule.member-constraint.with-closed-set@0153, rule.member.positional-arguments@0218, rule.member.generic-parameters@0218, rule.prefix-operator.is-application@0158, rule.prefix-operator.precedence@0158
 /// @spec-diag: CLEF3030@0153, CLEF4009@0152, CLEF4010@0152, CLEF4025@0122, CLEF4026@0122, CLEF4027@0137, CLEF4037@0151, CLEF4038@0152, CLEF4042@0141
 /// @spec-rule: rule.contracts.position-permitted@0012, rule.type.expression-has-one@0023, rule.numeric.kind-mismatch@0024, rule.numeric.measure-mismatch@0024, rule.conditional.condition-is-boolean@0030, rule.match.arms-same-type@0030, rule.contract.pure@0031, rule.sequential.first-is-unit@0031, rule.check.not-in-contract@0034, rule.application.function-type@0036, rule.recursive.decreases-in-contract@0037, rule.assignment.same-type@0040, rule.scope.name-used-in-scope@0046, rule.record-expression.complete@0051, rule.field-access.field-exists@0051, rule.field-assignment.mutable-only@0055, rule.array-expression.element-type@0060, rule.assignment.mutable-only@0061, rule.element-assignment.mutable-only@0062, rule.interpolated-string.hole-type@0182, rule.recursive.instantiation-not-growing@0121, rule.access-kind.read-permitted@0145, rule.access-kind.write-permitted@0145, rule.access-kind.narrowing-only@0145, rule.signature.abstract-type.opaque@0162, rule.ce.no-ambiguity@0164, rule.ce.type-directed-dispatch@0164, rule.arena.alloc-zero-inhabited@0167, rule.js-boundary.no-subsumption-or-ops@0180, rule.tensor-symmetry.immutable-packed@0204, rule.attribute.must-use@0211
@@ -1239,7 +1313,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     ui <- ui + 1
             st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
             ty <- lastTy
+        | NodeKind.AssignVar | NodeKind.AssignField ->
+            let fi = tcModuleStoreTarget o src tok ast sym st
+            if fi >= 0 then
+                tcStoreModuleCell o fi src tok ast ex sym strBuf st
+                ty <- int PrimType.Unit
+            else ty <- tcCheckExprCore nid expectedTy src tok ast ex sym strBuf st
         | _ -> ty <- tcCheckExprCore nid expectedTy src tok ast ex sym strBuf st
+        if (ast.Kind.[o] = NodeKind.Var && ast.F4.[o].Idx = int VarKind.ZeroArgFn) ||
+           (ast.Kind.[o] = NodeKind.Field && ast.F4.[o].Idx = int FieldKind.ModZeroArgFn) then
+            tcReadModuleCell o ty ast sym st
         if expectedTy <> ty && naIsNamedTy sym expectedTy && naIsNamedTy sym ty then
             // RFC 0014: axis / layout settlement against the declared signal or tensor type (CCS8560 / CCS8040).
             ty <- naSettleAt o expectedTy ty src tok ast ex sym st

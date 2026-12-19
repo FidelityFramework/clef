@@ -633,6 +633,35 @@ let rec tcFenceOpenDecls (dStart: int) (dCnt: int) (userOff: int) (rem: int) (sr
 let tcFenceRuntimeModules (dStart: int) (dCnt: int) (userOff: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     tcFenceOpenDecls dStart dCnt userOff ast.Kind.Length src tok ast ex sym st
 
+/// Preserve the declared value type for signature checking, then memoize one cell per binding.
+/// @spec-rule: rule.startup.lazy-by-default@0206, rule.mutable-variable.initial-value@0040, rule.ref-cell.initial-value@0207
+let tcMaterializeModuleCells (first: int) (limit: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let fns = sym.Core.Fn
+    let mutable fi = if first <= limit then first else limit
+    while fi < limit do
+        invariant (fi <= limit)
+        decreases (limit - fi)
+        if fi >= 0 && fi < fns.Flags.Length && hasFnFlag fns.Flags.[fi] FnFlag.ModuleMutable then
+            let dn = fns.DeclNode.[fi]
+            let pos = st.[stSlotIdx StateSlot.ExCnt]
+            let elemTy = fns.RetTy.[fi]
+            let cellTy = internRefRecType elemTy sym st
+            if dn >= 0 && dn < ast.Kind.Length && pos >= 0 && pos <= ex.Length - 2 && isRefRecTy sym cellTy then
+                let initN = ast.F5.[dn]
+                tcCheckNoCopyImplicit initN elemTy fns.NameOff.[fi] fns.NameLen.[fi] ast sym st
+                ex.[pos] <- -1
+                ex.[pos + 1] <- initN
+                st.[stSlotIdx StateSlot.ExCnt] <- pos + 2
+                let cell = allocAst ast st (int NodeKind.Record) (-1) pos 1 (cellTy - int TypeRange.RecBase) ast.F1.[dn].Idx
+                ast.Ty.[cell] <- nodeIndex cellTy
+                ast.Aux.[cell] <- fi + 1
+                ast.F5.[dn] <- cell
+                fns.RetTy.[fi] <- cellTy
+                noteBoxNeed sym elemTy st
+            else
+                st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+        fi <- fi + 1
+
 /// @spec-rule: rule.contracts.position-permitted@0012, rule.module.strict-file-order@0160, rule.signature.conformance@0162, rule.signature.hides-unlisted@0162, rule.module.do.unit-type@0163
 /// @spec-diag: CLEF3049@0183, CLEF3050@0132, CLEF4002@0150, CLEF4018@0163, CLEF5002@0159, CLEF5006@0159, CLEF6012@0162
 let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
@@ -2498,6 +2527,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         invFixIter <- invFixIter + 1
     // Enforce polarized untrusted foreign/JS boundary checks on invariant-bearing types (RFC 0006 §3.2 #6, CCS8489)
     tcCheckForeignInvBoundaries ast ex sym st
+    tcMaterializeModuleCells fnSkip origFnCnt ast ex sym st
     // Phase A actor / continuation / supervision checks (CLEF7009, CLEF7010, CLEF7045, CCS8364-CCS8375) over the typed bodies.
     if not isSuffix then
         acySettleRpcWaits src tok ast ex sym st

@@ -3549,6 +3549,7 @@ let preparePhgAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
     userAstCnt
 
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
+/// @spec-rule: rule.placement.general-four-point-lattice@0225
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.borrow.no-escape@0168, rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225, rule.element-assignment.partial@0062, rule.range.step-required@0183
 /// @spec-diag: CLEF7003@0235, CLEF7027@0223
 let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
@@ -3912,9 +3913,14 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
         // Region lifetime marker for arena/stack/heap allocations (records, arrays, comprehensions)
         if k = (int NodeKind.Record) then
             hasAnyArrZero <- true
+            let owner = ast.Aux.[ao] - 1
+            let decl = if owner >= 0 && owner < _sFn.Flags.Length && hasFnFlag _sFn.Flags.[owner] FnFlag.ModuleMutable then _sFn.DeclNode.[owner] else -1
+            let globalCell = decl >= 0 && decl < astCnt && ast.F5.[decl] = ao
+            let placement = if globalCell then PlacementKind.Static else PlacementKind.Arena
             if nid < phgNodes.Ana.Plc.Length then
-                phgNodes.Ana.Plc.[nid] <- PlacementKind.Arena
-            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RegionLifetime) (int ObligationStatus.Static) 0 0 (int PlacementKind.Arena)
+                phgNodes.Ana.Plc.[nid] <- placement
+            if globalCell && nid < phgNodes.Ana.Esc.Length then phgNodes.Ana.Esc.[nid] <- EscapeKind.Global
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RegionLifetime) (int ObligationStatus.Static) 0 0 (int placement)
             ()
         elif k = (int NodeKind.ArrLit) then
             let isFlashOrEmpty = ast.F2.[ao].Idx = 0 || hasArrFlag ast.Aux.[ao] ArrFlag.ConstFlash
