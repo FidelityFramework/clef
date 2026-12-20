@@ -2404,6 +2404,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ccCheckDefinedness predN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0
                 ccCheckExpr predN ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                 let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                phgRecord sym.Journal PhgInference.LoopEntry o invN predN outc
                 if outc = (int ProofOutcome.Proved) then
                     invCtIdx.[ii] <- phgAddContract phgHdr phgCts ownerNid (invN + 1) (predN + 1) (-1) (int ContractKind.Invariant) (int ContractDischarge.Proved) 0 (-1)
                 elif outc = (int ProofOutcome.Refuted) then
@@ -2794,6 +2795,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         ccCheckDefinedness predN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0
                         ccCheckExpr predN ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                         let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                        phgRecord sym.Journal PhgInference.RangeEntry o invN predN outc
                         if outc = (int ProofOutcome.Proved) then
                             forInvCtIdx.[ii] <- phgAddContract phgHdr phgCts ownerNid (invN + 1) (predN + 1) (-1) (int ContractKind.Invariant) (int ContractDischarge.Proved) 0 (-1)
                         elif outc = (int ProofOutcome.Refuted) then

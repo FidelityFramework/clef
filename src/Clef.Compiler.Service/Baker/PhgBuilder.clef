@@ -4280,10 +4280,31 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             let bodyWrites = ast.StorageEffects.[body] >>> STORAGE_WRITE_SHIFT
             loops.HeadWrites.[loopRow] <- headWrites
             loops.BodyWrites.[loopRow] <- bodyWrites
-            if loopSite >= startAst then
+            if loopSite >= startAst && sym.Journal.State.[0] <> 0 then
                 phgRecord sym.Journal PhgInference.LoopHead loopSite first headWrites body
                 phgRecord sym.Journal PhgInference.LoopBody loopSite body bodyWrites first
                 if last >= 0 then phgRecord sym.Journal PhgInference.LoopStride loopSite last step body
+                // Name the actual write and its binder in each transition.
+                let mutable role = 0
+                while role < 4 do
+                    invariant (0 <= role && role <= 4)
+                    decreases (4 - role)
+                    let region = if role = 0 then first elif role = 1 then step elif role = 2 then last else body
+                    if region >= 0 then
+                        let start = ast.WriteStart.[region]
+                        let count = ast.WriteCount.[region]
+                        if start < 0 || count < 0 || start > ast.WriteSites.Length - count then
+                            sym.Journal.State.[7] <- 1
+                        else
+                            let mutable wi = 0
+                            while wi < count do
+                                invariant (0 <= wi && wi <= count)
+                                decreases (count - wi)
+                                let write = ast.WriteSites.[start + wi]
+                                if write < 0 || write >= ast.Definition.Length then sym.Journal.State.[7] <- 1
+                                else phgRecord sym.Journal PhgInference.LoopWrite loopSite write region ast.Definition.[write].Idx
+                                wi <- wi + 1
+                    role <- role + 1
     // Close the right operand's write set only after caller and child deltas.
     // An unchanged version shares the entry value, a writing successor owns
     // the version indexed by that operand. The bypass retains the entry value.
