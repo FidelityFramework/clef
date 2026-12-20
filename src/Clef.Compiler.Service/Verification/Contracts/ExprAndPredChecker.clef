@@ -486,6 +486,35 @@ let ccMatchBinderBounds (pat: int) (key: int) (src: int array) (tok: TokenSoA) (
             if feHasHi fv row <> 0 then feAddHi fEnv fMeta key fv.Hi.[row]
             if feNeq0 fv row = 1 then feAddNeq0 fEnv fMeta key
 
+/// Bound each nonnegative term before normalizing an arena balance. A
+/// branch-local premise about a request cannot justify a capacity term
+/// on the other paths. Use the carrier limit even outside the solver's
+/// smaller coefficient envelope.
+/// @spec-rule: rule.width-inference.unbounded-refused@0170, rule.width-inference.no-silent-overflow@0234, rule.arena.alloc-capacity-required@0223
+let rec ccArenaUpper (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (bounds: int array) (left: int) : int =
+    require (left >= 0 && bounds.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    ensure fun r -> r >= -1
+    decreases left
+    if left = 0 || node < 0 || node >= ast.Kind.Length then -1
+    elif ast.Kind.[node] = NodeKind.TyAnnot then
+        ccArenaUpper ast.F1.[node].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool bounds (left - 1)
+    else
+        let op = if ast.Kind.[node] = NodeKind.Binop then ast.F1.[node].Idx else -1
+        if op = int TokenKind.Plus || op = int TokenKind.Star then
+            let x = ccArenaUpper ast.F2.[node].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool bounds (left - 1)
+            let y = ccArenaUpper ast.F3.[node].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool bounds (left - 1)
+            if x < 0 || y < 0 || ccIntegerOverflows op false x y then -1
+            else
+                let value = if op = int TokenKind.Plus then x + y else x * y
+                if value >= 0 then value else -1
+        else
+            ccEvalArithJoined node src tok ast ex sym st fEnv relEnv fMeta ccPool bounds 0
+            if bounds.[abSlot ArithBoundSlot.HasLo] <> 0 && bounds.[abSlot ArithBoundSlot.Lo] >= 0 &&
+               bounds.[abSlot ArithBoundSlot.HasHi] <> 0 && bounds.[abSlot ArithBoundSlot.Hi] >= bounds.[abSlot ArithBoundSlot.Lo] then
+                let hi = bounds.[abSlot ArithBoundSlot.Hi]
+                if hi >= 0 then hi else -1
+            else -1
+
 /// @spec-rule: rule.match.first-arm-selected@0030, rule.match.other-arms-not-evaluated@0030, rule.pattern-guard.not-before-pattern@0030, rule.premise.arm.pattern-matched@0033, rule.premise.arm.guard-true@0033, rule.premise.arm.earlier-not-selected@0033, rule.saturation.closure@0239
 /// @spec-rule: rule.require.obligation@0038, rule.require.premise@0038, rule.ensure.premise@0038, rule.prove.obligation@0039, rule.prove.premise@0039, rule.prove.in-expression-position@0039, rule.lemma.only-in-prove@0039, rule.require.predicate-not-in-executable@0039, rule.prove-let.not-in-executable@0011, rule.require-let.not-in-executable@0011, rule.check.obligation@0034, rule.check.backstopped@0034, rule.check.elided-gives-then-branch@0034, rule.decreases.not-negative@0038, rule.decreases.smaller@0038, rule.decreases.in-loop-preamble@0041, rule.decreases.loop.not-negative@0041, rule.decreases.loop.smaller@0041, rule.invariant.in-loop-preamble@0012, rule.invariant.while.obligation-entry@0041, rule.invariant.while.obligation-step@0041, rule.invariant.while.premise@0041, rule.invariant.for.range.obligation-entry@0041, rule.invariant.for.range.obligation-step@0041, rule.invariant.for.range.premise-body@0041, rule.invariant.for.range.premise-after@0041, rule.for.range.premise@0041, rule.while.premise-after@0041, rule.range.step-required@0183, rule.division.required@0044, rule.shift.required@0050, rule.index.required@0062, rule.element-assignment.partial@0062, rule.slice.required@0067, rule.shortcut.and@0030, rule.shortcut.or@0030, rule.premise.definition@0035, rule.mutable-storage.reads-same-value@0040, rule.match.partial-unless-exhaustive@0043, rule.match.required@0043, rule.enumeration.open@0057, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.proved.guard-elided@0013, rule.enforcement.hybrid.backstopped.unknown.accepted@0013, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013
 /// @spec-diag: CLEF5001@0231, CLEF5002@0159, CLEF5004@0032, CLEF5005@0037, CLEF3064@0233
@@ -3418,8 +3447,17 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             if countArg >= 0 && aCnt > countArg then
                 let length = ex.[aStart + countArg]
                 let bounds : int array = Array.zeroCreate 8
-                ccEvalArithJoined length src tok ast ex sym st fEnv relEnv fMeta ccPool bounds 0
-                if bounds.[abSlot ArithBoundSlot.HasLo] <> 0 && bounds.[abSlot ArithBoundSlot.Lo] >= 0 then
+                let creation = ck = int CallKind.ArenaCreate || ck = int CallKind.ArenaCreateWithFloor
+                let hi =
+                    if creation then ccArenaUpper length src tok ast ex sym st fEnv relEnv fMeta ccPool bounds ast.Kind.Length
+                    else
+                        ccEvalArithJoined length src tok ast ex sym st fEnv relEnv fMeta ccPool bounds 0
+                        if bounds.[abSlot ArithBoundSlot.HasHi] <> 0 then bounds.[abSlot ArithBoundSlot.Hi] else -1
+                let ge0 = if creation then hi >= 0 else bounds.[abSlot ArithBoundSlot.HasLo] <> 0 && bounds.[abSlot ArithBoundSlot.Lo] >= 0
+                if countArg = 1 || creation then
+                    let ob = ccCondFindOblIdx (nid + 1) (int ObligationKind.RangeBounds) phgHdr phgObs
+                    phgJoinIndexRange phgObs ob (if ge0 then 1 else 2) hi
+                if ge0 then
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.RangeBounds) (int ObligationStatus.Static) phgHdr phgObs
             if ck = (int CallKind.ArrInit) && aCnt >= 2 then
                 let nArg = ex.[aStart]
@@ -4911,7 +4949,9 @@ let ccTryIndexRwRule (ccPool: CcPoolStore) (lhsN: int) (rhsN: int) (pStart: int)
                             actCnt <- actCnt + 1
                         ai <- ai + 1
                     let rwCnt = ccPool.Raw.[(ccPoolSlot CcPoolRegion.RwCnt)]
-                    if rwCnt >= 0 then
+                    if rwCnt >= CC_INDEX_MAX_ROWS || rwCnt > ccPool.Rw.[0].Head.LhsN.Length then
+                        ccPool.Raw.[ccPoolSlot CcPoolRegion.CondEdgeOvf] <- 1
+                    elif rwCnt >= 0 then
                         let rw = ccRwReserve ccPool.Rw rwCnt
                         rw.Head.LhsN.[rwCnt] <- rLhs
                         rw.Head.RhsN.[rwCnt] <- rRhs

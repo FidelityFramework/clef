@@ -63,7 +63,10 @@ type WsProjSoA : struct(alignment = CacheLine) =
       ErrCnt: View<NodeIndex> }
     invariant (FileCnt.Length = FileStart.Length && DepStart.Length = FileStart.Length && DepCnt.Length = FileStart.Length && NodeCnt.Length = FileStart.Length && ObCnt.Length = FileStart.Length && ViolCnt.Length = FileStart.Length && ErrCnt.Length = FileStart.Length)
 
+let literal WS_PROJECT_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 4 - 8
+
 let wsProjSoaCreate (cap: int) : WsProjSoA =
+    require (cap <= WS_PROJECT_MAX_ROWS)
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * 4 + 32)
     let c0 : View<NodeIndex> = Arena.alloc a n; let c1 : View<NodeIndex> = Arena.alloc a n; let c2 : View<NodeIndex> = Arena.alloc a n; let c3 : View<NodeIndex> = Arena.alloc a n
@@ -77,7 +80,10 @@ type WsFileSoA : struct(alignment = CacheLine) =
       ViolCnt: View<NodeIndex> }
     invariant (WarnCnt.Length = ErrCnt.Length && ObCnt.Length = ErrCnt.Length && ViolCnt.Length = ErrCnt.Length && View.disjoint ErrCnt WarnCnt && View.disjoint ErrCnt ObCnt && View.disjoint ErrCnt ViolCnt && View.disjoint WarnCnt ObCnt && View.disjoint WarnCnt ViolCnt && View.disjoint ObCnt ViolCnt)
 
+let literal WS_FILE_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 2 - 8
+
 let wsFileSoaCreate (cap: int) : WsFileSoA =
+    require (cap <= WS_FILE_MAX_ROWS)
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * 2 + 32)
     let c0 : View<NodeIndex> = Arena.alloc a n; let c1 : View<NodeIndex> = Arena.alloc a n; let c2 : View<NodeIndex> = Arena.alloc a n; let c3 : View<NodeIndex> = Arena.alloc a n
@@ -89,7 +95,10 @@ type LspOpenSoA : struct(alignment = CacheLine) =
       Cap: View<SourceOffset> }
     invariant (Len.Length = Off.Length && Cap.Length = Off.Length && View.disjoint Off Len && View.disjoint Off Cap && View.disjoint Len Cap)
 
+let literal LSP_OPEN_MAX_ROWS = (ARENA_MAX_WORDS - 24) / 2 - 8
+
 let lspOpenSoaCreate (cap: int) : LspOpenSoA =
+    require (cap <= LSP_OPEN_MAX_ROWS)
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * 2 + 24)
     let c0 : View<SourceOffset> = Arena.alloc a n; let c1 : View<SourceOffset> = Arena.alloc a n; let c2 : View<SourceOffset> = Arena.alloc a n

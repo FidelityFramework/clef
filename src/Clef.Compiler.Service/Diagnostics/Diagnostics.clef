@@ -310,6 +310,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.EnumConstantTwice -> "CLEF4019"
     | DiagKind.EnumConstantValue -> "CLEF4020"
     | DiagKind.EnumConstantUndefined -> "CLEF4021"
+    | DiagKind.LiteralNotConstant -> "CLEF4015"
     | DiagKind.InvalidEntryPoint -> "CLEF6010"
     | DiagKind.EntryModeConflict -> "CLEF6011"
     | DiagKind.CyclicMeasureAbbreviation -> "CLEF3052"
@@ -473,8 +474,8 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.LemmaTotal -> "LemmaNotTotal"
     | DiagKind.DecreasesWf -> "DecreasesNotWellFounded"
     | DiagKind.RangeOverflow -> "RangeOverflow"
-    | DiagKind.AbiRangeOverflow -> "AbiRangeOverflow"
-    | DiagKind.AbiRangeUnbounded -> "AbiRangeUnbounded"
+    | DiagKind.AbiRangeOverflow -> if aux = PROOF_ARENA_SIZE then "ArenaSizeOverflow" else "AbiRangeOverflow"
+    | DiagKind.AbiRangeUnbounded -> if aux = PROOF_ARENA_SIZE then "ArenaSizeUnbounded" else "AbiRangeUnbounded"
     | DiagKind.StructEscape -> "StructDuEscape"
     | DiagKind.CeNoOverload -> "CeNoMatchingOverload"
     | DiagKind.CeCustomOpCtx -> "CeCustomOpInvalidContext"
@@ -534,6 +535,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.EnumConstantTwice -> "EnumConstantTwice"
     | DiagKind.EnumConstantValue -> "EnumConstantValue"
     | DiagKind.EnumConstantUndefined -> "EnumConstantUndefined"
+    | DiagKind.LiteralNotConstant -> "LiteralNotConstant"
     | DiagKind.InvalidEntryPoint -> "InvalidEntryPoint"
     | DiagKind.EntryModeConflict -> "EntryModeConflict"
     | DiagKind.CyclicMeasureAbbreviation -> "CyclicMeasureAbbreviation"
@@ -626,8 +628,12 @@ let diagMessageStr (diagId: int) (aux: int) : string =
         | DecreasesErrKind.RecNonNeg -> "Recursive decreases measure must be provably >= 0"
         | _ -> "Recursive prove lemma call does not strictly decrease its termination measure"
     | DiagKind.RangeOverflow -> "Value is provably outside the statically-derived carrier range"
-    | DiagKind.AbiRangeOverflow -> "The integer argument does not fit the declared external parameter"
-    | DiagKind.AbiRangeUnbounded -> "The integer argument needs bounds within the external parameter range"
+    | DiagKind.AbiRangeOverflow ->
+        if aux = PROOF_ARENA_SIZE then "The arena word count exceeds the representable byte extent"
+        else "The integer argument does not fit the declared external parameter"
+    | DiagKind.AbiRangeUnbounded ->
+        if aux = PROOF_ARENA_SIZE then "Prove that the arena word count fits a nonnegative byte extent"
+        else "The integer argument needs bounds within the external parameter range"
     | DiagKind.StructEscape -> "`: struct` payload DU cannot escape its stack frame (box-free guarantee)"
     | DiagKind.CeNoOverload -> "Computation expression builder has no matching operation overload for this operand type"
     | DiagKind.CeCustomOpCtx -> "Computation expression custom operation is not valid in this builder or context"
@@ -792,6 +798,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.EnumConstantTwice -> "Two constants of this enumeration have the same name"
     | DiagKind.EnumConstantValue -> "Use either character literals throughout or integer constant expressions throughout the enumeration"
     | DiagKind.EnumConstantUndefined -> "The expression for this enumeration constant has no value"
+    | DiagKind.LiteralNotConstant -> "A literal definition needs a constant expression with a defined value"
     | DiagKind.InvalidEntryPoint -> "Only the last native executable file may omit its module header. A hosted entry point must be the final top-level declaration and have type string array -> int"
     | DiagKind.EntryModeConflict -> "Library and JSIR module exports cannot declare a process entry point"
     | DiagKind.CyclicMeasureAbbreviation -> "A measure abbreviation leads back to itself"
@@ -1011,7 +1018,10 @@ type DiagTableSoA : struct(alignment = CacheLine) = {
     View.disjoint Len Id && View.disjoint Len Aux && View.disjoint Id Aux
 )
 
+let literal DIAG_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 2 - 8
+
 let diagTableSoaCreate (cap: int) : DiagTableSoA =
+    require (cap <= DIAG_MAX_ROWS)
     let n = if cap > 0 then cap else 1
     let ar = Arena.create ((n + 8) * 2 + 32)
     let c0 : View<SourceOffset> = Arena.alloc ar n

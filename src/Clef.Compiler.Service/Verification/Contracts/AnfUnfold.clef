@@ -1279,7 +1279,9 @@ let ccRunPostContractCheckValidationAndAnf
         decreases (fnCnt - checkOwner)
         checkOwner <- checkOwner + 1
     let slots = if checkOwner < fnCnt then st.[stSlotIdx StateSlot.AstCnt] + st.[stSlotIdx StateSlot.ExCnt] else 0
-    let capacity = if slots > RL_TRACK_CAP then slots else RL_TRACK_CAP
+    if slots > RL_TRACK_MAX_ROWS then
+        ccReportDiagAtAux "CCS8483 [ProofUnsettled]: erased binding storage exhausted" tok ast 0 (int DiagKind.ProofUnsettled) PROOF_CAPACITY_UNSETTLED sym st
+    let capacity = if slots > RL_TRACK_MAX_ROWS then 0 elif slots > RL_TRACK_CAP then slots else RL_TRACK_CAP
     let rlTbl = rlTrackSoaCreate capacity
     let rlCntBox : int array = Array.zeroCreate 1
     // 1. Universal anti-divergence & anti-shadowing validation (`CCS8484`) across runtime functions containing Check/RequireLet
@@ -1633,6 +1635,9 @@ let ccRegisterAutoLemma (fi: int) (rp: int) (ep: int) (pStart: int) (src: int ar
                    pkTokenKey src tok ast.F1.[arg0].Idx = p0H then
                     headFn <- ast.F5.[erN]
             if headFn < 0 || p0H = 0 then false
+            elif aCnt0 > (CC_INDEX_MAX_ROWS - 1) / 2 || aCnt0 > ccPool.Auto.[0].FnIdx.Length then
+                ccPool.Raw.[ccPoolSlot CcPoolRegion.CondEdgeOvf] <- 1
+                false
             else
                 let aLem = ccAutoReserve ccPool.Auto aCnt0
                 // Deduplicate identical (target, premise, conclusion) entries.

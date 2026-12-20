@@ -83,8 +83,10 @@ type AccEnvSoA : struct(alignment = CacheLine) =
       Val: View<int> }
     invariant (Val.Length = Hash.Length && View.disjoint Hash Val)
 
+let literal ACCESS_MAX_ROWS = (ARENA_MAX_WORDS - 16) / 2
+
 let accEnvSoaCreate (cap: int) : AccEnvSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > ACCESS_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create (n * 2 + 16)
     let c0 = Arena.alloc a n
     let c1 = Arena.alloc a n
@@ -496,8 +498,10 @@ type LinTblSoA : struct(alignment = CacheLine) =
       UseCnt: View<SmallCount> }
     invariant (Kind.Length = Hash.Length && Rem.Length = Hash.Length && AllocNode.Length = Hash.Length && UseCnt.Length = Hash.Length && View.disjoint Hash Kind && View.disjoint Hash Rem && View.disjoint Hash AllocNode && View.disjoint Hash UseCnt && View.disjoint Kind Rem && View.disjoint Kind AllocNode && View.disjoint Kind UseCnt && View.disjoint Rem AllocNode && View.disjoint Rem UseCnt && View.disjoint AllocNode UseCnt)
 
+let literal LINEAR_MAX_ROWS = (ARENA_MAX_WORDS - 40) / 4
+
 let linTblSoaCreate (cap: int) : LinTblSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > LINEAR_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create (n * 4 + 40)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<SmallCount> = Arena.alloc a n
@@ -1824,23 +1828,29 @@ type OctScopeSoA : struct(alignment = CacheLine) =
       CaptureId: int array }
     invariant (Arr.Length = Hash.Length && VK.Length = Hash.Length && VS.Length = Hash.Length && View.disjoint Hash Arr && View.disjoint Hash VK && View.disjoint Hash VS && View.disjoint Arr VK && View.disjoint Arr VS && View.disjoint VK VS)
 
+let literal OCT_EDGE_MAX_ROWS = ARENA_MAX_WORDS - 24
+
 let octEdgeSoaCreate (space: int) : OctEdgeSoA =
-    require (space >= 0)
+    require (space >= 0 && space <= OCT_EDGE_MAX_ROWS)
     let a = Arena.create (space + 24)
     let c0 : View<NodeIndex> = Arena.alloc a space
     let c1 : View<NodeIndex> = Arena.alloc a space
     { Src = c0; Dst = c1 }
 
+let literal OCT_RW_MAX_ROWS = (ARENA_MAX_WORDS - 24) / 2
+
 let octRwSoaCreate (space: int) : OctRwSoA =
-    require (space >= 0)
+    require (space >= 0 && space <= OCT_RW_MAX_ROWS)
     let a = Arena.create (space * 2 + 24)
     let c0 : View<NodeIndex> = Arena.alloc a space
     let c1 : View<SmallCount> = Arena.alloc a space
     let c2 : View<NodeIndex> = Arena.alloc a space
     { Node = c0; Slot = c1; Id = c2 }
 
+let literal OCT_SCOPE_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 3
+
 let octScopeSoaCreate (space: int) : OctScopeSoA =
-    require (space >= 0)
+    require (space >= 0 && space <= OCT_SCOPE_MAX_ROWS)
     let a = Arena.create (space * 3 + 32)
     let c0 : View<int> = Arena.alloc a space
     let c1 : View<NodeIndex> = Arena.alloc a space
@@ -1852,8 +1862,8 @@ let octAddEdge (octE: OctEdgeSoA array) (meta: int array) (s: int) (d: int) : un
     if s >= 0 && d >= 0 && s <> d then
         let n = meta.[1]
         let prev = octE.[0]
-        if n = prev.Src.Length then
-            let grown = octEdgeSoaCreate (n * 2)
+        if n = prev.Src.Length && n < OCT_EDGE_MAX_ROWS then
+            let grown = octEdgeSoaCreate (min OCT_EDGE_MAX_ROWS (n * 2))
             let mutable i = 0
             while i < n do
                 grown.Src.[i] <- prev.Src.[i]
@@ -1872,8 +1882,8 @@ let octAddRw (octRw: OctRwSoA array) (meta: int array) (nid: int) (slot: int) (a
     if nid >= 0 && aid >= 0 then
         let n = meta.[2]
         let prev = octRw.[0]
-        if n = prev.Node.Length then
-            let grown = octRwSoaCreate (n * 2)
+        if n = prev.Node.Length && n < OCT_RW_MAX_ROWS then
+            let grown = octRwSoaCreate (min OCT_RW_MAX_ROWS (n * 2))
             let mutable i = 0
             while i < n do
                 grown.Node.[i] <- prev.Node.[i]
@@ -3248,13 +3258,15 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
         fnParamArr.[pf] <- cursor
         cursor <- cursor + _sFn.ParamCnt.[pf]
         pf <- pf + 1
-    let scopeSpace = max 1 (st.[stSlotIdx StateSlot.AstCnt] + st.[stSlotIdx StateSlot.ExCnt] + 1)
+    let requested = st.[stSlotIdx StateSlot.AstCnt] + st.[stSlotIdx StateSlot.ExCnt] + 1
+    let scopeSpace = if requested > OCT_SCOPE_MAX_ROWS then 0 else max 1 requested
     let fnRetArr : int array = Array.create fnLimit (-1)
     let recFldArr : int array = Array.create (if recFldLimit > 0 then recFldLimit else 1) (-1)
     let eligible : int array = Array.zeroCreate (max 1 (scopeSpace + paramSpace + recFldLimit))
     let octE = Array.create 1 (octEdgeSoaCreate 256)
     let octRw = Array.create 1 (octRwSoaCreate 256)
     let meta : int array = Array.zeroCreate 4
+    if scopeSpace = 0 then meta.[3] <- 1
     let octSc = octScopeSoaCreate scopeSpace
     let scTopArr : int array = Array.zeroCreate 1
     // Slot 0 is the unconditionally-eligible octet constant ID (`OCT_ALWAYS_ID = 0`).
@@ -4547,6 +4559,8 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
     let accEnv = accEnvSoaCreate (sites + globals)
     let accCnt : int array = Array.zeroCreate 2
     let linTbl = linTblSoaCreate sites
+    if accEnv.Hash.Length = 0 || linTbl.Hash.Length = 0 then
+        ccReportDiagAtAux "CCS8483 [ProofUnsettled]: analysis column storage exhausted" tok ast 0 (int DiagKind.ProofUnsettled) PROOF_CAPACITY_UNSETTLED sym st
     let linCnt : int array = Array.zeroCreate 1
     let fEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let relEnv = relEnvStoreWithJournal sym.Journal REL_ENV_LEN

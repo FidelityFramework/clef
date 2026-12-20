@@ -69,16 +69,17 @@ prove cc_slice_arm_subsumption_exact (s: int) (l: int) (arrLen: int) (k: int) (m
 let ccCondReset (ccPool: CcPoolStore) (fnCnt: int) (obCnt: int) (siteCnt: int) (isClosedWorld: bool) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
     let prev = ccPool.Conditions.[0]
-    let cMeta = if fnCnt > prev.Meta.PremCnt.Length then ccCondNewMeta fnCnt else prev.Meta
-    let edges = if siteCnt > prev.Edges.CallerFi.Length then ccCondNewEdges siteCnt else prev.Edges
-    let rows = if fnCnt > prev.Rows.Length then Array.create fnCnt (ccCondPremSoaOfPool ccPool.Raw) else prev.Rows
+    let exhausted = fnCnt > COND_META_MAX_ROWS || siteCnt > COND_EDGE_MAX_ROWS
+    let cMeta = if fnCnt > prev.Meta.PremCnt.Length && fnCnt <= COND_META_MAX_ROWS then ccCondNewMeta fnCnt else prev.Meta
+    let edges = if siteCnt > prev.Edges.CallerFi.Length && siteCnt <= COND_EDGE_MAX_ROWS then ccCondNewEdges siteCnt else prev.Edges
+    let rows = if fnCnt > prev.Rows.Length && fnCnt <= COND_META_MAX_ROWS then Array.create fnCnt (ccCondPremSoaOfPool ccPool.Raw) else prev.Rows
     let links = if obCnt > prev.Links.Length then Array.zeroCreate obCnt else prev.Links
     ccPool.Conditions.[0] <- { Meta = cMeta; Edges = edges; Rows = rows; Links = links }
     ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCurFn)] <- -1
     ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondClosedWorld)] <- if isClosedWorld then 1 else 0
     ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)] <- 0
-    ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeOvf)] <- 0
-    let fLim = if fnCnt < 0 then 0 else fnCnt
+    ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeOvf)] <- if exhausted then 1 else 0
+    let fLim = if fnCnt < 0 then 0 else min fnCnt cMeta.PremCnt.Length
     let mutable fi = 0
     while fi < fLim do
         invariant (0 <= fi && fi <= fLim)
@@ -173,7 +174,7 @@ let ccCondAddPremise (ccPool: CcPoolStore) (fi: int) (kind: int) (arrP: int) (pA
             let cPrem = ccPool.Conditions.[0].Rows.[fi]
             let mutable matched = false
             let mutable i = 0
-            while i < cnt && not matched do
+            while i < cnt && i < cPrem.Kind.Length && not matched do
                 if cPrem.Kind.[i] = kind && cPrem.ArrParam.[i] = arrP && cPrem.ParamA.[i] = pA && cPrem.ParamB.[i] = pB then
                     // Tighten offset conservatively:
                     //   CP_GE_ZERO (`pA + c >= 0`): smaller `c` is stronger (`s >= 0` entails `s + 1 >= 0`).
@@ -185,6 +186,9 @@ let ccCondAddPremise (ccPool: CcPoolStore) (fi: int) (kind: int) (arrP: int) (pA
                     matched <- true
                 i <- i + 1
             if matched then true
+            elif cnt > cPrem.Kind.Length || cnt >= COND_PREM_MAX_ROWS then
+                ccPool.Raw.[ccPoolSlot CcPoolRegion.CondEdgeOvf] <- 1
+                false
             else
                 let row = ccCondReserve ccPool.Conditions.[0] fi cnt
                 row.Kind.[cnt] <- kind
@@ -1999,7 +2003,7 @@ let ccArenaStart (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array)
 
 /// Charge alignment padding only between requests. Alex rounds the
 /// cursor after each request, but only the last payload must fit.
-let ccArenaSpend (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (root: int) (site: int) : bool =
+let ccArenaSpend (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (root: int) (site: int) (upper: int) : bool =
     let n = w.Size.Length
     let start = ast.F2.[site].Idx
     let count = ex.[start + 1]
@@ -2010,8 +2014,12 @@ let ccArenaSpend (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array)
     else
         let mask = alignment - 1
         let padding = q.Padding
-        let value = ccArenaNumber w count
-        if not (ccArenaTerm q n (0 - padding) true && ccArenaAffine q w ast count (0 - stride) true) then false
+        let exact = ccArenaNumber w count
+        let value = if exact >= 0 then exact else upper
+        let spent =
+            if value < 0 then ccArenaAffine q w ast count (0 - stride) true
+            else value <= 9223372036854775807 / stride && ccArenaTerm q n (0 - value * stride) true
+        if not spent || not (ccArenaTerm q n (0 - padding) true) then false
         elif value < 0 then
             q.Padding <- alignment - stride
             true
@@ -2029,6 +2037,9 @@ type ArenaUses : struct =
       Aliases: int array
       Cost: int array
       Peak: int array
+      Factor: int array
+      MaxFactor: int array
+      Term: int array
       Head: int array
       Next: int array }
 
@@ -2061,33 +2072,39 @@ let ccArenaIndex (u: ArenaUses) (ast: AstSoA) (ex: int array) (root: int) (decl:
             refN <- ast.NextUse.[refN]
         read <- read + 1
 
-/// Add a fixed-size request to each enclosing choice. Only growth of
-/// the largest arm propagates to the outer choice. Guards and scrutinees
-/// do not carry a choice edge, so their effects remain cumulative.
-/// @spec-rule: rule.arena.alloc-capacity-required@0223, rule.match.other-arms-not-evaluated@0030
-let ccArenaJoin (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA) (flow: PhgMatchFlow) (site: int) (stmt: int) (bytes: int) : bool =
+/// Accumulate each arm separately. Propagate only growth of the largest
+/// cost. A symbolic credit needs the very same nonnegative binding on
+/// the competing arms. Other terms remain charged in full.
+/// @spec-rule: rule.arena.alloc-capacity-required@0223, rule.match.other-arms-not-evaluated@0030, rule.saturation.identity@0239
+let ccArenaJoin (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA) (flow: PhgMatchFlow) (site: int) (stmt: int) (key: int) (amount: int) : bool =
+    let fixedCost = key = w.Size.Length
+    let costs = if fixedCost then u.Cost else u.Factor
+    let peaks = if fixedCost then u.Peak else u.MaxFactor
     let mutable child = site
-    let mutable added = bytes
+    let mutable added = amount
     let mutable valid = true
     while child >= 0 && child <> stmt && added > 0 && valid do
         let join = flow.Choice.[child] - 1
         if join >= 0 then
-            let old = u.Cost.[child]
-            if old > 9223372036854775807 - added then valid <- false
+            if not fixedCost && u.Term.[join] <> 0 && u.Term.[join] <> key + 1 then child <- -1
             else
-                if old = 0 then
-                    u.Aliases.[q.Branches] <- child
-                    q.Branches <- q.Branches + 1
-                let peak = u.Peak.[join]
-                let total = old + added
-                u.Cost.[child] <- total
-                added <- max 0 (total - peak)
-                u.Peak.[join] <- max peak total
-        child <- ast.Control.[child]
-    let credit = bytes - added
-    if not valid || credit > q.Position || not (ccArenaTerm q w.Size.Length credit true) then false
+                let old = costs.[child]
+                if old > 9223372036854775807 - added then valid <- false
+                else
+                    if old = 0 && u.Cost.[child] = 0 && u.Factor.[child] = 0 then
+                        u.Aliases.[q.Branches] <- child
+                        q.Branches <- q.Branches + 1
+                    if not fixedCost then u.Term.[join] <- key + 1
+                    let peak = peaks.[join]
+                    let total = old + added
+                    costs.[child] <- total
+                    added <- max 0 (total - peak)
+                    peaks.[join] <- max peak total
+        if child >= 0 then child <- ast.Control.[child]
+    let credit = amount - added
+    if not valid || (fixedCost && credit > q.Position) || not (ccArenaTerm q key credit true) then false
     else
-        q.Position <- q.Position - credit
+        if fixedCost then q.Position <- q.Position - credit
         true
 
 let ccArenaFits (q: ArenaBalance) : bool =
@@ -2170,11 +2187,18 @@ let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA)
                     elif valid then
                         let before = q.Position
                         let padding = q.Padding
-                        valid <- ccArenaSpend q w ast ex sym root site
+                        let fixedSize = ccArenaNumber w ex.[ast.F2.[root].Idx] >= 0
+                        let upper = if fixedSize && obs.IndexSign.[li] = 1 then obs.IndexUpper.[li] else -1
+                        valid <- ccArenaSpend q w ast ex sym root site upper
                         if valid && q.Position > before then
                             let payload = q.Position - before - padding
                             valid <- payload <= 9223372036854775807 - q.Padding &&
-                                     ccArenaJoin q u w ast sym.Matches.Current site stmt (payload + q.Padding)
+                                     ccArenaJoin q u w ast sym.Matches.Current site stmt w.Size.Length (payload + q.Padding)
+                        elif valid && upper < 0 then
+                            let count = ex.[ast.F2.[site].Idx + 1]
+                            if ast.Kind.[count] = NodeKind.Var && ccArenaNumber w count < 0 && ast.Definition.[count].Idx > 0 then
+                                let key = ast.Definition.[count].Idx - 1
+                                valid <- ccArenaJoin q u w ast sym.Matches.Current site stmt key (containerStrideBytes sym ast.Ty.[site].Idx)
                         leastPadding <- min leastPadding q.Padding
                         u.Next.[site] <- pending
                         pending <- oi + 1
@@ -2194,7 +2218,11 @@ let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA)
                 q.Branches <- q.Branches - 1
                 let body = u.Aliases.[q.Branches]
                 u.Cost.[body] <- 0
-                u.Peak.[sym.Matches.Current.Choice.[body] - 1] <- 0
+                let join = sym.Matches.Current.Choice.[body] - 1
+                u.Peak.[join] <- 0
+                u.Factor.[body] <- 0
+                u.MaxFactor.[join] <- 0
+                u.Term.[join] <- 0
             // Sibling uses have no evaluation order in the reverse index.
             // Exclude only the smallest possible final padding from the sum.
             if valid && pending > 0 && q.Padding > leastPadding then
@@ -2219,7 +2247,8 @@ let ccCloseArenaCapacity (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: Sym
           Marked = Array.zeroCreate (n + 1); Used = 0; Position = 0; Branches = 0; Padding = 0 }
     let u : ArenaUses =
         { Done = Array.zeroCreate n; Aliases = Array.zeroCreate n; Head = Array.zeroCreate n; Next = Array.zeroCreate n
-          Cost = Array.zeroCreate n; Peak = Array.zeroCreate n }
+          Cost = Array.zeroCreate n; Peak = Array.zeroCreate n; Factor = Array.zeroCreate n
+          MaxFactor = Array.zeroCreate n; Term = Array.zeroCreate n }
     let mutable i = 0
     while i < count do
         if obs.Kind.[i] = ObligationKind.ArenaCapacity then
@@ -2545,6 +2574,14 @@ let ccRejectExtentConflicts (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: i
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.BitwiseBounds &&
              phgObs.Status.[i] <> ObligationStatus.Static && phgObs.Status.[i] <> ObligationStatus.Solver then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: shift count outside proved range" tok ast site (int DiagKind.ProofUnsettled) PROOF_SHIFT_UNSETTLED sym st
+        // @spec-rule: rule.width-inference.boundary-coverage@0170, rule.width-inference.unbounded-refused@0170, rule.width-inference.no-silent-overflow@0234
+        // @spec-diag: CLEF3064@0233, CLEF3065@0170
+        elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.RangeBounds && ccLengthSite ast site &&
+             (ast.F4.[site].Idx = int CallKind.ArenaCreate || ast.F4.[site].Idx = int CallKind.ArenaCreateWithFloor) then
+            if phgObs.IndexUpper.[i] > ARENA_MAX_WORDS then
+                ccReportDiagAtAux "CLEF3064 [ArenaSizeOverflow]: byte extent exceeds the carrier" tok ast site (int DiagKind.AbiRangeOverflow) PROOF_ARENA_SIZE sym st
+            elif phgObs.IndexSign.[i] <> 1 || phgObs.IndexUpper.[i] < 0 || phgObs.Status.[i] <> ObligationStatus.Static then
+                ccReportDiagAtAux "CLEF3065 [ArenaSizeUnbounded]: bounded byte extent required" tok ast site (int DiagKind.AbiRangeUnbounded) PROOF_ARENA_SIZE sym st
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.RangeBounds && ccLengthSite ast site &&
              phgObs.Status.[i] <> ObligationStatus.Static && phgObs.Status.[i] <> ObligationStatus.Solver then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: nonnegative length required" tok ast site (int DiagKind.ProofUnsettled) PROOF_LENGTH_UNSETTLED sym st

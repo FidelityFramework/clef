@@ -136,7 +136,10 @@ type LspTokCacheSoA : struct(alignment = CacheLine) =
       TokEnd: View<NodeIndex> }
     invariant (EndOff.Length = Hash.Length && TokEnd.Length = Hash.Length && View.disjoint Hash EndOff && View.disjoint Hash TokEnd && View.disjoint EndOff TokEnd)
 
+let literal LSP_TOKEN_MAX_ROWS = (ARENA_MAX_WORDS - 24) / 3 - 8
+
 let lspTokCacheSoaCreate (cap: int) : LspTokCacheSoA =
+    require (cap <= LSP_TOKEN_MAX_ROWS)
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * 3 + 24)
     let c0 : View<int> = Arena.alloc a n

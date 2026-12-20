@@ -502,14 +502,18 @@ let ccRwSoaOfPool (ccPool: int array) : EgRewriteSoA =
         Params = { P0 = p0; P1 = p1; P2 = p2; P3 = p3 }
     }
 
+/// Both indexes have six aligned word columns and a sixteen-word header.
+/// @spec-rule: rule.arena.alloc-capacity-required@0223, rule.saturation.unbounded@0239
+let literal CC_INDEX_MAX_ROWS = (ARENA_MAX_WORDS - 16) / 6 - 8
+
 /// The packed pool gives the initial column sizes. A full index grows
 /// before publication of the next equality, including on cache replay.
 /// @spec-rule: rule.saturation.unbounded@0239
 let ccRwReserve (pages: EgRewriteIndex array) (count: int) : EgRewriteIndex =
     let old = pages.[0]
-    if count < old.Head.LhsN.Length then old
+    if count <> old.Head.LhsN.Length || count >= CC_INDEX_MAX_ROWS then old
     else
-        let n = max 1 (old.Head.LhsN.Length * 2)
+        let n = min CC_INDEX_MAX_ROWS (max 1 (count * 2))
         let ar = Arena.create ((n + 8) * 6 + 16)
         let c0 : View<int> = Arena.alloc ar n
         let c1 : View<int> = Arena.alloc ar n
@@ -567,9 +571,9 @@ let ccAutoSoaOfPool (ccPool: int array) : AutoLemmaSoA =
 /// @spec-rule: rule.saturation.unbounded@0239
 let ccAutoReserve (pages: AutoLemmaSoA array) (count: int) : AutoLemmaSoA =
     let old = pages.[0]
-    if count < 0 || count * 2 + 1 <= old.FnIdx.Length then old
+    if count < 0 || count > old.FnIdx.Length || count >= CC_INDEX_MAX_ROWS || count * 2 + 1 <= old.FnIdx.Length then old
     else
-        let n = max 1 (old.FnIdx.Length * 2 + 1)
+        let n = min CC_INDEX_MAX_ROWS (max 1 (old.FnIdx.Length * 2 + 1))
         let ar = Arena.create ((n + 8) * 6 + 16)
         let c0 : View<int> = Arena.alloc ar n
         let c1 : View<int> = Arena.alloc ar n
@@ -713,8 +717,10 @@ type CondIndex : struct =
       Edges: CondEdgeSoA
       Links: int array }
 
+let literal COND_META_MAX_ROWS = (ARENA_MAX_WORDS - 16) / 8 - 8
+
 let ccCondNewMeta (n: int) : CondFnMetaSoA =
-    require (n >= 0)
+    require (n >= 0 && n <= COND_META_MAX_ROWS)
     let ar = Arena.create ((n + 8) * 8 + 16)
     let c0 : View<int> = Arena.alloc ar n
     let c1 : View<int> = Arena.alloc ar n
@@ -729,8 +735,10 @@ let ccCondNewMeta (n: int) : CondFnMetaSoA =
       DischargedCallCnt = c4; FirstFailSite = c5
       FirstFailPrem = c6; Flags = c7 }
 
+let literal COND_EDGE_MAX_ROWS = (ARENA_MAX_WORDS - 16) / 4 - 8
+
 let ccCondNewEdges (n: int) : CondEdgeSoA =
-    require (n >= 0)
+    require (n >= 0 && n <= COND_EDGE_MAX_ROWS)
     let ar = Arena.create ((n + 8) * 4 + 16)
     let c0 : View<int> = Arena.alloc ar n
     let c1 : View<int> = Arena.alloc ar n
@@ -739,8 +747,10 @@ let ccCondNewEdges (n: int) : CondEdgeSoA =
     { CallerFi = c0; CalleeFi = c1
       CallSiteNid = c2; Status = c3 }
 
+let literal COND_PREM_MAX_ROWS = (ARENA_MAX_WORDS - 16) / 5 - 8
+
 let ccCondNewRow (n: int) : CondPremSoA =
-    require (n >= 0)
+    require (n >= 0 && n <= COND_PREM_MAX_ROWS)
     let ar = Arena.create ((n + 8) * 5 + 16)
     let c0 : View<int> = Arena.alloc ar n
     let c1 : View<int> = Arena.alloc ar n
@@ -753,9 +763,9 @@ let ccCondNewRow (n: int) : CondPremSoA =
 /// Empty rows share a read-only placeholder. Allocate on first insertion.
 let ccCondReserve (index: CondIndex) (fi: int) (count: int) : CondPremSoA =
     let prev = index.Rows.[fi]
-    if count > 0 && count < prev.Kind.Length then prev
+    if count > 0 && (count <> prev.Kind.Length || count >= COND_PREM_MAX_ROWS) then prev
     else
-        let slots = if count > 0 then count * 2 else COND_PREM_PER_FN
+        let slots = if count > 0 then min COND_PREM_MAX_ROWS (count * 2) else COND_PREM_PER_FN
         let row = ccCondNewRow slots
         let mutable i = 0
         while i < count do
@@ -955,8 +965,10 @@ type ReqLetTrackSoA : struct = {
     Parent : int array
 }
 
+let literal RL_TRACK_MAX_ROWS = (ARENA_MAX_WORDS - 16) / 10 - 8
+
 let rlTrackSoaCreate (slots: int) : ReqLetTrackSoA =
-    require (slots >= 0)
+    require (slots >= 0 && slots <= RL_TRACK_MAX_ROWS)
     let ar = Arena.create ((slots + 8) * 10 + 16)
     let h0 : View<int> = Arena.alloc ar slots
     let h1 : View<int> = Arena.alloc ar slots
@@ -997,8 +1009,10 @@ type IncCacheMetaSoA : struct(alignment = CacheLine) = {
 )
 
 /// Per-function summary metadata SoA with `fnCap` rows per column (callers bound every slot by `FnKey.Length`).
+let literal INC_META_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 5 - 8
+
 let incCacheMetaSoaCreateWithCap (fnCap: int) : IncCacheMetaSoA =
-    require (fnCap >= 1)
+    require (fnCap >= 1 && fnCap <= INC_META_MAX_ROWS)
     let ar = Arena.create ((fnCap + 8) * 5 + 32)
     let c0 : View<int> = Arena.alloc ar fnCap
     let c1 : View<int> = Arena.alloc ar fnCap
@@ -1025,8 +1039,10 @@ type IncCacheCtsSoA : struct(alignment = CacheLine) = {
 )
 
 /// Cached-constraint SoA with `ctsCap` rows per column (callers bound every slot by `Packed.Length`).
+let literal INC_CTS_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 2 - 8
+
 let incCacheCtsSoaCreateWithCap (ctsCap: int) : IncCacheCtsSoA =
-    require (ctsCap >= 1)
+    require (ctsCap >= 1 && ctsCap <= INC_CTS_MAX_ROWS)
     let ar = Arena.create ((ctsCap + 8) * 2 + 32)
     let c0 : View<PhgCtPacked> = Arena.alloc ar ctsCap
     let c1 : View<NodeIndex> = Arena.alloc ar ctsCap

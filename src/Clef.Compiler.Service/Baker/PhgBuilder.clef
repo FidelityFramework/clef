@@ -2786,7 +2786,8 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
         if owner >= 0 && owner < fnCnt then
             phgAttach i (-1) (i + 1) owner true ast nodes work tail
         i <- i + 1
-    if astCnt >= 0 && armCount >= 0 && logicalCount >= 0 then
+    if astCnt >= 0 && armCount >= 0 && logicalCount >= 0 &&
+       astCnt <= PHG_INDEX_MAX && armCount <= PHG_INDEX_MAX && logicalCount <= PHG_INDEX_MAX then
         sym.Matches.Current <- phgControlFlow astCnt armCount logicalCount
     else
         sym.Journal.State.[7] <- 1
@@ -3461,7 +3462,12 @@ let phgIndexWrite (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (eff
     let c = ast.F3.[site].Idx
     match toNodeKind (int kind) with
     | NodeKind.Var | NodeKind.PatVar ->
-        phgForwardWrite effects id ast.Definition.[site].Idx site
+        let binding = ast.Definition.[site].Idx
+        phgForwardWrite effects id binding site
+        let owner = ast.Owner.[site]
+        if owner >= 0 && phgCursorArgument site ast sym && hasFnFlag sym.Core.Fn.Flags.[owner] FnFlag.Lambda &&
+           (binding <= 0 || binding > ast.Owner.Length || ast.Owner.[binding - 1] <> owner) then
+            phgForwardWrite effects id (sym.Core.Fn.DeclNode.[owner] + 1) site
     | NodeKind.Let ->
         phgForwardWrite effects id (ast.F4.[site].Idx + 1) site
     | NodeKind.RequireLet | NodeKind.ProveLet ->
@@ -3489,6 +3495,8 @@ let phgIndexWrite (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (eff
         match toCallKind ast.F4.[site].Idx with
         | CallKind.User | CallKind.FnLambda ->
             let fi = ast.Target.[site]
+            if fi >= 0 && fi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.Lambda then
+                phgForwardWrite effects (sym.Core.Fn.DeclNode.[fi] + 1) (a + 1) site
             let mutable i = 0
             while i < c do
                 let formal = phgFormal sym ex fi i
@@ -3515,7 +3523,7 @@ let phgIndexWrite (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (eff
 
 /// The early lifetime pass sees primitive resets. Revisit a caller only when
 /// saturation has supplied a reset through a formal or a callback target.
-/// @spec-rule: rule.arena.reset-invalidates-views@0223, rule.saturation.closure@0239, rule.saturation.dependencies@0239
+/// @spec-rule: rule.arena.reset-invalidates-views@0223, rule.saturation.closure@0239, rule.saturation.dependencies@0239, rule.closure.immutable-and-ref-capture@0217
 /// @spec-diag: CLEF7027@0223
 let phgReplayCursorResets (cursor: int array) (first: int) (count: int) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let revisit : bool array = Array.zeroCreate (max 0 fnCnt)
@@ -3527,6 +3535,10 @@ let phgReplayCursorResets (cursor: int array) (first: int) (count: int) (fnCnt: 
         if owner >= 0 && owner < fnCnt && not revisit.[owner] && ast.Kind.[site] = NodeKind.Call && not ast.Erased.[site] then
             let ck = ast.F4.[site].Idx
             if ck = int CallKind.User || ck = int CallKind.FnLambda || ck = int CallKind.FnIndirect then
+                let callee = ast.F1.[site].Idx
+                if callee >= 0 && callee < cursor.Length - 1 && (cursor.[callee + 1] &&& CURSOR_RESET) <> 0 then
+                    revisit.[owner] <- true
+                    any <- true
                 let mutable i = 0
                 while i < ast.F3.[site].Idx && not revisit.[owner] do
                     invariant (i >= 0)
@@ -3633,7 +3645,7 @@ let preparePhgAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
 /// @spec-rule: rule.placement.general-four-point-lattice@0225
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.borrow.no-escape@0168, rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225, rule.element-assignment.partial@0062, rule.range.step-required@0183
 /// @spec-diag: CLEF7003@0235, CLEF7027@0223
-let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
     let _sFn = sym.Core.Fn
     let _sDu = sym.Core.Du
     let _sEnum = sym.Ext.Enum
@@ -3851,9 +3863,12 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
         let proof = ast.EnumProof.[ao]
         let cn = (if proof < 0 then 0 - proof else proof) - 1
         let decl = if cn >= 0 && cn < astCnt && ast.Kind.[cn] = NodeKind.DuCaseDecl then ast.EnumProof.[cn] - 1 else -1
-        let constant = k = int NodeKind.Binop && decl >= 0 && decl < astCnt && ast.Kind.[decl] = NodeKind.DeclEnum
+        // @spec-rule: rule.literal-definition.computed-when-read@0087, rule.division.required@0044, rule.match.other-arms-not-evaluated@0030
+        let literalProof = cn >= 0 && cn < astCnt && ast.Kind.[cn] = NodeKind.DeclLit && ast.EnumProof.[cn] = cn + 1
+        let constant = k = int NodeKind.Binop && (literalProof || (decl >= 0 && decl < astCnt && ast.Kind.[decl] = NodeKind.DeclEnum))
         if constant then
-            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.EnumConstant) (int ObligationStatus.Static) decl cn proof
+            let kind = if literalProof then ObligationKind.LiteralConstant else ObligationKind.EnumConstant
+            let _ = phgAddObligation phgHdr phgObs nid (int kind) (int ObligationStatus.Static) (if literalProof then cn else decl) cn proof
             ()
 
         // Division / modulo obligation (`DivisorNonZero`)
@@ -4878,6 +4893,17 @@ let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: in
         elif reachWords >= 0 && reachWords <= reachBits.Length then phgBitsetPopcount reachBits reachWords
         else n
     phgRecountObligations phgHdr phgObs
+
+/// Zero rows distinguish unrepresentable column geometry from an empty
+/// source, which always has space for a sentinel.
+/// @spec-rule: rule.saturation.closure@0239, rule.width-inference.boundary-coverage@0170
+let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    if ast.Kind.Length = 0 || tok.Kind.Length = 0 || phgNodes.Core.Kind.Length = 0 || phgEdges.Cro.Length = 0 ||
+       phgObs.Site.Length = 0 || phgCts.Rows.Owner.Length = 0 || st.[stSlotIdx StateSlot.AstCnt] > PHG_INDEX_MAX then
+        sym.Journal.State.[7] <- 1
+        reportOblDiagAt "CCS8483 [ProofUnsettled]: PHG column storage exhausted" 0 1 (int DiagKind.ProofUnsettled) sym st
+    else
+        buildPhgColumns userAstCnt isSuffix startAst startFn src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
 
 let buildPhgFromAst (userAstCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
     buildPhgCore userAstCnt false 0 0 src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts

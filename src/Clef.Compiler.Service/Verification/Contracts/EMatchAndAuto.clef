@@ -749,6 +749,56 @@ let ccEvalViewDisjoint (arg0: int) (arg1: int) (src: int array) (tok: TokenSoA) 
         else int ProofOutcome.Unsettled
     else int ProofOutcome.Unsettled
 
+/// Either lower bound constrains max. Both are necessary for min. Upper
+/// bounds are dual. A choice cannot inherit either operand's identity.
+/// @spec-rule: rule.min-max.supplied@0082, rule.saturation.identity@0239
+let ccMergeExtrema (larger: bool) (hasLo: bool) (lo: int) (hasHi: bool) (hi: int) (outB: int array) : unit =
+    require (outB.Length >= 8)
+    let rLo = outB.[abSlot ArithBoundSlot.Lo]
+    let rHi = outB.[abSlot ArithBoundSlot.Hi]
+    let low = outB.[abSlot ArithBoundSlot.HasLo] <> 0
+    let high = outB.[abSlot ArithBoundSlot.HasHi] <> 0
+    let mutable i = 0
+    while i < 8 do
+        invariant (i >= 0 && i <= 8)
+        decreases (8 - i)
+        outB.[i] <- 0
+        i <- i + 1
+    if (hasLo && low) || (larger && (hasLo || low)) then
+        outB.[abSlot ArithBoundSlot.HasLo] <- 1
+        outB.[abSlot ArithBoundSlot.Lo] <- if not hasLo then rLo elif not low then lo elif larger then max lo rLo else min lo rLo
+    if (hasHi && high) || (not larger && (hasHi || high)) then
+        outB.[abSlot ArithBoundSlot.HasHi] <- 1
+        outB.[abSlot ArithBoundSlot.Hi] <- if not hasHi then rHi elif not high then hi elif larger then max hi rHi else min hi rHi
+
+/// A substituted actual is evaluated in the caller's environment. Consume
+/// the substitution once, including when caller and formal names coincide.
+/// @spec-rule: rule.require.obligation@0038, rule.min-max.supplied@0082
+let rec ccComparisonRange (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subP: int array) (subA: int array) (count: int) (outB: int array) (left: int) : unit =
+    require (count >= 0 && outB.Length >= 8 && left >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    decreases left
+    let mutable node = nid
+    let mutable remaining = count
+    if count > 0 && nid >= 0 && nid < ast.Kind.Length && ast.Kind.[nid] = NodeKind.Var && toVarKind ast.F4.[nid].Idx <> VarKind.ConstLit then
+        let key = ccHashTokSynth src tok ast.F1.[nid].Idx
+        let mutable i = 0
+        while i < count && remaining > 0 do
+            if subP.[i] = key then
+                node <- subA.[i]
+                remaining <- 0
+            i <- i + 1
+    if left > 0 && node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Call && ast.Ty.[node].Idx = int PrimType.Int &&
+       ast.F3.[node].Idx = 2 && (ast.F4.[node].Idx = int CallKind.Min || ast.F4.[node].Idx = int CallKind.Max) then
+        let start = ast.F2.[node].Idx
+        ccComparisonRange ex.[start] src tok ast ex fEnv fMeta subP subA remaining outB (left - 1)
+        let hasLo = outB.[abSlot ArithBoundSlot.HasLo] <> 0
+        let lo = outB.[abSlot ArithBoundSlot.Lo]
+        let hasHi = outB.[abSlot ArithBoundSlot.HasHi] <> 0
+        let hi = outB.[abSlot ArithBoundSlot.Hi]
+        ccComparisonRange ex.[start + 1] src tok ast ex fEnv fMeta subP subA remaining outB (left - 1)
+        ccMergeExtrema (ast.F4.[node].Idx = int CallKind.Max) hasLo lo hasHi hi outB
+    else ccEvalArith nid src tok ast fEnv fMeta subP subA count outB 0
+
 /// @spec-rule: rule.not.value@0080, rule.shortcut.and@0030, rule.shortcut.or@0030, rule.comparison.integer-value@0044, rule.sqrt.partial@0083, rule.elementary.partial@0104
 let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
@@ -1086,8 +1136,8 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 ccLinkSoaLenInExpr rN src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt supTyE 0
                 let lB : int array = Array.zeroCreate 8
                 let rB : int array = Array.zeroCreate 8
-                ccEvalArith lN src tok ast fEnv fMeta subParamH subArgNode subCnt lB 0
-                ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rB 0
+                ccComparisonRange lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt lB ast.Kind.Length
+                ccComparisonRange rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rB ast.Kind.Length
                 ccRefineAtom lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt lB
                 ccRefineAtom rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rB
                 ccSeedBitPackedFieldBounds lN src tok ast sym subParamH subArgNode subCnt lB

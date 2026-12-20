@@ -2667,6 +2667,9 @@ let tcArenaFindBind (vh: int) (varH: int array) (cnt: int) : int =
         i <- i - 1
     found
 
+// Binder keys are source offsets plus one. This value lies outside that domain.
+let literal ARENA_ANY_SOURCE = 9223372036854775807
+
 /// A negative source identifies a cursor alias. Positive sources identify
 /// views invalidated when that cursor is reset. The cursor remains usable.
 let tcArenaCursorKey (tok: TokenSoA) (t: int) (varH: int array) (arenaH: int array) (cnt: int) : int =
@@ -2720,6 +2723,16 @@ let rec tcArenaSourceOfExpr (nid: int) (varH: int array) (arenaH: int array) (cn
                 tcArenaSourceOfExpr ex.[aS] varH arenaH cnt src tok ast ex (depth + 1)
             elif ck = CallKind.ViewSlice && aC >= 3 && aS >= 0 && aS + 2 < ex.Length then
                 tcArenaSourceOfExpr ex.[aS + 2] varH arenaH cnt src tok ast ex (depth + 1)
+            elif ck = CallKind.User || ck = CallKind.FnLambda || ck = CallKind.FnIndirect then
+                let ty = ast.Ty.[nid].Idx
+                if ty = int PrimType.Arena then 0 - ARENA_ANY_SOURCE
+                elif isAnyViewTy ty || isPassingRefTy ty then ARENA_ANY_SOURCE
+                else 0
+            else 0
+        | NodeKind.If | NodeKind.Match | NodeKind.Block ->
+            let ty = ast.Ty.[nid].Idx
+            if ty = int PrimType.Arena then 0 - ARENA_ANY_SOURCE
+            elif isAnyViewTy ty || isPassingRefTy ty then ARENA_ANY_SOURCE
             else 0
         | _ -> 0
 
@@ -2744,7 +2757,7 @@ let tcArenaInvalidate (arH: int) (arenaH: int array) (invalid: int array) (cnt: 
         while i < cnt do
             invariant (0 <= i && i <= cnt)
             decreases (cnt - i)
-            if arenaH.[i] = arH then invalid.[i] <- 1
+            if arenaH.[i] = arH || arenaH.[i] = ARENA_ANY_SOURCE || (arH = ARENA_ANY_SOURCE && arenaH.[i] > 0) then invalid.[i] <- 1
             i <- i + 1
 
 /// @spec-rule: rule.arena.reset-invalidates-views@0223, rule.saturation.dependencies@0239
@@ -2753,6 +2766,9 @@ let tcArenaCallResets (cursor: int array) (site: int) (varH: int array) (arenaH:
     let ck = ast.F4.[site].Idx
     let direct = ck = int CallKind.ArenaReset
     if direct || (cursor.Length > 0 && (ck = int CallKind.User || ck = int CallKind.FnLambda || ck = int CallKind.FnIndirect)) then
+        let callee = ast.F1.[site].Idx
+        if not direct && callee >= 0 && callee < cursor.Length - 1 && (cursor.[callee + 1] &&& CURSOR_RESET) <> 0 then
+            tcArenaInvalidate ARENA_ANY_SOURCE arenaH invalid cnt
         let start = ast.F2.[site].Idx
         let count = ast.F3.[site].Idx
         let mutable i = 0
@@ -2765,13 +2781,7 @@ let tcArenaCallResets (cursor: int array) (site: int) (varH: int array) (arenaH:
                 if ar >= 0 && ar < ast.Kind.Length && ast.Kind.[ar] = NodeKind.Var && ast.F1.[ar].Idx >= 0 then
                     tcArenaInvalidate (tcArenaCursorKey tok ast.F1.[ar].Idx varH arenaH cnt) arenaH invalid cnt
                 else
-                    // The effect is known, but this argument may select more than one cursor.
-                    let mutable j = 0
-                    while j < cnt do
-                        invariant (j >= 0)
-                        decreases (cnt - j)
-                        if arenaH.[j] > 0 then invalid.[j] <- 1
-                        j <- j + 1
+                    tcArenaInvalidate ARENA_ANY_SOURCE arenaH invalid cnt
             i <- i + 1
 
 let rec tcArenaCollectResets (cursor: int array) (nid: int) (varH: int array) (arenaH: int array) (invalid: int array) (cnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : unit =

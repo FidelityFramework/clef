@@ -4450,7 +4450,11 @@ let parseLitDeclTail (letCol: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         let _ = advance tok st
         tyNode <- parseType src tok ast ex stk st
     let _ = expectAst tok ast st (int TokenKind.Eq)
-    let valExpr = parseRec ParserMode.Infix (letCol + 1) 1 src tok ast ex stk st
+    // @spec-rule: rule.literal-definition.constant@0087, rule.literal-definition.computed-when-read@0087
+    let valExpr =
+        if curKind tok st = int TokenKind.If || curKind tok st = int TokenKind.Match then
+            parseRec ParserMode.Stmt (letCol + 1) 0 src tok ast ex stk st
+        else parseRec ParserMode.Infix (letCol + 1) 1 src tok ast ex stk st
     allocAst ast st (int NodeKind.DeclLit) nameTok valExpr tyNode 0 0
 
 /// True iff the current token is contextual `gradeZero` modifying a binding (`let gradeZero f` / `let gradeZero rec f`).

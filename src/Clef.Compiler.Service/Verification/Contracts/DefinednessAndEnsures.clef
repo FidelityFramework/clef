@@ -2361,32 +2361,14 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 if tB.[abSlot ArithBoundSlot.Neq0] <> 0 && eB.[abSlot ArithBoundSlot.Neq0] <> 0 then outB.[abSlot ArithBoundSlot.Neq0] <- 1
     elif ast.Kind.[nid] = NodeKind.Call && ast.Ty.[nid].Idx = int PrimType.Int && ast.F3.[nid].Idx = 2 &&
          (ast.F4.[nid].Idx = int CallKind.Min || ast.F4.[nid].Idx = int CallKind.Max) then
-        let left : int array = Array.zeroCreate 8
-        let right : int array = Array.zeroCreate 8
         let start = ast.F2.[nid].Idx
-        ccEvalArithJoined ex.[start] src tok ast ex sym st fEnv relEnv fMeta ccPool left (depth + 1)
-        ccEvalArithJoined ex.[start + 1] src tok ast ex sym st fEnv relEnv fMeta ccPool right (depth + 1)
-        let larger = ast.F4.[nid].Idx = int CallKind.Max
-        let mutable i = 0
-        while i < 8 do
-            outB.[i] <- 0
-            i <- i + 1
-        // Either lower bound constrains max. Both are necessary for min.
-        // The dual holds for upper bounds. Never transfer operand identity.
-        let mutable side = 0
-        while side < 2 do
-            let flag = if side = 0 then abSlot ArithBoundSlot.HasLo else abSlot ArithBoundSlot.HasHi
-            let value = if side = 0 then abSlot ArithBoundSlot.Lo else abSlot ArithBoundSlot.Hi
-            let l = left.[flag] <> 0
-            let r = right.[flag] <> 0
-            if (l && r) || ((l || r) && larger = (side = 0)) then
-                outB.[flag] <- 1
-                outB.[value] <-
-                    if not l then right.[value]
-                    elif not r then left.[value]
-                    elif larger then max left.[value] right.[value]
-                    else min left.[value] right.[value]
-            side <- side + 1
+        ccEvalArithJoined ex.[start] src tok ast ex sym st fEnv relEnv fMeta ccPool outB (depth + 1)
+        let hasLo = outB.[abSlot ArithBoundSlot.HasLo] <> 0
+        let lo = outB.[abSlot ArithBoundSlot.Lo]
+        let hasHi = outB.[abSlot ArithBoundSlot.HasHi] <> 0
+        let hi = outB.[abSlot ArithBoundSlot.Hi]
+        ccEvalArithJoined ex.[start + 1] src tok ast ex sym st fEnv relEnv fMeta ccPool outB (depth + 1)
+        ccMergeExtrema (ast.F4.[nid].Idx = int CallKind.Max) hasLo lo hasHi hi outB
     elif (int ast.Kind.[nid]) = (int NodeKind.Match) then
         let scrutN = ast.F1.[nid].Idx
         let aStart = ast.F2.[nid].Idx

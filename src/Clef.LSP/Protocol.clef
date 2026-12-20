@@ -414,6 +414,7 @@ let lspObKindName (k: int) : string =
     | ObligationKind.BitsDomain -> "BitsDomain"
     | ObligationKind.ArenaCapacity -> "ArenaCapacity"
     | ObligationKind.EnumConstant -> "EnumConstant"
+    | ObligationKind.LiteralConstant -> "LiteralConstant"
     | ObligationKind.AbiArgument -> "AbiArgument"
     | _ -> "Obligation"
 

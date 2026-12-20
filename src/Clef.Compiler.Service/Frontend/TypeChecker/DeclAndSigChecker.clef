@@ -891,36 +891,40 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 | NodeKind.Str ->
                     iv <- internStringTok src tok sym strBuf st ast.F1.[valNode].Idx
                     cty <- (int PrimType.Str)
-                | NodeKind.Unary ->
-                    let uop = ast.F1.[valNode].Idx
+                | _ ->
                     let subN = ast.F2.[valNode].Idx
-                    if uop = (int TokenKind.Minus) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Float) then
+                    if ast.Kind.[valNode] = NodeKind.Unary && ast.F1.[valNode].Idx = int TokenKind.Minus &&
+                       subN >= 0 && ast.Kind.[subN] = NodeKind.Float then
                         iv <- -(ast.F1.[subN].Idx + 1)
-                        cty <- (int PrimType.Float)
+                        cty <- int PrimType.Float
                     else
                         let rcRes = tryEvalDeclLitRealConst valNode nt src tok ast ex sym strBuf st
-                        if rcRes = -2000000 then
-                            cty <- (int PrimType.Float)
+                        if rcRes = -2000000 then cty <- int PrimType.Float
                         elif rcRes <= -1000000 then
                             iv <- rcRes
-                            cty <- (int PrimType.Float)
+                            cty <- int PrimType.Float
                         else
-                            let cv = evalConstIntScoped valNode src tok ast ex sym st
-                            if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
-                                iv <- cv
-                                cty <- (int PrimType.Int)
-                | _ ->
-                    let rcRes = tryEvalDeclLitRealConst valNode nt src tok ast ex sym strBuf st
-                    if rcRes = -2000000 then
-                        cty <- (int PrimType.Float)
-                    elif rcRes <= -1000000 then
-                        iv <- rcRes
-                        cty <- (int PrimType.Float)
-                    else
-                        let cv = evalConstIntScoped valNode src tok ast ex sym st
-                        if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
-                            iv <- cv
-                            cty <- (int PrimType.Int)
+                            // @spec-rule: rule.literal-definition.constant@0087, rule.literal-definition.computed-when-read@0087, rule.constant-expression.names-literal-definition@0088
+                            // @spec-diag: CLEF4015@0087
+                            let saved = sym.Raw.[symSlot SymRegion.CsCurScope]
+                            sym.Raw.[symSlot SymRegion.CsCurScope] <- ownerModId + 1
+                            let alias =
+                                if ast.Kind.[valNode] <> NodeKind.Var then -1
+                                else
+                                    let name = ast.F1.[valNode].Idx
+                                    csFindScopedConst src tok ast ex sym st (tokStart tok name) (tokLen tok name)
+                            if alias >= 0 then
+                                iv <- _sConst.Val.[alias]
+                                cty <- _sConst.Ty.[alias]
+                            else
+                                let value = enumExpression valNode o 0 0 src tok ast ex sym st
+                                if value.Defined then
+                                    iv <- value.Number
+                                    cty <- int value.Kind
+                                    ast.EnumProof.[o] <- o + 1
+                                else
+                                    reportOblDiagAt "CLEF4015 [LiteralNotConstant]: no constant value" (tokStart tok nt) (tokLen tok nt) (int DiagKind.LiteralNotConstant) sym st
+                            sym.Raw.[symSlot SymRegion.CsCurScope] <- saved
             let ci = st.[(stSlotIdx StateSlot.ConstCnt)]
             st.[(stSlotIdx StateSlot.ConstCnt)] <- ci + 1
             let co = ci
