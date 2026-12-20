@@ -2408,9 +2408,67 @@ let ccRefineAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
                     bounds.[abSlot ArithBoundSlot.Hi] <- fv.Hi.[row]
                 if feNeq0 fv row <> 0 then bounds.[abSlot ArithBoundSlot.Neq0] <- 1
 
-/// Evaluate a floating-point / unit-of-measure (`float<'u>`) expression into exact scaled `LRA_SCALE` (10^6) open/closed intervals:
+/// A scaled endpoint denotes the binary64 rounding of its rational value.
+/// Compare the actual rounded operation with the proposed endpoint, including
+/// the neighbouring grid point when the operation rounds across it.
+/// @spec-rule: rule.arithmetic.real-rounded@0047, rule.arithmetic.not-fused@0108
+let ccRoundEndpoint (bounds: int array) (lower: bool) (value: float) : unit =
+    require (bounds.Length >= 8)
+    let flag = if lower then abSlot ArithBoundSlot.HasLo else abSlot ArithBoundSlot.HasHi
+    let slot = if lower then abSlot ArithBoundSlot.Lo else abSlot ArithBoundSlot.Hi
+    let candidate = bounds.[slot]
+    if bounds.[flag] <> 0 then
+        if pkMagnitudeWithin candidate LRA_SAFE_VAL then
+            let edge = float candidate / float LRA_SCALE
+            if value = edge then bounds.[flag] <- 1
+            elif (lower && value > edge) || (not lower && value < edge) then bounds.[flag] <- 2
+            else
+                let next = if lower then candidate - 1 else candidate + 1
+                let adjacent = float next / float LRA_SCALE
+                if (lower && value >= adjacent) || (not lower && value <= adjacent) then
+                    bounds.[slot] <- next
+                    bounds.[flag] <- if value = adjacent then 1 else 2
+                else bounds.[flag] <- 0
+        else bounds.[flag] <- 0
+
+/// Evaluate the endpoints of a monotone sum or difference in target order.
+/// @spec-rule: rule.arithmetic.real-rounded@0047, rule.arithmetic.not-fused@0108
+let ccRoundSum (left: int array) (right: int array) (bounds: int array) (subtract: bool) : unit =
+    require (left.Length >= 8 && right.Length >= 8 && bounds.Length >= 8)
+    let lo = abSlot ArithBoundSlot.Lo
+    let hi = abSlot ArithBoundSlot.Hi
+    let a = float left.[lo] / float LRA_SCALE
+    let b = float left.[hi] / float LRA_SCALE
+    let c = float right.[lo] / float LRA_SCALE
+    let d = float right.[hi] / float LRA_SCALE
+    ccRoundEndpoint bounds true (if subtract then a - d else a + c)
+    ccRoundEndpoint bounds false (if subtract then b - c else b + d)
+    // An affine offset in real arithmetic is not an equality after rounding.
+    if bounds.[abSlot ArithBoundSlot.BaseOff] <> 0 then
+        bounds.[abSlot ArithBoundSlot.BaseH] <- 0
+        bounds.[abSlot ArithBoundSlot.BaseOff] <- 0
+
+/// Multiplication by a known value can reverse the endpoint order.
+/// @spec-rule: rule.arithmetic.real-rounded@0047
+let ccScaleInterval (bounds: int array) (operand: int array) (factor: int) : unit =
+    require (bounds.Length >= 8 && operand.Length >= 8)
+    let lo = if factor < 0 then abSlot ArithBoundSlot.Hi else abSlot ArithBoundSlot.Lo
+    let hi = if factor < 0 then abSlot ArithBoundSlot.Lo else abSlot ArithBoundSlot.Hi
+    let hasLo = if factor < 0 then abSlot ArithBoundSlot.HasHi else abSlot ArithBoundSlot.HasLo
+    let hasHi = if factor < 0 then abSlot ArithBoundSlot.HasLo else abSlot ArithBoundSlot.HasHi
+    let c = float factor / float LRA_SCALE
+    if factor = 0 || (operand.[hasLo] <> 0 && pkMagnitudeWithin operand.[lo] LRA_MUL_LIM) then
+        bounds.[abSlot ArithBoundSlot.HasLo] <- 1
+        bounds.[abSlot ArithBoundSlot.Lo] <- lraDivFloor (factor * operand.[lo])
+        ccRoundEndpoint bounds true (c * (float operand.[lo] / float LRA_SCALE))
+    if factor = 0 || (operand.[hasHi] <> 0 && pkMagnitudeWithin operand.[hi] LRA_MUL_LIM) then
+        bounds.[abSlot ArithBoundSlot.HasHi] <- 1
+        bounds.[abSlot ArithBoundSlot.Hi] <- lraDivCeil (factor * operand.[hi])
+        ccRoundEndpoint bounds false (c * (float operand.[hi] / float LRA_SCALE))
+
 /// `outB.[0]=hasLo(0=none,1=>=,2=>)`, `outB.[1]=lo`, `outB.[2]=hasHi(0=none,1=<=,2=<)`, `outB.[3]=hi`, `outB.[4]=neq0`, `outB.[5]=baseH`, `outB.[6]=off`.
 /// @spec-rule: rule.arithmetic.real-rounded@0107, rule.real.one-zero@0095, rule.sqrt.partial@0083, rule.sqrt.value@0083, rule.sqrt.zero-included@0185, rule.elementary.exponential-value@0104, rule.elementary.trigonometric-value@0104, rule.elementary.partial@0104
+/// Evaluate a floating-point expression into scaled open/closed intervals.
 let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && outB.Length >= 8)
     decreases (ast.Kind.Length - depth)
@@ -2554,55 +2612,9 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     outB.[abSlot ArithBoundSlot.BaseOff] <- lB.[abSlot ArithBoundSlot.BaseOff] - rB.[abSlot ArithBoundSlot.Lo]
             | TokenKind.Star ->
                 if lExact && pkMagnitudeWithin lB.[abSlot ArithBoundSlot.Lo] LRA_MUL_LIM then
-                    let c = lB.[abSlot ArithBoundSlot.Lo]
-                    if c = 0 then
-                        outB.[abSlot ArithBoundSlot.HasLo] <- 1
-                        outB.[abSlot ArithBoundSlot.Lo] <- 0
-                        outB.[abSlot ArithBoundSlot.HasHi] <- 1
-                        outB.[abSlot ArithBoundSlot.Hi] <- 0
-                    elif c > 0 then
-                        if rB.[abSlot ArithBoundSlot.HasLo] <> 0 && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.Lo] LRA_MUL_LIM then
-                            let p = c * rB.[abSlot ArithBoundSlot.Lo]
-                            outB.[abSlot ArithBoundSlot.HasLo] <- if (p % LRA_SCALE) = 0 && rB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict) then 2 else 1
-                            outB.[abSlot ArithBoundSlot.Lo] <- lraDivFloor p
-                        if rB.[abSlot ArithBoundSlot.HasHi] <> 0 && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.Hi] LRA_MUL_LIM then
-                            let p = c * rB.[abSlot ArithBoundSlot.Hi]
-                            outB.[abSlot ArithBoundSlot.HasHi] <- if (p % LRA_SCALE) = 0 && rB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict) then 2 else 1
-                            outB.[abSlot ArithBoundSlot.Hi] <- lraDivCeil p
-                    else
-                        if rB.[abSlot ArithBoundSlot.HasHi] <> 0 && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.Hi] LRA_MUL_LIM then
-                            let p = c * rB.[abSlot ArithBoundSlot.Hi]
-                            outB.[abSlot ArithBoundSlot.HasLo] <- if (p % LRA_SCALE) = 0 && rB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict) then 2 else 1
-                            outB.[abSlot ArithBoundSlot.Lo] <- lraDivFloor p
-                        if rB.[abSlot ArithBoundSlot.HasLo] <> 0 && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.Lo] LRA_MUL_LIM then
-                            let p = c * rB.[abSlot ArithBoundSlot.Lo]
-                            outB.[abSlot ArithBoundSlot.HasHi] <- if (p % LRA_SCALE) = 0 && rB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict) then 2 else 1
-                            outB.[abSlot ArithBoundSlot.Hi] <- lraDivCeil p
+                    ccScaleInterval outB rB lB.[abSlot ArithBoundSlot.Lo]
                 elif rExact && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.Lo] LRA_MUL_LIM then
-                    let c = rB.[abSlot ArithBoundSlot.Lo]
-                    if c = 0 then
-                        outB.[abSlot ArithBoundSlot.HasLo] <- 1
-                        outB.[abSlot ArithBoundSlot.Lo] <- 0
-                        outB.[abSlot ArithBoundSlot.HasHi] <- 1
-                        outB.[abSlot ArithBoundSlot.Hi] <- 0
-                    elif c > 0 then
-                        if lB.[abSlot ArithBoundSlot.HasLo] <> 0 && pkMagnitudeWithin lB.[abSlot ArithBoundSlot.Lo] LRA_MUL_LIM then
-                            let p = c * lB.[abSlot ArithBoundSlot.Lo]
-                            outB.[abSlot ArithBoundSlot.HasLo] <- if (p % LRA_SCALE) = 0 && lB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict) then 2 else 1
-                            outB.[abSlot ArithBoundSlot.Lo] <- lraDivFloor p
-                        if lB.[abSlot ArithBoundSlot.HasHi] <> 0 && pkMagnitudeWithin lB.[abSlot ArithBoundSlot.Hi] LRA_MUL_LIM then
-                            let p = c * lB.[abSlot ArithBoundSlot.Hi]
-                            outB.[abSlot ArithBoundSlot.HasHi] <- if (p % LRA_SCALE) = 0 && lB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict) then 2 else 1
-                            outB.[abSlot ArithBoundSlot.Hi] <- lraDivCeil p
-                    else
-                        if lB.[abSlot ArithBoundSlot.HasHi] <> 0 && pkMagnitudeWithin lB.[abSlot ArithBoundSlot.Hi] LRA_MUL_LIM then
-                            let p = c * lB.[abSlot ArithBoundSlot.Hi]
-                            outB.[abSlot ArithBoundSlot.HasLo] <- if (p % LRA_SCALE) = 0 && lB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict) then 2 else 1
-                            outB.[abSlot ArithBoundSlot.Lo] <- lraDivFloor p
-                        if lB.[abSlot ArithBoundSlot.HasLo] <> 0 && pkMagnitudeWithin lB.[abSlot ArithBoundSlot.Lo] LRA_MUL_LIM then
-                            let p = c * lB.[abSlot ArithBoundSlot.Lo]
-                            outB.[abSlot ArithBoundSlot.HasHi] <- if (p % LRA_SCALE) = 0 && lB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict) then 2 else 1
-                            outB.[abSlot ArithBoundSlot.Hi] <- lraDivCeil p
+                    ccScaleInterval outB lB rB.[abSlot ArithBoundSlot.Lo]
                 elif lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.HasHi] <> 0 &&
                      pkMagnitudeWithin lB.[abSlot ArithBoundSlot.Lo] LRA_MUL_LIM && pkMagnitudeWithin lB.[abSlot ArithBoundSlot.Hi] LRA_MUL_LIM &&
                      pkMagnitudeWithin rB.[abSlot ArithBoundSlot.Lo] LRA_MUL_LIM && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.Hi] LRA_MUL_LIM then
@@ -2622,6 +2634,20 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     outB.[abSlot ArithBoundSlot.Lo] <- lraDivFloor pMin
                     outB.[abSlot ArithBoundSlot.HasHi] <- 1
                     outB.[abSlot ArithBoundSlot.Hi] <- lraDivCeil pMax
+                    let a = float lB.[abSlot ArithBoundSlot.Lo] / float LRA_SCALE
+                    let b = float lB.[abSlot ArithBoundSlot.Hi] / float LRA_SCALE
+                    let c = float rB.[abSlot ArithBoundSlot.Lo] / float LRA_SCALE
+                    let d = float rB.[abSlot ArithBoundSlot.Hi] / float LRA_SCALE
+                    let mutable low = a * c
+                    let mutable high = low
+                    if a * d < low then low <- a * d
+                    if a * d > high then high <- a * d
+                    if b * c < low then low <- b * c
+                    if b * c > high then high <- b * c
+                    if b * d < low then low <- b * d
+                    if b * d > high then high <- b * d
+                    ccRoundEndpoint outB true low
+                    ccRoundEndpoint outB false high
                 elif lB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0 && rB.[abSlot ArithBoundSlot.Lo] >= 0 then
                     let lPos = lB.[abSlot ArithBoundSlot.Lo] > 0 || lB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)
                     let rPos = rB.[abSlot ArithBoundSlot.Lo] > 0 || rB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)
@@ -2668,10 +2694,12 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         outB.[abSlot ArithBoundSlot.Lo] <- 0
                         if lB.[abSlot ArithBoundSlot.Lo] > 0 && rB.[abSlot ArithBoundSlot.HasHi] <> 0 && divisorHi > 0 && lB.[abSlot ArithBoundSlot.Lo] <= LRA_MUL_LIM then
                             let qLo = (lB.[abSlot ArithBoundSlot.Lo] * LRA_SCALE) / divisorHi
-                            let qExact = ((lB.[abSlot ArithBoundSlot.Lo] * LRA_SCALE) % divisorHi) = 0
                             if qLo > 0 || (qLo = 0 && not lPos) then
                                 outB.[abSlot ArithBoundSlot.Lo] <- qLo
-                                outB.[abSlot ArithBoundSlot.HasLo] <- if qExact && (lB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict) || rB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict)) then 2 else 1
+                                let a = float lB.[abSlot ArithBoundSlot.Lo] / float LRA_SCALE
+                                let b = float divisorHi / float LRA_SCALE
+                                if b > 0.0 then ccRoundEndpoint outB true (a / b)
+                                else outB.[abSlot ArithBoundSlot.HasLo] <- 0
                     if lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= 0 then
                         let lNeg = lB.[abSlot ArithBoundSlot.Hi] < 0 || lB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict)
                         outB.[abSlot ArithBoundSlot.HasHi] <- if lNeg then 2 else 1
@@ -2679,9 +2707,12 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     elif lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] >= 0 && divisorLo > 0 && lB.[abSlot ArithBoundSlot.Hi] <= LRA_MUL_LIM then
                         let num = lB.[abSlot ArithBoundSlot.Hi] * LRA_SCALE
                         let qHi = num / divisorLo + (if num % divisorLo = 0 then 0 else 1)
-                        let qExact = (num % divisorLo) = 0
-                        outB.[abSlot ArithBoundSlot.HasHi] <- if qExact && (lB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict) || rB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)) then 2 else 1
+                        outB.[abSlot ArithBoundSlot.HasHi] <- 1
                         outB.[abSlot ArithBoundSlot.Hi] <- qHi
+                        let a = float lB.[abSlot ArithBoundSlot.Hi] / float LRA_SCALE
+                        let b = float divisorLo / float LRA_SCALE
+                        if b > 0.0 then ccRoundEndpoint outB false (a / b)
+                        else outB.[abSlot ArithBoundSlot.HasHi] <- 0
                 elif rNeg then
                     if lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0 then
                         let lPos = lB.[abSlot ArithBoundSlot.Lo] > 0 || lB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)
@@ -2692,6 +2723,8 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         outB.[abSlot ArithBoundSlot.HasLo] <- if lNeg then 2 else 1
                         outB.[abSlot ArithBoundSlot.Lo] <- 0
             | _ -> ()
+            if op = int TokenKind.Plus || op = int TokenKind.Minus then
+                ccRoundSum lB rB outB (op = int TokenKind.Minus)
             if outB.[abSlot ArithBoundSlot.HasLo] <> 0 && (outB.[abSlot ArithBoundSlot.Lo] > 0 || (outB.[abSlot ArithBoundSlot.Lo] = 0 && outB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict))) then outB.[abSlot ArithBoundSlot.Neq0] <- 1
             elif outB.[abSlot ArithBoundSlot.HasHi] <> 0 && (outB.[abSlot ArithBoundSlot.Hi] < 0 || (outB.[abSlot ArithBoundSlot.Hi] = 0 && outB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict))) then outB.[abSlot ArithBoundSlot.Neq0] <- 1
         | NodeKind.Call ->

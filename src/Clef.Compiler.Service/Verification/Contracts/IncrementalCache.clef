@@ -1909,11 +1909,8 @@ let checkContractsIncrementalSharded
                                 let prId = if target >= 0 then ccIncCallPred reqStart reqPred target relPr + 1 else baseNid + relPr
                                 let cKind = packed.Kind
                                 let cDisch = packed.Discharge
-                                let _ = phgPublishContract PhgInference.ContractReplay phgHdr phgCts (dn + 1) clId prId (-1) cKind cDisch packed.Flags aux
-                                if cKind = (int ContractKind.Check) && cDisch = (int ContractDischarge.Proved) && relCl >= 0 then
-                                    let clNid = clId - 1
-                                    if clNid >= 0 && clNid < st.[(stSlotIdx StateSlot.AstCnt)] && (int ast.Kind.[clNid]) = (int NodeKind.Check) then
-                                        ast.Aux.[clNid] <- 1
+                                let row = phgPublishContract PhgInference.ContractReplay phgHdr phgCts (dn + 1) clId prId (-1) cKind cDisch packed.Flags aux
+                                if cKind = int ContractKind.Check then phgProjectCheck ast phgCts row
                                 ci <- ci + 1
                             if fnCacheMeta.T4Flags.[hitSlot].N <> 0 then
                                 st.[(stSlotIdx StateSlot.T4Flags)] <- st.[(stSlotIdx StateSlot.T4Flags)] ||| fnCacheMeta.T4Flags.[hitSlot].N
@@ -2421,7 +2418,7 @@ let checkContractsIncremental
 
 /// Structural-only settlement for human-authorized emergency preliminary bootstrap (`--unsafe-emergency-bootstrap-skip-proofs`).
 /// Skips ProofKernel/contract discharge strictly to break ProofKernel bootstrap deadlocks; preserves SoA layout settlement
-/// and dynamic `check` ANF unfolding without unsafely eliding any `check` branch (`ast.Aux.[n]` stays `0`).
+/// and dynamic check unfolding with no positive predicate evidence.
 let ccSettleStructuralWithoutProofs
     (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
     (phgHdr: int array) (phgObs: PhgObsSoA)

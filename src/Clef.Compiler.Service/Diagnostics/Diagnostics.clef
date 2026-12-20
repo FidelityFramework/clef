@@ -1112,7 +1112,7 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
             let (off, len) = diagAstSpan tok ast (siteN - 1)
             let cKind = phgContractKind phgCts ci
             let cid =
-                if cKind = int ContractKind.Decreases && cDs = int ContractDischarge.Refuted then int DiagKind.DecreasesWf
+                if cKind = int ContractKind.Decreases && (cDs = int ContractDischarge.Refuted || cDs = int ContractDischarge.Unsettled) then int DiagKind.DecreasesWf
                 elif cDs = (int ContractDischarge.Refuted) then (int DiagKind.ProofRefuted)
                 elif cDs = (int ContractDischarge.Falsifiable) then (int DiagKind.ContractFalsifiable)
                 elif cDs = (int ContractDischarge.Vacuous) then (int DiagKind.ProofVacuous)

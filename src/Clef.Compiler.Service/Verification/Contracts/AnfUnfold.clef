@@ -1160,7 +1160,7 @@ let rec ccAnfWalkFn
         | NodeKind.LetTup ->
             ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
         | NodeKind.Check ->
-            if ast.Aux.[o] = 0 then
+            if not (phgElidesCheck ast o) then
                 let predN = ast.F2.[o].Idx
                 let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= rlTbl.Head.NameH.Length then rlCntBox.[0] else rlTbl.Head.NameH.Length
                 if ccExprNeedsAnf predN rlTbl curRl src tok ast ex sym 0 then

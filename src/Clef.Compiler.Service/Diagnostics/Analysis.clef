@@ -2608,7 +2608,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 octAddRw octRw meta nid 6 tailRet
             let brMode = if tailRet > 0 || (ctxMode = 1 && octIsReadOnlyOctet sym ast.Ty.[o].Idx) then ctxMode else 0
             let st1 = scTopArr.[0]
-            if ast.Aux.[o] <> 0 then
+            if phgElidesCheck ast o then
                 if ast.F3.[o].Idx >= 0 then
                     octScanExpr ast.F3.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     scTopArr.[0] <- st1
@@ -3091,7 +3091,7 @@ let rec octVerifyViewCarriers (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                 vScTop.[0] <- st1
             | NodeKind.Check ->
                 let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
-                if ast.Aux.[o] = 0 && effPred >= 0 then
+                if not (phgElidesCheck ast o) && effPred >= 0 then
                     octVerifyViewCarriers effPred src tok ast ex sym st vScH vScT vScTop (depth + 1)
                 let bodyN = ast.F3.[o].Idx
                 let elseN = ast.F4.[o].Idx
@@ -4411,7 +4411,7 @@ let rec anScanLoopBody (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNo
             anScanLoopBody ast.F2.[o].Idx ast ex phgNodes flags (depth + 1)
             anScanLoopBody ast.F3.[o].Idx ast ex phgNodes flags (depth + 1)
         | NodeKind.Check ->
-            if ast.Aux.[o] <> 0 then
+            if phgElidesCheck ast o then
                 anScanLoopBody ast.F3.[o].Idx ast ex phgNodes flags (depth + 1)
             else
                 let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx

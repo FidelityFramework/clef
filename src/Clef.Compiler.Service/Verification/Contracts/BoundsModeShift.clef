@@ -1764,7 +1764,7 @@ let ccOverflowObserved (ast: AstSoA) (site: int) : bool =
         let op = ast.F1.[cmp].Idx
         let change = ast.F1.[site].Idx
         let other = if ast.F2.[cmp].Idx = site then ast.F3.[cmp].Idx else ast.F2.[cmp].Idx
-        if parent < 0 || ast.Kind.[parent] <> NodeKind.Check || ast.Aux.[parent] <> 0 ||
+        if parent < 0 || ast.Kind.[parent] <> NodeKind.Check || phgElidesCheck ast parent ||
            ast.F2.[parent].Idx <> cmp || ast.F4.[parent].Idx < 0 || other < 0 || ast.Kind.[other] <> NodeKind.Var ||
            ast.Definition.[other].Idx <= 0 || ast.Ty.[other].Idx <> int PrimType.Int ||
            (op <> int TokenKind.Lt && op <> int TokenKind.Le && op <> int TokenKind.Ge && op <> int TokenKind.Gt) then false

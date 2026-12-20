@@ -515,6 +515,25 @@ let rec ccArenaUpper (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                 if hi >= 0 then hi else -1
             else -1
 
+/// For a writing condition the measure belongs to the next taken edge.
+/// Substitute a dominating assignment only if the RHS survives the write.
+/// @spec-rule: rule.decreases.loop.smaller@0041, rule.saturation.dependencies@0239
+let ccBodyMeasure (ast: AstSoA) (ex: int array) (cond: int) (measure: int) (writes: int) : int =
+    ensure fun r -> r >= -1
+    if measure < 0 || measure >= ast.Kind.Length then -1
+    elif phgLoopStable ast cond measure writes then measure
+    elif ast.Kind.[cond] = NodeKind.Block && ast.F2.[cond].Idx = 2 && ast.Kind.[measure] = NodeKind.Var then
+        let first = ast.F1.[cond].Idx
+        let assignment = ex.[first]
+        let test = ex.[first + 1]
+        if assignment >= 0 && ast.Kind.[assignment] = NodeKind.AssignVar &&
+           ast.Definition.[measure].Idx > 0 && ast.Definition.[assignment].Idx = ast.Definition.[measure].Idx &&
+           test >= 0 && not (phgMayWrite ast test) then
+            let rhs = ast.F2.[assignment].Idx
+            if rhs >= 0 && not (phgMayWrite ast rhs) && phgLoopStable ast cond rhs writes then rhs else -1
+        else -1
+    else -1
+
 /// @spec-rule: rule.match.first-arm-selected@0030, rule.match.other-arms-not-evaluated@0030, rule.pattern-guard.not-before-pattern@0030, rule.premise.arm.pattern-matched@0033, rule.premise.arm.guard-true@0033, rule.premise.arm.earlier-not-selected@0033, rule.saturation.closure@0239
 /// @spec-rule: rule.require.obligation@0038, rule.require.premise@0038, rule.ensure.premise@0038, rule.prove.obligation@0039, rule.prove.premise@0039, rule.prove.in-expression-position@0039, rule.lemma.only-in-prove@0039, rule.require.predicate-not-in-executable@0039, rule.prove-let.not-in-executable@0011, rule.require-let.not-in-executable@0011, rule.check.obligation@0034, rule.check.backstopped@0034, rule.check.elided-gives-then-branch@0034, rule.decreases.not-negative@0038, rule.decreases.smaller@0038, rule.decreases.in-loop-preamble@0041, rule.decreases.loop.not-negative@0041, rule.decreases.loop.smaller@0041, rule.invariant.in-loop-preamble@0012, rule.invariant.while.obligation-entry@0041, rule.invariant.while.obligation-step@0041, rule.invariant.while.premise@0041, rule.invariant.for.range.obligation-entry@0041, rule.invariant.for.range.obligation-step@0041, rule.invariant.for.range.premise-body@0041, rule.invariant.for.range.premise-after@0041, rule.for.range.premise@0041, rule.while.premise-after@0041, rule.range.step-required@0183, rule.division.required@0044, rule.shift.required@0050, rule.index.required@0062, rule.element-assignment.partial@0062, rule.slice.required@0067, rule.shortcut.and@0030, rule.shortcut.or@0030, rule.premise.definition@0035, rule.mutable-storage.reads-same-value@0040, rule.match.partial-unless-exhaustive@0043, rule.match.required@0043, rule.enumeration.open@0057, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.proved.guard-elided@0013, rule.enforcement.hybrid.backstopped.unknown.accepted@0013, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013
 /// @spec-diag: CLEF5001@0231, CLEF5002@0159, CLEF5004@0032, CLEF5005@0037, CLEF3064@0233
@@ -532,6 +551,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
     let fQb = fEnv.QBnd
     let fv = fEnv.Var
     if nid < 0 || depth > ast.Kind.Length then ()
+    elif (ast.Kind.[nid] = NodeKind.For || ast.Kind.[nid] = NodeKind.While) && not (phgLoopCurrent ast sym.Matches.Current nid) then
+        sym.Journal.State.[7] <- 1
+        ccReportDiag "CCS8488 [KernelProofRejected]: incomplete loop transition" st
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -813,20 +835,20 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if not predArithSafe || phgMayWrite ast predN then (int ProofOutcome.Unsettled)
                 else ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
             if outc = (int ProofOutcome.Proved) then
-                ast.Aux.[o] <- 1 // Elide check in MLIR/JSIR/FPGA/GPU!
-                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (if elseN >= 0 then elseN + 1 else -1) (int ContractKind.Check) (int ContractDischarge.Proved) 0 (-1)
+                let checkRow = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (if elseN >= 0 then elseN + 1 else -1) (int ContractKind.Check) (int ContractDischarge.Proved) 0 (-1)
+                phgProjectCheck ast phgCts checkRow
                 let _ = phgAddObligation phgHdr phgObs (nid + 1) (int ObligationKind.ContractCheck) (int ObligationStatus.Static) 0 0 0
                 ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                 if thenN >= 0 then
                     ccCheckExpr thenN ownerNid isRetPos ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
             elif outc = (int ProofOutcome.Refuted) then
-                ast.Aux.[o] <- 0
-                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (if elseN >= 0 then elseN + 1 else -1) (int ContractKind.Check) (int ContractDischarge.Refuted) 0 (-1)
+                let checkRow = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (if elseN >= 0 then elseN + 1 else -1) (int ContractKind.Check) (int ContractDischarge.Refuted) 0 (-1)
+                phgProjectCheck ast phgCts checkRow
                 let _ = phgAddObligation phgHdr phgObs (nid + 1) (int ObligationKind.ContractCheck) (int ObligationStatus.Violated) 0 0 0
                 ccReportDiagAt "CCS8482 [ContractRefuted]: check predicate is statically false" tok ast nid (int DiagKind.ProofRefuted) sym st
             else
-                ast.Aux.[o] <- 0
-                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (if elseN >= 0 then elseN + 1 else -1) (int ContractKind.Check) (int ContractDischarge.Dynamic) 0 (-1)
+                let checkRow = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (if elseN >= 0 then elseN + 1 else -1) (int ContractKind.Check) (int ContractDischarge.Dynamic) 0 (-1)
+                phgProjectCheck ast phgCts checkRow
                 let _ = phgAddObligation phgHdr phgObs (nid + 1) (int ObligationKind.ContractCheck) (int ObligationStatus.Pending) 0 0 0
                 let spK = ccPoolPush ccPool fEnv relEnv fMeta
                 if spK < 0 then
@@ -2324,8 +2346,12 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             phgFinishGuards sym.Journal o parentMatch outerGuard
             ccPool.Raw.[ccPoolSlot CcPoolRegion.IfTop] <- keys
         | NodeKind.While ->
-            let condN = ast.F1.[o].Idx
-            let bodyN = ast.F2.[o].Idx
+            let loops = sym.Matches.Current.Loops
+            let row = sym.Matches.Current.Slot.[o]
+            let condN = loops.First.[row]
+            let bodyN = loops.Body.[row]
+            let headWrites = loops.HeadWrites.[row]
+            let testN = ccLoopTest condN ast ex
             // Collect leading `NK_INVARIANT`, `NK_DECREASES`, & loop-preamble `require let` / `prove let` clauses
             let invList : int array = Array.zeroCreate (ccClauseSpace bodyN ast)
             let mutable invCnt = 0
@@ -2442,7 +2468,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             riM <- riM + 1
                     mi <- mi + 1
                 let mTot = mi
-                // Wave 4 (T2-D): Real-time Houdini numeric loop-invariant synthesis (verified by entry + inductive step!)
+                // A previous test may have modified cells untouched by the body.
+                if headWrites <> 0 then ccHavocAssigned condN src tok ast ex sym fEnv relEnv fMeta ccPool 0
                 if invCnt > 0 && invAllOk then
                     ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
                 else
@@ -2487,23 +2514,21 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         ii <- ii + 1
                 ccCheckExpr condN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                 let spW = ccPoolPush ccPool fEnv relEnv fMeta
-                ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                ccAssumePred testN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                 lli <- 0
                 while lli < loopLetCnt do
                     ccCheckExpr loopLetList.[lli] ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                     lli <- lli + 1
-                if invAllOk then
-                    ii <- 0
-                    while ii < invCnt do
-                        ccAssumePred ast.F2.[invList.[ii]].Idx true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-                        ii <- ii + 1
-                // Snapshot pre-iteration mutable vars & verify loop `decreases` measure >= 0
+                // The head invariant was consumed before checking the guard.
+                // Never rebind it to storage modified while taking that edge.
+                let measure = if decNode < 0 then -1 else ccBodyMeasure ast ex condN ast.F2.[decNode].Idx headWrites
                 let preDecTerms = if decNode >= 0 then pkNewLinear () else { Keys = emptyP; Coeffs = emptyP }
                 let preDecMeta : int array = if decNode >= 0 then Array.zeroCreate 4 else emptyP
                 let mutable checkLoopDec = false
                 if decNode >= 0 && preDecTerms.Keys.Length >= PK_INITIAL_TERMS && preDecTerms.Coeffs.Length >= PK_INITIAL_TERMS && preDecMeta.Length >= 4 then
-                    let mN = ast.F2.[decNode].Idx
-                    if ccCheckGe0Joined mN false src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0 then
+                    let mN = measure
+                    if mN >= 0 && (mN = ast.F2.[decNode].Idx || ccIsRuntimeArithSafe mN src tok ast fEnv relEnv fMeta 0) &&
+                       ccCheckGe0Joined mN false src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0 then
                         let effPreM = ccResolveCondDecBranch mN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                         feSnapshotMutVars fEnv relEnv fMeta
                         preDecMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
@@ -2525,7 +2550,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             ti <- ti + 1
                         checkLoopDec <- true
                     else
-                        let _ = phgAddContract phgHdr phgCts ownerNid (decNode + 1) (mN + 1) (-1) (int ContractKind.Decreases) (int ContractDischarge.Unsettled) 0 (-1)
+                        let _ = phgAddContract phgHdr phgCts ownerNid (decNode + 1) (ast.F2.[decNode].Idx + 1) (-1) (int ContractKind.Decreases) (int ContractDischarge.Unsettled) 0 (-1)
                         ccReportDiagAtAux "CCS8487 [DecreasesNotWellFounded]: loop decreases measure must be provably >= 0" tok ast decNode (int DiagKind.DecreasesWf) (int DecreasesErrKind.LoopNonNeg) sym st
                 elif invCnt > 0 then
                     feSnapshotMutVars fEnv relEnv fMeta
@@ -2555,7 +2580,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let spSave = ccPoolPush ccPool fEnv relEnv fMeta
                             if spSave >= 0 then
                                 ccPoolRestore ccPool spW fEnv relEnv fMeta
-                                ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                                ccAssumePred testN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                                 let mutable lli2 = 0
                                 let mutable okPre = true
                                 while lli2 < loopLetCnt && okPre do
@@ -2565,12 +2590,6 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                         okPre <- false
                                     lli2 <- lli2 + 1
                                 if okPre && loopLetCnt >= 0 && loopLetCnt <= loopLetList.Length then
-                                    let mutable ii2 = 0
-                                    while ii2 < invCnt do
-                                        invariant (0 <= ii2 && ii2 <= invCnt)
-                                        decreases (invCnt - ii2)
-                                        ccAssumePred ast.F2.[invList.[ii2]].Idx true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-                                        ii2 <- ii2 + 1
                                     let mutable splitOk = false
                                     if hdrCnt > 0 && bodyN >= 0 && (int ast.Kind.[bodyN]) = (int NodeKind.Block) then
                                         let wbStartS = ast.F1.[bodyN].Idx
@@ -2592,6 +2611,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     if splitOk then
                                         stepOutc <- (int ProofOutcome.Proved)
                                 ccPoolPop ccPool spSave fEnv relEnv fMeta
+                        phgRecord sym.Journal PhgInference.LoopStep o invList.[ii] bodyN stepOutc
                         if stepOutc = (int ProofOutcome.Refuted) then
                             ccUpdateContractDischarge phgCts invCtIdx.[ii] (int ContractDischarge.Refuted)
                             ccReportDiag "CCS8482 [InvariantRefuted]: loop invariant refuted on inductive step" st
@@ -2602,20 +2622,27 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 // 4b. Termination back-edge: verify loop `decreases` strictly dropped (`m_post < m_pre`)!
                 if checkLoopDec && preDecTerms.Keys.Length >= PK_INITIAL_TERMS && preDecTerms.Coeffs.Length >= PK_INITIAL_TERMS && preDecMeta.Length >= 4 then
                     let mN = ast.F2.[decNode].Idx
-                    if ccCheckWhileDecPostLtPre mN preDecTerms.Keys preDecTerms.Coeffs preDecMeta src tok ast ex sym st fEnv relEnv fMeta ccPool 0 then
+                    let ordered = ccCheckWhileDecPostLtPre measure preDecTerms.Keys preDecTerms.Coeffs preDecMeta src tok ast ex sym st fEnv relEnv fMeta ccPool 0
+                    let descending = ordered && measure >= 0 && (measure = mN || ccIsRuntimeArithSafe measure src tok ast fEnv relEnv fMeta 0)
+                    phgRecord sym.Journal PhgInference.LoopDescent o decNode measure (if descending then 1 else 0)
+                    if descending then
                         let _ = phgAddContract phgHdr phgCts ownerNid (decNode + 1) (mN + 1) (-1) (int ContractKind.Decreases) (int ContractDischarge.Proved) 0 (-1)
                         ()
                     else
                         let _ = phgAddContract phgHdr phgCts ownerNid (decNode + 1) (mN + 1) (-1) (int ContractKind.Decreases) (int ContractDischarge.Unsettled) 0 (-1)
                         ccReportDiagAtAux "CCS8487 [DecreasesNotWellFounded]: loop body does not strictly decrease loop measure" tok ast decNode (int DiagKind.DecreasesWf) (int DecreasesErrKind.LoopStep) sym st
                 ccPoolPop ccPool spW fEnv relEnv fMeta
-                ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                ccAssumePred testN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                phgRecord sym.Journal PhgInference.LoopExit o testN headWrites bodyN
         | NodeKind.For ->
             let vTok = ast.F1.[o].Idx
-            let loN = ast.F2.[o].Idx
-            let hiN = ast.F3.[o].Idx
+            let loops = sym.Matches.Current.Loops
+            let row = sym.Matches.Current.Slot.[o]
+            let loN = loops.First.[row]
+            let hiN = loops.Last.[row]
+            let stepN = loops.Step.[row]
+            let bodyN = loops.Body.[row]
             let fMode = forLoopMode ast.F4.[o].Idx
-            let bodyN = ast.F5.[o]
             if fMode = ForLoopMode.ContigIn then
                 // `for x in xs do body` (contiguous array/view iteration)
                 ccCheckExpr loN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
@@ -2646,7 +2673,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 high.[abSlot ArithBoundSlot.BaseOff] <- -1
                 let n =
                     if count > 0 && count <= assigned.Length then
-                        ccSynthForLoopInvariants cursor vh (-1) (-1) low high bodyN assigned count src tok ast ex sym st fEnv relEnv fMeta ccPool keys kinds values offsets live havoc
+                        ccSynthForLoopInvariants cursor vh 1 (-1) (-1) low high bodyN assigned count src tok ast ex sym st fEnv relEnv fMeta ccPool keys kinds values offsets live havoc
                     else 0
                 if havoc.[0] = 0 then ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
                 let mutable ci = 0
@@ -2680,14 +2707,24 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ccPoolPop ccPool spFor2 fEnv relEnv fMeta
             else
                 ccCheckExpr loN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
+                // Freeze the lower endpoint before the step or upper endpoint can write.
+                let loB : int array = Array.zeroCreate 8
+                let hiB : int array = Array.zeroCreate 8
+                ccEvalArith loN src tok ast fEnv fMeta emptyP emptyA 0 loB 0
                 let mutable stepSign = 1
-                if fMode = ForLoopMode.RangeDown then stepSign <- -1
+                let mutable stride = 1
+                if fMode = ForLoopMode.RangeDown then
+                    stepSign <- -1
+                    stride <- -1
                 elif fMode = ForLoopMode.RangeStepped then
-                    let stepN = forLoopStepNode ast.F4.[o].Idx
+                    stride <- 0
                     if stepN >= 0 then
                         ccCheckExpr stepN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                         let sB : int array = Array.zeroCreate 8
                         ccEvalArith stepN src tok ast fEnv fMeta emptyP emptyA 0 sB 0
+                        if sB.[abSlot ArithBoundSlot.HasLo] <> 0 && sB.[abSlot ArithBoundSlot.HasHi] <> 0 &&
+                           sB.[abSlot ArithBoundSlot.Lo] = sB.[abSlot ArithBoundSlot.Hi] && pkMagnitudeWithin sB.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM then
+                            stride <- sB.[abSlot ArithBoundSlot.Lo]
                         let sPos = sB.[abSlot ArithBoundSlot.HasLo] <> 0 && sB.[abSlot ArithBoundSlot.Lo] > 0
                         let sNeg = sB.[abSlot ArithBoundSlot.HasHi] <> 0 && sB.[abSlot ArithBoundSlot.Hi] < 0
                         let sNeq = sB.[abSlot ArithBoundSlot.Neq0] <> 0
@@ -2725,10 +2762,18 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     invList.[0] <- bodyN
                     invCnt <- 1
                 let vh = if vTok >= 0 then pkTokenKey src tok vTok else 0
-                let loB : int array = Array.zeroCreate 8
-                let hiB : int array = Array.zeroCreate 8
-                ccEvalArith loN src tok ast fEnv fMeta emptyP emptyA 0 loB 0
                 ccEvalArith hiN src tok ast fEnv fMeta emptyP emptyA 0 hiB 0
+                // A captured endpoint retains its interval. Reuse its defining
+                // expression only across writes that preserve all of its reads.
+                let writes = loops.BodyWrites.[row]
+                let loStable = phgLoopStable ast bodyN loN writes &&
+                               (stepN < 0 || phgLoopStable ast stepN loN (ast.StorageEffects.[stepN] >>> STORAGE_WRITE_SHIFT)) &&
+                               phgLoopStable ast hiN loN (ast.StorageEffects.[hiN] >>> STORAGE_WRITE_SHIFT)
+                let hiStable = phgLoopStable ast bodyN hiN writes
+                let lower = if loStable then loN else -1
+                let upper = if hiStable then hiN else -1
+                if not loStable then loB.[abSlot ArithBoundSlot.BaseH] <- 0
+                if not hiStable then hiB.[abSlot ArithBoundSlot.BaseH] <- 0
                 // 1. Entry (base case): verify all `for` invariants BEFORE havoc (with loop var bound to `loN`)!
                 let forInvCtIdx : int array = Array.zeroCreate invCnt
                 let mutable invAllOk = true
@@ -2772,8 +2817,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let forSynAct : int array = if invCnt = 0 then Array.zeroCreate capacity else emptyP
                 let forDidHav : int array = Array.zeroCreate 1
                 let forSynCnt =
-                    if invCnt = 0 && assignedCnt >= 0 && assignedCnt <= assigned.Length && forSynVarH.Length >= CC_SYNTH_MAX_CANDS && forSynKind.Length >= CC_SYNTH_MAX_CANDS && forSynVal.Length >= CC_SYNTH_MAX_CANDS && forSynOff.Length >= CC_SYNTH_MAX_CANDS && forSynAct.Length >= CC_SYNTH_MAX_CANDS then
-                        ccSynthForLoopInvariants vh 0 loN hiN loB hiB bodyN assigned assignedCnt src tok ast ex sym st fEnv relEnv fMeta ccPool forSynVarH forSynKind forSynVal forSynOff forSynAct forDidHav
+                    if invCnt = 0 && stride <> 0 && assignedCnt >= 0 && assignedCnt <= assigned.Length && forSynVarH.Length >= CC_SYNTH_MAX_CANDS && forSynKind.Length >= CC_SYNTH_MAX_CANDS && forSynVal.Length >= CC_SYNTH_MAX_CANDS && forSynOff.Length >= CC_SYNTH_MAX_CANDS && forSynAct.Length >= CC_SYNTH_MAX_CANDS then
+                        ccSynthForLoopInvariants vh 0 stride lower upper loB hiB bodyN assigned assignedCnt src tok ast ex sym st fEnv relEnv fMeta ccPool forSynVarH forSynKind forSynVal forSynOff forSynAct forDidHav
                     else 0
                 if forDidHav.[0] = 0 then
                     ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
@@ -2791,9 +2836,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         syi <- syi + 1
                 let spFor = ccPoolPush ccPool fEnv relEnv fMeta
                 if stepSign > 0 then
-                    ccApplyForLoopBounds vh loN hiN loB hiB src tok ast ex sym st fEnv relEnv fMeta
+                    ccApplyForLoopBounds vh lower upper loB hiB src tok ast ex sym st fEnv relEnv fMeta
                 elif stepSign < 0 then
-                    ccApplyForLoopBounds vh hiN loN hiB loB src tok ast ex sym st fEnv relEnv fMeta
+                    ccApplyForLoopBounds vh upper lower hiB loB src tok ast ex sym st fEnv relEnv fMeta
                 else
                     if vh <> 0 then
                         feDropVar fEnv relEnv fMeta vh
@@ -2827,7 +2872,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         bi <- bi + 1
                 elif invCnt = 0 then
                     ccCheckExpr bodyN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
-                // 3. Inductive step: verify all `for` invariants hold at end of iteration (with `i` advanced to `i + 1` if mentioned)!
+                // Verify index-dependent facts at the actual successor.
                 if invAllOk && invCnt > 0 then
                     let vhArr : int array = Array.zeroCreate 1
                     vhArr.[0] <- vh
@@ -2836,14 +2881,15 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let predN = ast.F2.[invList.[ii]].Idx
                         let mentionsI = vh <> 0 && ccExprMentionsAny predN src tok ast ex vhArr 1 0
                         let stepOutc =
-                            if mentionsI then
+                            if mentionsI && stride = 0 then int ProofOutcome.Unsettled
+                            elif mentionsI then
                                 let spStep = ccPoolPush ccPool fEnv relEnv fMeta
                                 let iPreH = pkProjection ast.Values vh "#iter"
                                 let iIdx = feFind fEnv fMeta vh
                                 if iIdx >= 0 then
                                     if (feHasLo fv (iIdx)) <> 0 then feAddLo fEnv fMeta iPreH fv.Lo.[iIdx]
                                     if (feHasHi fv (iIdx)) <> 0 then feAddHi fEnv fMeta iPreH fv.Hi.[iIdx]
-                                // Relate new `i` = `i#iter + 1` while shifting `vh` references in existing facts to `i#iter`!
+                                // Relate new `i` = `i#iter + stride` while shifting `vh` references in existing facts to `i#iter`!
                                 let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
                                 let mutable ri = 0
                                 while ri < rCnt do
@@ -2872,13 +2918,29 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                             relEnv.Lin.[lo + linSlot LinSlot.VarMask64] <- relEnv.Lin.[lo + linSlot LinSlot.VarMask64] ||| feVarBit iPreH
                                             relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
                                     li <- li + 1
+                                // Keep scalar aliases aligned with the renamed relational,
+                                // linear, quantified and indexed occurrences of this index.
+                                let aliases = fmGetClamped fMeta FMetaSlot.VarCnt (feTblCap fEnv.VarTbl)
+                                let mutable alias = 0
+                                while alias + 4 <= aliases do
+                                    let mutable mask = Simd.matchEq4 fv.EqBase alias vh
+                                    while mask <> 0 do
+                                        let lane = Bits.ctz mask
+                                        fv.EqBase.[alias + lane] <- iPreH
+                                        mask <- mask &&& (mask - 1)
+                                    alias <- alias + 4
+                                while alias < aliases do
+                                    if fv.EqBase.[alias] = vh then fv.EqBase.[alias] <- iPreH
+                                    alias <- alias + 1
                                 feRewriteQAndIdxVar fEnv relEnv fMeta vh iPreH
                                 feDropVar fEnv relEnv fMeta vh
-                                feAddEq fEnv fMeta vh iPreH 1
-                                feAddRelLe relEnv fMeta vh iPreH 1
-                                feAddRelLe relEnv fMeta iPreH vh (-1)
-                                if loB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh (loB.[abSlot ArithBoundSlot.Lo] + 1)
-                                if hiB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta vh (hiB.[abSlot ArithBoundSlot.Hi] + 1)
+                                feAddEq fEnv fMeta vh iPreH stride
+                                feAddRelLe relEnv fMeta vh iPreH stride
+                                feAddRelLe relEnv fMeta iPreH vh (-stride)
+                                let low = if stride > 0 then loB else hiB
+                                let high = if stride > 0 then hiB else loB
+                                if low.[abSlot ArithBoundSlot.HasLo] <> 0 && pkMagnitudeWithin low.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM then feAddLo fEnv fMeta vh (low.[abSlot ArithBoundSlot.Lo] + stride)
+                                if high.[abSlot ArithBoundSlot.HasHi] <> 0 && pkMagnitudeWithin high.[abSlot ArithBoundSlot.Hi] PK_SAFE_SUM then feAddHi fEnv fMeta vh (high.[abSlot ArithBoundSlot.Hi] + stride)
                                 ccCheckDefinedness predN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0
                                 let res = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                                 ccPoolPop ccPool spStep fEnv relEnv fMeta
@@ -2886,6 +2948,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             else
                                 ccCheckDefinedness predN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0
                                 ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                        phgRecord sym.Journal PhgInference.RangeStep o invList.[ii] stride stepOutc
                         if stepOutc = (int ProofOutcome.Refuted) then
                             ccUpdateContractDischarge phgCts forInvCtIdx.[ii] (int ContractDischarge.Refuted)
                             ccReportDiag "CCS8482 [InvariantRefuted]: for-loop invariant refuted on inductive step" st
@@ -2894,12 +2957,13 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             ccReportDiag "CCS8483 [InvariantUnsettled]: for-loop invariant unsettled on inductive step" st
                         ii <- ii + 1
                 ccPoolPop ccPool spFor fEnv relEnv fMeta
-                // 4a. BUG-090: Project synthesized `for`-loop invariants `v <= i + off` to loop exit (`v <= max(lo, hi + 1) + off`,
-                // and `v <= hiB.BaseH + hiB.BaseOff + 1 + off` when `lo <= hi + 1` holds)!
+                phgRecord sym.Journal PhgInference.RangeExit o bodyN stride hiN
+                // An increasing index exits at most one stride past the endpoint.
+                // A descending index never exceeds the first demand.
                 if invCnt = 0 && forSynCnt > 0 && forSynVarH.Length >= forSynCnt && forSynKind.Length >= forSynCnt && forSynVal.Length >= forSynCnt && forSynOff.Length >= forSynCnt && forSynAct.Length >= forSynCnt then
-                    let loLeHiPlus1S =
-                        (loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo] + 1) ||
-                        (loB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && ((loB.[abSlot ArithBoundSlot.BaseH] = hiB.[abSlot ArithBoundSlot.BaseH] && loB.[abSlot ArithBoundSlot.BaseOff] <= hiB.[abSlot ArithBoundSlot.BaseOff] + 1) || feCheckRelLe relEnv fMeta loB.[abSlot ArithBoundSlot.BaseH] hiB.[abSlot ArithBoundSlot.BaseH] (hiB.[abSlot ArithBoundSlot.BaseOff] - loB.[abSlot ArithBoundSlot.BaseOff] + 1)))
+                    let canBoundExit =
+                        stride > 0 && ((loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo] + stride) ||
+                        (loB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && ((loB.[abSlot ArithBoundSlot.BaseH] = hiB.[abSlot ArithBoundSlot.BaseH] && loB.[abSlot ArithBoundSlot.BaseOff] <= hiB.[abSlot ArithBoundSlot.BaseOff] + stride) || feCheckRelLe relEnv fMeta loB.[abSlot ArithBoundSlot.BaseH] hiB.[abSlot ArithBoundSlot.BaseH] (hiB.[abSlot ArithBoundSlot.BaseOff] - loB.[abSlot ArithBoundSlot.BaseOff] + stride))))
                     let mutable syi = 0
                     while syi < forSynCnt do
                         invariant (0 <= syi && syi <= forSynCnt)
@@ -2910,11 +2974,11 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             if pkMagnitudeWithin soff PK_SAFE_SUM then
                                 if loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasHi] <> 0 && pkMagnitudeWithin loB.[abSlot ArithBoundSlot.Hi] PK_SAFE_SUM && pkMagnitudeWithin hiB.[abSlot ArithBoundSlot.Hi] PK_SAFE_SUM then
                                     let loHi = loB.[abSlot ArithBoundSlot.Hi]
-                                    let hiPlus1 = hiB.[abSlot ArithBoundSlot.Hi] + 1
-                                    let exitHi = if loHi >= hiPlus1 then loHi else hiPlus1
+                                    let exitBound = hiB.[abSlot ArithBoundSlot.Hi] + stride
+                                    let exitHi = if stride < 0 || loHi >= exitBound then loHi else exitBound
                                     feAddHi fEnv fMeta sv (exitHi + soff)
-                                if loLeHiPlus1S && hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.BaseH] <> sv && pkMagnitudeWithin hiB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM then
-                                    feAddRelLe relEnv fMeta sv hiB.[abSlot ArithBoundSlot.BaseH] (hiB.[abSlot ArithBoundSlot.BaseOff] + 1 + soff)
+                                if canBoundExit && hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.BaseH] <> sv && pkMagnitudeWithin hiB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM then
+                                    feAddRelLe relEnv fMeta sv hiB.[abSlot ArithBoundSlot.BaseH] (hiB.[abSlot ArithBoundSlot.BaseOff] + stride + soff)
                         syi <- syi + 1
                 // 4. Exit fact: retain verified invariants after the `for` loop (`i`-independent directly; `i`-dependent instantiated at `i = hi + 1` when `lo <= hi + 1`!)
                 if invAllOk && invCnt > 0 then
@@ -2928,7 +2992,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let predN = ast.F2.[invList.[ii]].Idx
                         if vh = 0 || not (ccExprMentionsAny predN src tok ast ex vhArr 1 0) then
                             ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-                        elif loLeHiPlus1 && (int ast.Kind.[predN]) = (int NodeKind.Forall) && (hiB.[abSlot ArithBoundSlot.BaseH] <> 0 || (hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && hiB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.Lo] = hiB.[abSlot ArithBoundSlot.Hi])) then
+                        elif stride = 1 && loLeHiPlus1 && (int ast.Kind.[predN]) = (int NodeKind.Forall) && (hiB.[abSlot ArithBoundSlot.BaseH] <> 0 || (hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && hiB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.Lo] = hiB.[abSlot ArithBoundSlot.Hi])) then
                             feDropVar fEnv relEnv fMeta vh
                             if hiB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh (hiB.[abSlot ArithBoundSlot.Lo] + 1)
                             if hiB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta vh (hiB.[abSlot ArithBoundSlot.Hi] + 1)

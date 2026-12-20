@@ -79,6 +79,14 @@ let ccCollectAssignedScalarVars (body: int) (src: int array) (tok: TokenSoA) (as
             seen <- seen + 1
         if ok && seen = ast.WriteCount.[body] && count >= 0 && count <= outV.Length then count else 0
 
+let ccLoopTest (cond: int) (ast: AstSoA) (ex: int array) : int =
+    if cond >= 0 && ast.Kind.[cond] = NodeKind.Block && ast.F2.[cond].Idx = 2 then
+        let first = ast.F1.[cond].Idx
+        let before = ex.[first]
+        let test = ex.[first + 1]
+        if before >= 0 && ast.Kind.[before] = NodeKind.AssignVar && test >= 0 && not (phgMayWrite ast test) then test else cond
+    else cond
+
 let ccSynthHasAssignVar (nid: int) (ast: AstSoA) : bool =
     nid >= 0 && (nid >= ast.Kind.Length || ast.WriteCount.[nid] <> 0 || ast.Control.[nid] < 0)
 
@@ -610,7 +618,8 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (asgnV: int array) (asgnCnt:
                                 elif ck = LoopInvCandKind.UpperBound then feAddHi fEnv fMeta cVarH.[ci] cVal.[ci]
                                 elif ck = LoopInvCandKind.RelLe then feAddRelLe relEnv fMeta cVarH.[ci] cVal.[ci] cOff.[ci]
                             ci <- ci + 1
-                        ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                        if phgMayWrite ast condN then ccHavocAssigned condN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                        ccAssumePred (ccLoopTest condN ast ex) true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                         // Symbolically step the loop body; fail closed on depth/pool/unsupported constructs!
                         if not (ccSynthStepBody bodyN asgnV asgnCnt 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then
                             stepFailed <- true
@@ -764,9 +773,9 @@ let ccApplyForLoopBounds (vh: int) (loN: int) (hiN: int) (loB: int array) (hiB: 
 
 /// Synthesize and inductively verify (Houdini fixed-point) numeric loop invariants for `for forIdxH in loN .. hiN do bodyN` (BUG-090).
 /// Proposes entry-verified unary bounds, external relational bounds, loop-index relational bounds (`acc <= forIdxH + off`),
-/// and clamp bounds; verifies every candidate across `lo <= forIdxH <= hi` and `forIdxH_next = forIdxH + 1`.
+/// and clamp bounds; verifies every candidate across `lo <= forIdxH <= hi` and `forIdxH_next = forIdxH + stride`.
 /// Soundness: overflow-checked via `ccSynthStepBody` (`ccIsRuntimeArithSafe`); unbounded `for i in 0 .. n` with `acc + 1` fails closed.
-let ccSynthForLoopInvariants (forIdxH: int) (elementH: int) (loN: int) (hiN: int) (loB: int array) (hiB: int array) (bodyN: int) (asgnV: int array) (asgnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (cVarH: int array) (cKind: int array) (cVal: int array) (cOff: int array) (cAct: int array) (didHavoc: int array) : int =
+let ccSynthForLoopInvariants (forIdxH: int) (elementH: int) (stride: int) (loN: int) (hiN: int) (loB: int array) (hiB: int array) (bodyN: int) (asgnV: int array) (asgnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (cVarH: int array) (cKind: int array) (cVal: int array) (cOff: int array) (cAct: int array) (didHavoc: int array) : int =
     require (asgnCnt >= 0 && asgnCnt <= asgnV.Length && loB.Length >= 8 && hiB.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN && cVarH.Length >= CC_SYNTH_MAX_CANDS && cKind.Length >= CC_SYNTH_MAX_CANDS && cVal.Length >= CC_SYNTH_MAX_CANDS && cOff.Length >= CC_SYNTH_MAX_CANDS && cAct.Length >= CC_SYNTH_MAX_CANDS && didHavoc.Length >= 1)
     ensure fun r -> 0 <= r && r <= cVarH.Length && r <= cKind.Length && r <= cVal.Length && r <= cOff.Length && r <= cAct.Length
     didHavoc.[0] <- 0
@@ -833,7 +842,8 @@ let ccSynthForLoopInvariants (forIdxH: int) (elementH: int) (loN: int) (hiN: int
                     anyActive <- false
                     if round > 0 then ccPoolRestore ccPool spPostHav fEnv relEnv fMeta
                     if elementH <> 0 then feDropVar fEnv relEnv fMeta elementH
-                    ccApplyForLoopBounds forIdxH loN hiN loB hiB src tok ast ex sym st fEnv relEnv fMeta
+                    if stride > 0 then ccApplyForLoopBounds forIdxH loN hiN loB hiB src tok ast ex sym st fEnv relEnv fMeta
+                    else ccApplyForLoopBounds forIdxH hiN loN hiB loB src tok ast ex sym st fEnv relEnv fMeta
                     let mutable ci = 0
                     while ci < totC do
                         invariant (0 <= ci && ci <= totC)
@@ -865,8 +875,9 @@ let ccSynthForLoopInvariants (forIdxH: int) (elementH: int) (loN: int) (hiN: int
                                         preserved <- true
                                 elif ck = LoopInvCandKind.RelLe then
                                     if forIdxH <> 0 && cVal.[ci] = forIdxH then
-                                        // Inductive step for `v <= i + off` advances `i -> i + 1`: require `v_post <= i + (off + 1)`!
-                                        if cOff.[ci] < PK_SAFE_SUM && feCheckRelLe relEnv fMeta vh forIdxH (cOff.[ci] + 1) then
+                                        // Compare the post-state with the next index, not the current one.
+                                        if pkMagnitudeWithin stride PK_SAFE_SUM && pkMagnitudeWithin cOff.[ci] PK_SAFE_SUM &&
+                                           feCheckRelLe relEnv fMeta vh forIdxH (cOff.[ci] + stride) then
                                             preserved <- true
                                     elif feCheckRelLe relEnv fMeta vh cVal.[ci] cOff.[ci] then
                                         preserved <- true

@@ -2121,7 +2121,7 @@ let rec phgCollectStackArrCands (nid: int) (stackScope: int) (src: int array) (t
             phgCollectStackArrCands ast.F2.[o].Idx covScope src tok ast ex sym phgNodes candLets candRhs candK candHashes candBorrowSrc candCnt (depth + 1)
             phgCollectStackArrCands ast.F3.[o].Idx covScope src tok ast ex sym phgNodes candLets candRhs candK candHashes candBorrowSrc candCnt (depth + 1)
         | NodeKind.Check ->
-            if ast.Aux.[o] <> 0 then
+            if phgElidesCheck ast o then
                 phgCollectStackArrCands ast.F2.[o].Idx uncovScope src tok ast ex sym phgNodes candLets candRhs candK candHashes candBorrowSrc candCnt (depth + 1)
                 phgCollectStackArrCands ast.F3.[o].Idx covScope src tok ast ex sym phgNodes candLets candRhs candK candHashes candBorrowSrc candCnt (depth + 1)
                 phgCollectStackArrCands ast.F4.[o].Idx uncovScope src tok ast ex sym phgNodes candLets candRhs candK candHashes candBorrowSrc candCnt (depth + 1)
@@ -2327,7 +2327,7 @@ let rec phgMarkNonEscapingCallArgs (nid: int) (stackScope: int) (fnEscMask: int 
             phgMarkNonEscapingCallArgs ast.F2.[o].Idx covScope fnEscMask fnCnt hoInfo src tok ast ex sym phgNodes (depth + 1)
             phgMarkNonEscapingCallArgs ast.F3.[o].Idx covScope fnEscMask fnCnt hoInfo src tok ast ex sym phgNodes (depth + 1)
         | NodeKind.Check ->
-            if ast.Aux.[o] <> 0 then
+            if phgElidesCheck ast o then
                 phgMarkNonEscapingCallArgs ast.F2.[o].Idx uncovScope fnEscMask fnCnt hoInfo src tok ast ex sym phgNodes (depth + 1)
                 phgMarkNonEscapingCallArgs ast.F3.[o].Idx covScope fnEscMask fnCnt hoInfo src tok ast ex sym phgNodes (depth + 1)
                 phgMarkNonEscapingCallArgs ast.F4.[o].Idx uncovScope fnEscMask fnCnt hoInfo src tok ast ex sym phgNodes (depth + 1)
@@ -2737,12 +2737,14 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
     uses.Arithmetic.[0] <- 0
     let mutable armCount = 0
     let mutable logicalCount = 0
+    let mutable loopCount = 0
     // Reverse links into the retained prefix may still name the previous suffix.
     // Reindex the retained targets before reusing any suffix storage.
     let mutable i = 0
     while i < startAst do
         if uses.Kind.[i] = NodeKind.Match then armCount <- armCount + uses.F3.[i].Idx
         if phgIsShortcut uses i then logicalCount <- logicalCount + 1
+        if uses.Kind.[i] = NodeKind.While || uses.Kind.[i] = NodeKind.For then loopCount <- loopCount + 1
         uses.FirstCaller.[i] <- -1
         uses.FirstWrite.[i] <- -1
         uses.DirectCalls.[i] <- 0
@@ -2762,6 +2764,7 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
         // alongside the implementation so nested calls share effect facts.
         if uses.Kind.[i] = NodeKind.Match then armCount <- armCount + uses.F3.[i].Idx
         if phgIsShortcut uses i then logicalCount <- logicalCount + 1
+        if uses.Kind.[i] = NodeKind.While || uses.Kind.[i] = NodeKind.For then loopCount <- loopCount + 1
         let owner = if ast.Kind.[i] = NodeKind.SigElem then uses.Owner.[i] else -1
         uses.Owner.[i] <- -1
         uses.Target.[i] <- -1
@@ -2783,12 +2786,14 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
         uses.StorageEffects.[i] <- 0
         uses.ValueArgs.[i] <- 0
         uses.DirectCalls.[i] <- 0
+        uses.CheckPredicate.[i] <- nodeIndex 0
         if owner >= 0 && owner < fnCnt then
             phgAttach i (-1) (i + 1) owner true ast nodes work tail
         i <- i + 1
     if astCnt >= 0 && armCount >= 0 && logicalCount >= 0 &&
-       astCnt <= PHG_INDEX_MAX && armCount <= PHG_INDEX_MAX && logicalCount <= PHG_INDEX_MAX then
-        sym.Matches.Current <- phgControlFlow astCnt armCount logicalCount
+       astCnt <= PHG_INDEX_MAX && armCount <= PHG_INDEX_MAX && logicalCount <= PHG_INDEX_MAX &&
+       loopCount >= 0 && loopCount <= PHG_INDEX_MAX then
+        sym.Matches.Current <- phgControlFlow astCnt armCount logicalCount loopCount
     else
         sym.Journal.State.[7] <- 1
     // Type invariants are erased roots outside any function. Their calls
@@ -2933,7 +2938,7 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
             if ast.F3.[o].Idx >= 0 then
                 phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.Check ->
-            if ast.Aux.[o] <> 0 then
+            if phgElidesCheck ast o then
                 if ast.F3.[o].Idx >= 0 then
                     phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
             else
@@ -4071,6 +4076,8 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     let mutable valueHead = -1
     let flow = sym.Matches.Current
     let shortcuts = flow.Shortcuts
+    let loops = flow.Loops
+    let mutable loopRow = 0
     let mutable logical = 0
     let mutable armRow = 0
     let mutable site = 0
@@ -4088,6 +4095,15 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             let no = ast.F3.[site].Idx
             if yes >= 0 && ast.Control.[yes] = site then flow.Choice.[yes] <- id
             if no >= 0 && ast.Control.[no] = site then flow.Choice.[no] <- id
+        elif kind = NodeKind.While || kind = NodeKind.For then
+            let ranged = kind = NodeKind.For
+            flow.Slot.[site] <- loopRow
+            loops.Site.[loopRow] <- site
+            loops.First.[loopRow] <- if ranged then ast.F2.[site].Idx else ast.F1.[site].Idx
+            loops.Step.[loopRow] <- if ranged then forLoopStepNode ast.F4.[site].Idx else -1
+            loops.Last.[loopRow] <- if ranged then ast.F3.[site].Idx else -1
+            loops.Body.[loopRow] <- if ranged then ast.F5.[site] else ast.F2.[site].Idx
+            loopRow <- loopRow + 1
         elif phgIsShortcut ast site then
             flow.Slot.[site] <- logical
             shortcuts.Route.[logical] <- if ast.F1.[site].Idx = int TokenKind.And then id else -id
@@ -4247,6 +4263,27 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         while caller >= startAst do
             phgJoinStorage storage ast sym.Journal caller changed delta
             caller <- ast.NextCaller.[caller]
+    // @spec-rule: rule.saturation.dependencies@0239, rule.saturation.evidence@0239, rule.for.range.demand@0041
+    if loopRow <> loops.Site.Length then sym.Journal.State.[7] <- 1
+    while loopRow > 0 do
+        decreases loopRow
+        loopRow <- loopRow - 1
+        let loopSite = loops.Site.[loopRow]
+        let first = loops.First.[loopRow]
+        let step = loops.Step.[loopRow]
+        let last = loops.Last.[loopRow]
+        let body = loops.Body.[loopRow]
+        if first < 0 || first >= astCnt || body < 0 || body >= astCnt || step >= astCnt || last >= astCnt then
+            sym.Journal.State.[7] <- 1
+        else
+            let headWrites = ast.StorageEffects.[first] >>> STORAGE_WRITE_SHIFT
+            let bodyWrites = ast.StorageEffects.[body] >>> STORAGE_WRITE_SHIFT
+            loops.HeadWrites.[loopRow] <- headWrites
+            loops.BodyWrites.[loopRow] <- bodyWrites
+            if loopSite >= startAst then
+                phgRecord sym.Journal PhgInference.LoopHead loopSite first headWrites body
+                phgRecord sym.Journal PhgInference.LoopBody loopSite body bodyWrites first
+                if last >= 0 then phgRecord sym.Journal PhgInference.LoopStride loopSite last step body
     // Close the right operand's write set only after caller and child deltas.
     // An unchanged version shares the entry value, a writing successor owns
     // the version indexed by that operand. The bypass retains the entry value.
