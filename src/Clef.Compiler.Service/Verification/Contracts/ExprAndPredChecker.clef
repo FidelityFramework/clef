@@ -1034,7 +1034,16 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if alreadyExists then feDropVar fEnv relEnv fMeta vh
                 feClearFreshArr fEnv vh
                 if isMut <> 0 then feAddMut fEnv fMeta vh ((ast.Aux.[o] &&& 1) <> 0)
-                if isMut = 0 && rhsArithOk && not rhsReadsIdx && not (feIsTrivialConstExpr rhsN ast) then feAddDef fEnv fMeta vh rhsN
+                // A writable reference local (`let r = &x`, or any `byref`/`outref` value) has no tracked target. The `(vh, vh)`
+                // row (`feIsAnyTargetRef`) makes every drop of `vh` drop every fact: a write through it, loop havoc, or a
+                // call that may assign it. The summary scan marks the enclosing function as an unknown writer (bit 2).
+                if rhsN >= 0 && rhsN < ast.Ty.Length && (isByRefTy ast.Ty.[rhsN].Idx || isOutRefTy ast.Ty.[rhsN].Idx) then feAddFld fEnv vh vh
+                // A `let mutable` bound to a record literal keeps its definition. Every change of the binding drops it with
+                // `feDropVar`, which clears all definitions: assignment, loop havoc, a call that may assign it through `&`
+                // (`ccCalleeMayAssignRef`), and any call while it is captured (`fEnv.Captured`). Field projections such as
+                // `x.F.Length` therefore unfold only while the literal is the current value.
+                let mutRecordLit = isMut <> 0 && rhsK0 = (int NodeKind.Record)
+                if (isMut = 0 || mutRecordLit) && rhsArithOk && not rhsReadsIdx && not (feIsTrivialConstExpr rhsN ast) then feAddDef fEnv fMeta vh rhsN
                 if rhsArithOk then
                     if isFltLet then
                         if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddFloatLo fEnv fMeta vh rB.[abSlot ArithBoundSlot.Lo] (rB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict))
@@ -1208,7 +1217,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 else
                                     fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Idx)
                             lii <- lii + 1
-                    if isMut = 0 && fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && not (feIsTrivialConstExpr rhsN ast) then
+                    if (isMut = 0 || mutRecordLit) && fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && not (feIsTrivialConstExpr rhsN ast) then
                         let mutable rhsEgL = -1
                         if fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] = 0 then
                             rhsEgL <- egInternExpr rhsN relEnv src tok ast ex sym st fMeta fMeta 0 4 0
@@ -1406,7 +1415,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         if nBT.[2] <> 0 then feAddHi fEnv fMeta lh (if nBT.[3] > 0 then nBT.[3] else 0)
                         if nBT.[5] <> 0 && nBT.[0] <> 0 && nBT.[1] >= 0 then
                             feAddRelLe relEnv fMeta lh nBT.[5] nBT.[6]
-                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Record) && isMut = 0 then
+                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Record) && (isMut = 0 || mutRecordLit) then
                     // Record constructor & copy-update field projection (`let r = { a = x; b = y }` / `{ base with ... }`)
                     // Always register base record var `vh` in `fEnv` so `ccHavocFieldName` alias invalidation sees it!
                     let _ = feFindOrAdd fEnv fMeta vh
@@ -1439,6 +1448,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     let fh = pkFieldKey ast.Values vh src _sRecFld.NameOff.[rfo] _sRecFld.NameLen.[rfo]
                                     if feFind fEnv fMeta fh >= 0 then feDropVar fEnv relEnv fMeta fh
                                     if isRecFldMutable sym (rfStart + rfi) then feAddFld fEnv fh fnH
+                                    if mutRecordLit then feAddFld fEnv fh vh
                                     let bIdx = feFind fEnv fMeta bfh
                                     if bIdx >= 0 then
                                         if (feHasLo fv (bIdx)) <> 0 then feAddLo fEnv fMeta fh fv.Lo.[bIdx]
@@ -1470,6 +1480,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     fIdxL >= 0 && isRecFldMutable sym (rfStartL + fIdxL)
                                 else true
                             if fldIsMutL then feAddFld fEnv fh fnH
+                            if mutRecordLit then feAddFld fEnv fh vh
                             if not (feIsTrivialConstExpr fvN ast) then feAddDef fEnv fMeta fh fvN
                             if fB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta fh fB.[abSlot ArithBoundSlot.Lo]
                             if fB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta fh fB.[abSlot ArithBoundSlot.Hi]
@@ -1762,6 +1773,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let vh = if vTok <= -2 then 1509949440 ^^^ vTok else pkTokenKey src tok vTok
             if rhsN >= 0 && ast.Ty.[rhsN].Idx >= (int TypeRange.RecBase) && ast.Ty.[rhsN].Idx < (int TypeRange.FnBase) then
                 feDropAllFlds fEnv relEnv fMeta
+                // Assigning a record replaces every field projection of the target, including facts assumed from `require`
+                // clauses over a `byref`/`outref` parameter (`p.F.Length`), which field tracking does not register.
+                if ast.Ty.[rhsN].Idx < (int TypeRange.DuBase) then ccDropRefTargetFields vh ast.Ty.[rhsN].Idx src sym fEnv relEnv fMeta 0
             let isFltAsg = ccIsFloatExpr rhsN src tok ast emptyP emptyA 0 0
             let rB : int array = Array.zeroCreate 8
             if isFltAsg then
@@ -4158,9 +4172,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             if isByRefTy aty || isOutRefTy aty then
                                 hasMutArg <- true
                                 allMutArrOnly <- false
-                                let tgtN = if argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Unary) && ast.F1.[argN].Idx = (int TokenKind.Amp) then ast.F2.[argN].Idx else argN
-                                let th = ccKeyHash tgtN src tok ast emptyP emptyA 0 0
-                                if th <> 0 then feDropVar fEnv relEnv fMeta th
+                                // Element writes through the reference are covered by the element havoc below.
+                                ccDropByrefArgTarget argN aty fi src tok ast sym fEnv relEnv fMeta
                             elif isAnyArrTy aty || isViewTy aty then
                                 hasMutArg <- true
                             elif (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || (aty >= (int TypeRange.DuBase) && aty < (int TypeRange.FnBase) && not (isTagOnlyDuTy sym aty)) || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then
@@ -4256,8 +4269,13 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let mutable allMutArrOnly = true
                         let mutable rai = 0
                         while rai < aCnt do
-                            let aty = ast.Ty.[ex.[aStart + rai]].Idx
-                            if isAnyArrTy aty || isViewTy aty then
+                            let argN = ex.[aStart + rai]
+                            let aty = ast.Ty.[argN].Idx
+                            if isByRefTy aty || isOutRefTy aty then
+                                hasMutArg <- true
+                                allMutArrOnly <- false
+                                ccDropByrefArgTarget argN aty fi src tok ast sym fEnv relEnv fMeta
+                            elif isAnyArrTy aty || isViewTy aty then
                                 hasMutArg <- true
                             elif (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || (aty >= (int TypeRange.DuBase) && aty < (int TypeRange.FnBase) && not (isTagOnlyDuTy sym aty)) || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then
                                 hasMutArg <- true

@@ -2823,6 +2823,67 @@ let feMoveClause (fEnv: FEnvStore) (dst: int) (src: int) : unit =
     fEnv.SeenNeq.[dst] <- fEnv.SeenNeq.[src]
     fEnv.StableClause.[dst] <- fEnv.StableClause.[src]
 
+/// Fail-closed lattice top `⊤`: conservatively drop ALL scalar, field, relational, linear, disequality, and e-graph facts.
+let feDropAllEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let fv = fEnv.Var
+    let fCnt = fMeta.[fmSlot FMetaSlot.VarCnt]
+    let mutable j = 0
+    while j < fCnt do
+        feSetHasLo fv (j) (0)
+        feSetHasHi fv (j) (0)
+        feSetNeq0 fv (j) (0)
+        fv.EqBase.[j] <- 0
+        fv.EqOff.[j] <- 0
+        j <- j + 1
+    fMeta.[fmSlot FMetaSlot.RelCnt] <- 0
+    fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
+    fMeta.[fmSlot FMetaSlot.SubCnt] <- 0
+    fMeta.[fmSlot FMetaSlot.LinCnt] <- 0
+    fMeta.[fmSlot FMetaSlot.QFactCnt] <- 0
+    fMeta.[fmSlot FMetaSlot.ArrBitMask] <- 0
+    relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
+    relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
+    relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
+    relEnv.Raw.[(relSlot RelRegion.RelPotDirty)] <- 1
+    relEnv.Raw.[(relSlot RelRegion.RelContradiction)] <- 0
+    relEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- 0
+    relEnv.Raw.[(relSlot RelRegion.DisjCnt)] <- 0
+    relEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- 0
+    relEnv.Raw.[(relSlot RelRegion.VProvSeq)] <- 0
+    fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] <- 0
+    fEnv.Raw.[(feSlot FeRegion.OrCnt)] <- 0
+    ccResetEg fEnv relEnv
+
+/// Clears the view provenance row of key `kh` (`feSetVProv`): after a write to `kh` the row names the storage `kh`
+/// referred to before the write, so it is no longer evidence for `kh`. Rows are found by key only, so a zeroed key
+/// makes the row inert.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
+let feClearVProvKey (relEnv: RelEnvStore) (kh: int) : unit =
+    require (relEnv.Raw.Length >= REL_ENV_LEN)
+    if kh <> 0 then
+        let rVp = relEnv.VProv
+        let cnt = ccClampCnt (ccClampCnt relEnv.Raw.[relSlot RelRegion.VProvCnt] (feTblCap relEnv.VProvTbl)) rVp.KeyH.Length
+        let mutable i = 0
+        while i < cnt do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            if rVp.KeyH.[i] = kh && i < rVp.RootId.Length then
+                rVp.KeyH.[i] <- 0
+                rVp.RootId.[i] <- 0
+            i <- i + 1
+        // Assumed-disjoint pairs naming `kh` (`feAddDisjointPair`, copied by `feCopyVProv`) also describe the old storage.
+        let rDisj = relEnv.Disj
+        let dCnt = ccClampCnt (ccClampCnt relEnv.Raw.[relSlot RelRegion.DisjCnt] (feTblCap relEnv.DisjTbl)) rDisj.H1.Length
+        let mutable di = 0
+        while di < dCnt do
+            invariant (0 <= di && di <= dCnt)
+            decreases (dCnt - di)
+            if di < rDisj.H2.Length && (rDisj.H1.[di] = kh || rDisj.H2.[di] = kh) then
+                rDisj.H1.[di] <- 0
+                rDisj.H2.[di] <- 0
+            di <- di + 1
+
 /// Soundly drop `h` AND any derived `h.Length` array-length facts / fresh-array status whenever `h` is mutated, shadowed, or havocked!
 /// @spec-rule: rule.mutable-storage.reads-same-value@0040
 let feDropVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int) : unit =
@@ -2842,10 +2903,43 @@ let feDropVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int
         fEnv.Raw.[feSlot FeRegion.OrCnt] <- kept
         feDropVarCore fEnv relEnv fMeta h
         feClearFreshArr fEnv h
+        feClearVProvKey relEnv h
         let lh = pkProjection fEnv.Values h ".Length"
         if feFind fEnv fMeta lh >= 0 then
             feDropVarCore fEnv relEnv fMeta lh
             feAddLo fEnv fMeta lh 0
+        // Field paths registered under root `h` (`feAddFld path h`, for a `let mutable` record literal) describe the value
+        // `h` held before this drop: drop each path and its `.Length`. A `(h, h)` row marks `h` as a writable reference
+        // local whose target is not tracked (`feIsAnyTargetRef`): a write through it may change any storage, so every
+        // fact is dropped. After a field-tracking overflow the registry is incomplete, so every fact is dropped as well
+        // (fail closed, as in `ccHavocFieldNameHash`).
+        if (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Fld)) <> 0 then
+            feDropAllEntries fEnv relEnv fMeta
+        else
+            let ft = fEnv.FldTrk
+            let fldCnt = fEnv.Raw.[(feSlot FeRegion.FldCnt)]
+            let lim =
+                if fldCnt <= 0 then 0
+                elif fldCnt <= ft.Keys.Length && fldCnt <= ft.Names.Length then fldCnt
+                elif ft.Keys.Length <= ft.Names.Length then ft.Keys.Length
+                else ft.Names.Length
+            let mutable anyTarget = false
+            let mutable fi = 0
+            while fi < lim do
+                invariant (0 <= fi && fi <= lim)
+                decreases (lim - fi)
+                let pk = ft.Keys.[fi]
+                if ft.Names.[fi] = h && pk = h then anyTarget <- true
+                elif ft.Names.[fi] = h && pk <> 0 then
+                    feDropVarCore fEnv relEnv fMeta pk
+                    feClearFreshArr fEnv pk
+                    feClearVProvKey relEnv pk
+                    let plh = pkProjection fEnv.Values pk ".Length"
+                    if feFind fEnv fMeta plh >= 0 then
+                        feDropVarCore fEnv relEnv fMeta plh
+                        feAddLo fEnv fMeta plh 0
+                fi <- fi + 1
+            if anyTarget then feDropAllEntries fEnv relEnv fMeta
 
 /// An active disjunction or deferred implication carries its own input versions.
 /// @spec-rule: rule.saturation.delta@0239
@@ -2976,38 +3070,6 @@ let feSnapshotMutVars (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
             feAddRelLe relEnv fMeta preH vh 0
         mi <- mi + 1
 
-/// Fail-closed lattice top `⊤`: conservatively drop ALL scalar, field, relational, linear, disequality, and e-graph facts.
-let feDropAllEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    let fv = fEnv.Var
-    let fCnt = fMeta.[fmSlot FMetaSlot.VarCnt]
-    let mutable j = 0
-    while j < fCnt do
-        feSetHasLo fv (j) (0)
-        feSetHasHi fv (j) (0)
-        feSetNeq0 fv (j) (0)
-        fv.EqBase.[j] <- 0
-        fv.EqOff.[j] <- 0
-        j <- j + 1
-    fMeta.[fmSlot FMetaSlot.RelCnt] <- 0
-    fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
-    fMeta.[fmSlot FMetaSlot.SubCnt] <- 0
-    fMeta.[fmSlot FMetaSlot.LinCnt] <- 0
-    fMeta.[fmSlot FMetaSlot.QFactCnt] <- 0
-    fMeta.[fmSlot FMetaSlot.ArrBitMask] <- 0
-    relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
-    relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
-    relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
-    relEnv.Raw.[(relSlot RelRegion.RelPotDirty)] <- 1
-    relEnv.Raw.[(relSlot RelRegion.RelContradiction)] <- 0
-    relEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- 0
-    relEnv.Raw.[(relSlot RelRegion.DisjCnt)] <- 0
-    relEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- 0
-    relEnv.Raw.[(relSlot RelRegion.VProvSeq)] <- 0
-    fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] <- 0
-    fEnv.Raw.[(feSlot FeRegion.OrCnt)] <- 0
-    ccResetEg fEnv relEnv
-
 /// Soundly invalidate all facts about every active mutable local variable (used on closure entry & opaque indirect calls).
 /// Fails closed (`feDropAllEntries`) if `FE_OVF_MUT_BIT` was set on capacity overflow.
 /// @spec-rule: rule.mutable-storage.reads-same-value@0040
@@ -3047,6 +3109,31 @@ let feAddFld (fEnv: FEnvStore) (keyH: int) (nameH: int) : unit =
                 fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Fld)
                 feRecordSat fEnv (int SatMaskBit.Aux)
 
+/// True iff `h` is a writable reference local whose target is not tracked: a `(h, h)` row, added by the `Let` of a
+/// `byref`/`outref` value. A callee given `h` may write any storage `h` refers to, so the call site drops `h`, which
+/// drops every fact (`feDropVar`). Fails closed (true) after a field-tracking overflow.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
+let feIsAnyTargetRef (fEnv: FEnvStore) (h: int) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    if h = 0 then false
+    elif (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Fld)) <> 0 then true
+    else
+        let ft = fEnv.FldTrk
+        let fldCnt = fEnv.Raw.[(feSlot FeRegion.FldCnt)]
+        let lim =
+            if fldCnt <= 0 then 0
+            elif fldCnt <= ft.Keys.Length && fldCnt <= ft.Names.Length then fldCnt
+            elif ft.Keys.Length <= ft.Names.Length then ft.Keys.Length
+            else ft.Names.Length
+        let mutable hit = false
+        let mutable i = 0
+        while i < lim && not hit do
+            invariant (0 <= i && i <= lim)
+            decreases (lim - i)
+            if ft.Keys.[i] = h && ft.Names.[i] = h then hit <- true
+            i <- i + 1
+        hit
+
 require let fieldTrackIdxValid (ft: FieldTrackSoA) (i: int) : bool =
     0 <= i && i < ft.Keys.Length
 
@@ -3073,6 +3160,76 @@ let feDropAllFlds (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : u
                 else ()
                 i <- i + 1
         ccResetEg fEnv relEnv
+
+/// Record type borrowed by a `byref`/`outref` argument type `aty`, or `-1` when `aty` is not a reference to a record.
+let ccRefTargetRecTy (aty: int) (sym: SymStore) : int =
+    let inner =
+        if aty >= (int TypeRange.ByRefBase) && aty <= (int TypeRangeMax.ByRefMax) then sym.Raw.[(symSlot SymRegion.ByRefBase) + (aty - (int TypeRange.ByRefBase))]
+        elif aty >= (int TypeRange.OutRefBase) && aty <= (int TypeRangeMax.OutRefMax) then sym.Raw.[(symSlot SymRegion.OutRefBase) + (aty - (int TypeRange.OutRefBase))]
+        else -1
+    if inner >= (int TypeRange.RecBase) && inner < (int TypeRange.DuBase) then inner else -1
+
+/// True iff callee `fi` may assign a reference parameter as a whole: its write summary is missing or has the unknown
+/// write bit, which `ccScanLocalWriteEff` sets for every assignment of a `byref`/`outref` parameter.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
+let ccCalleeMayAssignRef (fi: int) (sym: SymStore) : bool =
+    if fi < 0 || fi >= sym.Writes.Summary.Bits.Length then true
+    else
+        let eff = sym.Writes.Summary.Bits.[fi]
+        (eff &&& 512) = 0 || (eff &&& 4) <> 0
+
+/// Depth to which `ccDropRefTargetFields` walks nested record fields before it fails closed.
+let literal CC_REF_FIELD_DEPTH = 8
+
+/// Drops the facts on every field path `targetH.F` (with `targetH.F.Length`) of record type `recTy`, and on the fields
+/// of record-typed fields, nested to `CC_REF_FIELD_DEPTH`. A write that replaces the record replaces every field
+/// projection of the target, including facts assumed from `require` clauses that field tracking does not register.
+/// A field that cannot be keyed, or a record-typed field at the depth limit, drops every fact (fail closed).
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
+let rec ccDropRefTargetFields (targetH: int) (recTy: int) (src: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (depth: int) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && 0 <= depth && depth <= CC_REF_FIELD_DEPTH)
+    decreases (CC_REF_FIELD_DEPTH - depth)
+    let ri = recTy - (int TypeRange.RecBase)
+    let recs = sym.Core.Rec
+    let flds = sym.Core.RecFld
+    if targetH = 0 then ()
+    elif depth >= CC_REF_FIELD_DEPTH || ri < 0 || ri >= recs.FldStart.Length || ri >= recs.FldCnt.Length then
+        feDropAllEntries fEnv relEnv fMeta
+    else
+        let fStart = recs.FldStart.[ri]
+        let fCntRaw = recs.FldCnt.[ri]
+        let fCnt = if fCntRaw > 0 then fCntRaw else 0
+        let mutable i = 0
+        while i < fCnt do
+            invariant (0 <= i && i <= fCnt)
+            decreases (fCnt - i)
+            let fo = fStart + i
+            if fo >= 0 && fo < flds.NameOff.Length && fo < flds.NameLen.Length && fo < flds.Ty.Length then
+                let off = flds.NameOff.[fo]
+                let len = flds.NameLen.[fo]
+                let fh = if off >= 0 && len > 0 && off + len <= src.Length then pkFieldKey fEnv.Values targetH src off len else 0
+                if fh = 0 then feDropAllEntries fEnv relEnv fMeta
+                else
+                    feDropVar fEnv relEnv fMeta fh
+                    let fty = flds.Ty.[fo]
+                    if fty >= (int TypeRange.RecBase) && fty < (int TypeRange.DuBase) then
+                        ccDropRefTargetFields fh fty src sym fEnv relEnv fMeta (depth + 1)
+            else feDropAllEntries fEnv relEnv fMeta
+            i <- i + 1
+
+/// A `byref`/`outref` argument `argN` of type `aty` at a call to `cfi` (top-level or nested function). When the callee
+/// may assign the reference (`ccCalleeMayAssignRef`), or the argument is a writable reference local whose target is
+/// not tracked (`feIsAnyTargetRef`), drop the borrowed target and every field path of it. Element writes through the
+/// reference are covered by the callee's element havoc.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
+let ccDropByrefArgTarget (argN: int) (aty: int) (cfi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let tgtN = if argN >= 0 && argN < ast.Kind.Length && (int ast.Kind.[argN]) = (int NodeKind.Unary) && ast.F1.[argN].Idx = (int TokenKind.Amp) then ast.F2.[argN].Idx else argN
+    let th = ccKeyHash tgtN src tok ast fMeta fMeta 0 0
+    if th <> 0 && (ccCalleeMayAssignRef cfi sym || feIsAnyTargetRef fEnv th) then
+        feDropVar fEnv relEnv fMeta th
+        let rt = ccRefTargetRecTy aty sym
+        if rt >= 0 then ccDropRefTargetFields th rt src sym fEnv relEnv fMeta 0
 
 /// Storage analysis records reads of mutable cells, fields and indices. A
 /// projection of an immutable record path does not depend on any heap write.
@@ -3448,11 +3605,38 @@ let ccWrittenFormal (nid: int) (fi: int) (ast: AstSoA) (ex: int array) (sym: Sym
             pi <- pi + 1
         found
 
+/// True iff `AssignVar` node `o` in function `fi` assigns one of `fi`'s `byref`/`outref` parameters. Such an assignment
+/// writes the caller's borrowed storage, possibly a whole struct (`p <- { ... }`), so it is summarised as an unknown
+/// write (bit 2): callers then drop the borrowed target and its field facts (`ccHavocCalleeByEff`). A local that
+/// shadows the parameter name is also counted, which only over-approximates the effect.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
+let ccAssignsRefParam (o: int) (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    if o < 0 || o >= ast.Kind.Length || fi < 0 || fi >= sym.Core.Fn.ParamCnt.Length then false
+    else
+        let vTok = ast.F1.[o].Idx
+        if vTok < 0 then false
+        else
+            let vh = pkTokenKey src tok vTok
+            let pc = sym.Core.Fn.ParamCnt.[fi]
+            let mutable hit = false
+            let mutable pi = 0
+            while pi < pc && not hit do
+                invariant (0 <= pi)
+                decreases (pc - pi)
+                let pn = phgFormal sym ex fi pi - 1
+                if pn >= 0 && pn < ast.Kind.Length then
+                    let pty = ast.Ty.[pn].Idx
+                    let pt = ast.F1.[pn].Idx
+                    if (isByRefTy pty || isOutRefTy pty) && pt >= 0 && pkTokenKey src tok pt = vh then hit <- true
+                pi <- pi + 1
+            hit
+
 /// Single-pass local AST write-effect + direct-call edge collector for function `fi`.
 /// Bit layout of `fnEff.[fi]`:
 ///   bit 0 (1): array element write
 ///   bit 1 (2): named record field write
-///   bit 2 (4): conservative top (extern/indirect/unknown node)
+///   bit 2 (4): conservative top (extern/indirect/unknown node, assignment of a `byref`/`outref` parameter, or a
+///              writable reference local)
 ///   bit 3 (8): non-parameter array write (global/captured/local/field)
 ///   bit 7 (128): reachable mutable capture, independent of array and field precision
 ///   bit 8 (256): hasReqOrEns, bit 9 (512): summary valid, bit 10 (1024): hasEns
@@ -3513,11 +3697,19 @@ let rec ccScanLocalWriteEff (nid: int) (fi: int) (src: int array) (tok: TokenSoA
                     ccScanLocalWriteEff ast.F3.[armN].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
                     i <- i + 1
             | NodeKind.Let ->
+                // A writable reference local (`let r = &x`, or any `byref`/`outref` value) can be written through to
+                // storage the scan does not resolve, including the caller's borrowed argument: unknown write (bit 2).
+                let rv = ast.F4.[o].Idx
+                if rv >= 0 && rv < ast.Ty.Length && (isByRefTy ast.Ty.[rv].Idx || isOutRefTy ast.Ty.[rv].Idx) then
+                    fnEff.[fi] <- fnEff.[fi] ||| 4
                 ccScanLocalWriteEff ast.F4.[o].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
             | NodeKind.LetTup ->
                 fnEff.[fi] <- fnEff.[fi] ||| 8
                 ccScanLocalWriteEff ast.F3.[o].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
-            | NodeKind.AssignVar | NodeKind.Unary ->
+            | NodeKind.AssignVar ->
+                if ccAssignsRefParam o fi src tok ast ex sym then fnEff.[fi] <- fnEff.[fi] ||| 4
+                ccScanLocalWriteEff ast.F2.[o].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
+            | NodeKind.Unary ->
                 ccScanLocalWriteEff ast.F2.[o].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
             | NodeKind.Binop ->
                 ccScanLocalWriteEff ast.F2.[o].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
@@ -3802,11 +3994,15 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             match toNodeKind ((int ast.Kind.[o])) with
             | NodeKind.AssignVar ->
                 let vt = ast.F1.[o].Idx
-                if vt >= 0 then
-                    feDropVar fEnv relEnv fMeta (pkTokenKey src tok vt)
+                let vh = if vt >= 0 then pkTokenKey src tok vt else 0
+                if vh <> 0 then
+                    feDropVar fEnv relEnv fMeta vh
                 let rhs = ast.F2.[o].Idx
                 if rhs >= 0 && ast.Ty.[rhs].Idx >= (int TypeRange.RecBase) && ast.Ty.[rhs].Idx < (int TypeRange.FnBase) then
                     feDropAllFlds fEnv relEnv fMeta
+                    // As in the checker's `AssignVar`: a record assignment replaces every field projection of the target,
+                    // including facts assumed from `require` clauses over a `byref`/`outref` parameter.
+                    if vh <> 0 && ast.Ty.[rhs].Idx < (int TypeRange.DuBase) then ccDropRefTargetFields vh ast.Ty.[rhs].Idx src sym fEnv relEnv fMeta 0
                 ccHavocAssigned ast.F2.[o].Idx src tok ast ex sym fEnv relEnv fMeta ccPool (depth + 1)
             | NodeKind.AssignField ->
                 let bh = ccKeyHash ast.F1.[o].Idx src tok ast fMeta fMeta 0 0
@@ -3854,6 +4050,10 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                     i <- i + 1
             | NodeKind.Let ->
                 let rhsN = ast.F4.[o].Idx
+                // A writable reference local bound in a branch or loop body: its `(vh, vh)` row (`feIsAnyTargetRef`) lives only
+                // in that body's environment, which the join discards, so a write through it may have changed any storage.
+                if rhsN >= 0 && rhsN < ast.Ty.Length && (isByRefTy ast.Ty.[rhsN].Idx || isOutRefTy ast.Ty.[rhsN].Idx) then
+                    feDropAllEntries fEnv relEnv fMeta
                 if rhsN >= 0 then
                     let rk = (int ast.Kind.[rhsN])
                     if rk = (int NodeKind.Var) && isContiguousTy ast.Ty.[rhsN].Idx then
@@ -3990,9 +4190,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                                 let aty = ast.Ty.[argN].Idx
                                 if isByRefTy aty || isOutRefTy aty then
                                     hasMutArg <- true
-                                    let tgtN = if argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Unary) && ast.F1.[argN].Idx = (int TokenKind.Amp) then ast.F2.[argN].Idx else argN
-                                    let th = ccKeyHash tgtN src tok ast fMeta fMeta 0 0
-                                    if th <> 0 then feDropVar fEnv relEnv fMeta th
+                                    ccDropByrefArgTarget argN aty cfi src tok ast sym fEnv relEnv fMeta
                                 elif (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || isAnyArrTy aty || isViewTy aty || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then
                                     hasMutArg <- true
                                 ai <- ai + 1
@@ -4085,6 +4283,13 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                             if (_sCap.Flags.[co] &&& 1) <> 0 then
                                 feDropVar fEnv relEnv fMeta ((if _sCap.Off.[co] >= 0 then _sCap.Off.[co] + 1 else 1509949440 ^^^ _sCap.Off.[co]))
                             ci <- ci + 1
+                    let mutable bai = 0
+                    while bai < aCnt do
+                        let bArgN = ex.[aStart + bai]
+                        let bAty = ast.Ty.[bArgN].Idx
+                        if isByRefTy bAty || isOutRefTy bAty then
+                            ccDropByrefArgTarget bArgN bAty cfi src tok ast sym fEnv relEnv fMeta
+                        bai <- bai + 1
                     let calleeWritesL =
                         if cfi >= 0 && cfi < sym.Writes.Summary.Bits.Length && (sym.Writes.Summary.Bits.[cfi] &&& 512) <> 0 then
                             (sym.Writes.Summary.Bits.[cfi] &&& 7) <> 0

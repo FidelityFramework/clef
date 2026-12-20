@@ -552,6 +552,11 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
             | CallKind.ViewSlice | CallKind.ViewOfArray | CallKind.ViewAsRo ->
                 1371784000000 ^^^ (nid + 1)
             | _ -> 0
+        | NodeKind.Unary ->
+            // A borrow `&x` (`byref`/`inref`/`outref` argument) denotes the storage of `x`, so a callee clause over the
+            // reference parameter resolves to the caller's `x` path. Post-call invalidation of `x` is done at the call site.
+            if ast.F1.[o].Idx = (int TokenKind.Amp) then pkKeyHash ast.F2.[o].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
+            else 0
         | _ -> 0
 
 // Linear normal form accumulator:
