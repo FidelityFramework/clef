@@ -1954,8 +1954,9 @@ let ccArenaNumber (w: ExtentWork) (node: int) : int =
        w.Negative.[node] < 0 && w.Unsettled.[node] < 0 && w.Size.[node] >= 0 then w.Size.[node]
     else -1
 
-/// Normalize positive sums and constant products. A count standing alone
-/// also gives a nonnegative premise through its separate length obligation.
+/// ccArenaUpper checks every summand and factor at creation. Only that
+/// dominating proof can establish a binding's sign across sibling paths.
+/// @spec-rule: rule.saturation.identity@0239, rule.arena.alloc-capacity-required@0223
 let rec ccArenaAffine (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (node: int) (scale: int) (known: bool) : bool =
     let n = w.Size.Length
     let value = ccArenaNumber w node
@@ -1964,24 +1965,24 @@ let rec ccArenaAffine (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (node: int
         not (ccIntegerOverflows (int TokenKind.Star) false value scale) && ccArenaTerm q n (value * scale) true
     elif ast.Kind.[node] = NodeKind.Var then
         let d = ast.Definition.[node].Idx - 1
-        d >= 0 && d < n && (ast.Kind.[d] = NodeKind.Param ||
-         (ast.Kind.[d] = NodeKind.Let && ast.F2.[d].Idx = 0 && ast.FirstWrite.[d] < 0)) &&
+        d >= 0 && d < n && ast.FirstWrite.[d] < 0 && (ast.Kind.[d] = NodeKind.Param ||
+         (ast.Kind.[d] = NodeKind.Let && ast.F2.[d].Idx = 0)) &&
          ccArenaTerm q d scale known
     elif ast.Kind.[node] = NodeKind.TyAnnot then ccArenaAffine q w ast ast.F1.[node].Idx scale known
     elif ast.Kind.[node] = NodeKind.Binop then
         let op = ast.F1.[node].Idx
         let a = ast.F2.[node].Idx
         let b = ast.F3.[node].Idx
-        if op = int TokenKind.Plus then ccArenaAffine q w ast a scale false && ccArenaAffine q w ast b scale false
+        if op = int TokenKind.Plus then ccArenaAffine q w ast a scale known && ccArenaAffine q w ast b scale known
         elif op = int TokenKind.Star then
             let x = ccArenaNumber w a
             let factor = if x >= 0 then x else ccArenaNumber w b
             factor >= 0 && not (ccIntegerOverflows op false factor scale) &&
-                ccArenaAffine q w ast (if x >= 0 then b else a) (factor * scale) false
+                ccArenaAffine q w ast (if x >= 0 then b else a) (factor * scale) known
         else false
     else false
 
-let ccArenaStart (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (root: int) : bool =
+let ccArenaStart (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (root: int) (bounded: bool) : bool =
     ccArenaClear q
     let ck = ast.F4.[root].Idx
     let start = ast.F2.[root].Idx
@@ -1991,7 +1992,7 @@ let ccArenaStart (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array)
         let stride = containerStrideBytes sym ast.Ty.[size].Idx
         let count = ccArenaNumber w size
         count >= 0 && not (ccIntegerOverflows (int TokenKind.Star) false stride count) && ccArenaTerm q n (count * stride) true
-    elif not (ccArenaAffine q w ast size 8 false) then false
+    elif not (ccArenaAffine q w ast size 8 bounded) then false
     elif ck = int CallKind.ArenaCreateWithFloor then
         let floor = if ast.F3.[root].Idx = 2 then ccArenaNumber w ex.[start + 1] else -1
         if floor < 0 || floor > 1152921504606846975 then false
@@ -2017,7 +2018,7 @@ let ccArenaSpend (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array)
         let exact = ccArenaNumber w count
         let value = if exact >= 0 then exact else upper
         let spent =
-            if value < 0 then ccArenaAffine q w ast count (0 - stride) true
+            if value < 0 then ccArenaAffine q w ast count (0 - stride) false
             else value <= 9223372036854775807 / stride && ccArenaTerm q n (0 - value * stride) true
         if not spent || not (ccArenaTerm q n (0 - padding) true) then false
         elif value < 0 then
@@ -2102,7 +2103,7 @@ let ccArenaJoin (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA) (
                     peaks.[join] <- max peak total
         if child >= 0 then child <- ast.Control.[child]
     let credit = amount - added
-    if not valid || (fixedCost && credit > q.Position) || not (ccArenaTerm q key credit true) then false
+    if not valid || (fixedCost && credit > q.Position) || not (ccArenaTerm q key credit fixedCost) then false
     else
         if fixedCost then q.Position <- q.Position - credit
         true
@@ -2163,7 +2164,11 @@ let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA)
     let block = if decl >= 0 && ast.Kind.[decl] = NodeKind.Let then ast.Control.[decl] else -1
     if block >= 0 && ast.Kind.[block] = NodeKind.Block && ast.FirstWrite.[decl] < 0 then
         ccArenaIndex u ast ex root decl block
-        let mutable valid = ccArenaStart q w ast ex sym root
+        let source = ccCondFindOblIdx (root + 1) (int ObligationKind.RangeBounds) phgHdr obs
+        let bounded =
+            source >= 0 && obs.Status.[source] = ObligationStatus.Static && obs.IndexSign.[source] = 1 &&
+            obs.IndexUpper.[source] >= 0 && obs.IndexUpper.[source] <= ARENA_MAX_WORDS
+        let mutable valid = ccArenaStart q w ast ex sym root bounded
         let mutable i = 0
         while i < ast.F2.[block].Idx do
             let stmt = ex.[ast.F1.[block].Idx + i]
@@ -2178,10 +2183,19 @@ let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA)
                 if ast.Kind.[site] <> NodeKind.Call || ast.F3.[site].Idx < 1 ||
                    phgArenaOrigin ast ex.[ast.F2.[site].Idx] <> root || ast.Owner.[site] <> ast.Owner.[root] then valid <- false
                 elif ck = int CallKind.ArenaReset then
-                    if site = stmt then valid <- ccArenaStart q w ast ex sym root
+                    if site = stmt then valid <- ccArenaStart q w ast ex sym root bounded
                 elif allocationCountOperand ck = 1 && ast.F3.[site].Idx >= 2 then
                     let oi = ccCondFindOblIdx (site + 1) (int ObligationKind.ArenaCapacity) phgHdr obs
                     let li = ccCondFindOblIdx (site + 1) (int ObligationKind.RangeBounds) phgHdr obs
+                    // A skipped arm has no local observations. Reuse the creation
+                    // proof only for the same immutable integer definition.
+                    // @spec-rule: rule.conditional.is-match@0030, rule.saturation.evidence@0239
+                    if valid && bounded && li >= 0 && obs.Status.[li] = ObligationStatus.Pending && obs.IndexSign.[li] = 0 then
+                        let arg = ex.[ast.F2.[site].Idx + 1]
+                        let key = if arg >= 0 && arg < w.Size.Length && ast.Kind.[arg] = NodeKind.Var then ast.Definition.[arg].Idx - 1 else -1
+                        if key >= 0 && key < w.Size.Length && q.Known.[key] && ast.Ty.[arg].Idx = int PrimType.Int then
+                            obs.Status.[li] <- ObligationStatus.Static
+                            phgRecord sym.Journal PhgInference.RangeDischarge site key li source
                     if oi < 0 || li < 0 || obs.Status.[li] = ObligationStatus.Pending || obs.Status.[li] = ObligationStatus.Violated ||
                        (ast.LoopOwner.[site] <> ast.LoopOwner.[root] && not (ccArenaLoopReset ast ex root site stmt)) then valid <- false
                     elif valid then
@@ -2211,7 +2225,7 @@ let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA)
                         let bits = cursor.[refN + 1]
                         if (bits &&& CURSOR_ADVANCE) <> 0 then valid <- false
                         elif bits = CURSOR_RESET && site = stmt && ccArenaEndsInReset site ast ex sym then
-                            valid <- ccArenaStart q w ast ex sym root
+                            valid <- ccArenaStart q w ast ex sym root bounded
                 elif ck <> int CallKind.ArenaRemaining && ck <> int CallKind.ArenaFloor then valid <- false
                 item <- u.Next.[refN]
             while q.Branches > 0 do
