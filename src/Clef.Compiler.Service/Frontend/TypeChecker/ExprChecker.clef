@@ -221,6 +221,7 @@ let tcFindPhantomCallTemplateFi (callee: int) (src: int array) (tok: TokenSoA) (
 /// Extract concrete closed-set member type IDs for a pure phantom-tag expression `elN` (either a closed-set generic call returning `G<'Tag>` or a `LocKind.PolyPhantomLet` local).
 /// Writes the generic wrapper AST node into `outRetNode.[0]`, the phantom typar index into `outTpInfo.[0..1]` (`tpStart`, `tpIdx`), and resolved member type IDs into `outTys.[0..r-1]`.
 /// Returns `>= 0` (number of members in the universe) or `-1` if `elN` is not a pure phantom closed-set element.
+/// @spec-rule: rule.index.required@0062
 let rec tcExtractPhantomElemUniverse (elN: int) (outRetNode: int array) (outTpInfo: int array) (outTys: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
     if elN < 0 || depth > 8 then -1
     else
@@ -301,14 +302,14 @@ let rec tcExtractPhantomElemUniverse (elN: int) (outRetNode: int array) (outTpIn
                                     // Intersect `outTys.[0..curCnt-1]` with `elTys.[0..ec-1]`
                                     let mutable writeIdx = 0
                                     let mutable j = 0
-                                    while j < curCnt do
+                                    while j < curCnt && j < outTys.Length do
                                         let cand = outTys.[j]
                                         let mutable hit = false
                                         let mutable k2 = 0
                                         while k2 >= 0 && k2 < elTys.Length && k2 < ec && not hit do
                                             if elTys.[k2] = cand then hit <- true
                                             k2 <- k2 + 1
-                                        if hit then
+                                        if hit && writeIdx >= 0 && writeIdx < outTys.Length then
                                             outTys.[writeIdx] <- cand
                                             writeIdx <- writeIdx + 1
                                         j <- j + 1
@@ -7975,7 +7976,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
             let loN = ast.F2.[o].Idx
             let hiN = ast.F3.[o].Idx
             let aTy = checkExpr arrN (int PrimType.Unknown) src tok ast ex sym strBuf st
-            let mutable loOkS = false
+            let mutable loOkS = loN < 0
             let mutable loVS = 0
             if loN >= 0 then
                 let loTy = checkExpr loN (int PrimType.Int) src tok ast ex sym strBuf st
@@ -7984,8 +7985,6 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 loVS <- evalConstIntScoped loN src tok ast ex sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
                     loOkS <- true
-                    if loVS < 0 then
-                        reportOblDiagAt "CCS8350 [ArrayBounds]: compile-time negative slice start index" (if lTok >= 0 then tokStart tok lTok else 0) (if lTok >= 0 then tokLen tok lTok else 1) (int DiagKind.OblBounds) sym st
             let mutable hiOkS = false
             let mutable hiVS = 0
             if hiN >= 0 then
@@ -7995,14 +7994,17 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 hiVS <- evalConstIntScoped hiN src tok ast ex sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
                     hiOkS <- true
-                    if hiVS < 0 then
-                        reportOblDiagAt "CCS8350 [ArrayBounds]: compile-time negative slice end index" (if hTok >= 0 then tokStart tok hTok else 0) (if hTok >= 0 then tokLen tok hTok else 1) (int DiagKind.OblBounds) sym st
             let arrLenS = tcKnownStaticContigLen arrN src tok ast sym st
-            if arrLenS >= 0 then
-                if loOkS && loVS >= arrLenS && (not hiOkS || loVS <= hiVS) then
+            // @spec-rule: rule.slice.required@0067, rule.slice.omitted-bounds@0067
+            // Refuse a known bad endpoint only on a known nonempty range.
+            if hiN < 0 && arrLenS >= 0 then
+                hiOkS <- true
+                hiVS <- arrLenS - 1
+            if loOkS && ((hiOkS && loVS <= hiVS) || (hiN < 0 && loVS < 0)) then
+                if loVS < 0 || (arrLenS >= 0 && loVS >= arrLenS) then
                     let lTok = tcAstTok ast loN 0
                     reportOblDiagAt "CCS8350 [ArrayBounds]: compile-time slice start index out of bounds" (if lTok >= 0 then tokStart tok lTok else 0) (if lTok >= 0 then tokLen tok lTok else 1) (int DiagKind.OblBounds) sym st
-                if hiOkS && hiVS >= arrLenS then
+                elif arrLenS >= 0 && hiOkS && hiVS >= arrLenS then
                     let hTok = tcAstTok ast hiN 0
                     reportOblDiagAt "CCS8350 [ArrayBounds]: compile-time slice end index out of bounds" (if hTok >= 0 then tokStart tok hTok else 0) (if hTok >= 0 then tokLen tok hTok else 1) (int DiagKind.OblBounds) sym st
             if isForeignHandleTy aTy then

@@ -6,7 +6,7 @@ let countActiveBits (words: int array) : int =
     while w < words.Length do
         if Simd.anyNonZero4 words w <> 0 then
             let mutable lane = 0
-            while lane < 4 do
+            while lane < 4 && 0 <= w + lane && w + lane < words.Length do
                 let mutable v = words.[w + lane]
                 let count = if v < 0 then 1 + Bits.popcount (v &&& 0x7FFFFFFFFFFFFFFF) else Bits.popcount v
                 total <- total + count

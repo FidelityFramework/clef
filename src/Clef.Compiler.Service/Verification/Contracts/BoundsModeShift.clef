@@ -101,6 +101,21 @@ let ccCondReset (ccPool: CcPoolStore) (fnCnt: int) (obCnt: int) (siteCnt: int) (
         ccPool.Conditions.[0].Links.[oi] <- 0
         oi <- oi + 1
 
+/// A nested body runs while its enclosing cache entry is active. Use
+/// the resolved lexical owner at the operation for links and formal slots.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239, rule.saturation.revision@0239
+let ccBoundOwner (ast: AstSoA) (site: int) : int =
+    if site < 0 || site >= ast.Owner.Length then -1 else ast.Owner.[site]
+
+/// The PHG cannot close the incoming calls to a public declaration
+/// without an executable entry. Native exports remain open in either mode.
+/// @spec-rule: rule.entry-point.library-conflict@0206, rule.entry-point.jsir-module-export@0206, rule.index.required@0062, rule.saturation.dependencies@0239
+let ccOpenBoundsInputs (entry: int) (fi: int) (flags: int) (ast: AstSoA) (decl: int) : bool =
+    fi = entry || hasFnFlag flags FnFlag.Entry || hasFnFlag flags FnFlag.CExport ||
+    hasFnFlag flags FnFlag.JsExportDefault || hasFnFlag flags FnFlag.JsHostClass ||
+    (entry < 0 && not (hasFnFlag flags FnFlag.Hidden)) ||
+    decl < 0 || decl >= ast.DirectCalls.Length || ast.DirectCalls.[decl] < 0
+
 /// @spec-rule: rule.saturation.authority@0239, rule.saturation.dependencies@0239
 let ccCondScanEscapes (ast: AstSoA) (sym: SymStore) (st: int array) (ccPool: CcPoolStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
@@ -119,13 +134,13 @@ let ccCondScanEscapes (ast: AstSoA) (sym: SymStore) (st: int array) (ccPool: CcP
             let fo = fi
             let flags = _sFn.Flags.[fo]
             let dn = _sFn.DeclNode.[fo]
-            let isEntry = fi = entryFi || (flags &&& (int FnFlag.Entry)) <> 0
+            let external = ccOpenBoundsInputs entryFi fi flags ast dn
             let isExtOrLam = (flags &&& ((int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.JsExtern) ||| (int FnFlag.GenericTmpl))) <> 0
             let isHidden = (flags &&& (int FnFlag.Hidden)) <> 0
             let isNormalFn = dn >= 0 && dn < ast.Kind.Length && (int ast.Kind.[dn]) = (int NodeKind.DeclFn)
             let callCnt = if isNormalFn then ast.DirectCalls.[dn] else 0
             cMeta.ClosedCallCnt.[fi] <- if callCnt > 0 then callCnt else 0
-            let closedOk = isNormalFn && not isEntry && not isExtOrLam && not (hasFnFlag flags FnFlag.CExport) && callCnt > 0 && (isClosedWorld || isHidden)
+            let closedOk = isNormalFn && not external && not isExtOrLam && callCnt > 0 && (isClosedWorld || isHidden)
             cMeta.Flags.[fi] <- if closedOk then 1 else 0
             fi <- fi + 1
 
@@ -200,15 +215,52 @@ let ccCondAddPremise (ccPool: CcPoolStore) (fi: int) (kind: int) (arrP: int) (pA
                 true
 
 let ccCondFindOblIdx (siteNid: int) (kind: int) (phgHdr: int array) (phgObs: PhgObsSoA) : int =
-    let cnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
-    let lim = if cnt < phgObs.Site.Length then cnt else phgObs.Site.Length
-    let mutable found = -1
-    let mutable i = phgFirstObligation phgObs siteNid
-    while i >= 0 && i < lim && found < 0 do
-        if phgObs.Site.[i].Idx = siteNid && int phgObs.Kind.[i] = kind then
-            found <- i
-        i <- phgObs.Prev.[i].Idx - 1
-    found
+    phgUniqueObligation phgHdr phgObs siteNid (toObligationKind kind)
+
+/// Slice operands are read in source order. No subsequent argument
+/// may overwrite a storage location on which an earlier one depends.
+/// @spec-rule: rule.slice.demand@0068, rule.saturation.identity@0239, rule.view.operations.supplied@0216
+let ccSliceInputsLive (ast: AstSoA) (ex: int array) (site: int) : bool =
+    let parts = phgSliceParts ast ex site
+    let arr = parts.Receiver
+    let lo = parts.Lower
+    let hi = parts.Upper
+    if arr < 0 || arr >= ast.Kind.Length || lo >= ast.Kind.Length || hi >= ast.Kind.Length then false
+    else
+        let srcEffects = ast.StorageEffects.[arr]
+        let loEffects = if lo >= 0 then ast.StorageEffects.[lo] else 0
+        let hiEffects = if hi >= 0 then ast.StorageEffects.[hi] else 0
+        (loEffects &&& (hiEffects >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL) = 0 &&
+        (if ast.Kind.[site] = NodeKind.Call then
+             ((loEffects ||| hiEffects) &&& (srcEffects >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL) = 0
+         else (srcEffects &&& ((loEffects ||| hiEffects) >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL) = 0)
+
+/// @spec-rule: rule.slice.required@0067, rule.saturation.dependencies@0239
+let ccSliceChecked (ast: AstSoA) (ex: int array) (site: int) (hdr: int array) (obs: PhgObsSoA) : bool =
+    let row = ccCondFindOblIdx (site + 1) (int ObligationKind.ArrBounds) hdr obs
+    row >= 0 && row < obs.Status.Length && obs.Status.[row] = ObligationStatus.Static && ccSliceInputsLive ast ex site
+
+/// For nonnegative starts, compare before subtracting and cap an inclusive
+/// upper bound at the largest length. No endpoint offset may wrap.
+let ccSliceCap (lo: int) (hi: int) : int =
+    if lo < 0 then 9223372036854775807
+    elif hi < lo then 0
+    elif lo = 0 && hi = 9223372036854775807 then hi
+    else hi - lo + 1
+
+/// A lower bound on the start can be subtracted only when the array
+/// has at least that many elements. Otherwise the empty result is possible.
+/// @spec-rule: rule.slice.omitted-bounds@0067, rule.premise.only-what-holds@0033
+let ccSliceCanSubtract (fv: FeVarSoA) (row: int) (lenH: int) (lo: int) : bool =
+    row >= 0 && row < fv.Hash.Length && row < fv.Lo.Length &&
+    lenH <> 0 && fv.Hash.[row] = lenH && feHasLo fv row <> 0 &&
+    lo >= 0 && lo <= fv.Lo.[row]
+
+/// @spec-rule: rule.slice.demand@0068, rule.slice.required@0067, rule.string.slice-gives-string@0068
+let ccSliceEmpty (lo: int) (hi: int) (lower: int array) (upper: int array) : bool =
+    hi >= 0 && lower.Length >= 8 && upper.Length >= 8 && upper.[abSlot ArithBoundSlot.HasHi] <> 0 &&
+    (lo < 0 || lower.[abSlot ArithBoundSlot.HasLo] <> 0) &&
+    upper.[abSlot ArithBoundSlot.Hi] < (if lo < 0 then 0 else lower.[abSlot ArithBoundSlot.Lo])
 
 /// Attempt to synthesize decidable Octagon/Slice conditional premises for a pending leaf `OB_ARR_BOUNDS` access.
 let ccCondSynthesizeLeaf (fi: int) (siteNid: int) (arrH: int) (idxN: int) (iB: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) : unit =
@@ -325,11 +377,11 @@ let rec ccCheckGe0Joined (xN: int) (strict: bool) (src: int array) (tok: TokenSo
         if spG < 0 then false
         else
             ccAssumePred cN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0
-            let tDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+            let tDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
             let tOk = if tDead then true else ccCheckGe0Joined tN strict src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
             ccPoolRestore ccPool spG fEnv relEnv fMeta
             ccAssumePred cN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0
-            let eDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+            let eDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
             let eOk = if not tOk then false elif eDead then true else ccCheckGe0Joined eN strict src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
             ccPoolPop ccPool spG fEnv relEnv fMeta
             tOk && eOk
@@ -363,11 +415,11 @@ let rec ccCheckWhileDecPostLtPre (mN: int) (preDecVH: int array) (preDecVC: int 
         else
             let emptyP = ccPool.Raw
             ccAssumePred cN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyP 0 0
-            let tDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+            let tDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
             let tOk = if tDead then true else ccCheckWhileDecPostLtPre tN preDecVH preDecVC preDecMeta src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
             ccPoolRestore ccPool spD fEnv relEnv fMeta
             ccAssumePred cN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyP 0 0
-            let eDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+            let eDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
             let eOk = if not tOk then false elif eDead then true else ccCheckWhileDecPostLtPre eN preDecVH preDecVC preDecMeta src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
             ccPoolPop ccPool spD fEnv relEnv fMeta
             tOk && eOk
@@ -412,11 +464,11 @@ let rec ccCheckRecDecCondStep (preM: int) (postM: int) (src: int array) (tok: To
         if spR < 0 then false
         else
             ccAssumePred cN true src tok ast ex sym st fEnv relEnv fMeta subP subA pCnt 0
-            let tDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+            let tDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
             let tOk = if tDead then true else ccCheckRecDecCondStep preM tN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA pCnt (depth + 1)
             ccPoolRestore ccPool spR fEnv relEnv fMeta
             ccAssumePred cN false src tok ast ex sym st fEnv relEnv fMeta subP subA pCnt 0
-            let eDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+            let eDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
             let eOk = if not tOk then false elif eDead then true else ccCheckRecDecCondStep preM eN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA pCnt (depth + 1)
             ccPoolPop ccPool spR fEnv relEnv fMeta
             tOk && eOk
@@ -637,7 +689,7 @@ let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (src: int
                 if arm = 1 then ccPoolRestore ccPool frame fEnv relEnv fMeta
                 ccAssumePred guard (arm = 0) src tok ast ex sym st fEnv relEnv fMeta ccPool.Raw ccPool.Raw 0 0
                 ccCloseBounds fEnv relEnv fMeta
-                if relEnv.Raw.[egHdrIdx EgHeaderSlot.Contradiction] = 0 && not (feHasIntervalContradiction fEnv fMeta) && not (ccHasOctagonNegCycleAudited relEnv fMeta sym st) then
+                if not (ccConflictHolds fEnv relEnv fMeta src tok ast ex) && not (feHasIntervalContradiction fEnv fMeta) && not (ccHasOctagonNegCycleAudited relEnv fMeta sym st) then
                     let child = if arm = 0 then ast.F2.[exprN].Idx else ast.F3.[exprN].Idx
                     rows <- ccJoinBranches rows vh child src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
                 arm <- arm + 1
@@ -929,7 +981,10 @@ let ccCloseConditionalBounds (ast: AstSoA) (sym: SymStore) (st: int array) (ccPo
         let fi = ccPool.Conditions.[0].Links.[oi] - 1
         if fi >= 0 && fi < fLim && cMeta.ModeShift.[fi] = int ModeShiftState.ClosedDischarged &&
            oi < phgObs.Status.Length && phgObs.Status.[oi] = ObligationStatus.Pending then
-            phgObs.Status.[oi] <- ObligationStatus.Static
+            let node = phgObs.Site.[oi].Idx
+            if node > 0 && node <= ast.Kind.Length && ast.Owner.[node - 1] = fi then
+                phgSetObligationStatus phgHdr phgObs oi node ObligationKind.ArrBounds ObligationStatus.Static
+            else sym.Journal.State.[7] <- 1
         oi <- oi + 1
     // Classify all remaining unpromoted functions with synthesized conditional premises (fail-closed: zero promotion!)
     let mutable fi2 = 0
@@ -1273,6 +1328,83 @@ let ccFromEndDistance (ast: AstSoA) (src: int array) (tok: TokenSoA) (a: int) (i
                 parseIntVal src tok ast.F1.[delta].Idx
             else -1
 
+/// Track the receiver and the endpoints as separate dependencies. A
+/// slice never inherits its receiver's length by ordinary identity.
+/// @spec-rule: rule.slice.demand@0068, rule.slice.omitted-bounds@0067, rule.saturation.dependencies@0239
+let ccSliceDependencies (w: ExtentWork) (ast: AstSoA) (ex: int array) (site: int) : unit =
+    let parts = phgSliceParts ast ex site
+    ccExtentLink w site parts.Receiver
+    if parts.Lower >= 0 then ccExtentLink w site parts.Lower
+    if parts.Upper >= 0 then ccExtentLink w site parts.Upper
+
+/// All producers have arrived. Only exact endpoint values can determine
+/// the span. A minimum input length can give at most a minimum tail length.
+/// @spec-rule: rule.slice.required@0067, rule.view.same-elements@0060, rule.index.required@0062
+let ccSliceLength (w: ExtentWork) (ast: AstSoA) (ex: int array) (site: int) : int =
+    let parts = phgSliceParts ast ex site
+    let arr = parts.Receiver
+    let lo = parts.Lower
+    let hi = parts.Upper
+    if not (ccSliceInputsLive ast ex site) || w.Stable.[site] = 0 || w.FromElement.[site] ||
+       arr < 0 || arr >= w.Size.Length || w.Size.[arr] < 0 ||
+       (lo >= 0 && (lo >= w.Size.Length || w.Minimum.[lo] || w.Size.[lo] < 0)) ||
+       (hi >= 0 && (hi >= w.Size.Length || w.Minimum.[hi] || w.Size.[hi] < 0)) then -1
+    else
+        let lower = if lo < 0 then 0 else w.Size.[lo]
+        let extent = w.Size.[arr]
+        if hi < 0 then (if lower < extent then extent - lower else 0)
+        elif w.Size.[hi] < lower then 0
+        elif w.Size.[hi] >= extent then -1
+        else w.Size.[hi] - lower + 1
+
+/// A length supplied by an open caller has no exact value here. In
+/// length + k either operand can still supply a lower bound on a fresh
+/// allocation. Keep the full count dependency for provenance and range
+/// checks. Do not treat the bound as the value of the sum or its length.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.array.operations.supplied@0216, rule.saturation.dependencies@0239
+let ccAllocationFloor (ast: AstSoA) (sym: SymStore) (fnCnt: int) (entry: int) (count: int) : int =
+    if count < 0 || count >= ast.Kind.Length || ast.Kind.[count] <> NodeKind.Binop ||
+       ast.F1.[count].Idx <> int TokenKind.Plus || ast.Ty.[count].Idx <> int PrimType.Int then -1
+    else
+        let l = ast.F2.[count].Idx
+        let r = ast.F3.[count].Idx
+        if l < 0 || r < 0 || l >= count || r >= count then -1
+        else
+            let len = if ast.Kind.[l] = NodeKind.ArrLength then l else r
+            let k = if len = l then r else l
+            let a = ast.F1.[len].Idx
+            if ast.Kind.[len] <> NodeKind.ArrLength || ast.Ty.[len].Idx <> int PrimType.Int ||
+               ast.Kind.[k] <> NodeKind.Int || ast.Ty.[k].Idx <> int PrimType.Int ||
+               a < 0 || a >= len || ast.Kind.[a] <> NodeKind.Var || not (isContiguousTy ast.Ty.[a].Idx) then -1
+            else
+                let d = ast.Definition.[a].Idx - 1
+                if d < 0 || d >= ast.Kind.Length || ast.Kind.[d] <> NodeKind.Param then -1
+                else
+                    let fi = ast.Owner.[d]
+                    let fns = sym.Core.Fn
+                    if fi >= 0 && fi < fnCnt && ccOpenBoundsInputs entry fi fns.Flags.[fi] ast fns.DeclNode.[fi] then k
+                    else -1
+
+/// A direct constructor with a literal subscript cannot be named by
+/// an intervening store. Follow the selected array, never the length of
+/// the outer allocation. The outer access still has its own obligation.
+/// @spec-rule: rule.index.required@0062, rule.array.operations.supplied@0216, rule.saturation.identity@0239
+let ccFreshSelection (ast: AstSoA) (ex: int array) (node: int) (src: int array) (tok: TokenSoA) : int =
+    let a = ast.F1.[node].Idx
+    let sub = ast.F2.[node].Idx
+    if a < 0 || a >= ast.Kind.Length || sub < 0 || sub >= ast.Kind.Length || ast.Kind.[sub] <> NodeKind.Int ||
+       not (isContiguousTy ast.Ty.[node].Idx) || ast.F1.[sub].Idx < 0 then -1
+    else
+        let index = parseIntVal src tok ast.F1.[sub].Idx
+        let value =
+            if index < 0 then -1
+            elif ast.Kind.[a] = NodeKind.ArrLit && index < ast.F2.[a].Idx &&
+                 ast.F1.[a].Idx >= 0 && ast.F1.[a].Idx < ex.Length - index then ex.[ast.F1.[a].Idx + index]
+            elif ast.Kind.[a] = NodeKind.Call && ast.F4.[a].Idx = int CallKind.ArrCreate &&
+                 ast.F3.[a].Idx = 2 && ast.F2.[a].Idx >= 0 && ast.F2.[a].Idx <= ex.Length - 2 then ex.[ast.F2.[a].Idx + 1]
+            else -1
+        if value >= 0 && value < ast.Kind.Length && ast.Ty.[value].Idx = ast.Ty.[node].Idx then value else -1
+
 /// @spec-rule: rule.saturation.delta@0239, rule.saturation.identity@0239
 let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let fns = sym.Core.Fn
@@ -1303,21 +1435,28 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
             ccExtentInfluence w node arg
             w.Stable.[node] <- 0
     | NodeKind.Index ->
-        // A fill value is possible evidence against a subsequent access. The
-        // element may have been overwritten, so never use it to prove safety.
-        w.Alternatives.[w.Count.[2]] <- node
-        w.FromElement.[node] <- true
-        w.Count.[2] <- w.Count.[2] + 1
-        w.Stable.[node] <- 0
-        let mutable arr = ast.F1.[node].Idx
-        let mutable remaining = w.Need.Length
-        while remaining > 0 && arr >= 0 && arr < w.Need.Length && ast.Kind.[arr] = NodeKind.Var do
-            let d = ast.Definition.[arr].Idx - 1
-            remaining <- remaining - 1
-            arr <- if d >= 0 && d < w.Need.Length && ast.Kind.[d] = NodeKind.Let then ast.F4.[d].Idx else -1
-        if arr >= 0 && arr < w.Need.Length && ast.Kind.[arr] = NodeKind.Call &&
-           ast.F4.[arr].Idx = int CallKind.ArrCreate && ast.F3.[arr].Idx = 2 then
-            ccExtentLink w node ex.[ast.F2.[arr].Idx + 1]
+        let fresh = ccFreshSelection ast ex node src tok
+        if fresh >= 0 then ccExtentLink w node fresh
+        else
+            // A fill value is possible evidence against a subsequent access. The
+            // element may have been overwritten, so never use it to prove safety.
+            w.Alternatives.[w.Count.[2]] <- node
+            w.FromElement.[node] <- true
+            w.Count.[2] <- w.Count.[2] + 1
+            w.Stable.[node] <- 0
+            let mutable arr = ast.F1.[node].Idx
+            // Selection carries external storage provenance. A container's
+            // extent never determines the size of the element that it holds.
+            ccExtentInfluence w node arr
+            let mutable remaining = w.Need.Length
+            while remaining > 0 && arr >= 0 && arr < w.Need.Length && ast.Kind.[arr] = NodeKind.Var do
+                let d = ast.Definition.[arr].Idx - 1
+                remaining <- remaining - 1
+                arr <- if d >= 0 && d < w.Need.Length && ast.Kind.[d] = NodeKind.Let then ast.F4.[d].Idx else -1
+            if arr >= 0 && arr < w.Need.Length && ast.Kind.[arr] = NodeKind.Call &&
+               ast.F4.[arr].Idx = int CallKind.ArrCreate && ast.F3.[arr].Idx = 2 then
+                ccExtentLink w node ex.[ast.F2.[arr].Idx + 1]
+    | NodeKind.Slice -> ccSliceDependencies w ast ex node
     | NodeKind.ArrLit -> w.Size.[node] <- ast.F2.[node].Idx
     | NodeKind.ArrLength | NodeKind.TyAnnot -> ccExtentLink w node ast.F1.[node].Idx
     | NodeKind.Var ->
@@ -1415,14 +1554,13 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
         if fi >= 0 && fi < fnCnt then
             let dn = fns.DeclNode.[fi]
             let flags = fns.Flags.[fi]
-            if fi = st.[stSlotIdx StateSlot.EntryFn] || hasFnFlag flags FnFlag.Entry || hasFnFlag flags FnFlag.CExport then
+            if ccOpenBoundsInputs st.[stSlotIdx StateSlot.EntryFn] fi flags ast dn then
                 w.External.[node] <- node + 1
                 w.Alternatives.[w.Count.[2]] <- node
                 w.Count.[2] <- w.Count.[2] + 1
             elif dn >= 0 && dn < w.Need.Length && ast.DirectCalls.[dn] > 0 &&
-               (ast.Kind.[dn] = NodeKind.DeclFn || ast.Kind.[dn] = NodeKind.Lambda) && not (hasFnFlag flags FnFlag.CExport) &&
-               not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.GenericTmpl) &&
-               fi <> st.[stSlotIdx StateSlot.EntryFn] && (st.[stSlotIdx StateSlot.EntryFn] >= 0 || hasFnFlag flags FnFlag.Hidden) then
+               (ast.Kind.[dn] = NodeKind.DeclFn || ast.Kind.[dn] = NodeKind.Lambda) &&
+               not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.GenericTmpl) then
                 let mutable p = 0
                 while p < fns.ParamCnt.[fi] && ex.[fns.ParamStart.[fi] + p] <> node do
                     p <- p + 1
@@ -1444,6 +1582,14 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
         let a = ast.F2.[node].Idx
         let count = ast.F3.[node].Idx
         match toCallKind ast.F4.[node].Idx with
+        | CallKind.Fst | CallKind.Snd ->
+            if count = 1 && a >= 0 && a < ex.Length && isContiguousTy ast.Ty.[node].Idx then
+                let pair = ccExtentOrigin w ast ex.[a]
+                if pair >= 0 && ast.Kind.[pair] = NodeKind.Tuple && ast.F2.[pair].Idx = 2 then
+                    let start = ast.F1.[pair].Idx
+                    if start >= 0 && start <= ex.Length - 2 then
+                        let part = if ast.F4.[node].Idx = int CallKind.Fst then 0 else 1
+                        ccExtentLink w node ex.[start + part]
         | CallKind.FloatConv ->
             if count = 1 && isFloatTy ast.Ty.[node].Idx && ast.Ty.[ex.[a]].Idx = int PrimType.Int then
                 ccExtentLink w node ex.[a]
@@ -1456,7 +1602,37 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
                 ccExtentLink w node ex.[a + 1]
         | CallKind.Abs ->
             if count = 1 && ast.Ty.[node].Idx = int PrimType.Int then ccExtentLink w node ex.[a]
-        | CallKind.ArrCreate | CallKind.ArrZero | CallKind.ArrInit | CallKind.ArrCopy | CallKind.ArrLen ->
+        // A full view has one length dependency. A copy preserves that
+        // length too, but ccExternalExtents does not treat it as an alias.
+        // @spec-rule: rule.view.same-elements@0060, rule.view.operations.supplied@0216, rule.index.required@0062, rule.saturation.dependencies@0239
+        | CallKind.ViewOfArray | CallKind.ViewAsRo | CallKind.ViewToArray | CallKind.ViewLength ->
+            if count = 1 && a >= 0 && a < ex.Length then
+                let arg = ex.[a]
+                if arg >= 0 && arg < w.Size.Length && isContiguousTy ast.Ty.[arg].Idx then
+                    ccExtentLink w node arg
+        | CallKind.ViewSlice -> ccSliceDependencies w ast ex node
+        | CallKind.StrTobytes ->
+            // @spec-rule: rule.string.byte-conversions.snapshot@0219, rule.string.treated-as-array@0068
+            // A conversion allocates an independent snapshot. Use the
+            // interned byte count only for a decoded literal, never the
+            // scalar length of an arbitrary string.
+            if count = 1 then
+                let arg = ex.[a]
+                if arg >= 0 && arg < w.Size.Length && ast.Kind.[arg] = NodeKind.Str &&
+                   ast.F1.[arg].Idx >= 0 && ast.Extent.[arg] > 0 then
+                    let sid = ast.Aux.[arg]
+                    if sid >= 0 && sid < st.[stSlotIdx StateSlot.StrCnt] && sid < sym.Core.Str.Len.Length then
+                        w.Size.[node] <- sym.Core.Str.Len.[sid]
+        | CallKind.ArrCreate | CallKind.ArrZero | CallKind.ArrInit ->
+            if count > 0 && a >= 0 && a < ex.Length then
+                let length = ex.[a]
+                let bound = ccAllocationFloor ast sym fnCnt st.[stSlotIdx StateSlot.EntryFn] length
+                if bound < 0 then ccExtentLink w node length
+                else
+                    ccExtentInfluence w node length
+                    ccExtentLink w node bound
+                    w.Minimum.[node] <- true
+        | CallKind.ArrCopy | CallKind.ArrLen ->
             if count > 0 then ccExtentLink w node ex.[a]
         | CallKind.ArrMap ->
             if count > 1 then ccExtentLink w node ex.[a + 1]
@@ -1794,6 +1970,43 @@ let ccExtentLivePath (w: ExtentWork) (ast: AstSoA) (site: int) : bool =
         parent <- ast.Control.[child]
     live
 
+/// Use the unused end of the readiness queue as a stack of pending
+/// short-circuit decisions. Keep the already queued prefix intact. A
+/// malformed cycle or exhausted workspace leaves the branch unknown.
+/// @spec-rule: rule.shortcut.and@0030, rule.shortcut.or@0030, rule.saturation.closure@0239
+let ccExtentSelection (w: ExtentWork) (ast: AstSoA) (cond: int) (tail: int) : int =
+    let n = w.Need.Length
+    let mutable top = w.Order.Length
+    let mutable node = cond
+    let mutable remaining = n
+    let mutable result = -1
+    let mutable doneEval = false
+    while not doneEval && remaining > 0 do
+        remaining <- remaining - 1
+        if node < 0 || node >= n || ast.Ty.[node].Idx <> int PrimType.Bool || ast.StorageEffects.[node] <> 0 then
+            doneEval <- true
+        elif ast.Kind.[node] = NodeKind.Binop &&
+             (ast.F1.[node].Idx = int TokenKind.And || ast.F1.[node].Idx = int TokenKind.Or) then
+            if top <= tail || top <= 0 then doneEval <- true
+            else
+                top <- top - 1
+                w.Order.[top] <- node
+                node <- ast.F2.[node].Idx
+        else
+            let truth = ccExtentTruth w ast node
+            let mutable resume = false
+            while truth >= 0 && top < w.Order.Length && not resume do
+                let parent = w.Order.[top]
+                top <- top + 1
+                let skip = if ast.F1.[parent].Idx = int TokenKind.And then 0 else 1
+                if truth <> skip then
+                    node <- ast.F3.[parent].Idx
+                    resume <- true
+            if not resume then
+                result <- truth
+                doneEval <- true
+    result
+
 /// Use an exact, immutable comparison to strengthen a joined array length.
 /// Both arms were already accounted for. The result remains a lower bound
 /// and can travel only over edges preserving the length of a single input.
@@ -1806,7 +2019,7 @@ let ccRefineBranchExtents (w: ExtentWork) (ast: AstSoA) : unit =
         if ast.Kind.[node] = NodeKind.If && isContiguousTy ast.Ty.[node].Idx && w.Minimum.[node] &&
            w.Stable.[node] <> 0 && w.Need.[node] = 0 && w.Size.[node] >= 0 then
             let cond = ast.F1.[node].Idx
-            let truth = ccExtentTruth w ast cond
+            let truth = ccExtentSelection w ast cond tail
             let chosen = if truth < 0 then -1 elif truth = 1 then ast.F2.[node].Idx else ast.F3.[node].Idx
             if chosen >= 0 && w.Size.[chosen] > w.Size.[node] then
                 w.Size.[node] <- w.Size.[chosen]
@@ -1827,7 +2040,8 @@ let ccRefineBranchExtents (w: ExtentWork) (ast: AstSoA) : unit =
                w.Size.[dest] >= 0 && w.Size.[dest] < w.Size.[node] &&
                ((kind = NodeKind.Let && ast.F2.[dest].Idx = 0 && isContiguousTy ast.F5.[dest]) ||
                 (isContiguousTy ast.Ty.[dest].Idx &&
-                 (kind = NodeKind.Var || kind = NodeKind.Block || kind = NodeKind.TyAnnot || kind = NodeKind.Call))) then
+                 (kind = NodeKind.Var || kind = NodeKind.Block || kind = NodeKind.TyAnnot ||
+                   (kind = NodeKind.Call && ast.F4.[dest].Idx <> int CallKind.ViewSlice)))) then
                 w.Size.[dest] <- w.Size.[node]
                 w.Order.[tail] <- dest
                 tail <- tail + 1
@@ -1843,7 +2057,7 @@ let ccLengthSite (ast: AstSoA) (site: int) : bool =
 /// sizes, even when another predecessor is unknown or the component cycles.
 /// Reuse the consumed readiness queue. Each node acquires an origin once.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.delta@0239
-let ccExternalExtents (w: ExtentWork) : unit =
+let ccExternalExtents (ast: AstSoA) (w: ExtentWork) : unit =
     let mutable tail = 0
     let mutable i = 0
     while i < w.Count.[2] do
@@ -1859,10 +2073,39 @@ let ccExternalExtents (w: ExtentWork) : unit =
         let mutable edge = w.Head.[node]
         while edge >= 0 do
             let dest = edges.Dest.[edge]
-            if w.External.[dest] = 0 then
+            if w.External.[dest] = 0 && (ast.Kind.[dest] <> NodeKind.Index || not edges.Indirect.[edge]) then
                 w.External.[dest] <- w.External.[node]
                 w.Order.[tail] <- dest
                 tail <- tail + 1
+            edge <- edges.Next.[edge]
+        i <- i + 1
+    // Selection of a reference can expose storage inside an external
+    // collection. Carry this second origin along aliases after the size
+    // dependencies settle. Arithmetic on a scalar or allocation of a new
+    // snapshot does not preserve the identity of the selected storage.
+    let direct = tail
+    i <- 0
+    while i < tail do
+        let node = w.Order.[i]
+        let mutable edge = w.Head.[node]
+        while edge >= 0 do
+            let dest = edges.Dest.[edge]
+            let kind = ast.Kind.[dest]
+            if w.External.[dest] = 0 && (i >= direct || kind = NodeKind.Index) then
+                let alias =
+                    if kind = NodeKind.Call then
+                        let ck = toCallKind ast.F4.[dest].Idx
+                        ck = CallKind.User || ck = CallKind.FnLambda || ck = CallKind.ViewOfArray ||
+                        ck = CallKind.ViewAsRo || ck = CallKind.ViewSlice
+                    else
+                        kind = NodeKind.Var || kind = NodeKind.Param || kind = NodeKind.Let ||
+                        kind = NodeKind.Field || kind = NodeKind.PatVar || kind = NodeKind.Block ||
+                        kind = NodeKind.If || kind = NodeKind.Match || kind = NodeKind.TyAnnot ||
+                        kind = NodeKind.Index || kind = NodeKind.Slice
+                if alias then
+                    w.External.[dest] <- w.External.[node]
+                    w.Order.[tail] <- dest
+                    tail <- tail + 1
             edge <- edges.Next.[edge]
         i <- i + 1
 
@@ -2194,7 +2437,7 @@ let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA)
                         let arg = ex.[ast.F2.[site].Idx + 1]
                         let key = if arg >= 0 && arg < w.Size.Length && ast.Kind.[arg] = NodeKind.Var then ast.Definition.[arg].Idx - 1 else -1
                         if key >= 0 && key < w.Size.Length && q.Known.[key] && ast.Ty.[arg].Idx = int PrimType.Int then
-                            obs.Status.[li] <- ObligationStatus.Static
+                            phgSetObligationStatus phgHdr obs li (site + 1) ObligationKind.RangeBounds ObligationStatus.Static
                             phgRecord sym.Journal PhgInference.RangeDischarge site key li source
                     if oi < 0 || li < 0 || obs.Status.[li] = ObligationStatus.Pending || obs.Status.[li] = ObligationStatus.Violated ||
                        (ast.LoopOwner.[site] <> ast.LoopOwner.[root] && not (ccArenaLoopReset ast ex root site stmt)) then valid <- false
@@ -2248,7 +2491,7 @@ let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA)
                 while pending > 0 do
                     let oi = pending - 1
                     let site = obs.Site.[oi].Idx - 1
-                    obs.Status.[oi] <- ObligationStatus.Static
+                    phgSetObligationStatus phgHdr obs oi (site + 1) ObligationKind.ArenaCapacity ObligationStatus.Static
                     phgRecord sym.Journal PhgInference.ExtentDischarge site root oi q.Delta.[w.Size.Length]
                     pending <- u.Next.[site]
             i <- i + 1
@@ -2272,12 +2515,244 @@ let ccCloseArenaCapacity (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: Sym
                 let cap = ccArenaNumber w ex.[start]
                 let floor = ccArenaNumber w ex.[start + 1]
                 if cap >= 0 && cap <= 1152921504606846975 && floor >= 0 && floor <= cap then
-                    obs.Status.[i] <- ObligationStatus.Static
+                    phgSetObligationStatus phgHdr obs i (root + 1) ObligationKind.ArenaCapacity ObligationStatus.Static
                     phgRecord sym.Journal PhgInference.ExtentDischarge root ex.[start + 1] cap floor
             elif root >= 0 && root < n && not u.Done.[root] then
                 u.Done.[root] <- true
                 ccArenaRegion q u w ast ex sym root phgHdr obs
         i <- i + 1
+
+/// A recursive forwarding path can wait forever for its own return
+/// value. Accept only transfers preserving array length or a prefix.
+/// Each formal needs a closed caller list. No mutable cells, selected
+/// fields, arithmetic, elements or external formals can introduce a fact.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.view.same-elements@0060, rule.slice.required@0067
+let ccExtentCarrier (w: ExtentWork) (ast: AstSoA) (ex: int array) (node: int) : bool =
+    let k = ast.Kind.[node]
+    if w.Stable.[node] = 0 || w.FromElement.[node] ||
+       (w.Need.[node] = 0 && not w.Minimum.[node] && w.Change.[node] <> -2) ||
+       w.Unsettled.[node] >= 0 || w.Negative.[node] >= 0 then false
+    elif k = NodeKind.Let then ast.F2.[node].Idx = 0 && isContiguousTy ast.F5.[node]
+    elif not (isContiguousTy ast.Ty.[node].Idx) then false
+    elif w.Need.[node] = 0 then w.Size.[node] >= 0
+    elif k = NodeKind.Param then w.Formal.[node] > 0
+    elif k = NodeKind.Var then ast.F4.[node].Idx = int VarKind.Local
+    elif phgSliceSite ast node then
+        let parts = phgSliceParts ast ex node
+        (parts.Lower < 0 || ccArenaNumber w parts.Lower = 0) &&
+        (parts.Upper < 0 || ccArenaNumber w parts.Upper >= 0) && ccSliceInputsLive ast ex node
+    elif k = NodeKind.Call then
+        let ck = toCallKind ast.F4.[node].Idx
+        ck = CallKind.User || ck = CallKind.FnLambda || ck = CallKind.ViewOfArray ||
+        ck = CallKind.ViewAsRo || ck = CallKind.ViewToArray || ck = CallKind.ArrCopy
+    else k = NodeKind.Block || k = NodeKind.If || k = NodeKind.Match || k = NodeKind.TyAnnot
+
+/// Validate the proposed lengths in forward order from settled producers.
+/// Every unresolved join must have all of its incoming edges, including
+/// back edges. A component reached only from itself has no entry witness.
+/// The queue, counters and reverse incidence belong to this analysis.
+/// @spec-rule: rule.saturation.closure@0239, rule.saturation.dependencies@0239, rule.saturation.evidence@0239
+let ccVerifyExtentFloors (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (demand: int array) (low: int array) (seen: bool array) : bool =
+    let n = w.Need.Length
+    let links : int array = Array.zeroCreate n
+    let edges = w.Edges.[0]
+    let mutable ok = true
+    let mutable i = 0
+    let mutable tail = 0
+    while i < w.Count.[0] do
+        let s = demand.[i]
+        if low.[s] >= 0 && w.Need.[s] = 0 then
+            if low.[s] <> w.Size.[s] || not (ccExtentCarrier w ast ex s) then ok <- false
+            if w.Head.[s] >= 0 then
+                w.Order.[tail] <- s
+                tail <- tail + 1
+                phgEnqueued w.Journal
+        i <- i + 1
+    i <- 0
+    while i < tail do
+        let s = w.Order.[i]
+        phgDequeued w.Journal
+        let mutable edge = w.Head.[s]
+        while edge >= 0 do
+            let t = edges.Dest.[edge]
+            if not edges.Indirect.[edge] && w.Need.[t] > 0 && low.[t] >= 0 then
+                let slice = phgSliceSite ast t
+                let receiver = if slice then (phgSliceParts ast ex t).Receiver else s
+                if s = receiver then
+                    if low.[s] < low.[t] then ok <- false
+                    if slice then
+                        let limit = (phgSliceParts ast ex t).Upper
+                        if limit >= 0 && ccArenaNumber w limit < low.[t] - 1 then ok <- false
+                    if not seen.[s] then
+                        phgRecord w.Journal PhgInference.ExtentBase s (int ast.Kind.[s]) (if w.Minimum.[s] then 1 else 0) low.[s]
+                        seen.[s] <- true
+                    phgRecord w.Journal PhgInference.ExtentInput t s edge low.[t]
+                    links.[t] <- links.[t] + 1
+                    if not seen.[t] then
+                        seen.[t] <- true
+                        w.Order.[tail] <- t
+                        tail <- tail + 1
+                        phgEnqueued w.Journal
+            edge <- edges.Next.[edge]
+        i <- i + 1
+    i <- 0
+    while i < w.Count.[0] do
+        let t = demand.[i]
+        if w.Need.[t] > 0 && low.[t] >= 0 then
+            let k = ast.Kind.[t]
+            let arity =
+                if k = NodeKind.Param then
+                    let fi = ast.Owner.[t]
+                    let decl = if fi >= 0 && fi < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[fi] else -1
+                    if decl >= 0 && decl < n then ast.DirectCalls.[decl] else -1
+                elif k = NodeKind.Match then ast.F3.[t].Idx
+                elif k = NodeKind.If then 2
+                else 1
+            if arity <= 0 || links.[t] <> arity || not seen.[t] || not (ccExtentCarrier w ast ex t) then ok <- false
+            else phgRecord w.Journal PhgInference.ExtentJoin t arity (int k) low.[t]
+        i <- i + 1
+    ok
+
+/// The work stack contains at most one entry per node. -2 is unvisited,
+/// -1 is an unsupported input. At a join, every producer participates.
+/// Propagate the smallest lower bound until it stops changing. Then
+/// withdraw any result depending on a component with no base case.
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.closure@0239, rule.saturation.evidence@0239
+let ccExtentFloors (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (demand: int array) : int array =
+    let n = w.Need.Length
+    let low = Array.create n (-2)
+    let queued : bool array = Array.zeroCreate n
+    let edges = w.Edges.[0]
+    let mutable phase = 0
+    while phase < 2 do
+        let mutable tail = 0
+        let mutable di = 0
+        while di < w.Count.[0] do
+            let i = demand.[di]
+            if w.Need.[i] >= 0 && low.[i] = -2 then
+                if phase > 0 || not (ccExtentCarrier w ast ex i) then low.[i] <- -1
+                elif w.Need.[i] = 0 then low.[i] <- max (-1) w.Size.[i]
+                if low.[i] <> -2 && w.Head.[i] >= 0 then
+                    w.Order.[tail] <- i
+                    queued.[i] <- true
+                    tail <- tail + 1
+                    phgEnqueued w.Journal
+            di <- di + 1
+        while tail > 0 do
+            tail <- tail - 1
+            let src = w.Order.[tail]
+            queued.[src] <- false
+            phgDequeued w.Journal
+            let mutable edge = w.Head.[src]
+            while edge >= 0 do
+                let dst = edges.Dest.[edge]
+                if not edges.Indirect.[edge] && w.Need.[dst] > 0 && low.[dst] <> -1 then
+                    let mutable value = low.[src]
+                    if phgSliceSite ast dst then
+                        let parts = phgSliceParts ast ex dst
+                        if parts.Receiver <> src then value <- -2
+                        elif parts.Upper >= 0 then
+                            let hi = ccArenaNumber w parts.Upper
+                            if hi < value then value <- hi + 1
+                    if value >= -1 && (low.[dst] = -2 || value < low.[dst]) then
+                        low.[dst] <- value
+                        if not queued.[dst] then
+                            queued.[dst] <- true
+                            w.Order.[tail] <- dst
+                            tail <- tail + 1
+                            phgEnqueued w.Journal
+                edge <- edges.Next.[edge]
+        phase <- phase + 1
+    if not (ccVerifyExtentFloors w ast ex sym demand low queued) then
+        w.Journal.State.[7] <- 1
+        Array.create n (-1)
+    else low
+
+/// A recursive transfer can substitute a shorter array for the formal.
+/// Only a transparent forwarding of that same binding is an identity.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239, rule.index.required@0062
+let ccReplacedFormal (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (param: int) : bool =
+    if ast.Kind.[param] <> NodeKind.Param || w.Formal.[param] <= 0 || not (isContiguousTy ast.Ty.[param].Idx) then false
+    else
+        let fi = ast.Owner.[param]
+        let decl = sym.Core.Fn.DeclNode.[fi]
+        let slot = w.Formal.[param] - 1
+        let mutable site = ast.FirstCaller.[decl]
+        let mutable changed = false
+        while site >= 0 && not changed do
+            if ast.Owner.[site] = fi && ast.Kind.[site] = NodeKind.Call && ast.Target.[site] = fi &&
+               (ast.F4.[site].Idx = int CallKind.User || ast.F4.[site].Idx = int CallKind.FnLambda) then
+                let index = ast.F2.[site].Idx + slot
+                if slot >= ast.F3.[site].Idx || index < 0 || index >= ex.Length then changed <- true
+                else
+                    let arg = ccExtentOrigin w ast ex.[index]
+                    if arg < 0 || ast.Kind.[arg] <> NodeKind.Var || ast.Definition.[arg].Idx <> param + 1 then changed <- true
+            site <- ast.NextCaller.[site]
+        changed
+
+/// A projection can replace the entire storage underlying a value.
+/// If a selected element or slice has no checked extent, follow every
+/// dependent value, including unresolved return and argument cycles.
+/// Preserve the first failing producer for the emission diagnostic.
+/// A settled lower bound or an independent access proof stands on its own.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.closure@0239, rule.index.required@0062, rule.slice.demand@0068
+let ccUnresolvedProjections (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore) (demand: int array) (low: int array) : unit =
+    let mutable tail = 0
+    let mutable i = 0
+    while i < w.Count.[0] do
+        let s = demand.[i]
+        let projection =
+            ast.Kind.[s] = NodeKind.Index ||
+            (ast.Kind.[s] = NodeKind.Call && (ast.F4.[s].Idx = int CallKind.Fst || ast.F4.[s].Idx = int CallKind.Snd))
+        if low.[s] < 0 && ((projection && isContiguousTy ast.Ty.[s].Idx) || phgSliceSite ast s || ccReplacedFormal w ast ex sym s) then
+            low.[s] <- -3 - s
+            w.Order.[tail] <- s
+            tail <- tail + 1
+            phgEnqueued w.Journal
+        i <- i + 1
+    let edges = w.Edges.[0]
+    i <- 0
+    while i < tail do
+        let s = w.Order.[i]
+        phgDequeued w.Journal
+        let mutable edge = w.Head.[s]
+        while edge >= 0 do
+            let t = edges.Dest.[edge]
+            if low.[t] < 0 && low.[t] >= -2 then
+                low.[t] <- low.[s]
+                w.Order.[tail] <- t
+                tail <- tail + 1
+                phgEnqueued w.Journal
+            edge <- edges.Next.[edge]
+        i <- i + 1
+
+/// Use settled nonnegative endpoint values and the minimum length over
+/// every incoming source. A missing upper endpoint is the source's final
+/// element. No subtraction is needed for a tail, including an empty tail.
+/// @spec-rule: rule.slice.required@0067, rule.slice.omitted-bounds@0067, rule.saturation.dependencies@0239
+let ccCommitSliceExtent (w: ExtentWork) (floor: int array) (ast: AstSoA) (ex: int array) (hdr: int array) (obs: PhgObsSoA) (row: int) (site: int) : unit =
+    let parts = phgSliceParts ast ex site
+    let arr = parts.Receiver
+    let lo = parts.Lower
+    let hi = parts.Upper
+    let lower = if lo < 0 then 0 else ccArenaNumber w lo
+    let upper = ccArenaNumber w hi
+    let extent =
+        if arr >= 0 && arr < w.Size.Length && w.Need.[arr] = 0 && w.Stable.[arr] <> 0 &&
+           ((w.Change.[arr] = -2 && w.External.[arr] = 0) || w.Minimum.[arr]) && not w.FromElement.[arr] &&
+           w.Unsettled.[arr] < 0 && w.Negative.[arr] < 0 then w.Size.[arr]
+        elif arr >= 0 && arr < floor.Length then floor.[arr]
+        else -1
+    if lower >= 0 && (hi < 0 || (upper >= 0 && (upper < lower || upper < extent))) &&
+       ccSliceInputsLive ast ex site && phgSliceSite ast site &&
+       row >= 0 && row < obs.Site.Length && obs.Aux.[row].Idx = lo && obs.Status.[row] = ObligationStatus.Pending &&
+       phgUniqueObligation hdr obs (site + 1) ObligationKind.ArrBounds = row then
+        if extent >= 0 then
+            let inference = if w.Need.[arr] > 0 then PhgInference.RecursiveExtent elif w.Minimum.[arr] then PhgInference.MinimumExtent else PhgInference.Extent
+            phgRecord w.Journal inference site arr hi extent
+        phgRecord w.Journal PhgInference.SliceInputs site lo hi row
+        phgRecord w.Journal PhgInference.SliceDischarge site arr lower upper
+        phgSetObligationStatus hdr obs row (site + 1) ObligationKind.ArrBounds ObligationStatus.Static
 
 /// @spec-rule: rule.saturation.authority@0239, rule.saturation.delta@0239, rule.index.required@0062
 let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) : unit =
@@ -2308,6 +2783,12 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
             if phgObs.Status.[oi] = ObligationStatus.Pending then
                 ccExtentDemand w ast.F1.[site].Idx
                 ccExtentDemand w ast.F2.[site].Idx
+        elif site >= 0 && site < n && phgSliceSite ast site &&
+             phgObs.Kind.[oi] = ObligationKind.ArrBounds && phgObs.Status.[oi] = ObligationStatus.Pending then
+            let parts = phgSliceParts ast ex site
+            ccExtentDemand w parts.Receiver
+            ccExtentDemand w parts.Lower
+            ccExtentDemand w parts.Upper
         elif site >= 0 && site < n && (phgObs.Kind.[oi] = ObligationKind.DivNonZero || phgObs.Kind.[oi] = ObligationKind.BitwiseBounds) &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ast.Kind.[site] = NodeKind.Binop then
             ccExtentDemand w ast.F3.[site].Idx
@@ -2315,7 +2796,7 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
              phgObs.Status.[oi] = ObligationStatus.Pending && ast.Kind.[site] = NodeKind.Call && ast.F3.[site].Idx = 1 then
             ccExtentDemand w phgObs.Aux.[oi].Idx
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.ArenaCapacity then
-            phgObs.Status.[oi] <- ObligationStatus.Pending
+            phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.ArenaCapacity ObligationStatus.Pending
             let root = phgArenaOrigin ast phgObs.Aux.[oi].Idx
             if root >= 0 && root < n then
                 arenas <- true
@@ -2348,11 +2829,13 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                 ccExtentDemand w left
                 ccExtentDemand w right
         pending <- ast.Arithmetic.[pending]
+    let demand : int array = Array.zeroCreate n
     // Compact ready seeds into the consumed prefix of the demand queue.
     let mutable i = 0
     let mutable tail = 0
     while i < w.Count.[0] do
         let node = w.Order.[i]
+        demand.[i] <- node
         phgDequeued w.Journal
         ccExtentInputs w node src tok ast ex sym st
         if w.Need.[node] = 0 && w.Size.[node] <> -1 && w.Size.[node] <> -2 then
@@ -2380,8 +2863,10 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                 let arrayCell = kind = NodeKind.Let && ast.F2.[dest].Idx <> 0 && isContiguousTy ast.F5.[dest]
                 let join = kind = NodeKind.If || kind = NodeKind.Match || kind = NodeKind.Param
                 if w.Minimum.[node] then w.Minimum.[dest] <- true
-                if w.Minimum.[node] && (kind = NodeKind.ArrLength ||
-                   (kind = NodeKind.Call && ast.F4.[dest].Idx = int CallKind.ArrLen)) then
+                if phgSliceSite ast dest then
+                    if w.Need.[dest] = 1 then w.Size.[dest] <- ccSliceLength w ast ex dest
+                elif w.Minimum.[node] && (kind = NodeKind.ArrLength ||
+                   (kind = NodeKind.Call && (ast.F4.[dest].Idx = int CallKind.ArrLen || ast.F4.[dest].Idx = int CallKind.ViewLength))) then
                     w.Size.[dest] <- -1
                 elif (arrayCell || join && (isContiguousTy ast.Ty.[dest].Idx || (kind <> NodeKind.Param && ast.Ty.[dest].Idx = int PrimType.Int))) && size >= 0 && old >= 0 then
                     // Nonnegative alternatives give a lower bound on allocation
@@ -2440,7 +2925,7 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
         if live && not observed then
             ccReportDiagAt "CCS8012 [RangeOverflow]: integer operation exceeds the signed carrier" tok ast site (int DiagKind.RangeOverflow) sym st
         conflict <- w.Overflow.[conflict]
-    ccExternalExtents w
+    ccExternalExtents ast w
     ccRefineBranchExtents w ast
     ccExtentMasks w ast
     i <- 0
@@ -2448,21 +2933,28 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
         let d = w.Alternatives.[i]
         if ast.Kind.[d] = NodeKind.Let then ccCounterRanges w ast ex src tok d
         i <- i + 1
+    let floor = ccExtentFloors w ast ex sym demand
+    ccUnresolvedProjections w ast ex sym demand floor
     oi <- 0
     while oi < cnt do
         let site = phgObs.Site.[oi].Idx - 1
-        if site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.AxisShape then
+        if site >= 0 && site < n && phgSliceSite ast site &&
+           phgObs.Kind.[oi] = ObligationKind.ArrBounds && phgObs.Status.[oi] = ObligationStatus.Pending then
+            ccCommitSliceExtent w floor ast ex phgHdr phgObs oi site
+        elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.AxisShape then
             let owner = ast.Owner.[site]
             if owner >= 0 && owner < st.[stSlotIdx StateSlot.FnCnt] && hasFnFlag sym.Core.Fn.Flags.[owner] FnFlag.Unreachable then
-                phgObs.Status.[oi] <- ObligationStatus.Static
-            else phgObs.Status.[oi] <- ObligationStatus.Pending
+                phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.AxisShape ObligationStatus.Static
+            else phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.AxisShape ObligationStatus.Pending
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.ArrBounds && phgObs.Status.[oi] = ObligationStatus.Pending &&
            (ast.Kind.[site] = NodeKind.Index || ast.Kind.[site] = NodeKind.AssignIdx) then
             let a = ast.F1.[site].Idx
-            if a >= 0 && a < n && w.Need.[a] = 0 && w.Size.[a] >= 0 && w.Stable.[a] <> 0 then
-                if not w.Minimum.[a] then ast.Extent.[site] <- w.Size.[a]
-                let inference = if w.Minimum.[a] then PhgInference.MinimumExtent else PhgInference.Extent
-                phgRecord sym.Journal inference site a ast.F2.[site].Idx w.Size.[a]
+            let cyclic = a >= 0 && a < n && w.Need.[a] > 0 && floor.[a] >= 0
+            let extent = if cyclic then floor.[a] elif a >= 0 && a < n then w.Size.[a] else -1
+            if cyclic || (a >= 0 && a < n && w.Need.[a] = 0 && extent >= 0 && w.Stable.[a] <> 0) then
+                if not cyclic && not w.Minimum.[a] then ast.Extent.[site] <- w.Size.[a]
+                let inference = if cyclic then PhgInference.RecursiveExtent elif w.Minimum.[a] then PhgInference.MinimumExtent else PhgInference.Extent
+                phgRecord sym.Journal inference site a ast.F2.[site].Idx extent
                 let idx = ast.F2.[site].Idx
                 if idx >= 0 && idx < n then
                     let value = if w.Need.[idx] = 0 && not w.Minimum.[idx] then w.Size.[idx] else -1
@@ -2473,40 +2965,35 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                         else -1
                     if negative >= 0 && phgObs.IndexSign.[oi] <> 1 then
                         ast.BoundsConflict.[site] <- true
-                        phgRecord sym.Journal PhgInference.BoundsConflict site idx w.Size.[a] w.Signed.[negative]
-                    elif value >= 0 && value < w.Size.[a] && w.Stable.[idx] <> 0 && changed = -2 then
-                        phgObs.Status.[oi] <- ObligationStatus.Static
-                        phgRecord sym.Journal PhgInference.ExtentDischarge site idx w.Size.[a] value
-                    elif value >= w.Size.[a] || changed >= w.Size.[a] || w.Size.[a] = 0 then
+                        phgRecord sym.Journal PhgInference.BoundsConflict site idx extent w.Signed.[negative]
+                    elif value >= 0 && value < extent && w.Stable.[idx] <> 0 && changed = -2 then
+                        phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.ExtentDischarge oi site idx extent value
+                    elif value >= extent || changed >= extent || extent = 0 then
                         ast.BoundsConflict.[site] <- true
-                        phgRecord sym.Journal PhgInference.BoundsConflict site idx w.Size.[a] (if changed >= w.Size.[a] then changed else value)
-                    elif w.Mask.[idx] >= 0 && w.Mask.[idx] < w.Size.[a] then
-                        phgObs.Status.[oi] <- ObligationStatus.Static
-                        phgRecord sym.Journal PhgInference.MaskDischarge site idx w.Size.[a] w.Mask.[idx]
-                    elif phgObs.IndexSign.[oi] = 1 && phgObs.IndexUpper.[oi] >= 0 && phgObs.IndexUpper.[oi] < w.Size.[a] then
-                        phgObs.Status.[oi] <- ObligationStatus.Static
-                        phgRecord sym.Journal PhgInference.RangeDischarge site idx w.Size.[a] phgObs.IndexUpper.[oi]
+                        phgRecord sym.Journal PhgInference.BoundsConflict site idx extent (if changed >= extent then changed else value)
+                    elif w.Mask.[idx] >= 0 && w.Mask.[idx] < extent then
+                        phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.MaskDischarge oi site idx extent w.Mask.[idx]
+                    elif phgObs.IndexSign.[oi] = 1 && phgObs.IndexUpper.[oi] >= 0 && phgObs.IndexUpper.[oi] < extent then
+                        phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.RangeDischarge oi site idx extent phgObs.IndexUpper.[oi]
                     else
                         let upper = ccIndexUpper w ast idx 0
                         let fromEnd = ccFromEndDistance ast src tok a idx
-                        if upper >= 0 && upper < w.Size.[a] then
-                            phgObs.Status.[oi] <- ObligationStatus.Static
-                            phgRecord sym.Journal PhgInference.RangeDischarge site idx w.Size.[a] upper
-                        elif fromEnd > 0 && fromEnd <= w.Size.[a] then
-                            phgObs.Status.[oi] <- ObligationStatus.Static
-                            phgRecord sym.Journal PhgInference.FromEndDischarge site idx w.Size.[a] fromEnd
+                        if upper >= 0 && upper < extent then
+                            phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.RangeDischarge oi site idx extent upper
+                        elif fromEnd > 0 && fromEnd <= extent then
+                            phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.FromEndDischarge oi site idx extent fromEnd
                         else
                             ast.BoundsConflict.[site] <- true
-                            phgRecord sym.Journal PhgInference.ExtentUnsettled site idx w.Size.[a] (if w.Unsettled.[idx] >= 0 then w.Unsettled.[idx] else idx)
-            elif a >= 0 && a < n && (w.External.[a] > 0 || (w.Need.[a] = 0 && w.Size.[a] >= 0 && w.Stable.[a] = 0)) then
+                            phgRecord sym.Journal PhgInference.ExtentUnsettled site idx extent (if w.Unsettled.[idx] >= 0 then w.Unsettled.[idx] else idx)
+            elif a >= 0 && a < n && (floor.[a] <= -3 || w.External.[a] > 0 || (w.Need.[a] = 0 && w.Size.[a] >= 0 && w.Stable.[a] = 0)) then
                 let idx = ast.F2.[site].Idx
                 ast.BoundsConflict.[site] <- true
                 phgRecord sym.Journal PhgInference.ExternalExtent site a idx (-1)
-                let origin = if w.External.[a] > 0 then w.External.[a] - 1 else a
+                let origin = if floor.[a] <= -3 then -3 - floor.[a] elif w.External.[a] > 0 then w.External.[a] - 1 else a
                 phgRecord sym.Journal PhgInference.ExtentUnsettled site idx (-1) origin
             else
                 let coverage = ccCallerFieldBounds w site src tok ast ex sym
-                if coverage > 0 then phgObs.Status.[oi] <- ObligationStatus.Static
+                if coverage > 0 then phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.ArrBounds ObligationStatus.Static
                 elif coverage < 0 then ast.BoundsConflict.[site] <- true
         elif site >= 0 && site < n && (phgObs.Kind.[oi] = ObligationKind.DivNonZero || phgObs.Kind.[oi] = ObligationKind.BitwiseBounds) &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ast.Kind.[site] = NodeKind.Binop then
@@ -2516,13 +3003,13 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                 let value = ccExtentScalar w w.Size.[d]
                 let shift = phgObs.Kind.[oi] = ObligationKind.BitwiseBounds
                 if (if shift then value >= 0 && value < 64 else value <> 0) then
-                    phgObs.Status.[oi] <- ObligationStatus.Static
+                    phgSetObligationStatus phgHdr phgObs oi (site + 1) (if shift then ObligationKind.BitwiseBounds else ObligationKind.DivNonZero) ObligationStatus.Static
                     let inference = if shift then PhgInference.ShiftDischarge else PhgInference.DivisorDischarge
                     phgRecord sym.Journal inference site d oi value
             elif phgObs.Kind.[oi] = ObligationKind.DivNonZero && d >= 0 && d < n && isFloatTy ast.Ty.[d].Idx &&
                  w.Need.[d] = 0 && w.Stable.[d] <> 0 && w.Change.[d] = -2 && not w.FromElement.[d] &&
                  not w.Minimum.[d] && w.Size.[d] <= -3 && w.Signed.[-3 - w.Size.[d]] > 0 then
-                phgObs.Status.[oi] <- ObligationStatus.Static
+                phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.DivNonZero ObligationStatus.Static
                 phgRecord sym.Journal PhgInference.FloatDivisor site d oi w.Signed.[-3 - w.Size.[d]]
         // @spec-rule: rule.bits.ctz.required@0140, rule.bits.popcount.required@0140
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.BitsDomain &&
@@ -2535,13 +3022,13 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                 let value = ccExtentScalar w w.Size.[d]
                 let ck = ast.F4.[site].Idx
                 if (ck = int CallKind.BitsCtz && value <> 0) || (ck = int CallKind.BitsPopcount && value >= 0) then
-                    phgObs.Status.[oi] <- ObligationStatus.Static
+                    phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.BitsDomain ObligationStatus.Static
                     phgRecord sym.Journal PhgInference.ExtentDischarge site d oi value
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.RangeBounds &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ccLengthSite ast site then
             let d = ex.[ast.F2.[site].Idx + allocationCountOperand ast.F4.[site].Idx]
             if d >= 0 && d < n && w.Need.[d] = 0 && w.Stable.[d] <> 0 && w.Change.[d] = -2 && w.Size.[d] >= 0 then
-                phgObs.Status.[oi] <- ObligationStatus.Static
+                phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.RangeBounds ObligationStatus.Static
                 phgRecord sym.Journal PhgInference.LengthDischarge site d oi w.Size.[d]
         oi <- oi + 1
     if arenas then ccCloseArenaCapacity w ast ex sym phgHdr phgObs
@@ -2557,7 +3044,7 @@ let ccCondCommitModeShifts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: i
         ccCloseExtents src tok ast ex sym st phgHdr phgObs
 
 /// @spec-rule: rule.division.required@0044, rule.shift.required@0050, rule.array.operations.supplied@0216
-/// @spec-rule: rule.index.required@0062, rule.enforcement.static.unknown.rejected@0013, rule.saturation.projection@0239
+/// @spec-rule: rule.index.required@0062, rule.enforcement.static.unknown.rejected@0013, rule.saturation.projection@0239, rule.slice.required@0067
 let ccRejectExtentConflicts (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) : unit =
     let mutable i = 0
     while i < phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] do
@@ -2565,6 +3052,9 @@ let ccRejectExtentConflicts (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: i
         if site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.ArrBounds &&
            phgObs.Status.[i] = ObligationStatus.Pending && ast.BoundsConflict.[site] then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: a required array index has an unresolved out-of-bounds input" tok ast site (int DiagKind.ProofUnsettled) PROOF_INDEX_UNSETTLED sym st
+        elif site >= 0 && site < ast.Kind.Length && phgSliceSite ast site &&
+             phgObs.Kind.[i] = ObligationKind.ArrBounds && phgObs.Status.[i] <> ObligationStatus.Static then
+            ccReportDiagAtAux "CCS8483 [ProofUnsettled]: required slice bounds" tok ast site (int DiagKind.ProofUnsettled) PROOF_SLICE_UNSETTLED sym st
         // @spec-rule: rule.width-inference.boundary-coverage@0170, rule.width-inference.unbounded-refused@0170
         elif site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.AbiArgument && phgObs.Status.[i] <> ObligationStatus.Static then
             let both = ABI_HAS_LO ||| ABI_HAS_HI
@@ -2628,10 +3118,10 @@ let ccCheckDecStepFallback (mN: int) (src: int array) (tok: TokenSoA) (ast: AstS
         let aB : int array = Array.zeroCreate 8
         ccEvalArith mN src tok ast fEnv fMeta subP subA 0 cB 0
         ccEvalArith mN src tok ast fEnv fMeta subP subA pCnt aB 0
+        // @spec-rule: rule.decreases.smaller@0038, rule.arithmetic.integer-exact@0044
         let strictDec =
-            (aB.[abSlot ArithBoundSlot.BaseH] <> 0 && cB.[abSlot ArithBoundSlot.BaseH] <> 0 && aB.[abSlot ArithBoundSlot.BaseH] = cB.[abSlot ArithBoundSlot.BaseH] && aB.[abSlot ArithBoundSlot.BaseOff] < cB.[abSlot ArithBoundSlot.BaseOff]) ||
-            (aB.[abSlot ArithBoundSlot.HasHi] <> 0 && cB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.Hi] < cB.[abSlot ArithBoundSlot.Lo]) ||
-            (aB.[abSlot ArithBoundSlot.BaseH] <> 0 && cB.[abSlot ArithBoundSlot.BaseH] <> 0 && feCheckRelLe relEnv fMeta aB.[abSlot ArithBoundSlot.BaseH] cB.[abSlot ArithBoundSlot.BaseH] (cB.[abSlot ArithBoundSlot.BaseOff] - aB.[abSlot ArithBoundSlot.BaseOff] - 1))
+            not (ccIsFloatExpr mN src tok ast subP subA pCnt 0) &&
+            ccCheckedOrder (int TokenKind.Lt) aB cB relEnv fMeta = int ProofOutcome.Proved
         if strictDec then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
 
 /// A saved result names its own producer. Follow immutable PHG links only.
@@ -2669,7 +3159,7 @@ let ccDisjointCtor (pat: int) (kind: int) (tag: int) (ast: AstSoA) : bool =
 
 /// Project a unary constructor's payload fact at a matching use.
 /// @spec-rule: rule.saturation.projection@0239, rule.saturation.identity@0239
-let ccAssumeMatchCallEnsure (scrutN: int) (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+let ccAssumeMatchCallEnsure (scrutN: int) (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let _sFn = sym.Core.Fn
     if scrutN >= 0 && patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatCtor) && ast.F3.[patN].Idx = 1 then
@@ -2707,7 +3197,7 @@ let ccAssumeMatchCallEnsure (scrutN: int) (patN: int) (src: int array) (tok: Tok
                             let en = ensBuf.[ei]
                             let predN = ast.F2.[en].Idx
                             let retTok = ast.F3.[en].Idx
-                            if predN >= 0 && (int ast.Kind.[predN]) = (int NodeKind.Match) && retTok >= 0 then
+                            if predN >= 0 && (int ast.Kind.[predN]) = (int NodeKind.Match) && retTok >= 0 && phgReturnUnrefuted ast phgHdr phgCts (cdn + 1) en callN then
                                 let mScrut = ast.F1.[predN].Idx
                                 if mScrut >= 0 && (int ast.Kind.[mScrut]) = (int NodeKind.Var) && ast.F1.[mScrut].Idx >= 0 &&
                                    tok.Binder.[ast.F1.[mScrut].Idx] = tokStart tok retTok + 1 then
@@ -2846,7 +3336,7 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
                     ccResolveViewProvExpr srcArg src tok ast ex sym relEnv emptyP emptyP 0 tmpP 0
                     if tmpP.[1] <> 0 || tmpP.[3] <> 0 then
                         feSetVProv relEnv vh tmpP.[1] tmpP.[2] tmpP.[3] tmpP.[4] tmpP.[5]
-            elif ck = CallKind.ViewSlice && aCnt >= 3 then
+            elif ck = CallKind.ViewSlice && aCnt = 3 && ccSliceInputsLive ast ex rhsN then
                 let loN = ex.[aStart]
                 let hiN = ex.[aStart + 1]
                 let baseN = ex.[aStart + 2]
@@ -2857,7 +3347,7 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
                 ccEvalArith hiN src tok ast fEnv fMeta emptyP emptyP 0 hiBS 0
                 feAddLo fEnv fMeta lh 0
                 if loBS.[abSlot ArithBoundSlot.HasLo] <> 0 && loBS.[abSlot ArithBoundSlot.Lo] >= 0 && hiBS.[abSlot ArithBoundSlot.HasHi] <> 0 then
-                    let hiCap = hiBS.[abSlot ArithBoundSlot.Hi] - loBS.[abSlot ArithBoundSlot.Lo] + 1
+                    let hiCap = ccSliceCap loBS.[abSlot ArithBoundSlot.Lo] hiBS.[abSlot ArithBoundSlot.Hi]
                     feAddHi fEnv fMeta lh (if hiCap > 0 then hiCap else 0)
                 let bKeyS = ccKeyHash baseN src tok ast emptyP emptyP 0 0
                 let bLenH = if bKeyS <> 0 then pkProjection ast.Values bKeyS ".Length" else 0

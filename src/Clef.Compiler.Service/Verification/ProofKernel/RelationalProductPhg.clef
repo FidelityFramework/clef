@@ -2396,12 +2396,14 @@ let pkClassifyAlignTerm (nid: int) (hA: int) (hB: int) (src: int array) (tok: To
         else 0
 
 /// Accumulate linear form over the 4 relational loop-state slots `[0]=ok, [1]=c0, [2]=cIdxA, [3]=cIdxB, [4]=cAccA, [5]=cAccB`.
+/// @spec-rule: rule.index.required@0062
 let rec pkAccumAlignInv (nid: int) (scale: int) (hA: int) (hB: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (outM: int array) (depth: int) : unit =
     if outM.[0] = 0 || nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then
         outM.[0] <- 0
     else
         let cls = pkClassifyAlignTerm nid hA hB src tok ast
-        if cls > 0 then
+        if cls > 4 then outM.[0] <- 0
+        elif cls > 0 then
             outM.[1 + cls] <- outM.[1 + cls] + scale
         else
             let o = nid
@@ -2583,12 +2585,45 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
 /// Column count of the FactEnv variable table (`Hash`, `Flags`, `Lo`, `Hi`, `EqBase`, `EqOff`, `Version`).
 let literal FE_STRIDE = 7
 
+/// Traverse the live incidence list. An alignment premise belongs to its
+/// owner, invariant, pair and call in this revision. A stale syntax flag
+/// cannot supply the premise of a product proof.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.evidence@0239
+let pkAlignedPremise (hdr: int array) (cts: PhgCtsSoA) (owner: int) (site: int) (ast: AstSoA) (ex: int array) : bool =
+    let heads = cts.Dependents
+    let rows = cts.Rows
+    let words = cts.Support
+    if site < 0 || site >= ast.Kind.Length || site + 1 >= heads.Length || ast.F3.[site].Idx <> 3 then false
+    else
+        let start = ast.F2.[site].Idx
+        let mutable ok = start >= 0 && start <= ex.Length - 3
+        let mutable edge = heads.[site + 1]
+        let mutable limit = words.Length + 1
+        let mutable found = false
+        while ok && edge > 0 && edge < limit do
+            decreases limit
+            let row = (edge - 1) / PHG_SUPPORT_WORDS
+            let role = (edge - 1) % PHG_SUPPORT_WORDS
+            if role = 1 then
+                ok <- phgCurrentJudgment ast hdr cts row && rows.Owner.[row].Idx = owner &&
+                      rows.Clause.[row].Idx = site + 1 && rows.Pred.[row].Idx = ex.[start + 1] + 1 &&
+                      rows.Aux.[row].Idx = ex.[start + 2] + 1 &&
+                      rows.Packed.[row].Kind = int ContractKind.TraceProp &&
+                      rows.Packed.[row].Discharge = int ContractDischarge.Product
+                found <- true
+            limit <- edge
+            edge <- words.[edge - 1]
+        ok && edge = 0 && found
+
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.contracts.erased-clauses-proof-only@0038
-let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (vHash: View<int>) (vFlags: View<int>) (vLo: View<int>) (vHi: View<int>) (vBase: View<int>) (vMod: View<int>) (vCnt: int) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
+let pkVerifyTraceObs (phgHdr: int array) (phgCts: PhgCtsSoA) (ownerNid: int) (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (vHash: View<int>) (vFlags: View<int>) (vLo: View<int>) (vHi: View<int>) (vBase: View<int>) (vMod: View<int>) (vCnt: int) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
     require (defCnt >= 0 && vCnt >= 0)
     let _sFn = sym.Core.Fn
-    if ck = (int CallKind.TraceSameResult) && pairArgN >= 0 && (int ast.Kind.[pairArgN]) = (int NodeKind.Call) && ast.F4.[pairArgN].Idx = (int CallKind.TraceAlignLoops) && ast.Aux.[pairArgN] <> 0 then
+    let aligned = ck = int CallKind.TraceSameResult && pairArgN >= 0 && pairArgN < ast.Kind.Length &&
+                  ast.Kind.[pairArgN] = NodeKind.Call && ast.F4.[pairArgN].Idx = int CallKind.TraceAlignLoops
+    if aligned && not (pkAlignedPremise phgHdr phgCts ownerNid pairArgN ast ex) then int ProofOutcome.Unsettled
+    elif aligned then
         // Aligned loops proved stride & bound alignment — NOW verify accumulator equivalence AND divisibility/epilogue!
         let sTupN = ex.[ast.F2.[pairArgN].Idx]
         let resPairA = pkResolveTraceDef pairArgN src tok ast defHash defNode defCnt

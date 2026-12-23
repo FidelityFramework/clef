@@ -10,23 +10,24 @@ open Fidelity.PHG.PhgSoaLayout
 
 let bufEmitOctet (buf: int array) (pos: int array) (b: int) : unit =
     let p = pos.[0]
-    if p < buf.Length then
+    if p >= 0 && p < buf.Length then
         buf.[p] <- b &&& 255
         pos.[0] <- p + 1
 
 /// Emit a UTF-8 snapshot. Scalar indexing corresponds to byte indexing only
 /// for ASCII, where we can avoid allocating a temporary byte array.
-/// @spec-rule: rule.string.length-semantics@0219, rule.string.byte-conversions.snapshot@0219
+/// @spec-rule: rule.string.length-semantics@0219, rule.string.byte-conversions.snapshot@0219, rule.index.required@0062
 let bufEmitStr (buf: int array) (pos: int array) (s: string) : unit =
     let p = pos.[0]
     let n = String.byteLength s
     if p >= 0 && p <= buf.Length then
         let space = buf.Length - p
-        let count = String.charLength s
+        let count = s.Length
         if n = count then
             let mutable i = 0
             while i < count && i < space do
-                buf.[p + i] <- int s.[i]
+                let dst = p + i
+                if dst >= 0 && dst < buf.Length then buf.[dst] <- int s.[i]
                 i <- i + 1
             pos.[0] <- p + i
         else
@@ -106,6 +107,7 @@ let sliceStr (buf: int array) (off: int) (len: int) : string =
         Array.blit buf off exact 0 len
         String.fromBytes exact
 
+/// @spec-rule: rule.string.treated-as-array@0068, rule.index.required@0062
 let strEndsWith (s: string) (suf: string) : bool =
     let sl = s.Length
     let fl = suf.Length
@@ -115,7 +117,10 @@ let strEndsWith (s: string) (suf: string) : bool =
         let mutable i = 0
         let mutable ok = true
         while i < fl && ok do
-            if int s.[off + i] <> int suf.[i] then ok <- false
+            let j = off + i
+            if j >= 0 && j < sl then
+                if int s.[j] <> int suf.[i] then ok <- false
+            else ok <- false
             i <- i + 1
         ok
 

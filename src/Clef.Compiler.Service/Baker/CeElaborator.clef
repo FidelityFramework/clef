@@ -573,6 +573,7 @@ let rec ceTyNodeHasTypar (tyNode: int) (src: int array) (tok: TokenSoA) (ast: As
         | _ -> false
 
 /// Check if `tyNode` contains any free type variable after unwinding lexical abbreviation bindings `[fStart..fEnd)`.
+/// @spec-rule: rule.index.required@0062
 let rec ceResolvedHasFreeTypar (tyNode: int) (envOffs: int array) (envLens: int array) (envArgs: int array) (envPrevS: int array) (envPrevE: int array) (envScope: int array) (fStart: int) (fEnd: int) (envTop: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 16 && envOffs.Length >= 128 && envLens.Length >= 128 && envArgs.Length >= 128 && envPrevS.Length >= 128 && envPrevE.Length >= 128 && envScope.Length >= 128 && 0 <= fStart && fStart <= fEnd && fEnd <= 128 && 0 <= envTop && envTop <= 128)
     decreases (16 - depth)
@@ -591,7 +592,7 @@ let rec ceResolvedHasFreeTypar (tyNode: int) (envOffs: int array) (envLens: int 
                 decreases (fEnd - ei)
                 if bytesEq src envOffs.[ei] envLens.[ei] src bOff bLen then boundIdx <- ei
                 ei <- ei + 1
-            if boundIdx >= 0 then
+            if boundIdx >= 0 && boundIdx < 128 then
                 let ps = envPrevS.[boundIdx]
                 let pe = envPrevE.[boundIdx]
                 if 0 <= ps && ps <= pe && pe <= 128 then
@@ -694,6 +695,7 @@ let rec ceResolvedHasFreeTypar (tyNode: int) (envOffs: int array) (envLens: int 
             | _ -> false
 
 /// Unwind arbitrarily chained/swapped parameterized abbreviations capture-free, writing final `(curN, fStart, fEnd, envTop, curScope)` to `outState`.
+/// @spec-rule: rule.index.required@0062
 let rec ceUnwindAbbrevHead (curN: int) (envOffs: int array) (envLens: int array) (envArgs: int array) (envPrevS: int array) (envPrevE: int array) (envScope: int array) (fStart: int) (fEnd: int) (envTop: int) (outState: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 16 && envOffs.Length >= 128 && envLens.Length >= 128 && envArgs.Length >= 128 && envPrevS.Length >= 128 && envPrevE.Length >= 128 && envScope.Length >= 128 && outState.Length >= 5 && 0 <= fStart && fStart <= fEnd && fEnd <= 128 && 0 <= envTop && envTop <= 128)
     decreases (16 - depth)
@@ -712,7 +714,7 @@ let rec ceUnwindAbbrevHead (curN: int) (envOffs: int array) (envLens: int array)
                 decreases (fEnd - ei)
                 if bytesEq src envOffs.[ei] envLens.[ei] src bOff bLen then boundIdx <- ei
                 ei <- ei + 1
-            if boundIdx >= 0 then
+            if boundIdx >= 0 && boundIdx < 128 then
                 let ps = envPrevS.[boundIdx]
                 let pe = envPrevE.[boundIdx]
                 if 0 <= ps && ps <= pe && pe <= 128 then
@@ -1545,12 +1547,13 @@ let rec ceExprUsesIdent (nid: int) (ns: int) (nl: int) (src: int array) (tok: To
         | _ -> false
 
 /// True iff identifier `t` is explicitly shadowed by a continuation parameter (single ident or tuple pattern) in `contPats.[0..contPatCnt-1]`.
+/// @spec-rule: rule.index.required@0062
 let ceTokIsContParam (t: int) (contPats: int array) (contPatCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
     if t < 0 then false
     else
         let mutable hit = false
         let mutable i = 0
-        while i < contPatCnt && not hit do
+        while i < contPatCnt && i < contPats.Length && not hit do
             let pt = contPats.[i]
             if pt >= 0 && bytesEq src (tokStart tok pt) (tokLen tok pt) src (tokStart tok t) (tokLen tok t) then
                 hit <- true
@@ -1718,8 +1721,11 @@ let rec ceClonePat (patN: int) (ast: AstSoA) (ex: int array) (st: int array) (de
 
 /// Allocate a clean copy of AST `nid` substituting `subToks.[k] -> subVals.[k]` and replacing direct calls
 /// `contTok arg0 [arg1 arg2]` with `let pat0 = arg0; ...; contBodyN` (zero closures, zero heap allocation!).
+/// @spec-rule: rule.index.required@0062
+/// @spec-rule: rule.index.required@0062
 let rec ceCloneBeta (nid: int) (subToks: int array) (subVals: int array) (subCnt: int) (contTok: int) (contPats: int array) (contPatCnt: int) (contBodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (depth: int) : int =
-    if nid < 0 || depth > 28 then nid
+    if subCnt < 0 || subCnt > subToks.Length || subCnt > subVals.Length then -1
+    elif nid < 0 || depth > 28 then nid
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -2004,7 +2010,7 @@ let rec ceCloneBeta (nid: int) (subToks: int array) (subVals: int array) (subCnt
                     ex.[bs + 1] <- contBodyN
                     st.[(stSlotIdx StateSlot.ExCnt)] <- bs + 2
                     allocAst ast st (int NodeKind.Block) bs 2 0 0 0
-                elif contPatCnt = 2 && aCnt = 1 && contPats.[0] >= 0 && contPats.[1] >= 0 then
+                elif contPatCnt = 2 && aCnt = 1 && contPats.Length >= 2 && contPats.[0] >= 0 && contPats.[1] >= 0 then
                     // Tuple destructuring continuation (e.g. `BindReturn` after `MergeSources`: `let (p0, p1) = arg0; contBody`)
                     let nsP = st.[(stSlotIdx StateSlot.ExCnt)]
                     ex.[nsP] <- contPats.[0]
@@ -2021,7 +2027,7 @@ let rec ceCloneBeta (nid: int) (subToks: int array) (subVals: int array) (subCnt
                     let stmtTmp : int array = Array.zeroCreate (max 0 (bindCnt + 1))
                     let mutable sc = 0
                     let mutable bi = 0
-                    while bi < bindCnt do
+                    while bi < bindCnt && bi < contPats.Length do
                         let pt = contPats.[bi]
                         if pt <= -100 then
                             let tupPatN = -(pt + 100)
@@ -2247,6 +2253,7 @@ let ceTryFuseSourceMatch (srcElabN: int) (bindBodyN: int) (bindParamTok: int) (c
 /// Repeated expansions share source tokens. Bind each generated read to
 /// its own let before the body can reuse that read on multiple paths.
 /// @spec-rule: rule.scope.fixed-where-written@0046, rule.saturation.dependencies@0239, rule.ce.type-directed-dispatch@0164
+/// @spec-rule: rule.index.required@0062
 let ceEmitOpCallOrInline (fi: int) (valArgs: int array) (valCnt: int) (hasCont: bool) (contPats: int array) (contPatCnt: int) (contBodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let _sFn = sym.Core.Fn
     let fo = fi
@@ -2264,10 +2271,11 @@ let ceEmitOpCallOrInline (fi: int) (valArgs: int array) (valCnt: int) (hasCont: 
         not hasCont && not isIdIdentity && dn >= 0 && (_sFn.Flags.[fo] &&& (int FnFlag.GenericTmpl)) <> 0 &&
         ast.F4.[dn].Idx >= 0 && ceTyNodeFixesConcreteArg ast.F4.[dn].Idx src tok ast ex
     let canInline =
-        ceCanBetaInline fi ast ex sym
+        contPatCnt >= 0 && contPatCnt <= contPats.Length && ceCanBetaInline fi ast ex sym
         && not isGenRetFixed
         && (not hasCont || (contTok >= 0 && not (ceBodyHasHygieneClash bodyN contTok contPats contPatCnt contBodyN src tok ast ex 0)))
-    if canInline then
+    if contPatCnt < 0 || contPatCnt > contPats.Length then -1
+    elif canInline then
         if isIdIdentity then valArgs.[0]
         else
         let fused =
@@ -4152,6 +4160,7 @@ let rec ceBuildMergeTree (lo: int) (hi: int) (targetTok: int) (mrgFi: int) (args
 /// of an `incremental` expression in which no `e<i>` has a free variable reference to an earlier binding
 /// (`incremental-computation.md` §7): `BindReturn`/`Bind2Return`/`Bind3Return` for `1 <= k <= 3`, or a balanced
 /// `MergeSources` applicative tree finished by `Bind2Return` for `k >= 4`. Returns `-1` for any other tail.
+/// @spec-rule: rule.index.required@0062
 let ceElabStaticMap (stmts: int array) (idx: int) (cnt: int) (modId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     ensure fun r -> (idx >= 0 && idx < cnt && cnt <= stmts.Length && modId >= 0) || r = -1
     let _sMod = sym.Core.Mod
@@ -4181,7 +4190,7 @@ let ceElabStaticMap (stmts: int array) (idx: int) (cnt: int) (modId: int) (src: 
             decreases (cnt - i)
             i <- i + 1
         let ret = if ok && k >= 1 && i = cnt - 1 then stmts.[i] else -1
-        if ret < 0 || (int ast.Kind.[ret]) <> (int NodeKind.CeReturn) || ast.F2.[ret].Idx <> 0 then -1
+        if lets < 0 || i < lets || i >= stmts.Length || ret < 0 || (int ast.Kind.[ret]) <> (int NodeKind.CeReturn) || ast.F2.[ret].Idx <> 0 then -1
         else
             let n = i - lets
             let expr = ast.F1.[ret].Idx
@@ -4195,7 +4204,7 @@ let ceElabStaticMap (stmts: int array) (idx: int) (cnt: int) (modId: int) (src: 
                         while j < n do
                             invariant (0 <= j && j <= n)
                             decreases (n - j)
-                            ex.[bs + j] <- stmts.[lets + j]
+                            ex.[bs + j] <- if lets + j >= 0 && lets + j < stmts.Length then stmts.[lets + j] else -1
                             j <- j + 1
                         ex.[bs + n] <- expr
                         st.[(stSlotIdx StateSlot.ExCnt)] <- bs + n + 1
@@ -4239,7 +4248,7 @@ let ceElabStaticMap (stmts: int array) (idx: int) (cnt: int) (modId: int) (src: 
                                 while sj < n do
                                     invariant (0 <= sj && sj <= n)
                                     decreases (n - sj)
-                                    ex.[bs + uCnt + sj] <- stmts.[lets + sj]
+                                    ex.[bs + uCnt + sj] <- if lets + sj >= 0 && lets + sj < stmts.Length then stmts.[lets + sj] else -1
                                     sj <- sj + 1
                                 ex.[bs + uCnt + n] <- expr
                                 st.[(stSlotIdx StateSlot.ExCnt)] <- bs + uCnt + n + 1
@@ -4257,9 +4266,11 @@ let ceElabStaticMap (stmts: int array) (idx: int) (cnt: int) (modId: int) (src: 
 /// Elaborate a general monadic/applicative statement sequence `stmts.[idx .. cnt-1]` for module builder `modId` (or record builder `recLitN`).
 /// @spec-rule: rule.ce.and-bang.no-write-conflict@0164, rule.ce.type-directed-dispatch@0164, rule.ce.no-ambiguity@0164, rule.ce.contracts-passthrough@0164, rule.ce.use-bang@0224
 /// @spec-diag: CLEF4011@0164, CLEF4012@0164, CLEF4014@0182
+/// @spec-rule: rule.index.required@0062
 let rec ceElabMonadicSeq (stmts: int array) (idx: int) (cnt: int) (modId: int) (recLitN: int) (recVarN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
     let _sTup = sym.Core.Tup
-    if idx >= cnt then
+    if idx < 0 || cnt > stmts.Length then -1
+    elif idx >= cnt then
         let emptyP : int array = Array.zeroCreate 1
         let zFi = if modId >= 0 then ceResolveOp modId (int CeOpKind.Zero) 0 0 0 (int PrimType.Unknown) (int PrimType.Unknown) (int PrimType.Unknown) 0 src tok ast ex sym else ceResolveRecLitOp recLitN "Zero" src tok ast ex sym st
         if zFi >= 0 then
@@ -4540,8 +4551,8 @@ let rec ceElabMonadicSeq (stmts: int array) (idx: int) (cnt: int) (modId: int) (
                 let woSplitTok = ceCheckAndBangWriteOnlySplit andStart armCnt src tok ast ex sym st
                 if woSplitTok >= 0 then
                     recordTypeDiag (tokStart tok woSplitTok) (tokLen tok woSplitTok) (int DiagKind.WriteOnlySplit) sym st
-                let tailIsRet = (idx + 1 = cnt - 1) && (int ast.Kind.[stmts.[idx + 1]]) = (int NodeKind.CeReturn) && ast.F2.[stmts.[idx + 1]].Idx = 0
-                let retExpr = if tailIsRet then ast.F1.[stmts.[idx + 1]].Idx else -1
+                let tailIsRet = idx + 1 >= 0 && idx + 1 < stmts.Length && (idx + 1 = cnt - 1) && (int ast.Kind.[stmts.[idx + 1]]) = (int NodeKind.CeReturn) && ast.F2.[stmts.[idx + 1]].Idx = 0
+                let retExpr = if tailIsRet && idx + 1 >= 0 && idx + 1 < stmts.Length then ast.F1.[stmts.[idx + 1]].Idx else -1
                 let r0 = ex.[andStart + 1]
                 let r1 = ex.[andStart + 3]
                 let t0 = ceInferExprTy r0 src tok ast ex sym st 0

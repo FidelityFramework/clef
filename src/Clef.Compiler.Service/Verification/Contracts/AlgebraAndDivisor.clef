@@ -210,7 +210,9 @@ let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
         let nid = ccFormulaNode nid src tok ast fEnv fMeta subCnt
         let o = nid
         let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Int) then
+        // @spec-rule: rule.arithmetic.real-rounded@0107
+        if isFloatTy ast.Ty.[o].Idx then false
+        elif k = (int NodeKind.Int) then
             let v = parseIntVal src tok ast.F1.[o].Idx
             ccPolyAddTerm terms cntBox v 0 0 0
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then

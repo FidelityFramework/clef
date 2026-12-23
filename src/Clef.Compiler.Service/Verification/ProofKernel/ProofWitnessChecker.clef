@@ -16,7 +16,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 
 // =========================================================================
 // Wave 5 (Opt 7b-audit): Standalone Independent Proof Witness Checker
-//   Zero dependency on `Contracts/*`. Activated ONLY under `--audit-proofs`.
+//   Zero dependency on `Contracts/*`. Witness checking also runs in ordinary compilation.
 //   Verifies:
 //     1. E-graph congruence proof-forest witnesses (`pkAuditCongruenceWitness`)
 //     2. Octagon / difference-graph closed negative-cycle witnesses (`pkAuditNegCycleWitness`)
@@ -29,18 +29,132 @@ let literal PK_AUDIT_MAX_EDGES = 128
 let literal PK_AUDIT_UF_CAP = 256
 let literal PK_AUDIT_CP_CAP = 2048
 
+/// Set of possible integer orderings. Bits 0, 1 and 2 mean less, equal
+/// and greater. Intersect only facts valid for both operands. An empty set
+/// signals inconsistent input and cannot itself discharge a judgment.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.premise.only-what-holds@0033
+let pkIntegerOrders (l: int array) (r: int array) : int =
+    if l.Length < 7 || r.Length < 7 then 0
+    else
+        let ll = l.[abSlot ArithBoundSlot.Lo]
+        let lh = l.[abSlot ArithBoundSlot.Hi]
+        let rl = r.[abSlot ArithBoundSlot.Lo]
+        let rh = r.[abSlot ArithBoundSlot.Hi]
+        let hasLL = l.[abSlot ArithBoundSlot.HasLo] <> 0
+        let hasLH = l.[abSlot ArithBoundSlot.HasHi] <> 0
+        let hasRL = r.[abSlot ArithBoundSlot.HasLo] <> 0
+        let hasRH = r.[abSlot ArithBoundSlot.HasHi] <> 0
+        let nzL = l.[abSlot ArithBoundSlot.Neq0] <> 0
+        let nzR = r.[abSlot ArithBoundSlot.Neq0] <> 0
+        let zeroL = hasLL && hasLH && ll = 0 && lh = 0
+        let zeroR = hasRL && hasRH && rl = 0 && rh = 0
+        if (hasLL && hasLH && ll > lh) || (hasRL && hasRH && rl > rh) ||
+           (zeroL && nzL) || (zeroR && nzR) then 0
+        else
+            let mutable possible = 7
+            if hasLL && hasRH && ll >= rh then possible <- possible &&& (if ll = rh then 6 else 4)
+            if hasLH && hasRL && lh <= rl then possible <- possible &&& (if lh = rl then 3 else 1)
+            if (nzL && zeroR) || (nzR && zeroL) then possible <- possible &&& 5
+            if l.[abSlot ArithBoundSlot.BaseH] <> 0 && l.[abSlot ArithBoundSlot.BaseH] = r.[abSlot ArithBoundSlot.BaseH] then
+                let a = l.[abSlot ArithBoundSlot.BaseOff]
+                let b = r.[abSlot ArithBoundSlot.BaseOff]
+                possible <- possible &&& (if a < b then 1 elif a = b then 2 else 4)
+            possible
+
+/// @spec-rule: rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009
+let pkOrderConclusion (op: int) (possible: int) : int =
+    let allowed =
+        if op = int TokenKind.Lt then 1
+        elif op = int TokenKind.Eq then 2
+        elif op = int TokenKind.Le then 3
+        elif op = int TokenKind.Gt then 4
+        elif op = int TokenKind.Neq then 5
+        elif op = int TokenKind.Ge then 6
+        else 0
+    if allowed = 0 || possible < 1 || possible > 7 then int ProofOutcome.Unsettled
+    elif (possible &&& allowed) = possible then int ProofOutcome.Proved
+    elif (possible &&& allowed) = 0 then int ProofOutcome.Refuted
+    else int ProofOutcome.Unsettled
+
+/// A direct adjacency entry is only an index into a live relation. Check
+/// both resolved participants and the exact inequality before using it.
+/// @spec-rule: rule.premise.only-what-holds@0033, rule.saturation.identity@0239
+let pkLiveRelation (env: RelEnvStore) (count: int) (e: int) (lhs: int) (rhs: int) : bool =
+    require (env.Raw.Length >= REL_ENV_LEN)
+    let raw = env.Raw
+    let edge = env.Edge
+    let graph = env.RgEdge
+    lhs <> 0 && rhs <> 0 && e >= 0 && e < count && count <= feTblCap env.EdgeTbl &&
+    e < raw.[relSlot RelRegion.RgECnt] && e < feTblCap env.RgEdgeTbl &&
+    count = raw.[relSlot RelRegion.RelGraphRCnt] && raw.[relSlot RelRegion.RelPotDirty] = 0 &&
+    raw.[relSlot RelRegion.RelGraphEpoch] = raw.[relSlot RelRegion.RelMutSeq] &&
+    edge.Lhs.[e] = lhs && edge.Rhs.[e] = rhs &&
+    edge.Tag.[e] >= 1 && edge.Tag.[e] <= 4 && edge.Tag.[e] = graph.EdgeTag.[e] &&
+    edge.Delta.[e] = graph.EdgeW.[e]
+
+/// Check a path without running the worklist, trusting its potentials or
+/// reading the optional audit log. Acyclic descent must reach the requested
+/// source. A strict bound needs at least one strict premise on this very path.
+/// Octagon paths additionally require replay of the signed source rows.
+/// @spec-rule: rule.saturation.evidence@0239, rule.saturation.dependencies@0239, rule.saturation.revision@0239
+let pkCheckDistancePath (env: RelEnvStore) (row: int array) (source: int) (target: int) (lhs: int) (rhs: int) (count: int) (octagon: bool) : int =
+    require (env.Raw.Length >= REL_ENV_LEN)
+    let paths = env.Paths
+    let n = env.Raw.[relSlot RelRegion.RelGraphVCnt]
+    let m = env.Raw.[relSlot RelRegion.RgECnt]
+    let nodes = env.RgNode
+    let edges = env.RgEdge
+    if source < 0 || source >= n || target < 0 || target >= n || n > feTblCap env.RgNodeTbl ||
+       m < 0 || m > feTblCap env.RgEdgeTbl || lhs = 0 || rhs = 0 ||
+       nodes.NodeHash.[source] <> lhs || nodes.NodeHash.[target] <> rhs ||
+       paths.Graph <= 0 || paths.Rows.Length <> n || row.Length < PHG_PATH_HEADER ||
+       row.[0] <> paths.Graph || row.[1] <> source || row.[2] <> lhs || row.[3] <> m ||
+       row.[4] <> paths.Limit || paths.Limit <= 0 || paths.Limit > PK_SAFE_SUM ||
+       row.[5] <> env.Raw.[relSlot RelRegion.RelMutSeq] then -1
+    else
+        let result = phgDistanceIndex row target
+        let mutable vertex = target
+        let mutable pos = result
+        let mutable left = n
+        let mutable ok = pos >= 0
+        while ok && vertex <> source && left > 0 do
+            decreases left
+            left <- left - 1
+            let e = row.[pos + 3] - 1
+            if e < 0 || e >= m || edges.EdgeDstV.[e] <> vertex then ok <- false
+            else
+                let prev = edges.EdgeSrcV.[e]
+                let parent = phgDistanceIndex row prev
+                let tag = edges.EdgeTag.[e]
+                let w = edges.EdgeW.[e]
+                if prev < 0 || prev >= n || parent < 0 || prev = vertex || tag < 1 || tag > 4 ||
+                   row.[pos + 5] <> tag || row.[pos + 4] <> nodes.NodeHash.[vertex] ||
+                   not (pkMagnitudeWithin w paths.Limit && pkMagnitudeWithin row.[parent + 1] paths.Limit &&
+                        pkMagnitudeWithin row.[pos + 1] paths.Limit) then ok <- false
+                else
+                    let strict = if row.[parent + 2] = 1 || tag = 3 || tag = 4 then 1 else 0
+                    ok <- row.[pos + 1] = row.[parent + 1] + w && row.[pos + 2] = strict &&
+                          (if octagon then tag = 1 && edges.EdgePrev.[e] > 0
+                           else pkLiveRelation env count e nodes.NodeHash.[prev] nodes.NodeHash.[vertex])
+                    vertex <- prev
+                    pos <- parent
+        if ok && vertex = source && pos >= 0 && row.[pos + 1] = 0 && row.[pos + 2] = 0 &&
+           row.[pos + 3] = 0 && row.[pos + 4] = lhs && row.[pos + 5] = 0 then result
+        else -1
+
 /// Local union-find helper: find canonical root in `par.[0..cnt-1]`.
 let pkAuditUfRoot (par: int array) (cnt: int) (x: int) : int =
     require (0 <= cnt && cnt <= par.Length && 0 <= x && x < cnt)
     ensure fun r -> 0 <= r && r < cnt
     let mutable cur = x
     let mutable steps = 0
-    while steps < cnt && par.[cur] <> cur do
+    let mutable valid = true
+    while steps < cnt && valid && par.[cur] <> cur do
         invariant (0 <= steps && steps <= cnt && 0 <= cur && cur < cnt)
         decreases (cnt - steps)
         let p = par.[cur]
         if p >= 0 && p < cnt then cur <- p
-        else steps <- cnt - 1
+        else valid <- false
         steps <- steps + 1
     cur
 

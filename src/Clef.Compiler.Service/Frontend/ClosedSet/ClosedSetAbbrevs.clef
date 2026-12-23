@@ -478,6 +478,7 @@ let csRegisterAbbrev (dn: int) (ownerScope: int) (src: int array) (tok: TokenSoA
         cnt
 
 /// Clone a type AST node while substituting any typar matching `tpSrcOffs/tpSrcLens` with `argNodes.[i]`.
+/// @spec-rule: rule.index.required@0062
 let rec csSubstTypeAst (tyN: int) (tpSrcOffs: int array) (tpSrcLens: int array) (argNodes: int array) (tpCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (depth: int) : int =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)
@@ -495,7 +496,7 @@ let rec csSubstTypeAst (tyN: int) (tpSrcOffs: int array) (tpSrcLens: int array) 
             if aCnt = 0 && nt >= 0 && tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
                 let mutable matched = -1
                 let mutable ti = 0
-                while ti < tpCnt && matched < 0 do
+                while ti < tpCnt && ti < tpSrcOffs.Length && ti < tpSrcLens.Length && matched < 0 do
                     invariant (0 <= ti)
                     decreases (tpCnt - ti)
                     if bytesEq src (tokStart tok nt) (tokLen tok nt) src tpSrcOffs.[ti] tpSrcLens.[ti] then

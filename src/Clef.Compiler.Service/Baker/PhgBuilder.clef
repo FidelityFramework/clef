@@ -499,6 +499,7 @@ let rec phgMarkPatShadowParam (pid: int) (pHashes: int array) (totCnt: int) (src
         | _ -> ()
 
 /// Fail-closed pattern-binder shadowing mark for local candidate escape bitset (`outEsc.[0..4]`).
+/// @spec-rule: rule.index.required@0062
 let rec phgMarkPatShadowLocal (pid: int) (cHashes: int array) (cCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (outEsc: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && cCnt >= 0 && cCnt <= 240)
     decreases (ast.Kind.Length - depth)
@@ -520,7 +521,7 @@ let rec phgMarkPatShadowLocal (pid: int) (cHashes: int array) (cCnt: int) (src: 
                     let first = Simd.findEq4 cHashes 0 cCnt vh
                     if first >= 0 && first < cCnt then
                         let rec markLoop (s: int) : unit =
-                            if s < cCnt then
+                            if s >= 0 && s < cHashes.Length && s < cCnt then
                                 if cHashes.[s] = vh then
                                     let w = s / 60
                                     let b = s - w * 60
@@ -2561,7 +2562,8 @@ let rec phgExprReturnsFreshOwned (nid: int) (curFi: int) (retTy: int) (fnRetFres
 
 /// Attach once to the lexical tree. Other references keep their own incidence
 /// edges. A node is queued exactly when its owner becomes known.
-let phgAttach (child: int) (parent: int) (scope: int) (owner: int) (erased: bool) (ast: AstSoA) (nodes: PhgNodesSoA) (work: int array) (tail: int array) : unit =
+let phgAttach (graph: PhgOperandGraph) (slot: int) (child: int) (parent: int) (scope: int) (owner: int) (erased: bool) (ast: AstSoA) (nodes: PhgNodesSoA) (work: int array) (tail: int array) : unit =
+    phgLinkOperand graph parent child slot
     if child >= 0 && child < work.Length && child <> parent && ast.Owner.[child] = -1 then
         ast.Owner.[child] <- owner
         ast.Erased.[child] <- erased
@@ -2729,7 +2731,7 @@ let phgIndexArithmetic (ast: AstSoA) (site: int) : unit =
         ast.Arithmetic.[0] <- site + 1
 
 /// @spec-rule: rule.saturation.authority@0239, rule.saturation.dependencies@0239, rule.saturation.delta@0239
-let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recCnt: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (nodes: PhgNodesSoA) (defs: PhgBindingIndex) : unit =
+let phgIndexUses (graph: PhgOperandGraph) (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (st: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (nodes: PhgNodesSoA) (defs: PhgBindingIndex) : unit =
     let uses = ast
     let fns = sym.Core.Fn
     let work : int array = Array.zeroCreate (max 0 astCnt)
@@ -2747,6 +2749,8 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
         if uses.Kind.[i] = NodeKind.While || uses.Kind.[i] = NodeKind.For then loopCount <- loopCount + 1
         uses.FirstCaller.[i] <- -1
         uses.FirstWrite.[i] <- -1
+        // The contract store is rebuilt even when the syntax prefix survives.
+        uses.CheckPredicate.[i] <- nodeIndex 0
         uses.DirectCalls.[i] <- 0
         if uses.Owner.[i] >= 0 then phgIndexArithmetic uses i
         i <- i + 1
@@ -2759,7 +2763,8 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
                 uses.NextCaller.[i] <- uses.FirstCaller.[decl]
                 uses.FirstCaller.[decl] <- i
         i <- i + 1
-    while i < astCnt do
+    if i < 0 || astCnt > uses.Kind.Length then sym.Journal.State.[7] <- 1
+    while i >= 0 && i < astCnt && i < uses.Kind.Length do
         // The frontend resolved the sealed member. Seed its signature
         // alongside the implementation so nested calls share effect facts.
         if uses.Kind.[i] = NodeKind.Match then armCount <- armCount + uses.F3.[i].Idx
@@ -2784,11 +2789,12 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
         uses.GuardTerms.[i] <- 0
         uses.BlockBindings.[i] <- 0
         uses.StorageEffects.[i] <- 0
+        uses.ResolvedWrites.[i] <- STORAGE_RESOLVED
         uses.ValueArgs.[i] <- 0
         uses.DirectCalls.[i] <- 0
         uses.CheckPredicate.[i] <- nodeIndex 0
         if owner >= 0 && owner < fnCnt then
-            phgAttach i (-1) (i + 1) owner true ast nodes work tail
+            phgAttach graph (-1) i (-1) (i + 1) owner true ast nodes work tail
         i <- i + 1
     if astCnt >= 0 && armCount >= 0 && logicalCount >= 0 &&
        astCnt <= PHG_INDEX_MAX && armCount <= PHG_INDEX_MAX && logicalCount <= PHG_INDEX_MAX &&
@@ -2798,26 +2804,51 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
         sym.Journal.State.[7] <- 1
     // Type invariants are erased roots outside any function. Their calls
     // need the same purity closure as function-local contract predicates.
-    // @spec-rule: rule.invariant.type.premise-eliminate@0159, rule.saturation.dependencies@0239
+    /// @spec-rule: rule.invariant.type.obligation-construct@0159, rule.invariant.type.premise-eliminate@0159, rule.saturation.dependencies@0239
+    let recCnt = st.[stSlotIdx StateSlot.RecCnt]
+    let duCnt = st.[stSlotIdx StateSlot.DuCnt]
     let mutable ri = 0
-    while ri < recCnt do
-        let inv = recInvBlk sym ri
+    while ri < recCnt + duCnt do
+        let inv = if ri < recCnt then recInvBlk sym ri else duInvBlk sym (ri - recCnt)
         if inv >= startAst && inv < astCnt then
-            phgAttach inv (-1) (inv + 1) (-2) true ast nodes work tail
+            phgAttach graph (-1) inv (-1) (inv + 1) (-2) true ast nodes work tail
         ri <- ri + 1
+    // Module assertions and foreign contracts have no executable body
+    // to seed this traversal. Index them before any judgment is issued.
+    // @spec-rule: rule.prove.premise@0039, rule.require.obligation@0038, rule.saturation.dependencies@0239
+    let declarations = st.[stSlotIdx StateSlot.DeclStart]
+    let declCount = st.[stSlotIdx StateSlot.DeclCnt]
+    let mutable d = 0
+    while d < declCount do
+        decreases (declCount - d)
+        let slot = declarations + d
+        if slot >= 0 && slot < ex.Length then
+            let md = ex.[slot]
+            if md >= startAst && md < astCnt && ast.Kind.[md] = NodeKind.Prove then
+                phgAttach graph (-1) md (-1) (md + 1) (-2) true ast nodes work tail
+        d <- d + 1
     let mutable root = startFn
     while root < fnCnt do
         let dn = fns.DeclNode.[root]
         let flags = fns.Flags.[root]
-        if dn >= 0 && dn < astCnt && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.GenericTmpl) then
+        if hasFnFlag flags FnFlag.Extern && root >= 0 && root < SYM_FN_CAP then
+            let block = sym.Raw.[(symSlot SymRegion.ExternCtBase) + root] - 1
+            if block >= startAst && block < astCnt then
+                phgAttach graph (-1) block (-1) (block + 1) root true ast nodes work tail
+                let mutable pi = 0
+                while pi < fns.ParamCnt.[root] do
+                    let pn = ex.[fns.ParamStart.[root] + pi]
+                    phgAttach graph (-1) pn dn (block + 1) root true ast nodes work tail
+                    pi <- pi + 1
+        elif dn >= 0 && dn < astCnt && not (hasFnFlag flags FnFlag.GenericTmpl) then
             let body = if hasFnFlag flags FnFlag.Lambda then ast.F3.[dn].Idx else ast.F5.[dn]
             let erased = hasFnFlag flags FnFlag.Erased
             uses.Pure.[dn] <- body >= 0 && body < astCnt && not (hasAnyForeignFnFlag flags)
-            phgAttach body dn (dn + 1) root erased ast nodes work tail
+            phgAttach graph (-1) body dn (dn + 1) root erased ast nodes work tail
             let mutable pi = 0
             while pi < fns.ParamCnt.[root] do
                 let pn = ex.[fns.ParamStart.[root] + pi]
-                phgAttach pn dn (dn + 1) root erased ast nodes work tail
+                phgAttach graph (-1) pn dn (dn + 1) root erased ast nodes work tail
                 pi <- pi + 1
         root <- root + 1
     let mutable head = 0
@@ -2857,15 +2888,25 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
         uses.Pure.[o] <- phgLocallyPure o ast ex
         let mutable target = -1
         match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Param ->
+            // A refined callback contributes two erased predicates even
+            // when its runtime signature equals another callback's.
+            // @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+            let ty = ast.F2.[o].Idx
+            if ty >= 0 && ty < astCnt && ast.Kind.[ty] = NodeKind.TyRfn then
+                phgAttach graph (-1) ty o scope fi true ast nodes work tail
+        | NodeKind.TyRfn ->
+            phgAttach graph (-1) ast.F3.[o].Idx o scope fi true ast nodes work tail
+            phgAttach graph (-1) ast.F4.[o].Idx o scope fi true ast nodes work tail
         | NodeKind.SigElem ->
             let ek = toSigElemKind ast.F1.[o].Idx
             if ek = SigElemKind.Val || int ek >= int SigElemKind.ProveLaw then
-                phgAttach ast.F5.[o] o scope fi true ast nodes work tail
+                phgAttach graph (-1) ast.F5.[o] o scope fi true ast nodes work tail
                 if int ek >= int SigElemKind.RequirePred then
-                    phgAttach (sigErasedRevExpr ast.Aux.[o]) o scope fi true ast nodes work tail
+                    phgAttach graph (-1) (sigErasedRevExpr ast.Aux.[o]) o scope fi true ast nodes work tail
                 let mutable pi = 0
                 while pi < ast.F4.[o].Idx do
-                    phgAttach ex.[ast.F3.[o].Idx + pi] o scope fi true ast nodes work tail
+                    phgAttach graph (ast.F3.[o].Idx + pi) ex.[ast.F3.[o].Idx + pi] o scope fi true ast nodes work tail
                     pi <- pi + 1
         | NodeKind.Var ->
             let vk = toVarKind ast.F4.[o].Idx
@@ -2876,19 +2917,19 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
             if fk = FieldKind.ModFnRef || fk = FieldKind.ModZeroArgFn then
                 target <- ast.F5.[o]
             else
-                phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+                phgAttach graph (-1) ast.F1.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.Lambda ->
             target <- ast.F5.[o]
         | NodeKind.Call ->
             let ck = ast.F4.[o].Idx
             if ck = (int CallKind.User) || ck = (int CallKind.FnLambda) || ck = (int CallKind.FnPtrOfFunction) then
                 target <- ast.F5.[o]
-            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F1.[o].Idx o scope fi erased ast nodes work tail
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
             let mutable ai = 0
             while ai < aCnt do
-                phgAttach ex.[aStart + ai] o scope fi erased ast nodes work tail
+                phgAttach graph (aStart + ai) ex.[aStart + ai] o scope fi erased ast nodes work tail
                 ai <- ai + 1
         | NodeKind.Block ->
             let bStart = ast.F1.[o].Idx
@@ -2902,10 +2943,10 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
                         uses.BlockBindings.[o] <- uses.BlockBindings.[o] + ast.F2.[stmt].Idx
                     elif sk = NodeKind.Let || sk = NodeKind.RequireLet then
                         uses.BlockBindings.[o] <- uses.BlockBindings.[o] + 1
-                phgAttach stmt o scope fi erased ast nodes work tail
+                phgAttach graph (bStart + bi) stmt o scope fi erased ast nodes work tail
                 bi <- bi + 1
         | NodeKind.Let ->
-            phgAttach ast.F4.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F4.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.LetTup ->
             // Each projection has its own binder even though all point
             // to one tuple definition. Resolve the ordinal from that binder.
@@ -2916,74 +2957,74 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
                     let key = tok.Binder.[t]
                     phgBindDefinition defs key o
                 ti <- ti + 1
-            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F3.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.AssignVar ->
-            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.AssignIdx ->
-            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F3.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.AssignField ->
-            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F3.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.Index | NodeKind.While ->
-            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.Binop ->
-            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F3.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.If ->
-            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi erased ast nodes work tail
             if ast.F3.[o].Idx >= 0 then
-                phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+                phgAttach graph (-1) ast.F3.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.Check ->
             if phgElidesCheck ast o then
                 if ast.F3.[o].Idx >= 0 then
-                    phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+                    phgAttach graph (-1) ast.F3.[o].Idx o scope fi erased ast nodes work tail
             else
                 let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
-                phgAttach effPred o scope fi erased ast nodes work tail
+                phgAttach graph (-1) effPred o scope fi erased ast nodes work tail
                 if ast.F3.[o].Idx >= 0 then
-                    phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+                    phgAttach graph (-1) ast.F3.[o].Idx o scope fi erased ast nodes work tail
                 if ast.F4.[o].Idx >= 0 then
-                    phgAttach ast.F4.[o].Idx o scope fi erased ast nodes work tail
+                    phgAttach graph (-1) ast.F4.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.For ->
-            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi erased ast nodes work tail
             let fStepN = forLoopStepNode ast.F4.[o].Idx
             if fStepN >= 0 then
-                phgAttach fStepN o scope fi erased ast nodes work tail
-            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F5.[o] o scope fi erased ast nodes work tail
+                phgAttach graph (-1) fStepN o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F3.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F5.[o] o scope fi erased ast nodes work tail
         | NodeKind.Match ->
-            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F1.[o].Idx o scope fi erased ast nodes work tail
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
             let mutable ai = 0
             while ai < aCnt do
                 let arm = ex.[aStart + ai]
-                phgAttach arm o scope fi erased ast nodes work tail
+                phgAttach graph (aStart + ai) arm o scope fi erased ast nodes work tail
                 ai <- ai + 1
         | NodeKind.Record | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.Unary | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield | NodeKind.EnumCast ->
             let count = phgValueOperandCount ast o
             let mutable i = 0
             while i < count do
-                phgAttach (phgValueOperand ast ex o i) o scope fi erased ast nodes work tail
+                phgAttach graph (phgValueOperandSlot ast o i) (phgValueOperand ast ex o i) o scope fi erased ast nodes work tail
                 i <- i + 1
         | NodeKind.Slice ->
-            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F3.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.ArrComp ->
-            phgAttach ast.F5.[o] o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F5.[o] o scope fi erased ast nodes work tail
             let eStart = ast.F1.[o].Idx
             let eCnt = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
             let mutable ei = 0
             while ei < eCnt do
-                phgAttach ex.[eStart + ei] o scope fi erased ast nodes work tail
+                phgAttach graph (eStart + ei) ex.[eStart + ei] o scope fi erased ast nodes work tail
                 ei <- ei + 1
         | NodeKind.CeUse ->
-            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi erased ast nodes work tail
             if ast.F5.[o] > 0 then
                 target <- (ast.F5.[o] - 1)
         | NodeKind.PatTup | NodeKind.PatArr | NodeKind.PatRec | NodeKind.PatCtor ->
@@ -2993,24 +3034,26 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
             let mutable j = 0
             while j < count do
                 let offset = if kind = NodeKind.PatRec then j * 2 + 1 else j
-                phgAttach ex.[start + offset] o scope fi erased ast nodes work tail
+                phgAttach graph (start + offset) ex.[start + offset] o scope fi erased ast nodes work tail
                 j <- j + 1
         | NodeKind.PatAnd | NodeKind.PatOr | NodeKind.PatCons ->
-            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.MatchArm ->
-            phgAttach ast.F1.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F2.[o].Idx o scope fi erased ast nodes work tail
-            phgAttach ast.F3.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F1.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi erased ast nodes work tail
+            phgAttach graph (-1) ast.F3.[o].Idx o scope fi erased ast nodes work tail
         | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases ->
-            phgAttach ast.F2.[o].Idx o scope fi true ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi true ast nodes work tail
+            if kind = NodeKind.Invariant && fi = -2 && ast.F3.[o].Idx >= 0 then
+                phgAttach graph (-1) ast.F3.[o].Idx o scope fi true ast nodes work tail
         | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLet | NodeKind.ProveLetTup ->
-            phgAttach ast.F3.[o].Idx o scope fi true ast nodes work tail
+            phgAttach graph (-1) ast.F3.[o].Idx o scope fi true ast nodes work tail
         | NodeKind.Forall ->
-            phgAttach ast.F2.[o].Idx o scope fi true ast nodes work tail
-            if ast.F5.[o] > 0 then phgAttach (ast.F5.[o] - 1) o scope fi true ast nodes work tail
-            phgAttach ast.F3.[o].Idx o scope fi true ast nodes work tail
-            phgAttach ast.F4.[o].Idx o scope fi true ast nodes work tail
+            phgAttach graph (-1) ast.F2.[o].Idx o scope fi true ast nodes work tail
+            if ast.F5.[o] > 0 then phgAttach graph (-1) (ast.F5.[o] - 1) o scope fi true ast nodes work tail
+            phgAttach graph (-1) ast.F3.[o].Idx o scope fi true ast nodes work tail
+            phgAttach graph (-1) ast.F4.[o].Idx o scope fi true ast nodes work tail
         | _ -> ()
         if target >= 0 && target < fnCnt then
             let dn = if fi >= 0 && fi < fnCnt then fns.DeclNode.[fi] else -1
@@ -3102,12 +3145,62 @@ let phgIndexUses (startAst: int) (startFn: int) (astCnt: int) (fnCnt: int) (recC
             caller <- uses.NextCaller.[caller]
         head <- head + 1
 
+/// A store is represented by its integral source occurrence, not its spelling.
+/// Join over all possibly aliased locations. An unsupported effect absorbs
+/// the entire summary. A direct local call gets its stores via FirstCaller.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+let phgStoreSeed (ast: AstSoA) (sym: SymStore) (site: int) (target: int) (writes: int) (first: int) (count: int) (fnCnt: int) : int =
+    ensure fun r -> r >= -1
+    let kind = ast.Kind.[site]
+    if writes = 0 then 0
+    elif kind = NodeKind.AssignIdx || kind = NodeKind.AssignField then
+        let rhs = ast.F3.[site].Idx
+        if rhs >= first && rhs >= 0 && rhs < count && rhs < ast.Kind.Length && ast.Kind.[rhs] = NodeKind.Int && ast.Ty.[rhs].Idx = int PrimType.Int then rhs + 1 else -1
+    elif kind = NodeKind.AssignVar then
+        let d = ast.Definition.[site].Idx - 1
+        let rhs = ast.F2.[site].Idx
+        if d >= first && d >= 0 && d < count && ast.Kind.[d] = NodeKind.Let &&
+           ast.F2.[d].Idx <> 0 && ast.Owner.[d] = ast.Owner.[site] &&
+           rhs >= first && rhs >= 0 && rhs < count && rhs < ast.Kind.Length &&
+           ast.Ty.[rhs].Idx = int PrimType.Int then 0 else -1
+    elif kind = NodeKind.Call && ast.F4.[site].Idx = int CallKind.User && target > first && target <= count then
+        let fi = ast.Target.[site]
+        let fns = sym.Core.Fn
+        if fi < 0 || fi >= fnCnt || fns.DeclNode.[fi] <> target - 1 then -1
+        else
+            let flags = fns.Flags.[fi]
+            let body = ast.F5.[target - 1]
+            if hasAnyForeignFnFlag flags || hasFnFlag flags FnFlag.GenericTmpl || hasFnFlag flags FnFlag.Lambda ||
+               hasFnFlag flags FnFlag.Erased || body < first || body >= count || ast.Owner.[body] <> fi then -1
+            else 0
+    else -1
+
+/// Empty is the identity. Each change is either a strictly smaller value
+/// from a finite set of typed occurrences, or a transition to unknown.
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.evidence@0239
+let phgJoinStoreFloor (work: PhgFrontier) (floors: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (journal: PhgJournal) (site: int) (source: int) (incoming: int) : unit =
+    if incoming <> 0 && site >= work.First && site < floors.Length then
+        let prev = floors.[site]
+        if prev >= 0 && prev <> incoming &&
+           (incoming < 0 || prev = 0 || parseIntVal src tok ast.F1.[incoming - 1].Idx < parseIntVal src tok ast.F1.[prev - 1].Idx) then
+            floors.[site] <- incoming
+            phgRecord journal PhgInference.StoreFloor site source prev incoming
+            phgSchedule work site
+
 /// Join changed storage dependencies into a node and propagate their delta
 /// through the lexical parent and the already resolved reverse call index.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.delta@0239
-let phgJoinStorage (work: PhgFrontier) (ast: AstSoA) (journal: PhgJournal) (site: int) (source: int) (mask: int) : unit =
-    if site >= work.First && site < work.Queued.Length then
+let phgJoinStorage (work: PhgFrontier) (ast: AstSoA) (journal: PhgJournal) (site: int) (source: int) (mask: int) (writes: int) : unit =
+    if site < 0 || site >= ast.Kind.Length || site >= work.Cause.Length || site >= work.Queued.Length then
+        journal.State.[7] <- 1
+    elif site >= work.First then
         let prev = ast.StorageEffects.[site]
+        let before = ast.ResolvedWrites.[site]
+        let added = writes &&& STORAGE_ALL &&& (~~~before)
+        if added <> 0 then
+            ast.ResolvedWrites.[site] <- before ||| added
+            phgRecord journal PhgInference.Storage site source (added <<< 6) ((before ||| added) <<< 6)
+            phgSchedule work site
         let delta = mask &&& (~~~prev)
         if delta <> 0 then
             ast.StorageEffects.[site] <- prev ||| delta
@@ -3146,15 +3239,19 @@ let phgArgumentValues (site: int) (ast: AstSoA) (ex: int array) (st: int array) 
                         st.[stSlotIdx StateSlot.ExCnt] <- basePos + count
                     let key = -2 - ast.Kind.Length - next
                     let value = allocAst ast st (int NodeKind.Var) key 0 0 (int VarKind.Local) (-1)
-                    ast.Ty.[value] <- ast.Ty.[arg]
-                    ast.Owner.[value] <- ast.Owner.[site]
-                    ast.Target.[value] <- -1
-                    ast.Control.[value] <- site
-                    ast.Pure.[value] <- true
-                    ast.ValueArgs.[value] <- 0
-                    ast.StorageEffects.[value] <- 0
-                    ex.[ast.ValueArgs.[site] - 1 + pos] <- value
-                    phgRecord sym.Journal PhgInference.ArgumentValue site arg pos value
+                    if value < 0 || value >= ast.Kind.Length || value <> next then
+                        sym.Journal.State.[7] <- 1
+                    else
+                        ast.Ty.[value] <- ast.Ty.[arg]
+                        ast.Owner.[value] <- ast.Owner.[site]
+                        ast.Target.[value] <- -1
+                        ast.Control.[value] <- site
+                        ast.Pure.[value] <- true
+                        ast.ValueArgs.[value] <- 0
+                        ast.StorageEffects.[value] <- 0
+                        ast.ResolvedWrites.[value] <- 0
+                        ex.[ast.ValueArgs.[site] - 1 + pos] <- value
+                        phgRecord sym.Journal PhgInference.ArgumentValue site arg pos value
             writes <- writes ||| (effects >>> STORAGE_WRITE_SHIFT)
         pos <- pos - 1
 
@@ -3178,7 +3275,7 @@ let phgConfinedBorrow (ast: AstSoA) (ex: int array) (sym: SymStore) (address: in
             let decl = fn.DeclNode.[fi]
             decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.DeclFn && ast.Pure.[decl]
 
-let phgStorageSeed (ast: AstSoA) (site: int) (target: int) (sym: SymStore) : int =
+let phgStorageSeed (ast: AstSoA) (ex: int array) (site: int) (target: int) (sym: SymStore) : int =
     let kind = ast.Kind.[site]
     if kind = NodeKind.Index || kind = NodeKind.Slice then STORAGE_INDEX
     elif kind = NodeKind.AssignVar then STORAGE_CELL <<< STORAGE_WRITE_SHIFT
@@ -3194,19 +3291,123 @@ let phgStorageSeed (ast: AstSoA) (site: int) (target: int) (sym: SymStore) : int
         elif (sym.Core.RecFld.Flags.[sym.Core.Rec.FldStart.[ri] + field] &&& (1 <<< 30)) <> 0 then STORAGE_FIELD
         else 0
     elif kind = NodeKind.Call || (kind = NodeKind.Var && ast.F4.[site].Idx = int VarKind.ZeroArgFn) || (kind = NodeKind.Field && ast.F4.[site].Idx = int FieldKind.ModZeroArgFn) then
-        let reads = if kind = NodeKind.Call && ast.F4.[site].Idx <> int CallKind.User then STORAGE_INDEX else 0
+        // Scalar functions read only the argument evaluated at this site.
+        // The children's storage incidences are joined separately below.
+        let ck = ast.F4.[site].Idx
+        // @spec-rule: rule.min-max.type@0082, rule.min.value@0082, rule.max.value@0082, rule.clamp.value@0082
+        let choice = ast.Ty.[site].Idx = int PrimType.Int &&
+                     ((ast.F3.[site].Idx = 2 && (ck = int CallKind.Min || ck = int CallKind.Max)) ||
+                      (ast.F3.[site].Idx = 3 && ck = int CallKind.Clamp))
+        // A scalar conversion adds no indexed read of its own. The operand
+        // retains all of its storage edges, including any load or write.
+        // @spec-rule: rule.saturation.dependencies@0239, rule.read.evaluated-where-passed@0063
+        let arg = ast.F5.[site]
+        let offset = ast.F2.[site].Idx
+        let conversion =
+            kind = NodeKind.Call && ck = int CallKind.CastInt && ast.F3.[site].Idx = 1 &&
+            ast.Ty.[site].Idx = int PrimType.Int && arg >= 0 && arg < site && ast.Control.[arg] = site &&
+            offset >= 0 && offset < ex.Length && ex.[offset] = arg && ast.ValueArgs.[site] = 0 &&
+            (ast.Ty.[arg].Idx = int PrimType.Int || isEnumTy ast.Ty.[arg].Idx)
+        let scalar = ck = int CallKind.Exp || ck = int CallKind.Log || ck = int CallKind.Sqrt || choice || conversion
+        let reads = if kind = NodeKind.Call && ck <> int CallKind.User && not scalar then STORAGE_INDEX else 0
         if not ast.Pure.[site] then reads ||| (STORAGE_ALL <<< STORAGE_WRITE_SHIFT)
         else reads
     else 0
 
+/// Function values can reach a callback even when their immediate parent is
+/// not the call. A lambda declaration itself does not apply the lambda.
+/// @spec-rule: rule.recursive.decreases-in-contract@0037, rule.saturation.dependencies@0239
+let phgCallableOwner (ast: AstSoA) (sym: SymStore) (site: int) (count: int) : int =
+    let owner = ast.Owner.[site]
+    if owner < 0 || owner >= count || ast.Kind.[site] = NodeKind.Lambda then -1
+    elif ast.Erased.[site] && not (hasFnFlag sym.Core.Fn.Flags.[owner] FnFlag.Erased) then -1
+    else owner
+
+/// Find strongly connected components on the resolved reverse uses. Each
+/// vertex enters the active stack once. The cursor of a suspended vertex
+/// always points past the edge that started its child. A component with
+/// just one vertex needs an actual self edge to be recursive.
+/// @spec-rule: rule.recursive.decreases-in-contract@0037, rule.contract.total@0032, rule.saturation.authority@0239
+let phgContractRecursion (ast: AstSoA) (ex: int array) (sym: SymStore) (count: int) : int array =
+    let n = max 0 count
+    let fns = sym.Core.Fn
+    let order : int array = Array.zeroCreate n
+    let low : int array = Array.zeroCreate n
+    let active : int array = Array.zeroCreate n
+    let caller : int array = Array.zeroCreate n
+    let cursor : int array = Array.zeroCreate n
+    let self : bool array = Array.zeroCreate n
+    let missing : int array = Array.zeroCreate n
+    let work = phgEmptyFrontier sym.Journal 0 n
+    let mutable top = 0
+    let mutable clock = 0
+    let mutable root = 0
+    while root < n do
+        let mutable v = if order.[root] = 0 then root else -1
+        caller.[root] <- -1
+        while v >= 0 do
+            if order.[v] = 0 then
+                clock <- clock + 1
+                order.[v] <- clock
+                low.[v] <- clock
+                active.[top] <- v
+                top <- top + 1
+                let dn = fns.DeclNode.[v]
+                cursor.[v] <- if dn >= 0 && dn < ast.Kind.Length then ast.FirstCaller.[dn] else -1
+            let edge = cursor.[v]
+            if edge >= 0 then
+                cursor.[v] <- ast.NextCaller.[edge]
+                let w = phgCallableOwner ast sym edge n
+                if w = v then self.[v] <- true
+                elif w >= 0 then
+                    if order.[w] = 0 then
+                        caller.[w] <- v
+                        v <- w
+                    elif order.[w] > 0 && order.[w] < low.[v] then low.[v] <- order.[w]
+            else
+                let prev = caller.[v]
+                if prev >= 0 && low.[v] < low.[prev] then low.[prev] <- low.[v]
+                if low.[v] = order.[v] then
+                    let recursive = self.[v] || active.[top - 1] <> v
+                    let mutable doneGroup = false
+                    while top > 0 && not doneGroup do
+                        top <- top - 1
+                        let f = active.[top]
+                        order.[f] <- -1
+                        doneGroup <- f = v
+                        if recursive then
+                            let dn = fns.DeclNode.[f]
+                            let body = if ast.Kind.[dn] = NodeKind.Lambda then ast.F3.[dn].Idx else ast.F5.[dn]
+                            if not (tcBodyHasDecreases body ast ex) then
+                                missing.[f] <- f + 1
+                                phgRecord sym.Journal PhgInference.ContractRecursion dn dn v f
+                                phgSchedule work f
+                v <- prev
+        root <- root + 1
+    // A measure on a wrapper cannot discharge a recursive callee's duty.
+    // Keep the first unmeasured origin and record the intervening uses.
+    while work.Count.[0] > 0 do
+        let f = phgTake work
+        let dn = fns.DeclNode.[f]
+        let mutable site = ast.FirstCaller.[dn]
+        while site >= 0 do
+            let owner = phgCallableOwner ast sym site n
+            if owner >= 0 && missing.[owner] = 0 then
+                missing.[owner] <- missing.[f]
+                phgRecord sym.Journal PhgInference.ContractRecursion site dn owner (missing.[f] - 1)
+                phgSchedule work owner
+            site <- ast.NextCaller.[site]
+    missing
+
 /// Resolve every use against the same closed purity column. A missing
 /// declaration or an unresolved specialization cannot certify purity.
-/// @spec-rule: rule.saturation.projection@0239, rule.contract.pure@0031
-/// @spec-diag: CLEF5003@0031
-let phgSettlePurityRequests (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+/// @spec-rule: rule.saturation.projection@0239, rule.contract.pure@0031, rule.recursive.decreases-in-contract@0037
+/// @spec-diag: CLEF5003@0031, CLEF5005@0037
+let phgSettlePurityRequests (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let requests = sym.PurityRequests
     let words = requests.Block.[0].Words
     let fns = sym.Core.Fn
+    let missing = phgContractRecursion ast ex sym st.[stSlotIdx StateSlot.FnCnt]
     let mutable pos = 0
     while pos < requests.Count.[0] do
         let kind = words.[pos]
@@ -3224,6 +3425,8 @@ let phgSettlePurityRequests (ast: AstSoA) (sym: SymStore) (st: int array) : unit
                 reportOblDiagAt "CLEF4042 [ActivePatternNotPure]: active pattern body must be pure" site detail (int DiagKind.ActivePatNotPure) sym st
         elif not pure && not (valid && hasFnFlag fns.Flags.[fi] FnFlag.Erased) then
             reportOblDiagAt "CCS8480 [ContractImpureExpression]: an erased contract calls an impure or unresolved function" site detail (int DiagKind.ContractImpure) sym st
+        if kind = int PhgPurityUse.ContractCall && valid && missing.[fi] <> 0 then
+            reportOblDiagAt "CCS8486 [LemmaNotTotal]: a contract depends on a recursive function without a decreases measure" site detail (int DiagKind.LemmaTotal) sym st
         pos <- pos + 4
     requests.Count.[0] <- 0
 
@@ -3544,10 +3747,11 @@ let phgReplayCursorResets (cursor: int array) (first: int) (count: int) (fnCnt: 
                 if callee >= 0 && callee < cursor.Length - 1 && (cursor.[callee + 1] &&& CURSOR_RESET) <> 0 then
                     revisit.[owner] <- true
                     any <- true
+                let argCount = ast.F3.[site].Idx
                 let mutable i = 0
-                while i < ast.F3.[site].Idx && not revisit.[owner] do
+                while i < argCount && not revisit.[owner] do
                     invariant (i >= 0)
-                    decreases (ast.F3.[site].Idx - i)
+                    decreases (argCount - i)
                     let arg = ex.[ast.F2.[site].Idx + i]
                     if arg >= 0 && arg < cursor.Length - 1 && (cursor.[arg + 1] &&& CURSOR_RESET) <> 0 then
                         revisit.[owner] <- true
@@ -3666,9 +3870,16 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         phgHdr.[(phgHdrSlot PhgHdrSlot.StackDuCnt)] <- 0
     else
         phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)] <- 0
+    phgHdr.[phgHdrSlot PhgHdrSlot.T3KernelCnt] <- 0
+    phgHdr.[phgHdrSlot PhgHdrSlot.T4ProvedCnt] <- 0
     phgResetObligationLinks phgObs phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
     phgHdr.[(phgHdrSlot PhgHdrSlot.Fp)] <- phg4Fnv1a64 src 0 st.[(stSlotIdx StateSlot.SrcLen)]
-    phgHdr.[(phgHdrSlot PhgHdrSlot.RevId)] <- 1
+    let previousOperands = phgCts.Operands
+    phgHdr.[(phgHdrSlot PhgHdrSlot.RevId)] <- phgBeginJudgments phgCts n
+    phgStartOperands phgCts previousOperands (if isSuffix then startAst else 0) ex
+    phgCts.ProofFns <- sym.Raw
+    phgCts.ProofTokens <- tok
+    phgCts.ProofSource <- src
     phgHdr.[(phgHdrSlot PhgHdrSlot.StrBytes)] <- st.[(stSlotIdx StateSlot.StrBytes)]
     phgHdr.[(phgHdrSlot PhgHdrSlot.EnumCnt)] <- sym.Raw.[(symSlot SymRegion.EnumCnt)]
     let mutable tagDuCnt = 0
@@ -3939,9 +4150,10 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                 if iv < 0 then obSt <- (int ObligationStatus.Violated)
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) obSt lo hi idxN
             ()
-        elif k = (int NodeKind.Slice) then
-            let loN = ast.F2.[ao].Idx
-            let hiN = ast.F3.[ao].Idx
+        elif phgSliceSite ast ao then
+            let parts = phgSliceParts ast ex ao
+            let loN = parts.Lower
+            let hiN = parts.Upper
             let mutable obSt = (int ObligationStatus.Pending)
             let mutable lo = 1
             let mutable hi = 0
@@ -4056,9 +4268,10 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         { Heads = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.SrcLen] + 1))
           Count = Array.zeroCreate 1
           Rows = Array.create 1 { Decl = Array.zeroCreate 16; Previous = Array.zeroCreate 16 } }
-    phgIndexUses startAst startFn astCnt fnCnt st.[stSlotIdx StateSlot.RecCnt] tok ast ex sym phgNodes defs
-    phgSettlePurityRequests ast sym st
+    phgIndexUses phgCts.Operands startAst startFn astCnt fnCnt st tok ast ex sym phgNodes defs
+    phgSettlePurityRequests ast ex sym st
     let storage = phgEmptyFrontier sym.Journal startAst astCnt
+    let floors : int array = Array.zeroCreate (max 0 astCnt)
     let effects = phgNodes.ParamWrites
     let slots = phgNodes.Core.Kind.Length
     effects.Written <- Array.zeroCreate slots
@@ -4239,9 +4452,19 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                ast.F4.[site].Idx = int CallKind.ArenaAllocFill || ast.F4.[site].Idx = int CallKind.ArenaAllocInit) then
                 ast.ValueArgs.[site] <- -1 - valueHead
                 valueHead <- site
-            let mutable local = phgStorageSeed ast site target sym
+            let mutable local = phgStorageSeed ast ex site target sym
             if target > 0 && target <= startAst && ast.Target.[site] >= 0 then local <- local ||| ast.StorageEffects.[target - 1]
-            if local <> 0 then phgJoinStorage storage ast sym.Journal site site local
+            // A known local body contributes its own writes via FirstCaller.
+            // Preserve the broad effects for every existing consumer. Opaque
+            // calls and indirect writes remain conservative in both columns.
+            // @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
+            let mutable writes = local >>> STORAGE_WRITE_SHIFT
+            if local >>> STORAGE_WRITE_SHIFT <> 0 then
+                let seed = phgStoreSeed ast sym site target (local >>> STORAGE_WRITE_SHIFT) startAst astCnt fnCnt
+                if kind = NodeKind.Call && seed = 0 then writes <- 0
+                elif kind = NodeKind.AssignVar && seed <> 0 then writes <- STORAGE_ALL
+                phgJoinStoreFloor storage floors src tok ast sym.Journal site site seed
+            if local <> 0 then phgJoinStorage storage ast sym.Journal site site local writes
             let _ = phgAddEdge phgHdr phgEdges ((site &&& 65535) <<< 16) parent id 1
             if target > 0 then
                 let _ = phgAddEdge phgHdr phgEdges (1 ||| (1 <<< 8)) target id 1
@@ -4254,15 +4477,21 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     sym.Writes.Closed <- false
     while storage.Count.[0] > 0 do
         let changed = phgTake storage
-        let delta = storage.Cause.[changed]
-        storage.Cause.[changed] <- 0
-        let parent = phgNodes.Core.Parent.[changed + 1].Idx - 1
-        if parent >= startAst && (not ast.Erased.[changed] || ast.Erased.[parent]) then
-            phgJoinStorage storage ast sym.Journal parent changed delta
-        let mutable caller = ast.FirstCaller.[changed]
-        while caller >= startAst do
-            phgJoinStorage storage ast sym.Journal caller changed delta
-            caller <- ast.NextCaller.[caller]
+        if changed < 0 || changed >= ast.Kind.Length || changed >= storage.Cause.Length ||
+           changed >= floors.Length || changed >= phgNodes.Core.Parent.Length - 1 then
+            sym.Journal.State.[7] <- 1
+        else
+            let delta = storage.Cause.[changed]
+            storage.Cause.[changed] <- 0
+            let parent = phgNodes.Core.Parent.[changed + 1].Idx - 1
+            if parent >= startAst && (not ast.Erased.[changed] || ast.Erased.[parent]) then
+                phgJoinStorage storage ast sym.Journal parent changed delta ast.ResolvedWrites.[changed]
+                phgJoinStoreFloor storage floors src tok ast sym.Journal parent changed floors.[changed]
+            let mutable caller = ast.FirstCaller.[changed]
+            while caller >= startAst do
+                phgJoinStorage storage ast sym.Journal caller changed delta ast.ResolvedWrites.[changed]
+                phgJoinStoreFloor storage floors src tok ast sym.Journal caller changed floors.[changed]
+                caller <- ast.NextCaller.[caller]
     // @spec-rule: rule.saturation.dependencies@0239, rule.saturation.evidence@0239, rule.for.range.demand@0041
     if loopRow <> loops.Site.Length then sym.Journal.State.[7] <- 1
     while loopRow > 0 do
@@ -4280,6 +4509,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             let bodyWrites = ast.StorageEffects.[body] >>> STORAGE_WRITE_SHIFT
             loops.HeadWrites.[loopRow] <- headWrites
             loops.BodyWrites.[loopRow] <- bodyWrites
+            loops.StoreFloor.[loopRow] <- if loopSite >= startAst then floors.[loopSite] else -1
             if loopSite >= startAst && sym.Journal.State.[0] <> 0 then
                 phgRecord sym.Journal PhgInference.LoopHead loopSite first headWrites body
                 phgRecord sym.Journal PhgInference.LoopBody loopSite body bodyWrites first
@@ -4364,6 +4594,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         valueHead <- -1 - ast.ValueArgs.[call]
         ast.ValueArgs.[call] <- 0
         phgArgumentValues call ast ex st sym
+    phgIndexArgumentValues ast phgCts startAst astCnt st.[stSlotIdx StateSlot.AstCnt]
     if not isSuffix then
         phgCloseReachability ast sym st phgNodes reachBits
 
@@ -4942,7 +5173,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                     let ak = (int ast.Kind.[sn - 1])
                     let isFlashEmptyArr = ak = (int NodeKind.ArrLit) && (ast.F2.[sn - 1].Idx = 0 || hasArrFlag ast.Aux.[sn - 1] ArrFlag.ConstFlash)
                     if not isFlashEmptyArr then
-                        phgObs.Status.[oiSync] <- ObligationStatus.Violated
+                        phgSetObligationStatus phgHdr phgObs oiSync sn ObligationKind.RegionLifetime ObligationStatus.Violated
         oiSync <- oiSync + 1
 
     // Vectorized reachability count via `phgBitsetPopcount` (`Simd.anyNonZero4` + `Bits.popcount`)

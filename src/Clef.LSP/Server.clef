@@ -536,7 +536,7 @@ let lspAnalyzeWorkBuf
                         if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                             let userAstCnt = preparePhgAst workBuf tok ast ex sym st
                             buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                            runNtuAnalysisForLspInc 0 0 prefixSnap.FnRetAcc workBuf tok ast ex sym st phgHdr phgNodes
+                            runNtuAnalysisForLspInc 0 0 prefixSnap.FnRetAcc workBuf tok ast ex sym st phgHdr phgNodes phgCts
                             if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                                 let mutable dci = 0
                                 while dci < pDeclCnt do
@@ -602,7 +602,7 @@ let lspAnalyzeWorkBuf
                         checkContractsIncremental workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
                         if lspPollSuperseded pq then aborted <- true
                     if not aborted then
-                        runNtuAnalysisForLspInc prefixSnap.Meta.[6] prefixSnap.Pfx.[2] prefixSnap.FnRetAcc workBuf tok ast ex sym st phgHdr phgNodes
+                        runNtuAnalysisForLspInc prefixSnap.Meta.[6] prefixSnap.Pfx.[2] prefixSnap.FnRetAcc workBuf tok ast ex sym st phgHdr phgNodes phgCts
                     if aborted then
                         prefixSnap.Meta.[0] <- 0
                         tokCacheMeta.[0] <- -1
@@ -629,7 +629,7 @@ let lspAnalyzeWorkBuf
             checkContractsIncremental workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
             if lspPollSuperseded pq then aborted <- true
         if not aborted then
-            runNtuAnalysisForLsp workBuf tok ast ex sym st phgHdr phgNodes
+            runNtuAnalysisForLsp workBuf tok ast ex sym st phgHdr phgNodes phgCts
         if aborted then
             prefixSnap.Meta.[0] <- 0
             tokCacheMeta.[0] <- -1

@@ -669,6 +669,7 @@ module Array =
                 i <- cur + 1
             out
 
+    /// @spec-rule: rule.array.operations.supplied@0216, rule.index.required@0062
     let rev<'T> (arr: 'T array) : 'T array =
         let n = arr.Length
         if n <= 0 then []
@@ -678,26 +679,28 @@ module Array =
             while i < n do
                 invariant (1 <= i && i <= n)
                 decreases (n - i)
+                prove (0 <= n - 1 - i && n - 1 - i < n)
                 out.[i] <- arr.[n - 1 - i]
                 i <- i + 1
             out
 
+    /// @spec-rule: rule.array.operations.supplied@0216, rule.index.required@0062
     let append<'T> (a: 'T array) (b: 'T array) : 'T array =
         let na = a.Length
         let nb = b.Length
         let tot = na + nb
-        if tot <= 0 then []
+        if tot <= 0 || (na <= 0 && nb <= 0) then []
         else
             let seed = if na > 0 then a.[0] else b.[0]
             let out = Array.create tot seed
             let mutable i = 0
-            while i < na do
+            while i < na && i < tot do
                 invariant (0 <= i && i <= na)
                 decreases (na - i)
                 out.[i] <- a.[i]
                 i <- i + 1
             let mutable j = 0
-            while j < nb do
+            while j < nb && na + j < tot do
                 invariant (0 <= j && j <= nb)
                 decreases (nb - j)
                 out.[na + j] <- b.[j]

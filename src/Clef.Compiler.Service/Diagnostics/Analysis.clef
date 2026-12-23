@@ -668,6 +668,7 @@ let linCheckAdjointExactness (fNode: int) (tok: TokenSoA) (ast: AstSoA) (ex: int
             reportOblDiagAt "CCS8478 [NumericalReversalUnwitnessed]: Neg.adjoint cannot reverse lossy floating-point arithmetic without an exactness witness" (if ft >= 0 then tokStart tok ft else 0) (if ft >= 0 then tokLen tok ft else 1) (int DiagKind.NumericalReversalUnwitnessed) sym st
 
 /// Detect `DCont` sequential-lane anchors inside a `Parallel` (`Tensor`/`Inet`) lane kernel (`CCS8473` / `CLEF7014`, Set 0175).
+/// @spec-rule: rule.index.required@0062
 let rec linFindParallelAnchor (nid: int) (localMutH: int array) (localMutCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : int =
     if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then -1
     else
@@ -681,7 +682,7 @@ let rec linFindParallelAnchor (nid: int) (localMutH: int array) (localMutCnt: in
             let vh = if vt >= 0 then pkTokenKey src tok vt else 0
             let mutable isLoc = false
             let mutable i = 0
-            while i < localMutCnt && not isLoc do
+            while i < localMutCnt && i < localMutH.Length && not isLoc do
                 if localMutH.[i] = vh then isLoc <- true
                 i <- i + 1
             if not isLoc then (if vt >= 0 then vt else 0)
@@ -697,7 +698,7 @@ let rec linFindParallelAnchor (nid: int) (localMutH: int array) (localMutCnt: in
             let mutable i = 0
             while i < bc && hit < 0 do
                 let sn = ex.[bs + i]
-                if sn >= 0 && (int ast.Kind.[sn]) = (int NodeKind.Let) && ast.F2.[sn].Idx <> 0 && ast.F1.[sn].Idx >= 0 && curLoc < localMutH.Length then
+                if sn >= 0 && (int ast.Kind.[sn]) = (int NodeKind.Let) && ast.F2.[sn].Idx <> 0 && ast.F1.[sn].Idx >= 0 && curLoc >= 0 && curLoc < localMutH.Length then
                     localMutH.[curLoc] <- pkTokenKey src tok ast.F1.[sn].Idx
                     curLoc <- curLoc + 1
                 hit <- linFindParallelAnchor sn localMutH curLoc src tok ast ex sym (depth + 1)
@@ -864,6 +865,7 @@ let w4dVarHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
 let w4dConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (okBox: int array) : int =
     linTryEvalConst nid src tok ast okBox 0
 
+/// @spec-rule: rule.index.required@0062
 let w4dRecordLetBinding (lhsH: int) (rhsN: int) (lhsOff: int) (lhsLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (ws: int array) : unit =
     if lhsH <> 0 && rhsN >= 0 && rhsN < ast.Kind.Length && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
         let cN = ast.F1.[rhsN].Idx
@@ -873,7 +875,7 @@ let w4dRecordLetBinding (lhsH: int) (rhsN: int) (lhsOff: int) (lhsLen: int) (src
             let okB : int array = Array.zeroCreate 1
             if isQNamePair cN src tok ast "Actor" "makeRef" && aCnt >= 4 then
                 let idx = ws.[0]
-                if idx < 16 then
+                if idx >= 0 && idx < 16 then
                     let sl = w4dConstInt ex.[aStart + 1] src tok ast okB
                     let pr = w4dConstInt ex.[aStart + 2] src tok ast okB
                     let dy = w4dConstBool ex.[aStart + 3] ast
@@ -885,7 +887,7 @@ let w4dRecordLetBinding (lhsH: int) (rhsN: int) (lhsOff: int) (lhsLen: int) (src
                     ws.[0] <- idx + 1
             elif (isQNamePair cN src tok ast "Prospero" "activateSlot" || isQNamePair cN src tok ast "Prospero" "currentToken") && aCnt >= 2 then
                 let idx = ws.[1]
-                if idx < 16 then
+                if idx >= 0 && idx < 16 then
                     let cpH = w4dVarHash ex.[aStart] src tok ast
                     let sl = w4dConstInt ex.[aStart + 1] src tok ast okB
                     let b = 80 + idx * 4
@@ -896,7 +898,7 @@ let w4dRecordLetBinding (lhsH: int) (rhsN: int) (lhsOff: int) (lhsLen: int) (src
                     ws.[1] <- idx + 1
             elif isQNamePair cN src tok ast "DCont" "create" && aCnt >= 1 then
                 let idx = ws.[2]
-                if idx < 16 then
+                if idx >= 0 && idx < 16 then
                     let mc = w4dConstInt ex.[aStart] src tok ast okB
                     let b = 144 + idx * 2
                     ws.[b] <- lhsH
@@ -904,7 +906,7 @@ let w4dRecordLetBinding (lhsH: int) (rhsN: int) (lhsOff: int) (lhsLen: int) (src
                     ws.[2] <- idx + 1
             elif isQNamePair cN src tok ast "ReplyToken" "alloc" && aCnt >= 3 then
                 let idx = ws.[3]
-                if idx < 16 then
+                if idx >= 0 && idx < 16 then
                     let b = 176 + idx * 4
                     ws.[b] <- lhsH
                     ws.[b + 1] <- 0
@@ -913,7 +915,7 @@ let w4dRecordLetBinding (lhsH: int) (rhsN: int) (lhsOff: int) (lhsLen: int) (src
                     ws.[3] <- idx + 1
             elif isQNamePair cN src tok ast "Pat" "createProtocol" && aCnt >= 2 then
                 let idx = ws.[4]
-                if idx < 8 then
+                if idx >= 0 && idx < 8 then
                     let sb = w4dConstInt ex.[aStart] src tok ast okB
                     let b = 240 + idx * 3
                     ws.[b] <- lhsH
@@ -922,7 +924,7 @@ let w4dRecordLetBinding (lhsH: int) (rhsN: int) (lhsOff: int) (lhsLen: int) (src
                     ws.[4] <- idx + 1
             elif isQNamePair cN src tok ast "Pat" "createSelectTable" && aCnt >= 1 then
                 let idx = ws.[5]
-                if idx < 8 then
+                if idx >= 0 && idx < 8 then
                     let cap = w4dConstInt ex.[aStart] src tok ast okB
                     let b = 264 + idx * 3
                     ws.[b] <- lhsH
@@ -1814,12 +1816,6 @@ type OctEdgeSoA : struct(alignment = CacheLine) =
       Dst: View<NodeIndex> }
     invariant (Dst.Length = Src.Length && View.disjoint Src Dst)
 
-type OctRwSoA : struct(alignment = CacheLine) =
-    { Node: View<NodeIndex>
-      Slot: View<SmallCount>
-      Id: View<NodeIndex> }
-    invariant (Slot.Length = Node.Length && Id.Length = Node.Length && View.disjoint Node Slot && View.disjoint Node Id && View.disjoint Slot Id)
-
 type OctScopeSoA : struct(alignment = CacheLine) =
     { Hash: View<int>
       Arr: View<NodeIndex>
@@ -1836,16 +1832,6 @@ let octEdgeSoaCreate (space: int) : OctEdgeSoA =
     let c0 : View<NodeIndex> = Arena.alloc a space
     let c1 : View<NodeIndex> = Arena.alloc a space
     { Src = c0; Dst = c1 }
-
-let literal OCT_RW_MAX_ROWS = (ARENA_MAX_WORDS - 24) / 2
-
-let octRwSoaCreate (space: int) : OctRwSoA =
-    require (space >= 0 && space <= OCT_RW_MAX_ROWS)
-    let a = Arena.create (space * 2 + 24)
-    let c0 : View<NodeIndex> = Arena.alloc a space
-    let c1 : View<SmallCount> = Arena.alloc a space
-    let c2 : View<NodeIndex> = Arena.alloc a space
-    { Node = c0; Slot = c1; Id = c2 }
 
 let literal OCT_SCOPE_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 3
 
@@ -3236,7 +3222,7 @@ let octCloseWidths (edges: OctEdgeSoA) (eligible: int array) (meta: int array) (
 /// Promote sound `[0, 255]` `TY_INT_ARR`, `View<int>`, `ReadOnlyView<int>`, `Option<View>`,
 /// locals, parameters, return values, and record fields to packed 8-bit carriers (BUG-091 + Tranche 4A.2).
 /// @spec-rule: rule.width-inference.from-range@0170, rule.ntu.width-dimension-boundary-only@0232, rule.ntu.coeffects-preserved@0232
-let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) : unit =
+let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (phgCts: PhgCtsSoA) : unit =
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -3405,6 +3391,22 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
             octScanExpr bodyN2 retMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr 0
         fi2 <- fi2 + 1
 
+    // Erased clauses can name immutable fields outside the executable
+    // expression walk. Project those reads with their declaration's
+    // width class so that a proof still identifies the same field.
+    /// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.saturation.dependencies@0239
+    let typed = phgCts.Operands.TypedFacts.[0]
+    let limit = phgInputLength typed
+    let mutable version = 1
+    while version <= limit - PHG_TYPED_FIELDS do
+        decreases (limit - version)
+        let n = typed.ProofWords.[version]
+        if n >= 0 && n < ast.Kind.Length && ast.Kind.[n] = NodeKind.Field then
+            let slot = phgFixedField ast phgCts n - 1
+            if slot >= 0 && slot < recFldLimit && slot < recFldArr.Length && recFldArr.[slot] > 0 then
+                octAddRw octRw meta n 6 recFldArr.[slot]
+        version <- version + PHG_TYPED_FIELDS
+
     // Publish carrier widths only after dependency closure.
     if meta.[3] = 0 then
         octCloseWidths octE.[0] eligible meta sym.Journal
@@ -3416,6 +3418,7 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                 st.[stSlotIdx StateSlot.UseBoxRef] <- 1
             co <- co + 1
         let nRw = meta.[2]
+        phgBeginCarriers phgCts octRw.[0] nRw eligible
         let mutable ri = 0
         while ri < nRw do
             let rwId = octRw.[0].Id.[ri].Idx
@@ -3425,7 +3428,11 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                 let curTy = octGetAstSlot ast rwNode rwSlot
                 let newTy = octPromoteType sym st curTy
                 if newTy <> curTy then
-                    astSetSlot ast rwNode rwSlot newTy
+                    if phgSelectCarrier ast phgCts ri curTy newTy then
+                        astSetSlot ast rwNode rwSlot newTy
+                    else
+                        sym.Journal.State.[5] <- 1
+                        st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
             ri <- ri + 1
         let mutable fi3 = 0
         while fi3 < fnLimit do
@@ -4546,7 +4553,7 @@ let runDispatchPlanAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
 /// `promoteOctets = false` is used by `Clef.LSP` where codegen-only `TY_INT_ARR -> TY_OCTET_ARR` memref lowering is unused.
 /// The same PHG write closure is consumed by call checks and proof invalidation.
 /// @spec-rule: rule.saturation.unbounded@0239, rule.access-kind.transitive-projection@0145
-let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnRetAccIn: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
+let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnRetAccIn: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgCts: PhgCtsSoA) : unit =
     let _sFn = sym.Core.Fn
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let useCallerBufs = fnRetAccIn.Length >= fnCnt && fnCnt > 0
@@ -4764,24 +4771,29 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
     fEnvStoreRelease fEnv
     if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
         if promoteOctets then
-            promoteOctetArrays src tok ast ex sym st phgNodes
+            promoteOctetArrays src tok ast ex sym st phgNodes phgCts
         checkBoundaryGrades phgNodes ast ex sym st
         runDispatchPlanAnalysisFrom (if isSuffix then startAst else 0) src tok ast ex sym st phgHdr phgNodes
-        sym.Journal.State.[2] <- phgHdr.[phgHdrSlot PhgHdrSlot.Fp]
+        if st.[stSlotIdx StateSlot.ErrCnt] = 0 then
+            if phgJudgmentsCurrent ast phgHdr phgCts then
+                sym.Journal.State.[2] <- phgHdr.[phgHdrSlot PhgHdrSlot.Fp]
+            else
+                sym.Journal.State.[5] <- 1
+                st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
 
 /// Run full Pure-NTU analysis including codegen octet-array promotion.
-let runNtuAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
+let runNtuAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgCts: PhgCtsSoA) : unit =
     let emptyBuf : int array = Array.zeroCreate 1
-    runNtuAnalysisCore true 0 0 emptyBuf src tok ast ex sym st phgHdr phgNodes
+    runNtuAnalysisCore true 0 0 emptyBuf src tok ast ex sym st phgHdr phgNodes phgCts
 
 /// Run LSP Pure-NTU analysis (skips codegen-only `promoteOctetArrays` pass).
-let runNtuAnalysisForLsp (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
+let runNtuAnalysisForLsp (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgCts: PhgCtsSoA) : unit =
     let emptyBuf : int array = Array.zeroCreate 1
-    runNtuAnalysisCore false 0 0 emptyBuf src tok ast ex sym st phgHdr phgNodes
+    runNtuAnalysisCore false 0 0 emptyBuf src tok ast ex sym st phgHdr phgNodes phgCts
 
 /// Run incremental LSP Pure-NTU analysis from `(startAst, startFn)` using caller-owned `fnRetAccBuf`.
-let runNtuAnalysisForLspInc (startAst: int) (startFn: int) (fnRetAccBuf: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
-    runNtuAnalysisCore false startAst startFn fnRetAccBuf src tok ast ex sym st phgHdr phgNodes
+let runNtuAnalysisForLspInc (startAst: int) (startFn: int) (fnRetAccBuf: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgCts: PhgCtsSoA) : unit =
+    runNtuAnalysisCore false startAst startFn fnRetAccBuf src tok ast ex sym st phgHdr phgNodes phgCts
 
 // Structural invariant using accProjectPerm (zero runtime MLIR ops).
 /// @spec-rule: rule.region.flash-read-only@0167

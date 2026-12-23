@@ -418,6 +418,13 @@ let dossierEmitJson
     fdEmitInt outBuf pos stats.[6]
     fdEmitStr outBuf pos ",\"contractsUnsettled\":"
     fdEmitInt outBuf pos stats.[7]
+    if stats.Length >= 35 then
+        fdEmitStr outBuf pos ",\"contractsFalsifiable\":"
+        fdEmitInt outBuf pos stats.[33]
+        fdEmitStr outBuf pos ",\"contractsVacuous\":"
+        fdEmitInt outBuf pos stats.[34]
+        fdEmitStr outBuf pos ",\"contractsUnknown\":"
+        fdEmitInt outBuf pos (stats.[7] - stats.[33] - stats.[34])
     fdEmitStr outBuf pos ",\"contractsDynamic\":"
     fdEmitInt outBuf pos dynamicCount
     fdEmitStr outBuf pos ",\"externAssumptions\":"

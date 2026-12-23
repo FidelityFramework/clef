@@ -1275,19 +1275,21 @@ let naTbBind (pTy: int) (aTy: int) (tb: int array) (ex: int array) (sym: SymStor
 
 /// `ty` with its row tail replaced by the bound suffix in `tb` (`ty` itself when not a bound row-tail tensor);
 /// `Unknown` when the substituted shape exceeds `NA_MAX_RANK` or repeats a slot (CCS8561, reported by the caller).
+/// @spec-rule: rule.index.required@0062
 let naSubstTailTy (ty: int) (tb: int array) (headTok: int) (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let tail = naTail sym ty ex
     let b = if tail <> 0 && naIsTensorTy sym ty then naTbFind tb tail else -1
     if b < 0 then ty
+    elif b > NA_TB_LEN - NA_TB_STRIDE then int PrimType.Unknown
     else
         let roles : int array = Array.zeroCreate NA_MAX_RANK
         let axes : int array = Array.zeroCreate NA_MAX_RANK
         let pr = naLoadSlots sym ty ex roles axes
         let sLen = tb.[b + 1]
-        if pr < 0 || sLen < 0 || pr + sLen > NA_MAX_RANK then (int PrimType.Unknown)
+        if pr < 0 || sLen < 0 || sLen > NA_MAX_RANK || pr + sLen > NA_MAX_RANK then (int PrimType.Unknown)
         else
             let mutable s = 0
-            while s < sLen do
+            while s < sLen && s < NA_MAX_RANK do
                 roles.[pr + s] <- tb.[b + 3 + s]
                 axes.[pr + s] <- tb.[b + 3 + NA_MAX_RANK + s]
                 s <- s + 1
@@ -1375,10 +1377,11 @@ let naPickTmps (src: int array) (tok: TokenSoA) (st: int array) (out: int array)
         t <- t + 1
 
 /// True iff temporaries `tmp.[0 .. need)` all exist.
+/// @spec-rule: rule.index.required@0062
 let naHasTmps (tmp: int array) (need: int) : bool =
     let mutable ok = need <= tmp.Length
     let mutable i = 0
-    while ok && i < need do
+    while ok && i < need && i < tmp.Length do
         if tmp.[i] < 0 then ok <- false
         i <- i + 1
     ok
@@ -1750,9 +1753,10 @@ let literal NA_K_CONTRACT = 3
 let literal NA_K_MEAN = 4
 
 /// Read of loop counter `l` (`-1` = the reduction counter).
+/// @spec-rule: rule.index.required@0062
 let naCounter (l: int) (tmp: int array) (ast: AstSoA) (st: int array) : int =
-    let t = if l < 0 then tmp.[NT_K] else tmp.[NT_I0 + l]
-    naMkVar t (int PrimType.Int) ast st
+    let t = if l < 0 then tmp.[NT_K] elif l < NA_MAX_RANK then tmp.[NT_I0 + l] else -1
+    if t < 0 then -1 else naMkVar t (int PrimType.Int) ast st
 
 /// Strided offset `sum_s idx(map.[s]) * X.S_s` of operand local `t` (type `ty`, rank `r`).
 let naOffsetOf (t: int) (ty: int) (r: int) (plan: int array) (mapBase: int) (tmp: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
@@ -1780,6 +1784,7 @@ let naOutDim (j: int) (plan: int array) (aT: int) (aTy: int) (bT: int) (bTy: int
         if sl2 >= 0 then naIntOp (int TokenKind.Star) d1 (naDimOf aT aTy sl2 src tok ast sym st) ast st else d1
 
 /// Elaborates the loop nest of a tensor operation into `stmts` and finishes `o` with the row-major output carrier.
+/// @spec-rule: rule.index.required@0062
 let naElabKernel (o: int) (mode: int) (op: int) (aT: int) (aTy: int) (bT: int) (bTy: int) (scT: int) (scTy: int) (scLeft: bool) (plan: int array) (loopR: int) (lSrc: int array) (lSlot: int array) (tmp: int array) (stmts: int array) (cnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     let ty = ast.Ty.[o].Idx
     let fTy = (int PrimType.Float)
@@ -1797,7 +1802,7 @@ let naElabKernel (o: int) (mode: int) (op: int) (aT: int) (aTy: int) (bT: int) (
         l <- l + 1
     naPush stmts cnt (naMkLet outT 0 (naMkCall1 (int CallKind.ArrZero) total faTy ast ex st) faTy ast st)
     l <- 0
-    while l < loopR do
+    while l < loopR && l < NA_MAX_RANK do
         naPush stmts cnt (naMkLet tmp.[NT_I0 + l] 1 (mbConstInt 0 ast st) iTy ast st)
         l <- l + 1
     if hasRed then
@@ -1834,7 +1839,7 @@ let naElabKernel (o: int) (mode: int) (op: int) (aT: int) (aTy: int) (bT: int) (
     // Wrap the loops innermost-out; each counter is reset on every outer iteration.
     let mutable body = innermost
     l <- loopR - 1
-    while l >= 0 do
+    while l >= 0 && l < NA_MAX_RANK do
         body <- naMkCountLoop tmp.[NT_I0 + l] (naLoopDim l lSrc lSlot aT aTy bT bTy src tok ast sym st) body ast ex st
         l <- l - 1
     naPush stmts cnt body
@@ -1852,7 +1857,7 @@ let naElabKernel (o: int) (mode: int) (op: int) (aT: int) (aTy: int) (bT: int) (
             m <- m + 1
         vals.[1 + outR + j] <- stride
         j <- j + 1
-    outR >= 0 && j = outR && naFinishBlock o stmts cnt (naMkTuple vals (1 + 2 * outR) ty ast ex st) ty ast ex st
+    loopR >= 0 && loopR <= NA_MAX_RANK && outR >= 0 && j = outR && naFinishBlock o stmts cnt (naMkTuple vals (1 + 2 * outR) ty ast ex st) ty ast ex st
 
 /// `Tensor.fill d0 .. dk v`: a dense row-major buffer filled with `v`.
 let naElabFill (o: int) (tmp: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
@@ -2040,7 +2045,7 @@ let naElabBinop (o: int) (tmp: int array) (src: int array) (tok: TokenSoA) (ast:
     let lSlot : int array = Array.zeroCreate NA_MAX_RANK
     let tTy = if lT then lt else rt
     let r = naRank sym tTy ex
-    if r < 1 || not (naHasTmps tmp (NT_I0 + r)) then false
+    if r < 1 || r > NA_MAX_RANK || not (naHasTmps tmp (NT_I0 + r)) then false
     else
         let mutable l = 0
         while l < r do

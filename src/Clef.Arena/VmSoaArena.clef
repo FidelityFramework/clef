@@ -141,10 +141,9 @@ let vmTableIsReady (t: VmSoaTable) : bool =
 let vmTableCol (t: VmSoaTable) (colIdx: int) : View<int> =
     require (0 <= colIdx && colIdx < t.ColCnt && t.ColVSpaceElems >= 1 && t.ColCnt * t.ColVSpaceElems = t.Backing.Length && t.Meta.Length >= VM_META_LEN && t.Meta.[VM_META_RELEASED] = 0 && t.Meta.[VM_META_FAILED] = 0)
     ensure fun r -> r.Length >= 0 && r.Length <= t.Backing.Length
-    let vspace = t.ColVSpaceElems
-    let lo = colIdx * vspace
-    let hi = lo + vspace - 1
-    let res = View.slice lo hi t.Backing
+    // @spec-rule: rule.arithmetic.integer-exact@0044, rule.slice.required@0067
+    prove ((colIdx + 1) * t.ColVSpaceElems <= t.ColCnt * t.ColVSpaceElems)
+    let res = View.slice (colIdx * t.ColVSpaceElems) ((colIdx + 1) * t.ColVSpaceElems - 1) t.Backing
     res
 
 /// Cold path: commits `[oldCap .. newCap)` in every column, where `newCap >= needElems` grows by

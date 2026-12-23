@@ -149,10 +149,11 @@ let pkIndexOffset (values: PhgValueTable array) (arrH: int) (baseH: int) (offV: 
     if indexed = 0 || offV = 0 then indexed else phgInternValue values (-25) 0 indexed offV
 
 /// Pure declaration-local constant integer evaluator for canonical index keys (shared across ProofKernel & ContractChecker).
+/// @spec-rule: rule.index.required@0062
 let rec pkTryConstIndex (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outVal: int array) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && outVal.Length >= 1)
     decreases (ast.Kind.Length - depth)
-    if nid < 0 || depth >= ast.Kind.Length || nid >= ast.Kind.Length then false
+    if subCnt < 0 || subCnt > subParamH.Length || subCnt > subArgNode.Length || nid < 0 || depth >= ast.Kind.Length || nid >= ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -171,7 +172,7 @@ let rec pkTryConstIndex (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 while i < subCnt && found < 0 do
                     if subParamH.[i] = vh then found <- i
                     i <- i + 1
-                if found >= 0 then
+                if found >= 0 && found < subArgNode.Length then
                     pkTryConstIndex subArgNode.[found] src tok ast subParamH subArgNode 0 outVal (depth + 1)
                 elif toVarKind ast.F4.[o].Idx = VarKind.ConstLit && (ast.Ty.[o].Idx = (int PrimType.Int) || ast.Ty.[o].Idx = (int PrimType.Char)) then
                     outVal.[0] <- ast.Aux.[o]
@@ -354,9 +355,10 @@ let rec ccSymbolicValue (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
 /// The PHG conservatively marks intrinsics as reading indexed storage, so
 /// check the actual operands of scalar extrema and abs independently.
 /// @spec-rule: rule.saturation.identity@0239
+/// @spec-rule: rule.index.required@0062
 let pkStableAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     require (subCnt >= 0)
-    if nid < 0 || nid >= ast.Kind.Length || ast.Ty.[nid].Idx <> int PrimType.Int then 0
+    if subCnt < 0 || subCnt > subParamH.Length || subCnt > subArgNode.Length || nid < 0 || nid >= ast.Kind.Length || ast.Ty.[nid].Idx <> int PrimType.Int then 0
     else
         let kind = ast.Kind.[nid]
         let mutable stable = ast.StorageEffects.[nid] = 0
@@ -379,6 +381,43 @@ let pkStableAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             stable <- actual >= 0 && actual < ast.Kind.Length && ast.StorageEffects.[actual] = 0
             j <- j + 1
         if stable then ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0 else 0
+
+/// Follow the recorded projection back to its root. A snapshot owns its value.
+/// A live projection must survive every write to its address and storage.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
+let rec pkStableProjection (table: PhgValueTable) (key: int) (writes: int) (mut: View<int>) (count: int) (remaining: int) : bool =
+    require (remaining >= 0 && count >= 0 && count <= mut.Length)
+    decreases remaining
+    let row = phgValueRow table key
+    if remaining = 0 || key = 0 then false
+    elif row < 0 then key > 0 && Simd.findEq4 mut 0 count key < 0
+    elif row + 3 >= table.Rows.Length then false
+    else
+        let op = table.Rows.[row]
+        let parent = table.Rows.[row + 2]
+        if op = -26 then table.Rows.[row + 1] = 0
+        elif op = -7 then true
+        elif op = -20 || op = -25 then
+            pkStableProjection table parent writes mut count (remaining - 1)
+        elif op = -21 || op = -22 then
+            (writes &&& STORAGE_FIELD) = 0 &&
+            pkStableProjection table parent writes mut count (remaining - 1)
+        elif op = -23 || op = -24 then
+            (writes &&& STORAGE_INDEX) = 0 &&
+            pkStableProjection table parent writes mut count (remaining - 1) &&
+            (op = -23 || pkStableProjection table table.Rows.[row + 3] writes mut count (remaining - 1))
+        else false
+
+/// Rounding preserves weak order. Strict comparisons can be refuted by a
+/// reversed weak order. Distinct arguments can have the same rounded image.
+/// @spec-rule: rule.sqrt.value@0083, rule.elementary.exponential-value@0104, rule.standing.unknown-not-reported-otherwise@0009
+let pkRoundedOrder (op: int) (argumentVerdict: int) : int =
+    ensure fun r -> r = int ProofOutcome.Unsettled || r = int ProofOutcome.Proved || r = int ProofOutcome.Refuted
+    if argumentVerdict = int ProofOutcome.Proved &&
+       (op = int TokenKind.Le || op = int TokenKind.Ge || op = int TokenKind.Eq) then int ProofOutcome.Proved
+    elif argumentVerdict = int ProofOutcome.Refuted &&
+         (op = int TokenKind.Lt || op = int TokenKind.Gt) then int ProofOutcome.Refuted
+    else int ProofOutcome.Unsettled
 
 /// A singleton interval describes the current index, but reassignment can
 /// change its structural key's meaning. Follow the actual projection operands.
@@ -427,9 +466,10 @@ let rec pkIndexOperand (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
 
 /// Resolved structural key for a variable, field, `.Length`, or indexed read with formal-to-actual substitution.
 /// Single source of truth shared between ProofKernel and ContractChecker (zero T2/T3 key-hash drift!).
+/// @spec-rule: rule.index.required@0062
 let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0)
-    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then 0
+    if subCnt < 0 || subCnt > subParamH.Length || subCnt > subArgNode.Length || nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then 0
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -445,7 +485,7 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                 while i < subCnt && found < 0 do
                     if subParamH.[i] = vh then found <- i
                     i <- i + 1
-                if found >= 0 then
+                if found >= 0 && found < subArgNode.Length then
                     pkKeyHash subArgNode.[found] src tok ast subParamH subArgNode 0 (depth + 1)
                 else vh
         | NodeKind.Field ->
@@ -472,7 +512,7 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                 if subParamH.[i] = h1 then found <- i
                 i <- i + 1
             let baseH =
-                if found >= 0 then pkKeyHash subArgNode.[found] src tok ast subParamH subArgNode 0 (depth + 1)
+                if found >= 0 && found < subArgNode.Length then pkKeyHash subArgNode.[found] src tok ast subParamH subArgNode 0 (depth + 1)
                 else h1
             if baseH = 0 then 0
             else pkFieldKey ast.Values baseH src (tokStart tok q2) (tokLen tok q2)
@@ -488,7 +528,7 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                     while si < subCnt && hit < 0 do
                         if subParamH.[si] = vh then hit <- si
                         si <- si + 1
-                    if hit >= 0 then idxN <- subArgNode.[hit]
+                    if hit >= 0 && hit < subArgNode.Length then idxN <- subArgNode.[hit]
             if arrH = 0 || idxN < 0 then 0
             elif (int ast.Kind.[idxN]) = (int NodeKind.Var) && toVarKind ast.F4.[idxN].Idx <> VarKind.ConstLit then
                 let it = ast.F1.[idxN].Idx
@@ -565,6 +605,20 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
 //   meta.[2] = term count in the current columns
 //   vHash.[i], vCoeff.[i] = variable hash and exact integer coefficient
 
+type ArithBoundSlot =
+    | HasLo = 0
+    | Lo = 1
+    | HasHi = 2
+    | Hi = 3
+    | Neq0 = 4
+    | BaseH = 5
+    | BaseOff = 6
+
+let abSlot (s: ArithBoundSlot) : int =
+    require (int s >= 0 && int s <= 6)
+    ensure fun r -> r >= 0 && r <= 6 && r = int s
+    int s
+
 let literal PK_SAFE_LIM = 1000000000
 let literal PK_SAFE_SUM = 1000000000000000
 let literal PK_FM_MAX_COEFF = 1000000
@@ -605,8 +659,11 @@ let pkDivFact (keys: View<int>) (flags: View<int>) (bases: View<int>) (moduli: V
             i <- i - 1
     found
 
+/// @spec-rule: rule.index.required@0062
 let pkAddTerm (terms: PkLinear) (meta: int array) (h: int) (c: int) : unit =
-    if c <> 0 && meta.[0] <> 0 then
+    if meta.Length < 3 then
+        if meta.Length > 0 then meta.[0] <- 0
+    elif c <> 0 && meta.[0] <> 0 then
         if h = 0 || not (pkMagnitudeWithin c PK_SAFE_SUM) then
             meta.[0] <- 0
         else
@@ -653,11 +710,20 @@ let pkBodyExprNode (bodyN: int) (ast: AstSoA) (ex: int array) : int =
 /// Accumulate `scale * expr(nid)` into canonical linear normal form `(terms.Keys, terms.Coeffs, meta)`,
 /// expanding immutable `let` / `prove let` definitions `(defHash, defNode, defCnt)` and
 /// unfolding pure user functions along acyclic call paths (T3b/T4a Product-PHG reduction).
+/// @spec-rule: rule.index.required@0062
 let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (terms: PkLinear) (meta: int array) (active: int array) (depth: int) : unit =
     require (subCnt >= 0 && defCnt >= 0 && depth >= 0)
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
-    if nid < 0 || depth > ast.Kind.Length || meta.[0] = 0 || not (pkMagnitudeWithin scale PK_SAFE_LIM) then
+    // A call, substitution or local definition may introduce a rounded
+    // intermediate even when the requested result is an integer.
+    // @spec-rule: rule.arithmetic.real-rounded@0107, rule.arithmetic.integer-exact@0044
+    if meta.Length < 3 then
+        sym.Journal.State.[7] <- 1
+        if meta.Length > 0 then meta.[0] <- 0
+    elif subCnt < 0 || subCnt > subParamH.Length || subCnt > subArgNode.Length || defCnt < 0 || defCnt > defHash.Length || defCnt > defNode.Length ||
+         nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || meta.[0] = 0 ||
+       isFloatTy ast.Ty.[nid].Idx || not (pkMagnitudeWithin scale PK_SAFE_LIM) then
         meta.[0] <- 0
     elif scale = 0 then
         ()
@@ -850,7 +916,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                 while si < subCnt && foundSub < 0 do
                     if subParamH.[si] = vh then foundSub <- si
                     si <- si + 1
-                if foundSub >= 0 then
+                if foundSub >= 0 && foundSub < subArgNode.Length then
                     pkAccumLinear subArgNode.[foundSub] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode defCnt terms meta active (depth + 1)
                 else
                     let mutable foundDef = -1
@@ -858,7 +924,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                     while di >= 0 && foundDef < 0 do
                         if defHash.[di] = vh then foundDef <- di
                         di <- di - 1
-                    if foundDef >= 0 then
+                    if foundDef >= 0 && foundDef < defNode.Length then
                         let dTerms = pkNewLinear ()
                         let dMeta : int array = Array.zeroCreate 4
                         dMeta.[0] <- 1
@@ -968,17 +1034,25 @@ let pkCompareLinearExact (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok
             elif op = (int TokenKind.Gt) then (if d > 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
             else (int ProofOutcome.Unsettled)
 
-/// Record an in-process kernel certificate discharge in the settled PHG contract table.
+/// A verdict is a proposal. Callers may use it only after the PHG has
+/// accepted the typed participants and linked the premise rows.
+/// @spec-rule: rule.saturation.projection@0239, rule.saturation.dependencies@0239
 /// @spec-rule: rule.standing.exactly-one@0009, rule.contracts.erased-clauses-proof-only@0038
-let pkRecordKernelCert (ownerNid: int) (siteNid: int) (exprNid: int) (clauseKind: int) (verdict: int) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
+let pkRecordKernelCert (ast: AstSoA) (ownerNid: int) (siteNid: int) (exprNid: int) (clauseKind: int) (verdict: int) (phgHdr: int array) (phgCts: PhgCtsSoA) : int =
+    // An unstable entry expression is an unmet obligation, not a broken
+    // journal. Independently validate affirmative imports at publication.
+    let checkedVerdict =
+        if verdict = int ProofOutcome.Proved && clauseKind = int ContractKind.Decreases &&
+           siteNid > 0 && siteNid <= ast.Kind.Length && ast.Kind.[siteNid - 1] = NodeKind.Call &&
+           phgDescentDecl ast phgCts (siteNid - 1) (exprNid - 1) < 0 then int ProofOutcome.Unsettled
+        else verdict
     let ds =
-        match toProofOutcome verdict with
+        match toProofOutcome checkedVerdict with
         | ProofOutcome.Proved -> (int ContractDischarge.Kernel)
         | ProofOutcome.Refuted -> (int ContractDischarge.Refuted)
         | _ -> (int ContractDischarge.Unsettled)
-    let _ = phgAddContract phgHdr phgCts ownerNid siteNid exprNid (-1) clauseKind ds 0 (-1)
-    if toProofOutcome verdict = ProofOutcome.Proved then
-        phgHdr.[(phgHdrSlot PhgHdrSlot.T3KernelCnt)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.T3KernelCnt)] + 1
+    let row = phgAddContract ast phgHdr phgCts ownerNid siteNid exprNid (-1) clauseKind ds 0 (-1)
+    if row < 0 then int ProofOutcome.Unsettled else checkedVerdict
 
 /// Extract scalar or 2-tuple lexicographic `decreases` expression nodes into `outM` (size 4) using `DecInfoSlot`.
 let pkExtractDecreases (bodyN: int) (ast: AstSoA) (ex: int array) (outM: int array) : unit =
@@ -1060,9 +1134,10 @@ let pkCheckLexStepExact (e1: int) (e2: int) (arity: int) (src: int array) (tok: 
 
 /// Closed integer evaluator for bounded universal comprehension `for i in lo .. hi -> P(i)`
 /// (`check_forall_nat_sound` in `ClefSpec.Semantics.ErasableContracts`).
+/// @spec-rule: rule.index.required@0062
 let rec pkEvalClosedIntEnv (nid: int) (envH: int array) (envV: int array) (envCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (okOut: int array) (depth: int) : int =
     let _sConst = sym.Core.Const
-    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || okOut.[0] = 0 then
+    if envCnt < 0 || envCnt > envH.Length || envCnt > envV.Length || nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || okOut.[0] = 0 then
         okOut.[0] <- 0
         0
     else
@@ -1109,7 +1184,7 @@ let rec pkEvalClosedIntEnv (nid: int) (envH: int array) (envV: int array) (envCn
                 while ei >= 0 && foundIdx < 0 do
                     if envH.[ei] = vh then foundIdx <- ei
                     ei <- ei - 1
-                if foundIdx >= 0 then
+                if foundIdx >= 0 && foundIdx < envV.Length then
                     let vv = envV.[foundIdx]
                     if not (pkMagnitudeWithin vv PK_SAFE_SUM) then
                         okOut.[0] <- 0
@@ -1207,8 +1282,9 @@ let rec pkEvalClosedIntEnv (nid: int) (envH: int array) (envV: int array) (envCn
             okOut.[0] <- 0
             0
 
+/// @spec-rule: rule.index.required@0062
 let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (okOut: int array) (depth: int) : bool =
-    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || okOut.[0] = 0 then
+    if envCnt < 0 || envCnt > envH.Length || envCnt > envV.Length || nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || okOut.[0] = 0 then
         okOut.[0] <- 0
         false
     else
@@ -1233,7 +1309,7 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
                     false
                 elif (step > 0 && loV > hiV) || (step < 0 && loV < hiV) then
                     true
-                elif not (pkMagnitudeWithin loV PK_SAFE_LIM && pkMagnitudeWithin hiV PK_SAFE_LIM && pkMagnitudeWithin step PK_SAFE_LIM) then
+                elif envCnt >= 1152921504606846975 || not (pkMagnitudeWithin loV PK_SAFE_LIM && pkMagnitudeWithin hiV PK_SAFE_LIM && pkMagnitudeWithin step PK_SAFE_LIM) then
                     okOut.[0] <- 0
                     false
                 else
@@ -1242,18 +1318,18 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
                     let values = if envCnt < envV.Length then envV else Array.zeroCreate (envCnt + 1)
                     if envCnt = envH.Length || envCnt = envV.Length then
                         let mutable i = 0
-                        while i < envCnt do
+                        while i < envCnt && i < keys.Length && i < values.Length do
                             keys.[i] <- envH.[i]
                             values.[i] <- envV.[i]
                             i <- i + 1
-                    keys.[envCnt] <- vh
+                    if envCnt >= 0 && envCnt < keys.Length then keys.[envCnt] <- vh else okOut.[0] <- 0
                     let mutable cur = loV
                     let mutable allOk = true
                     while ((step > 0 && cur <= hiV) || (step < 0 && cur >= hiV)) && allOk && okOut.[0] <> 0 do
-                        values.[envCnt] <- cur
+                        if envCnt >= 0 && envCnt < values.Length then values.[envCnt] <- cur else okOut.[0] <- 0
                         allOk <- pkEvalClosedBoolEnv ast.F4.[o].Idx keys values (envCnt + 1) src tok ast sym st okOut (depth + 1)
                         cur <- cur + step
-                    allOk
+                    allOk && okOut.[0] <> 0
             else
                 okOut.[0] <- 0
                 false

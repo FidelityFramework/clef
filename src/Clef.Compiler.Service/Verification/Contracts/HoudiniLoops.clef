@@ -37,6 +37,97 @@ open Clef.Compiler.Service.Verification.Contracts.DefinednessAndEnsures
 // body preservation (silently dropping any non-inductive candidate).
 // =========================================================================
 
+/// Enclose all possible integer results without assuming a branch. Each
+/// leaf needs its own overflow check. An unsupported arm loses the join.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.projection@0239
+let rec ccStepBounds (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (outB: int array) (fuel: int) : bool =
+    require (fuel >= 0 && outB.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    decreases fuel
+    if fuel = 0 || nid < 0 || nid >= ast.Kind.Length || ast.StorageEffects.[nid] >>> STORAGE_WRITE_SHIFT <> 0 then false
+    elif ast.Kind.[nid] = NodeKind.If then
+        let l : int array = Array.zeroCreate 8
+        let r : int array = Array.zeroCreate 8
+        if ast.Ty.[nid].Idx <> int PrimType.Int ||
+           not (ccStepBounds ast.F2.[nid].Idx src tok ast fEnv relEnv fMeta l (fuel - 1)) ||
+           not (ccStepBounds ast.F3.[nid].Idx src tok ast fEnv relEnv fMeta r (fuel - 1)) then false
+        else
+            if l.[abSlot ArithBoundSlot.HasLo] <> 0 && r.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                outB.[abSlot ArithBoundSlot.Lo] <- min l.[abSlot ArithBoundSlot.Lo] r.[abSlot ArithBoundSlot.Lo]
+            if l.[abSlot ArithBoundSlot.HasHi] <> 0 && r.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                outB.[abSlot ArithBoundSlot.HasHi] <- 1
+                outB.[abSlot ArithBoundSlot.Hi] <- max l.[abSlot ArithBoundSlot.Hi] r.[abSlot ArithBoundSlot.Hi]
+            true
+    else
+        ccEvalArith nid src tok ast fEnv fMeta fMeta fMeta 0 outB 0
+        not (ccExprHasArithOp nid ast 0) || ccIsRuntimeArithSafe nid src tok ast fEnv relEnv fMeta 0
+
+/// A frame on a borrowed location needs a fixed address. Only a direct
+/// field or constant subscript of an immutable root has that property here.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+let ccFrameRoot (table: PhgValueTable) (key: int) : int =
+    let row = phgValueRow table key
+    if row < 0 || row + 3 >= table.Rows.Length || table.Rows.[row + 1] <> 0 then 0
+    elif table.Rows.[row] = -23 then table.Rows.[row + 2]
+    elif table.Rows.[row] <> -22 then 0
+    else
+        let mutable root = table.Rows.[row + 2]
+        let mutable prev = phgValueRow table root
+        let mutable endRow = row
+        while prev >= 0 && prev < endRow && prev + 3 < table.Rows.Length && table.Rows.[prev] = -21 && table.Rows.[prev + 1] = 0 do
+            decreases endRow
+            root <- table.Rows.[prev + 2]
+            endRow <- prev
+            prev <- phgValueRow table root
+        if endRow < row then root else 0
+
+/// Join the entry interval with every possible store, including callees and
+/// alternate paths. Save just that consequence, never the input relation.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.evidence@0239
+let ccLoopFrame (witness: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) : int array =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    let n = witness - 1
+    let count = fMeta.[fmSlot FMetaSlot.VarCnt]
+    let fv = fEnv.Var
+    if n < 0 || n >= ast.Kind.Length || ast.Kind.[n] <> NodeKind.Int || ast.Ty.[n].Idx <> int PrimType.Int ||
+       count <= 0 || count > fv.Hash.Length || fEnv.Raw.[feSlot FeRegion.Ovf] <> 0 then Array.zeroCreate 0
+    else
+        let floor = parseIntVal src tok ast.F1.[n].Idx
+        let saved : int array = Array.zeroCreate (max 0 (count * 2))
+        let mutable i = 0
+        while i < count do
+            invariant (0 <= i && i <= count)
+            decreases (count - i)
+            let key = fv.Hash.[i]
+            if key < 0 && feHasLo fv i <> 0 then
+                let root = ccFrameRoot ast.Values.[0] key
+                if root > 0 && not (feIsMutHash fEnv fMeta root) && not (feIsAnyTargetRef fEnv root) then
+                    saved.[2 * i] <- key
+                    saved.[2 * i + 1] <- min floor fv.Lo.[i]
+            i <- i + 1
+        saved
+
+/// Reinstate index incidence along with the bound, so that a later store
+/// inside the body or after exit invalidates the restored premise too.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.evidence@0239
+let ccApplyLoopFrame (saved: int array) (site: int) (witness: int) (ast: AstSoA) (sym: SymStore) (fEnv: FEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    let mutable i = 0
+    while i + 1 < saved.Length do
+        decreases (saved.Length - i)
+        let key = saved.[i]
+        let row = phgValueRow ast.Values.[0] key
+        let data = ast.Values.[0].Rows
+        if key <> 0 && row >= 0 && row + 3 < data.Length then
+            feAddLo fEnv fMeta key saved.[i + 1]
+            let fi = feFind fEnv fMeta key
+            if fi >= 0 then
+                if data.[row] = -23 then
+                    fEnv.Var.EqBase.[fi] <- -2
+                    feRecordIdxMeta fEnv key data.[row + 2] (int IdxKeyKind.Const) data.[row + 3] 0
+                phgRecord sym.Journal PhgInference.LoopFrame site (witness - 1) key saved.[i + 1]
+        i <- i + 2
+
 // Initial scratch reservations. PHG incidence counts determine actual sizes.
 let literal CC_SYNTH_MAX_VARS = 64
 let literal CC_SYNTH_MAX_CANDS = 512
@@ -298,9 +389,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                 let rB : int array = Array.zeroCreate 8
                 let mayWrite = (ast.StorageEffects.[rhsN] >>> STORAGE_WRITE_SHIFT) <> 0
                 if mayWrite then ccHavocAssigned rhsN src tok ast ex sym fEnv relEnv fMeta ccPool 0
-                else ccEvalArith rhsN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
-                // Mandatory 64-bit signed-integer overflow guard (blocks `i + 4` overflow under `i < arr.Length`!)
-                let rhsSafe = not mayWrite && (not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0)
+                let rhsSafe = not mayWrite && ccStepBounds rhsN src tok ast fEnv relEnv fMeta rB ast.Kind.Length
                 let rLim = ccClampCnt fMeta.[fmSlot FMetaSlot.RelCnt] (feTblCap relEnv.EdgeTbl)
                 let svRhs : int array = Array.zeroCreate rLim
                 let svOff : int array = Array.zeroCreate rLim
@@ -587,7 +676,26 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (asgnV: int array) (asgnCnt:
             let totC = if cCntBox.[0] >= 0 && cCntBox.[0] <= cVarH.Length && cCntBox.[0] <= cKind.Length && cCntBox.[0] <= cVal.Length && cCntBox.[0] <= cOff.Length && cCntBox.[0] <= cAct.Length then cCntBox.[0] else 0
             if totC = 0 then 0
             else
-                // 4. Houdini fixed-point inductive-step verification (<= totC rounds; 100% sound by construction!)
+                // A scalar induction is defined on the assigned binders plus
+                // stable parameters. Never inject a changing external value
+                // as a premise of its own preservation proof.
+                // @spec-rule: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+                let writes = (ast.StorageEffects.[condN] ||| ast.StorageEffects.[bodyN]) >>> STORAGE_WRITE_SHIFT
+                let mutCount = fMeta.[fmSlot FMetaSlot.MutCnt]
+                let complete = (fEnv.Raw.[feSlot FeRegion.Ovf] &&& int FeOvfBit.Mut) = 0
+                let mutable ci = 0
+                while ci < totC do
+                    invariant (0 <= ci && ci <= totC)
+                    decreases (totC - ci)
+                    if cKind.[ci] = 3 then
+                        let lhs = cVarH.[ci]
+                        let rhs = cVal.[ci]
+                        if not complete || mutCount < 0 || mutCount > fEnv.Mut.Length ||
+                           not (ccSynthHashInSet lhs asgnV asgnCnt || pkStableProjection ast.Values.[0] lhs writes fEnv.Mut mutCount ast.Values.[0].Rows.Length) ||
+                           not (ccSynthHashInSet rhs asgnV asgnCnt || pkStableProjection ast.Values.[0] rhs writes fEnv.Mut mutCount ast.Values.[0].Rows.Length) then
+                            cAct.[ci] <- 0
+                    ci <- ci + 1
+                // Houdini fixed-point inductive-step verification.
                 // Havoc loop body ONCE directly into `(fEnv, relEnv, fMeta)` and snapshot `spPostHav` so rounds 1..n
                 // reuse it and `ccPoolPop spPostHav` leaves the caller ALREADY in the exact post-havoc state!
                 ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
@@ -926,7 +1034,7 @@ let rec ccVerifyWhileInvPathSplit (predN: int) (stmts: int array) (sIdx: int) (s
             else
                 // Branch 1: `cN = true`
                 ccAssumePred cN true src tok ast ex sym st fEnv relEnv fMeta emptyV emptyV 0 0
-                let tDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+                let tDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
                 let okT =
                     if tDead then true
                     elif not (ccSynthStepBody tN emptyV 0 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then false
@@ -936,7 +1044,7 @@ let rec ccVerifyWhileInvPathSplit (predN: int) (stmts: int array) (sIdx: int) (s
                     // Branch 2: `cN = false`
                     ccPoolRestore ccPool spB fEnv relEnv fMeta
                     ccAssumePred cN false src tok ast ex sym st fEnv relEnv fMeta emptyV emptyV 0 0
-                    let eDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+                    let eDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
                     okE <-
                         if eDead then true
                         elif eN >= 0 && not (ccSynthStepBody eN emptyV 0 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then false

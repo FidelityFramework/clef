@@ -1173,8 +1173,8 @@ let rec ccAnfWalkFn
                     let unfoldedN = ccAnfUnfoldExpr predN emptyH emptyH 0 rlTbl curRl src tok ast ex sym st synthCtr budget 0
                     if budget.[0] < 0 || unfoldedN < 0 then
                         ccReportDiagAt "CCS8488 [KernelProofRejected]: dynamic check ANF unfolding exhausted AST arena capacity or recursive inlining depth" tok ast nid (int DiagKind.KernelRejected) sym st
-                    else
-                        ast.F5.[o] <- unfoldedN + 1
+                    elif not (phgRuntimeGuard ast o unfoldedN) then
+                        ccReportDiagAt "CCS8488 [KernelProofRejected]: dynamic check expansion lost its predicate or obligation" tok ast nid (int DiagKind.KernelRejected) sym st
             ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
             ccAnfWalkFn ast.F4.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
         | NodeKind.If ->
@@ -1712,13 +1712,13 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
             ccCheckExpr predN (mdn + 1) false ensList 0 src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool phgHdr phgObs phgCts 0
             let outc = ccEvalPred predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool emptyP emptyA 0 0
             if outc = (int ProofOutcome.Proved) then
-                let _ = phgAddContract phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
-                ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
+                let accepted = phgAddContract ast phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+                if ccPublished accepted st then ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
             elif outc = (int ProofOutcome.Refuted) then
-                let _ = phgAddContract phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
+                let _ = phgAddContract ast phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
                 ccReportDiag "CCS8482 [ContractRefuted]: top-level prove assertion refuted" st
             else
-                let _ = phgAddContract phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
+                let _ = phgAddContract ast phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
                 ccReportDiag "CCS8483 [ContractUnsettled]: top-level prove assertion could not be discharged statically" st
         mdi <- mdi + 1
     ccFlushSat ccPool modFEnv modRelEnv
@@ -1817,10 +1817,11 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                 ccCheckDefinedness bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0
                 let pov = ccEvalPred bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                 if pov = (int ProofOutcome.Proved) then
-                    let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+                    let accepted = phgAddContract ast phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+                    let _ = ccPublished accepted st
                     ()
                 elif pov = (int ProofOutcome.Refuted) then
-                    let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
+                    let _ = phgAddContract ast phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
                     if (flags &&& (int FnFlag.CsLaw)) <> 0 then
                         ccReportDiagAt "CCS8510 [CarriedLawFailed]: carried closed-set prove law was refuted for a member type" tok ast dn (int DiagKind.CsLawFailed) sym st
                     else
@@ -1828,13 +1829,13 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                 else
                     if not (ccIsDeferredLawSchemaPred bodyN (dn + 1) src tok ast ex sym fEnv fMeta) then
                         if (flags &&& (int FnFlag.CsLaw)) <> 0 then
-                            let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
+                            let _ = phgAddContract ast phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
                             ccReportDiagAt "CCS8510 [CarriedLawFailed]: carried closed-set prove law could not be discharged statically for a member type" tok ast dn (int DiagKind.CsLawFailed) sym st
                         elif ccTryFindCounterexample (dn + 1) bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 then
-                            let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Falsifiable) 0 (-1)
+                            let _ = phgAddContract ast phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Falsifiable) 0 (-1)
                             ccReportDiagAt "CCS8483 [ContractFalsifiable]: prove declaration body is falsifiable (concrete counterexample exists)" tok ast dn (int DiagKind.ContractFalsifiable) sym st
                         else
-                            let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
+                            let _ = phgAddContract ast phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
                             ccReportDiagAt "CCS8483 [ContractUnsettled]: prove declaration body could not be discharged statically" tok ast dn (int DiagKind.ProofUnsettled) sym st
             // Wave 3 (T1-C): Index 100%-proved unconditional equality `prove` lemmas into `ccPool`'s `modRwTable`!
             if (int ast.Kind.[dn]) = (int NodeKind.DeclProve) && (flags &&& (int FnFlag.LawSchema)) = 0 && cCnts.[ccntSlot ClauseCntSlot.Req] = 0 && pCnt >= 0 && (st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]) = errBeforeFn then
@@ -1852,7 +1853,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
             ccFlushSat ccPool fEnv relEnv
         fi <- fi + 1
     if st.[(stSlotIdx StateSlot.SigCnt)] > 0 then
-        ccCheckSignatureSubtyping src tok ast ex sym st fEnv relEnv fMeta ccPool
+        ccCheckSignatureSubtyping src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool
         ccFlushSat ccPool fEnv relEnv
     ccCondCommitModeShifts src tok ast ex sym st ccPool phgHdr phgObs
     if commit && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
@@ -1876,8 +1877,10 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
 
 /// Run full RFC 0004 contract verification & symbolic obligation discharge over all functions in the module.
 /// Zero-allocation O(1) fast-path skip on contract-free & obligation-free modules (Sin #6)!
+/// @spec-rule: rule.saturation.projection@0239, rule.contract.total@0032
 let checkContractsFor (commit: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
-    if phgHdr.[(phgHdrSlot PhgHdrSlot.HasContracts)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] = 0 && st.[(stSlotIdx StateSlot.SigCnt)] = 0 && sym.Raw.[(symSlot SymRegion.RfnCnt)] = 0 && not (ccHasAnyTypeInvariant sym st) then
+    if st.[stSlotIdx StateSlot.ErrCnt] <> 0 then ()
+    elif phgHdr.[(phgHdrSlot PhgHdrSlot.HasContracts)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] = 0 && st.[(stSlotIdx StateSlot.SigCnt)] = 0 && sym.Raw.[(symSlot SymRegion.RfnCnt)] = 0 && not (ccHasAnyTypeInvariant sym st) then
         ()
     else
         checkContractsSlow commit src tok ast ex sym st phgHdr phgObs phgCts

@@ -210,6 +210,7 @@ let csCoeffectTokExpanded (patN: int) (src: int array) (tok: TokenSoA) (ast: Ast
 
 /// Validate pattern atoms of `type-pat` against §4.1.2 (tuple arity, no `_`/`^ident`, no bare unconstrained `'U`,
 /// constrained type abbreviations enforced via §3.3.1 on reachable rows `rIn`, symmetric outer-parametric invariance against scrutinee universe). Returns false on violation.
+/// @spec-rule: rule.index.required@0062
 let rec csValidateTypePat (patN: int) (ownerKind: CsOwnerKind) (ownerId: int) (scrutTpIdx: int) (scrutStart: int) (scrutCnt: int) (constrainedMask: int) (unconstrainedMask: int) (tpStart: int) (tpCnt: int) (rowTys: int array) (rowCnt: int) (rIn: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : bool =
     require (0 <= depth && depth <= 32 && tpCnt >= 0 && tpCnt <= CS_MAX_TP && rowCnt >= 0 && rowTys.Length >= rowCnt * CS_MAX_TP)
     decreases (32 - depth)
@@ -286,7 +287,7 @@ let rec csValidateTypePat (patN: int) (ownerKind: CsOwnerKind) (ownerId: int) (s
                     let bt = csBareTyparTok expPat src tok ast
                     if bt >= 0 then
                         let aIdx = csFindTpIdx tpStart tpCnt src sym (tokStart tok bt) (tokLen tok bt)
-                        if aIdx < 0 || aIdx >= 64 || (constrainedMask &&& (1 <<< aIdx)) = 0 then
+                        if aIdx < 0 || aIdx >= CS_MAX_TP || scrutTpIdx < 0 || scrutTpIdx >= CS_MAX_TP || rowCnt > CS_MAX_ROWS || (constrainedMask &&& (1 <<< aIdx)) = 0 then
                             // §4.1.2: bare unconstrained `'U` or unbound typar forbidden -> CCS8511
                             csRecordDiag (tokStart tok bt) (tokLen tok bt) (int DiagKind.CsInvalidMember) sym st
                             false
@@ -294,7 +295,7 @@ let rec csValidateTypePat (patN: int) (ownerKind: CsOwnerKind) (ownerId: int) (s
                             // Check outer-parametric invariance across `(rowTy[aIdx], rowTy[scrutTpIdx])` on reachable rows `rIn`
                             let mutable ok = abbrevOk
                             let mutable r = 0
-                            while r < rowCnt && ok do
+                            while r < rowCnt && r < CS_MAX_ROWS && ok do
                                 invariant (0 <= r && r <= rowCnt)
                                 decreases (rowCnt - r)
                                 if phgBitsetTest rIn r <> 0 then
@@ -652,6 +653,7 @@ let rec csCollectExprMatchTpMask (nid: int) (tpStart: int) (tpCnt: int) (src: in
 
 /// Canonical structural hash of a type AST node (pure nominal name bytes + structure, normalizing `Option`/`option`/`NK_TY_OPT`,
 /// `array`/`[]`/`NK_TY_ARR`, `isStruct` on `NK_TY_TUP`, and expanding type abbreviations capture-free; ZERO arena slot indices, §6.3!).
+/// @spec-rule: rule.index.required@0062
 let rec csTypeAstHashRec (tyN: int) (envOffs: int array) (envLens: int array) (envArgs: int array) (envPrevS: int array) (envPrevE: int array) (envScope: int array) (fStart: int) (fEnd: int) (envTop: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : int =
     require (0 <= depth && depth <= 32 && envOffs.Length >= 128 && envLens.Length >= 128 && envArgs.Length >= 128 && envPrevS.Length >= 128 && envPrevE.Length >= 128 && envScope.Length >= 128 && 0 <= fStart && fStart <= fEnd && fEnd <= 128 && 0 <= envTop && envTop <= 128)
     decreases (32 - depth)
@@ -684,7 +686,7 @@ let rec csTypeAstHashRec (tyN: int) (envOffs: int array) (envLens: int array) (e
                     decreases (fEnd - ei)
                     if bytesEq src envOffs.[ei] envLens.[ei] src bOff bLen then boundIdx <- ei
                     ei <- ei + 1
-                if boundIdx >= 0 then
+                if boundIdx >= 0 && boundIdx < 128 then
                     let psH = envPrevS.[boundIdx]
                     let peH = envPrevE.[boundIdx]
                     if 0 <= psH && psH <= peH && peH <= 128 then
@@ -1406,6 +1408,7 @@ let csPushNestedMatchChildren (curN: int) (qTopIn: int) (qStack: int array) (qKi
 /// inheriting exact `\hat{R}_r = \hat{R}_r^{sel} ∪ Δ_{incomp}(r)` and row-restricted `worldMask`!
 /// @spec-rule: rule.type.not-inspected-at-run-time@0023, rule.type-match.compile-time-only@0150, rule.type-match.constrained-scrutinee@0150, rule.type-match.exhaustive@0150, rule.type-match.no-dead-arm@0150, rule.type-match.overlap-gluing@0150, rule.type-match.refinement@0150, rule.type-match.no-coeffect-dispatch@0166, rule.type-match.static-guard@0166, rule.type-match.multi-typar-scrutinee@0210
 /// @spec-diag: CLEF4003@0150, CLEF4004@0150, CLEF4005@0150, CLEF4006@0150, CLEF4007@0166
+/// @spec-rule: rule.index.required@0062
 let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCnt: int) (hasParentSpace: bool) (pRowTys: int array) (pRowCnt: int) (pRIn: int array) (pWorldMask: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 17)
     decreases (17 - depth)
@@ -1421,7 +1424,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
         let mTok = ast.F5.[o]
         let mOff = if mTok >= 0 then tokStart tok mTok else 0
         let mLen = if mTok >= 0 then tokLen tok mTok else 5
-        if depth > 16 || tpCnt > CS_MAX_TP || armCnt > CS_MAX_ARMS ||
+        if pRowTys.Length < CS_MAX_ROWS * CS_MAX_TP || depth > 16 || tpCnt > CS_MAX_TP || armCnt > CS_MAX_ARMS ||
            (hasParentSpace && (pRowCnt < 0 || pRowCnt > CS_MAX_ROWS || pRowCnt > pWorldMask.Length)) then
             csRecordDiag mOff mLen (int DiagKind.CsResourceBudget) sym st
         else
@@ -1455,7 +1458,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                 si <- si + 1
             if scrutOk && armCnt > 0 && tpCnt > 0 then
                 // 3. Build or inherit finite instantiation space rows (factorizing independent unscrutinized phantoms, §5.5.4)
-                let rowTys : int array = if hasParentSpace then pRowTys else Array.zeroCreate (CS_MAX_ROWS * CS_MAX_TP)
+                let rowTys : int array = pRowTys
                 let rIn : int array = Array.zeroCreate CS_UNIV_WORDS
                 let worldMask : int array = Array.zeroCreate CS_MAX_ROWS
                 let mutable rowCnt = if hasParentSpace then pRowCnt else 1
@@ -1533,7 +1536,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                     let offs : int array = Array.zeroCreate CS_MAX_TP
                     let lens : int array = Array.zeroCreate CS_MAX_TP
                     let mutable t = 0
-                    while t < tpCnt do
+                    while t < tpCnt && t < CS_MAX_TP do
                         invariant (0 <= t)
                         decreases (tpCnt - t)
                         offs.[t] <- _sTParam.Off.[tpStart + t]
@@ -1554,11 +1557,11 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         let curTp = topo.[ti]
                         let mutable nextCnt = 0
                         let mutable r = 0
-                        while r < rowCnt && not budgetExceeded do
+                        while r < rowCnt && r < CS_MAX_ROWS && not budgetExceeded do
                             invariant (0 <= r)
                             decreases (rowCnt - r)
                             let mutable k = 0
-                            while k < tpCnt do
+                            while k < tpCnt && k < CS_MAX_TP do
                                 invariant (0 <= k)
                                 decreases (tpCnt - k)
                                 curRowSlice.[k] <- rowTys.[r * CS_MAX_TP + k]
@@ -1643,7 +1646,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         rowCnt <- nextCnt
                         let copyLim = rowCnt * CS_MAX_TP
                         let mutable cp = 0
-                        while cp < copyLim && cp < nextRows.Length do
+                        while cp < copyLim && cp < nextRows.Length && cp < rowTys.Length do
                             invariant (0 <= cp)
                             decreases (copyLim - cp)
                             rowTys.[cp] <- nextRows.[cp]
@@ -1661,7 +1664,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                             decreases (rowCnt - u)
                             let mutable rh = 2166136261
                             let mutable t2 = 0
-                            while t2 < tpCnt do
+                            while t2 < tpCnt && t2 < CS_MAX_TP do
                                 invariant (0 <= t2)
                                 decreases (tpCnt - t2)
                                 let mN = rowTys.[u * CS_MAX_TP + t2]
@@ -1726,7 +1729,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                             decreases (rowCnt - u)
                             if phgBitsetTest rIn u <> 0 then
                                 let mutable k = 0
-                                while k < tpCnt do
+                                while k < tpCnt && k < CS_MAX_TP do
                                     invariant (0 <= k)
                                     decreases (tpCnt - k)
                                     rowSlice.[k] <- rowTys.[u * CS_MAX_TP + k]
@@ -3237,6 +3240,7 @@ let csBuildFactorizedWitnessRows (ownerKind: CsOwnerKind) (ownerId: int) (bodyN:
         else rowCnt
 
 /// Recursively scan a template declaration body for top-level `NK_TYPE_MATCH` nodes and validate each at definition site!
+/// @spec-rule: rule.index.required@0062
 let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 64)
     decreases (64 - depth)
@@ -3247,9 +3251,9 @@ let rec csScanTypeMatchesInBody (nid: int) (ownerKind: CsOwnerKind) (ownerId: in
             let o = nid
             let k = (int ast.Kind.[o])
             if k = (int NodeKind.TypeMatch) then
-                let emptyRows : int array = Array.zeroCreate 1
+                let rows : int array = Array.zeroCreate (CS_MAX_ROWS * CS_MAX_TP)
                 let emptyBits : int array = Array.zeroCreate 1
-                csCheckTypeMatchDefSite nid ownerKind ownerId tpStart tpCnt false emptyRows 0 emptyBits emptyBits src tok ast ex sym st 0
+                csCheckTypeMatchDefSite nid ownerKind ownerId tpStart tpCnt false rows 0 emptyBits emptyBits src tok ast ex sym st 0
             else
                 match toNodeKind (k) with
                 | NodeKind.Block ->

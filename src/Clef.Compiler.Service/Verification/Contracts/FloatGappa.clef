@@ -39,7 +39,7 @@ prove cc_ieee754_half_ulp_envelope () =
     ensure (CC_ATTO_CAP = 1000000000000000 && CC_ATTO_SCALE_PER_LRA = 1000000000000 && CC_FLOAT_ERR_MAG_CAP = 1000000000000 && 112 * 1048576 < CC_ATTO_CAP)
 
 /// Parse a float literal token `t` (decimal OR scientific notation `1e-15`, `2.5e-14`) into `outA.[0..3]`:
-///   outA.[0] = ok (1/0)
+///   outA.[0] = the signed LRA value in slot 3 is present (1/0)
 ///   outA.[1] = unsigned magnitude in 10^-18 atto-units (if |v| <= 1.0, else -1)
 ///   outA.[2] = isExactDyadic (1 iff exact IEEE-754 binary64 with 0 representation error, 0 otherwise)
 ///   outA.[3] = signed LRA_SCALE (10^6) value (when exact within LRA_SCALE, else 0)
@@ -163,7 +163,7 @@ let ccParseFloatAtto (src: int array) (tok: TokenSoA) (t: int) (outA: int array)
                     if (mant % p5) = 0 then isDyadic <- 1
                 if not lraOk && attoV < 0 then false
                 else
-                    outA.[0] <- 1
+                    outA.[0] <- if lraOk then 1 else 0
                     outA.[1] <- attoV
                     outA.[2] <- isDyadic
                     outA.[3] <- lraV
@@ -188,7 +188,7 @@ let ccParseFloatAttoNode (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
             let hasLra = (flags &&& 64) <> 0
             if not hasAtto && not hasLra then false
             else
-                outA.[0] <- 1
+                outA.[0] <- if hasLra then 1 else 0
                 outA.[1] <- if hasAtto then ast.F5.[o] else -1
                 outA.[2] <- if (flags &&& 8) <> 0 then 1 else 0
                 outA.[3] <- if hasLra then ast.F2.[o].Idx else 0
@@ -228,7 +228,7 @@ let rec ccFloatPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Float) then
             let fa : int array = Array.zeroCreate 4
-            if ccParseFloatAttoNode o src tok ast fa && pkMagnitudeWithin fa.[3] 1000000000 then
+            if ccParseFloatAttoNode o src tok ast fa && fa.[0] = 1 && pkMagnitudeWithin fa.[3] 1000000000 then
                 ccPolyAddTerm terms cntBox fa.[3] 0 0 0
             else false
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
@@ -346,7 +346,7 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Float) then
             let fa : int array = Array.zeroCreate 4
-            if not (ccParseFloatAttoNode o src tok ast fa) then false
+            if not (ccParseFloatAttoNode o src tok ast fa) || fa.[0] <> 1 then false
             else
                 let v = fa.[3]
                 if not (pkMagnitudeWithin v CC_FLOAT_ERR_MAG_CAP) then false
@@ -612,7 +612,8 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && subCnt >= 0 && 0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
     outA.Valid <- 0; outA.Lo <- 0; outA.Hi <- 0; outA.Remainder <- 0; outA.Count <- 0; outA.Dyadic <- 0
-    if nid < 0 || depth = ast.Kind.Length then false
+    if nid < 0 || nid >= ast.Kind.Length || depth = ast.Kind.Length ||
+       ast.Ty.[nid].Idx <> int PrimType.Float || phgMayWrite ast nid then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -620,6 +621,21 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
         if k = (int NodeKind.Float) then
             let fa : int array = Array.zeroCreate 4
             if not (ccParseFloatAttoNode o src tok ast fa) then false
+            elif fa.[0] = 0 then
+                // A magnitude in atto-units is not a signed LRA value.
+                // Enclose both signs, including any truncated fractional unit.
+                // @spec-rule: rule.literal.float-rounded@0107, rule.saturation.identity@0239
+                if fa.[1] < 0 || fa.[1] > 1000000000000000000 then false
+                else
+                    let hi = fa.[1] / CC_ATTO_SCALE_PER_LRA + 1
+                    let err = ccFloatHalfUlpAtto hi
+                    if err < 0 then false
+                    else
+                        outA.Valid <- 1
+                        outA.Lo <- 0 - hi
+                        outA.Hi <- hi
+                        outA.Remainder <- err
+                        true
             else
                 let v = fa.[3]
                 if not (pkMagnitudeWithin v CC_FLOAT_ERR_MAG_CAP) then false
@@ -788,7 +804,11 @@ let ccEvalFloatErrorBound (aN: int) (bN: int) (epsN: int) (isStrict: bool) (src:
             if not (ccEvalFloatAffineNode aN src tok ast ex fEnv fMeta subParamH subArgNode subCnt aAff 0) then (int ProofOutcome.Unsettled)
             elif not (ccEvalFloatAffineNode bN src tok ast ex fEnv fMeta subParamH subArgNode subCnt bAff 0) then (int ProofOutcome.Unsettled)
             else
-                let realEq = ccFloatPolyEqual aN bN src tok ast ex subParamH subArgNode subCnt
+                // Matching finite, write-free operations have the same
+                // rounded value even if a coefficient is below LRA resolution.
+                let key = ccSymbolicValue aN src tok ast ex subParamH subArgNode subCnt 0
+                let identical = key <> 0 && key = ccSymbolicValue bN src tok ast ex subParamH subArgNode subCnt 0
+                let realEq = identical || ccFloatPolyEqual aN bN src tok ast ex subParamH subArgNode subCnt
                 let mutable realGapAtto = 0
                 let mutable gapOk = true
                 if not realEq then
@@ -825,9 +845,49 @@ let ccEvalFloatErrorBound (aN: int) (bN: int) (epsN: int) (isStrict: bool) (src:
                     let affErr = if okAff then ccAffTotalErrAtto diffAff else -1
                     if affErr < 0 then (int ProofOutcome.Unsettled)
                     else
-                        let totErr = realGapAtto + affErr
+                        let totErr = if identical then 0 else realGapAtto + affErr
                         if isStrict then
-                            if totErr < epsAtto then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
+                            // Both the final subtraction and the tolerance
+                            // can round into the same binary64 value.
+                            let margin = 2 * (1 + (epsAtto >>> 52))
+                            if (totErr = 0 && epsAtto > 0) || totErr + margin < epsAtto then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
                         else
                             if totErr <= epsAtto then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
+
+/// A calculation has no enclosing comparison node. Preserve the original
+/// expression order, including across local aliases. A scaled decimal point
+/// alone cannot establish exactness at a representation boundary.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.arithmetic.not-fused@0108, rule.standing.unknown-not-reported-otherwise@0009
+let ccRoundedStep (lhs: int) (rhs: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let a = ccFormulaNode lhs src tok ast fEnv fMeta 0
+    let b = ccFormulaNode rhs src tok ast fEnv fMeta 0
+    if a < 0 || b < 0 || a >= ast.Kind.Length || b >= ast.Kind.Length ||
+       not (isFloatTy ast.Ty.[a].Idx && isFloatTy ast.Ty.[b].Idx) || phgMayWrite ast a || phgMayWrite ast b then
+        int ProofOutcome.Unsettled
+    elif op = int TokenKind.Le && ast.Kind.[a] = NodeKind.Call && ast.F4.[a].Idx = int CallKind.Abs &&
+         ast.F3.[a].Idx = 1 && ast.Kind.[b] = NodeKind.Float then
+        let pos = phgValueArgs ast a
+        let delta = if pos >= 0 && pos < ex.Length then ex.[pos] else -1
+        if delta >= 0 && delta < ast.Kind.Length && ast.Kind.[delta] = NodeKind.Binop && ast.F1.[delta].Idx = int TokenKind.Minus then
+            ccEvalFloatErrorBound ast.F2.[delta].Idx ast.F3.[delta].Idx b false src tok ast ex fEnv fMeta fMeta fMeta 0
+        else int ProofOutcome.Unsettled
+    else
+        let l : int array = Array.zeroCreate 5
+        let r : int array = Array.zeroCreate 5
+        if not (ccEvalFloatErrNode a src tok ast ex fEnv fMeta fMeta fMeta 0 l 0 &&
+                ccEvalFloatErrNode b src tok ast ex fEnv fMeta fMeta fMeta 0 r 0) then int ProofOutcome.Unsettled
+        elif ast.Kind.[a] = NodeKind.Var && ast.Kind.[b] = NodeKind.Var then
+            let left : int array = Array.zeroCreate 8
+            let right : int array = Array.zeroCreate 8
+            ccEvalFloat a src tok ast ex fEnv fMeta fMeta fMeta 0 left 0
+            ccEvalFloat b src tok ast ex fEnv fMeta fMeta fMeta 0 right 0
+            ccEvalFloatCmp op left right relEnv fMeta
+        elif l.[feErrSlot FloatErrSlot.IsExactDyadic] <> 0 && r.[feErrSlot FloatErrSlot.IsExactDyadic] <> 0 &&
+             l.[feErrSlot FloatErrSlot.ErrAtto] = 0 && r.[feErrSlot FloatErrSlot.ErrAtto] = 0 then
+            let x = l.[feErrSlot FloatErrSlot.LoLra]
+            let y = r.[feErrSlot FloatErrSlot.LoLra]
+            if x <> l.[feErrSlot FloatErrSlot.HiLra] || y <> r.[feErrSlot FloatErrSlot.HiLra] then int ProofOutcome.Unsettled
+            else pkOrderConclusion op (if x < y then 1 elif x = y then 2 else 4)
+        else int ProofOutcome.Unsettled
 

@@ -40,8 +40,8 @@ let literal CC_POLYBOX_BISECT_STEPS = 26
 
 /// Closed-form quadratic/SOS checker for `float` degree-<=2 inequalities (`<=`, `<`, `>=`, `>`) over exact `LRA_SCALE`.
 /// Handles zero-slack global tangent boundaries like `x * (1.0 - x) <= 0.25` and `x * x - x >= -0.25` in all 4 orientations (Sin #9).
-let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
-    require (subCnt >= 0)
+let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (margin: int) : int =
+    require (subCnt >= 0 && margin > 0 && margin <= 10000)
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved)
     if (op <> (int TokenKind.Ge) && op <> (int TokenKind.Gt) && op <> (int TokenKind.Le) && op <> (int TokenKind.Lt)) ||
        (not (ccExprHasMul lN ast 0) && not (ccExprHasMul rN ast 0)) then
@@ -112,7 +112,8 @@ let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
                                         elif h3 <> v1 then
                                             nVars <- 3
                     i <- i + 1
-                if not safe then (int ProofOutcome.Unsettled)
+                c0 <- c0 - margin
+                if not safe || not (pkMagnitudeWithin c0 CC_FQUAD_COEFF_LIM) then (int ProofOutcome.Unsettled)
                 elif allPureSqNonNeg && c0 >= 0 then
                     if not isStrict || c0 > 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
                 elif nVars = 1 then
@@ -167,19 +168,25 @@ let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
                         let g2 = pkGcd (pkAbs c) (pkAbs d)
                         let g3 = pkGcd (pkAbs e) (pkAbs c0)
                         let gAll = pkGcd g1 (pkGcd g2 g3)
-                        let g = if gAll > 1 then gAll else 1
+                        // A one-tick error allowance can destroy the common
+                        // divisor. Scale nonconstant terms exactly and round
+                        // only the constant down, proving a stronger bound.
+                        let common = pkGcd g1 (pkGcd g2 (pkAbs e))
+                        let reduced = if common >= 100 && common % 100 = 0 then common / 100 else 1
+                        let g = max 1 (max gAll reduced)
                         let aN0 = a / g
                         let bN0 = b / g
                         let cN0 = c / g
                         let dN0 = d / g
                         let eN0 = e / g
-                        let c0N = c0 / g
+                        let c0N = pkFloorDiv c0 g
                         let swapXY = aN0 <= 0 && cN0 > 0
                         let aS = if swapXY then cN0 else aN0
                         let cS = if swapXY then aN0 else cN0
                         let dS = if swapXY then eN0 else dN0
                         let eS = if swapXY then dN0 else eN0
-                        if aS > 0 && pkMagnitudeWithin aS 1000 && pkMagnitudeWithin bN0 1000 && pkMagnitudeWithin cS 1000 &&
+                        if safe && aN0 * g = a && bN0 * g = b && cN0 * g = c && dN0 * g = d && eN0 * g = e &&
+                           aS > 0 && pkMagnitudeWithin aS 1000 && pkMagnitudeWithin bN0 1000 && pkMagnitudeWithin cS 1000 &&
                            pkMagnitudeWithin dS 1000 && pkMagnitudeWithin eS 1000 && pkMagnitudeWithin c0N 1000 then
                             let a2 = 4 * aS * cS - bN0 * bN0
                             let b2 = 4 * aS * eS - 2 * bN0 * dS
@@ -476,13 +483,19 @@ let ccExactPolyVarMaxFloat (a3: int) (a2: int) (a1: int) (lo: int) (hi: int) (ou
                 outR.[1] <- maxWitLo
                 true
 
-/// O(1) exact degree-<=3 critical-point + separable 2-var polynomial box prover/refuter (`int` and `float`).
+/// A box maximum can establish a universal upper bound. A violating point
+/// in the box cannot establish universal falsity or premise feasibility.
+/// @spec-rule: rule.standing.exactly-one@0009, rule.arithmetic.real-rounded@0107
 /// Normalizes all 4 inequality operators (`<=`, `<`, `>=`, `>`) to `P(x[, y]) <= 0` / `< 0` (Sin #9 invariant).
-let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (isFloat: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (margin: int) : int =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
-    ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved) || r = (int ProofOutcome.Refuted)
+    require (margin >= 0 && margin <= 10000)
+    ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved)
     let fv = fEnv.Var
-    if (op <> (int TokenKind.Le) && op <> (int TokenKind.Lt) && op <> (int TokenKind.Ge) && op <> (int TokenKind.Gt)) ||
+    let isFloat = margin > 0
+    if lN < 0 || rN < 0 || lN >= ast.Kind.Length || rN >= ast.Kind.Length ||
+       isFloatTy ast.Ty.[lN].Idx <> isFloat || isFloatTy ast.Ty.[rN].Idx <> isFloat ||
+       (op <> (int TokenKind.Le) && op <> (int TokenKind.Lt) && op <> (int TokenKind.Ge) && op <> (int TokenKind.Gt)) ||
        (not (ccExprHasMul lN ast 0) && not (ccExprHasMul rN ast 0)) then
         (int ProofOutcome.Unsettled)
     else
@@ -588,16 +601,100 @@ let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (isFloat: bool) (src: int 
                                         else ccExactPolyVarMaxInt b3 b2 b1 lo1 hi1 r1
                                     if not ok0 || not ok1 then (int ProofOutcome.Unsettled)
                                     else
-                                        let maxUpper = c0 + r0.[0] + r1.[0]
-                                        let maxWitLo = c0 + r0.[1] + r1.[1]
-                                        if isStrict then
-                                            if maxUpper < 0 then (int ProofOutcome.Proved)
-                                            elif maxWitLo >= 0 then (int ProofOutcome.Refuted)
-                                            else (int ProofOutcome.Unsettled)
-                                        else
-                                            if maxUpper <= 0 then (int ProofOutcome.Proved)
-                                            elif maxWitLo > 0 then (int ProofOutcome.Refuted)
-                                            else (int ProofOutcome.Unsettled)
+                                        if pkMagnitudeWithin c0 PK_SAFE_SUM && pkMagnitudeWithin r0.[0] PK_SAFE_SUM && pkMagnitudeWithin r1.[0] PK_SAFE_SUM then
+                                            let maxUpper = c0 + r0.[0] + r1.[0] + margin
+                                            if maxUpper < 0 || (not isStrict && maxUpper = 0) then int ProofOutcome.Proved
+                                            else int ProofOutcome.Unsettled
+                                        else int ProofOutcome.Unsettled
+
+/// Bound the error of each rounded operation before algebraic rewriting.
+/// Round the sum of the two absolute errors up to the coefficient scale.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.arithmetic.not-fused@0108
+let ccRoundedPolyMargin (lhs: int) (rhs: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    ensure fun r -> r >= 0 && r <= 10000
+    let a = ccAffine ()
+    let b = ccAffine ()
+    if not (ccEvalFloatAffineNode lhs src tok ast ex fEnv fMeta fMeta fMeta 0 a 0) ||
+       not (ccEvalFloatAffineNode rhs src tok ast ex fEnv fMeta fMeta fMeta 0 b 0) then 0
+    else
+        let l = ccAffTotalErrAtto a
+        let r = ccAffTotalErrAtto b
+        if l < 0 || r < 0 || l > CC_ATTO_CAP || r > CC_ATTO_CAP then 0
+        else
+            let ticks = 1 + (l + r) / CC_ATTO_SCALE_PER_LRA
+            if ticks > 0 && ticks <= 10000 then ticks else 0
+
+/// Resolve the operand of a square only for identical resolved reads.
+/// @spec-rule: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
+let ccSquareBinder (ast: AstSoA) (node: int) (binder: int) : bool =
+    if node < 0 || node >= ast.Kind.Length || binder <= 0 || ast.Kind.[node] <> NodeKind.Binop ||
+       ast.F1.[node].Idx <> int TokenKind.Star || ast.Ty.[node].Idx <> int PrimType.Float then false
+    else
+        let a = ast.F2.[node].Idx
+        let b = ast.F3.[node].Idx
+        a >= 0 && b >= 0 && a < ast.Kind.Length && b < ast.Kind.Length &&
+        ast.Kind.[a] = NodeKind.Var && ast.Kind.[b] = NodeKind.Var &&
+        ast.Definition.[a].Idx = binder && ast.Definition.[b].Idx = binder
+
+/// In binary round-to-nearest, x in [0,1] gives x * round(1-x) <= 1/4
+/// after rounding. For x >= 1/2 the subtraction is exact. Below 1/2 its
+/// error times x is strictly below half an upward ulp at 1/4. Replacing
+/// the first factor by round(x*x) can only decrease the product.
+/// For round(x*x)-x the square error is at most half an ulp at 1/4 up
+/// to x*x = 1/2. Above that, (x-1/2)^2 exceeds the square error.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.arithmetic.not-fused@0108, rule.saturation.identity@0239
+let ccRoundedUnitBound (term: int) (lower: bool) (ast: AstSoA) (src: int array) (tok: TokenSoA) (fEnv: FEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    if term < 0 || term >= ast.Kind.Length || ast.Ty.[term].Idx <> int PrimType.Float || ast.Kind.[term] <> NodeKind.Binop then false
+    else
+        let left = ast.F2.[term].Idx
+        let right = ast.F3.[term].Idx
+        let mutable variable = -1
+        let mutable factor = left
+        if lower && ast.F1.[term].Idx = int TokenKind.Minus then variable <- right
+        elif not lower && ast.F1.[term].Idx = int TokenKind.Star then
+            let swap = left >= 0 && ast.Kind.[left] = NodeKind.Binop && ast.F1.[left].Idx = int TokenKind.Minus
+            let diff = if swap then left else right
+            factor <- if swap then right else left
+            if diff >= 0 && ast.Kind.[diff] = NodeKind.Binop && ast.F1.[diff].Idx = int TokenKind.Minus then
+                let one = ast.F2.[diff].Idx
+                let lit : int array = Array.zeroCreate 4
+                if one >= 0 && ast.Kind.[one] = NodeKind.Float && ccParseFloatScaledNode one src tok ast lit &&
+                   lit.[0] = LRA_SCALE && lit.[1] = LRA_SCALE && lit.[2] = 0 && lit.[3] = 0 then
+                    variable <- ast.F3.[diff].Idx
+        if variable < 0 || factor < 0 || ast.Kind.[variable] <> NodeKind.Var ||
+           ast.Ty.[variable].Idx <> int PrimType.Float || ast.Definition.[variable].Idx <= 0 then false
+        else
+            let binder = ast.Definition.[variable].Idx
+            let same = not lower && ast.Kind.[factor] = NodeKind.Var && ast.Definition.[factor].Idx = binder
+            let idx = feFind fEnv fMeta (pkTokenKey src tok ast.F1.[variable].Idx)
+            let fv = fEnv.Var
+            idx >= 0 && feHasLo fv idx <> 0 && feHasHi fv idx <> 0 &&
+            fv.Lo.[idx] >= 0 && fv.Hi.[idx] <= LRA_SCALE &&
+            (same || ccSquareBinder ast factor binder)
+
+/// A real polynomial proposal needs an independent bound on the rounded
+/// expression. A witness at one point cannot refute the entire domain.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.arithmetic.not-fused@0108, rule.standing.unknown-not-reported-otherwise@0009
+let ccRoundedPolyVerdict (lhs: int) (rhs: int) (op: int) (lB: int array) (rB: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) (subCnt: int) : int =
+    require (lB.Length >= 8 && rB.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    ensure fun r -> r = int ProofOutcome.Proved || r = int ProofOutcome.Unsettled
+    let flip = op = int TokenKind.Ge || op = int TokenKind.Gt
+    let strict = op = int TokenKind.Lt || op = int TokenKind.Gt
+    let a = if flip then rhs else lhs
+    let b = if flip then lhs else rhs
+    let small = if flip then rB else lB
+    let large = if flip then lB else rB
+    let top = small.[abSlot ArithBoundSlot.Hi]
+    let bottom = large.[abSlot ArithBoundSlot.Lo]
+    let quarter = LRA_SCALE / 4
+    if subCnt <> 0 then int ProofOutcome.Unsettled
+    elif large.[abSlot ArithBoundSlot.HasLo] <> 0 && (bottom > quarter || (not strict && bottom = quarter)) &&
+         ccRoundedUnitBound a false ast src tok fEnv fMeta then int ProofOutcome.Proved
+    elif small.[abSlot ArithBoundSlot.HasHi] <> 0 && (top < -quarter || (not strict && top = -quarter)) &&
+         ccRoundedUnitBound b true ast src tok fEnv fMeta then int ProofOutcome.Proved
+    else int ProofOutcome.Unsettled
 
 /// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.equivalence@0239
 /// Universal bitwise AC/idempotent/identity normalizer (`|||`, `&&&`, `^^^`) for `TK_EQ`.
@@ -1432,12 +1529,13 @@ let ccGbReducePoly (pT: CcPolynomial) (pC: int array) (basis: CcGbBasis) (basisC
     else false
 
 /// Convert an E-graph node `nid` into a degree-<=3 integer polynomial (fail-closed on mutated `VarGen` vars or non-poly ops).
-let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (pT: CcPolynomial) (pC: int array) (depth: int) : bool =
-    require (relEnv.Raw.Length >= REL_ENV_LEN && pT.Words.Length >= 4 && pC.Length >= 1 && 0 <= depth && depth <= relEnv.EgCore.Kind.Length)
-    decreases (relEnv.EgCore.Kind.Length - depth)
-    let egCore = relEnv.EgCore
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.decreases.smaller@0038
+let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (egCore: EgNodeCoreSoA) (pT: CcPolynomial) (pC: int array) (depth: int) : bool =
+    require (relEnv.Raw.Length >= REL_ENV_LEN && pT.Words.Length >= 4 && pC.Length >= 1 && 0 <= depth && depth <= egCore.Kind.Length)
+    decreases (egCore.Kind.Length - depth)
+    // Keep the same column views through every recursive step.
     let egCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] (feTblCap relEnv.EgCoreTbl)
-    if nid < 0 || nid >= egCnt || depth = relEnv.EgCore.Kind.Length then false
+    if nid < 0 || nid >= egCnt || depth = egCore.Kind.Length then false
     else
         let k = egCore.Kind.[nid]
         let s = egCore.Sym.[nid]
@@ -1462,17 +1560,17 @@ let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (pT: CcPolynomial) (pC: 
         elif k = (int EgNodeKind.Unary) && s = (int TokenKind.Minus) then
             let subT = ccPolyCreate ()
             let subC : int array = Array.zeroCreate 1
-            if subT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv subT subC (depth + 1)) then false
+            if subT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv egCore subT subC (depth + 1)) then false
             else
                 let sc = ccClampCnt subC.[0] (subT.Words.Length / 4)
                 ccPolyAddScaledMul pT pC subT.Words 0 sc (-1) 0 0 0
         elif k = (int EgNodeKind.BinOp) && (s = (int TokenKind.Plus) || s = (int TokenKind.Minus)) then
             let isSub = s = (int TokenKind.Minus)
-            if pT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv pT pC (depth + 1)) then false
+            if pT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv egCore pT pC (depth + 1)) then false
             else
                 let rT = ccPolyCreate ()
                 let rC : int array = Array.zeroCreate 1
-                if rT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg1.[nid] relEnv rT rC (depth + 1)) then false
+                if rT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg1.[nid] relEnv egCore rT rC (depth + 1)) then false
                 else
                     let rc = ccClampCnt rC.[0] (rT.Words.Length / 4)
                     ccPolyAddScaledMul pT pC rT.Words 0 rc (if isSub then -1 else 1) 0 0 0
@@ -1481,8 +1579,8 @@ let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (pT: CcPolynomial) (pC: 
             let lC : int array = Array.zeroCreate 1
             let rT = ccPolyCreate ()
             let rC : int array = Array.zeroCreate 1
-            if lT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv lT lC (depth + 1)) then false
-            elif rT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg1.[nid] relEnv rT rC (depth + 1)) then false
+            if lT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg0.[nid] relEnv egCore lT lC (depth + 1)) then false
+            elif rT.Words.Length < 4 || not (ccEgNodeToPoly egCore.Arg1.[nid] relEnv egCore rT rC (depth + 1)) then false
             else
                 let lc = ccClampCnt lC.[0] (lT.Words.Length / 4)
                 let rc = ccClampCnt rC.[0] (rT.Words.Length / 4)
@@ -1581,14 +1679,14 @@ let ccCheckGroebnerNonlinear (lN: int) (rN: int) (src: int array) (tok: TokenSoA
                             if rep >= 0 && rep <> ei then
                                 tmpC.[0] <- 0
                                 repC.[0] <- 0
-                                if tmpT.Words.Length >= 4 && ccEgNodeToPoly ei relEnv tmpT tmpC 0 && repT.Words.Length >= 4 && ccEgNodeToPoly rep relEnv repT repC 0 then
+                                if tmpT.Words.Length >= 4 && ccEgNodeToPoly ei relEnv egCore tmpT tmpC 0 && repT.Words.Length >= 4 && ccEgNodeToPoly rep relEnv egCore repT repC 0 then
                                     let rc = ccClampCnt repC.[0] (repT.Words.Length / 4)
                                     if ccPolyAddScaledMul tmpT tmpC repT.Words 0 rc (-1) 0 0 0 && tmpT.Words.Length >= 4 && ccPolyNormalizeGrevlex tmpT tmpC ltBuf then
                                         if ccGbAppend basis basisCnt tmpT tmpC.[0] ltBuf then basisCnt <- basisCnt + 1
                                         else complete <- false
                             elif rep = ei && egU.IntHas.[rt] <> 0 && egCore.Kind.[ei] <> (int EgNodeKind.Int) then
                                 tmpC.[0] <- 0
-                                if tmpT.Words.Length >= 4 && ccEgNodeToPoly ei relEnv tmpT tmpC 0 && pkMagnitudeWithin egU.IntVal.[rt] PK_SAFE_LIM &&
+                                if tmpT.Words.Length >= 4 && ccEgNodeToPoly ei relEnv egCore tmpT tmpC 0 && pkMagnitudeWithin egU.IntVal.[rt] PK_SAFE_LIM &&
                                    ccPolyAddTerm tmpT tmpC (0 - egU.IntVal.[rt]) 0 0 0 && tmpT.Words.Length >= 4 && ccPolyNormalizeGrevlex tmpT tmpC ltBuf then
                                     if ccGbAppend basis basisCnt tmpT tmpC.[0] ltBuf then basisCnt <- basisCnt + 1
                                     else complete <- false
@@ -2269,7 +2367,17 @@ let rec ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
     else
         let o = nid
         let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Var) && subCnt > 0 then
+        if k = int NodeKind.Var && ast.F4.[o].Idx = int VarKind.NullaryDu then
+            // A constructor is a typed constant, never an alpha-renamable
+            // binder. The candidate still requires replay in this context.
+            let tag = ast.F5.[o]
+            let ty = ast.Ty.[o].Idx
+            if tag < 0 || tag >= _sDuCase.NameOff.Length || ty = int PrimType.Unknown then false
+            else
+                hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + ty * 37 + tag)) * 1099511628211
+                hAcc.[1] <- (hAcc.[1] ^^^ (tag * 97 + ty * 17 + int VarKind.NullaryDu)) * 1099511628211
+                true
+        elif k = (int NodeKind.Var) && subCnt > 0 then
             let nt = ast.F1.[o].Idx
             if nt >= 0 then
                 let vh = pkTokenKey src tok nt
@@ -2435,14 +2543,15 @@ let feHasIntervalContradiction (fEnv: FEnvStore) (fMeta: int array) : bool =
     bad
 
 /// Detect a negative-weight (or strict 0-weight) cycle in `relEnv` difference constraints (`u - w <= d`)
-/// in O(1) via the cached CSR potential graph (`feEnsureRelGraph` + `RelRegion.RelContradiction`).
+/// The cached potential graph only triggers witness extraction.
+/// @spec-rule: rule.premise.only-what-holds@0033, rule.saturation.evidence@0239
 let feHasOctagonNegCycle (relEnv: RelEnvStore) (fMeta: int array) : bool =
     require (relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
     if rCnt <= 0 then false
     else
         feEnsureRelGraph relEnv fMeta
-        relEnv.Raw.[(relSlot RelRegion.RelContradiction)] <> 0
+        relEnv.Raw.[(relSlot RelRegion.RelContradiction)] <> 0 && feExtractAndAuditNegCycle relEnv fMeta
 
 /// Check whether any active disequality in `neqEnv` contradicts exact values/aliases in `fEnv` or the e-graph.
 let feHasNeqContradiction (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
@@ -2476,7 +2585,7 @@ let feHasNeqContradiction (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int ar
                 if not bad && off = 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
                     let lEg = egLookupVar relEnv lh
                     let rEg = egLookupVar relEnv rh
-                    if lEg >= 0 && rEg >= 0 && egFind relEnv lEg = egFind relEnv rEg then
+                    if lEg >= 0 && rEg >= 0 && ccReplayEgEqual relEnv lEg rEg then
                         bad <- true
         i <- i + 1
     bad
@@ -2577,7 +2686,7 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
                         bCnt <- bCnt + 1
                 li <- li + 1
             let fmUnsat =
-                if bCnt >= 2 then pkLiaCheckUnsatPooled relEnv.Raw bRowsOff relEnv.Raw bRhsOff bCnt vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch)
+                if bCnt >= 2 then pkLiaCheckUnsatAudited relEnv.Raw bRowsOff relEnv.Raw bRhsOff bCnt vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) 0 fMeta
                 else false
             if fmUnsat then true
             elif lCnt > 0 && relEnv.CutSatBase.Hdr.Length = PK_CS_HDR_LEN &&
@@ -2960,10 +3069,10 @@ let ccGoalEntailedByRelCoreOnly (nid: int) (src: int array) (tok: TokenSoA) (ast
             else feCheckRelLe relEnv fMeta rh lh (lo - ro - 1)
 
 /// Check if the current `(fEnv, relEnv, linEnv, neqEnv, e-graph)` state is provably contradictory.
-let ccStateIsContradictory (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+let ccStateIsContradictory (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     feHasIntervalContradiction fEnv fMeta ||
-    relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 ||
+    ccConflictHolds fEnv relEnv fMeta src tok ast ex ||
     feHasNeqContradiction fEnv relEnv fMeta ||
     feHasOctagonNegCycle relEnv fMeta ||
     ccCheckLiaUnsatCurrent fEnv relEnv fMeta
@@ -3001,7 +3110,7 @@ let ccTryProveByContra (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 ccAssumePred nid false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0
                 let mutable contra =
                     feHasIntervalContradiction fEnv fMeta ||
-                    relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 ||
+                    ccConflictHolds fEnv relEnv fMeta src tok ast ex ||
                     feHasNeqContradiction fEnv relEnv fMeta
                 if not contra then
                     let curRelCnt = fMeta.[fmSlot FMetaSlot.RelCnt]

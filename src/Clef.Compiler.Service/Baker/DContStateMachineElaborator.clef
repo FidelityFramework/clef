@@ -962,6 +962,7 @@ let dsmLetTupKey (ltNode: int) (slot: int) : int =
     -(ltNode * 32 + slot + 1)
 
 /// Looks up token `t` in lexical scope stack `sc.[lo .. top - 1]` from innermost (`top - 1`) down to `lo`; `-1` if absent.
+/// @spec-rule: rule.index.required@0062
 let dsmLookupScope (c: DsmCtx) (sc: int array) (lo: int) (top: int) (t: int) (tok: TokenSoA) (src: int array) : int =
     if t < 0 || lo < 0 || top <= lo then -1
     else
@@ -977,7 +978,7 @@ let dsmLookupScope (c: DsmCtx) (sc: int array) (lo: int) (top: int) (t: int) (to
                 invariant (0 <= k && k <= n)
                 decreases (n - k)
                 let i = lim - 1 - k
-                let ni = sc.[i]
+                let ni = if i >= 0 && i < sc.Length then sc.[i] else -1
                 if ni >= 0 && ni < DSM_NAME_CAP && c.NmLen.[ni] = len && bytesEq src c.NmOff.[ni] len src off len then found <- ni
                 k <- k + 1
             found

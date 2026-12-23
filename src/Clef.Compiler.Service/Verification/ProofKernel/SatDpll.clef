@@ -1195,9 +1195,15 @@ let pkCdclInjectTheoryConflict (s: CdclStore) (sLits: int array) (litCnt: int) :
                 codes.[1] <- codes.[idx1]
                 codes.[idx1] <- t
             if s.Hdr.[CDCL_HIT_CAP] <> 0 then -1
-            elif lvl0 <= 0 then
-                s.Hdr.[CDCL_UNSAT] <- 1
-                1
+            elif lvl0 < 0 then -1
+            elif lvl0 = 0 then
+                // A root-level theory conflict is the last premise of the
+                // empty-clause replay. Preserve it before setting UNSAT.
+                let root = pkCdclAddClauseCodes s codes outC false 1
+                if root < 0 then -1
+                else
+                    s.Hdr.[CDCL_UNSAT] <- 1
+                    1
             elif outC < 2 || outC > codes.Length || lvl0 > nVars || lvl1 < 0 || lvl1 > nVars then
                 -1
             else
@@ -1394,6 +1400,7 @@ let pkExprHasPureBitwiseOpDef (nid: int) (src: int array) (tok: TokenSoA) (ast: 
 /// Partition word lanes by the constants observed in both expressions.
 /// Lanes stay equivalent only when every literal supplies the same bit.
 /// @spec-rule: rule.saturation.delta@0239, rule.saturation.unbounded@0239
+/// @spec-rule: rule.index.required@0062
 let rec pkBvCollect (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (leafH: int array) (leafCnt: int array) (same: int array) (depth: int) : bool =
     require (fCnt >= 0 && defCnt >= 0 && subCnt >= 0 && depth >= 0 && leafH.Length >= 6 && leafCnt.Length >= 1 && same.Length >= 64)
     if nid < 0 || depth > ast.Kind.Length then false
@@ -1436,11 +1443,12 @@ let rec pkBvCollect (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         let lc = leafCnt.[0]
                         let mutable found = -1
                         let mutable li = 0
-                        while li < lc && found < 0 do
+                        while li < lc && li < leafH.Length && found < 0 do
                             if leafH.[li] = lh then found <- li
                             li <- li + 1
-                        if found >= 0 then true
-                        elif lc < 6 then
+                        if lc < 0 || lc > leafH.Length || lc > 6 then false
+                        elif found >= 0 then true
+                        elif lc >= 0 && lc < 6 && lc < leafH.Length then
                             leafH.[lc] <- lh
                             leafCnt.[0] <- lc + 1
                             true

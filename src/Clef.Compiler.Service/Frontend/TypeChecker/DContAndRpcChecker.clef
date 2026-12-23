@@ -3961,6 +3961,7 @@ let acCombineCount (a: int) (b: int) (wantMax: bool) : int =
 
 /// True iff `r` under pending all-field projection stack `pKind/pA/pB/pC[0 .. pDepth - 1]` matches `fldPath.[0 .. fldDepth - 1]`
 /// (either the exact leaf path or an unmasked wholesale carrier prefix under `ovOff/ovLen[ovBase .. ovCnt - 1]`).
+/// @spec-rule: rule.index.required@0062
 let acFieldStackMatches (r: int) (wantMax: bool) (ovBase: int) (ovCnt: int) (ovOff: int array) (ovLen: int array) (pDepth: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (fldPath: int array) (fldDepth: int) (rootB: int) (nOff: int) (nLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
     require (pDepth > 0 && pDepth <= AC_FLD_PATH_MAX && fldDepth > 0 && fldDepth <= fldPath.Length
         && ovBase >= 0 && ovBase <= ovCnt && ovCnt <= ovOff.Length && ovCnt <= ovLen.Length
@@ -3992,6 +3993,7 @@ let acFieldStackMatches (r: int) (wantMax: bool) (ovBase: int) (ovCnt: int) (ovO
                 j <- j + 1
             if not ok then false
             elif k + pDepth = fldDepth then true
+            elif k + pDepth < 0 || k + pDepth >= fldPath.Length then false
             else
                 let f = fldPath.[k + pDepth]
                 f >= 0 && f < _sRecFld.NameOff.Length && f < _sRecFld.NameLen.Length
@@ -6483,6 +6485,7 @@ let acIsOpaqueForeign (flags: int) : bool =
 ///     `If`/`Match`/`Block`/`let mutable`/`Field`/`LetTup`/`MatchArm`, flagging opaque foreign targets, scanning local
 ///     closures, and enqueueing unvisited user callees onto `work`.
 /// Preserves `p[0 .. pDepth - 1]` on return.
+/// @spec-rule: rule.index.required@0062
 let rec acScanOpaqueAt (nid: int) (rem: int) (mode: int) (anchorTok: int) (pDepth: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (lamVis: int array) (fnBody: int) (work: int array) (workCnt: int array) (visited: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (workCnt.Length >= 1 && rem >= 0 && pDepth >= 0 && pDepth <= AC_FLD_PATH_MAX
         && pKind.Length >= AC_FLD_PATH_MAX && pA.Length >= AC_FLD_PATH_MAX
@@ -6846,7 +6849,7 @@ let rec acScanOpaqueAt (nid: int) (rem: int) (mode: int) (anchorTok: int) (pDept
                     else failAnchor
                 elif rk = (int NodeKind.Lambda) && ast.F3.[r].Idx >= 0 then
                     if acLamVisHas lamVis r then -1
-                    elif lamVis.[0] >= AC_LAM_VIS_MAX - 1 then failAnchor
+                    elif lamVis.[0] < 0 || lamVis.[0] >= AC_LAM_VIS_MAX - 1 then failAnchor
                     else
                         let vIdx = lamVis.[0]
                         lamVis.[1 + vIdx] <- r
@@ -7554,6 +7557,7 @@ let acFieldRowOf (fr: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: 
 
 /// True iff variable `rv` with remaining field-only stack `pKind/pC[0 .. pDepth - 1]` (ordered innermost-at-0,
 /// outermost-at-`pDepth - 1`) has a prior `Prospero.retireToken` call before node `n` on `n`'s path.
+/// @spec-rule: rule.index.required@0062
 let acStackFieldRetired (rv: int) (pDepth: int) (pKind: int array) (pC: int array) (fldScr: int array) (n: int) (fnBody: int) (retireMask: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (pDepth >= 0 && pDepth <= AC_FLD_PATH_MAX
         && pKind.Length >= AC_FLD_PATH_MAX && pC.Length >= AC_FLD_PATH_MAX && fldScr.Length >= AC_FLD_PATH_MAX)
@@ -7565,7 +7569,7 @@ let acStackFieldRetired (rv: int) (pDepth: int) (pKind: int array) (pC: int arra
             invariant (0 <= i && i <= pDepth)
             decreases (pDepth - i)
             let idx = pDepth - 1 - i
-            if pKind.[idx] = AC_PROJ_FIELD && pC.[idx] >= 0 then
+            if idx >= 0 && idx < AC_FLD_PATH_MAX && pKind.[idx] = AC_PROJ_FIELD && pC.[idx] >= 0 then
                 fldScr.[i] <- pC.[idx]
             else allFld <- false
             i <- i + 1
@@ -7945,6 +7949,7 @@ let acRetiredBefore (e: int) (n: int) (fnBody: int) (retireMask: int array) (src
 
 /// Check whether calling a local closure at `callSite` invokes `sendWithToken`/`PlatformAsync.*` on an incarnation
 /// token that was retired before `callSite` (catching `let send () = sendWithToken tok 1; retireToken tok; send ()`).
+/// @spec-rule: rule.index.required@0062
 let rec acCheckClosureRetireAt (nid: int) (rem: int) (callSite: int) (fnBody: int) (retireMask: int array) (lamVis: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0 && lamVis.Length >= AC_LAM_VIS_MAX)
     decreases rem
@@ -7962,7 +7967,7 @@ let rec acCheckClosureRetireAt (nid: int) (rem: int) (callSite: int) (fnBody: in
             elif code = AC_IN_NONE && rem > 0 then
                 let innerLam = acLocalClosureOf ast.F1.[nid].Idx fnBody src tok ast ex
                 if innerLam >= 0 && innerLam < lim && ast.F3.[innerLam].Idx >= 0
-                    && not (acLamVisHas lamVis innerLam) && lamVis.[0] < AC_LAM_VIS_MAX - 1 then
+                    && not (acLamVisHas lamVis innerLam) && lamVis.[0] >= 0 && lamVis.[0] < AC_LAM_VIS_MAX - 1 then
                     let vIdx = lamVis.[0]
                     lamVis.[1 + vIdx] <- innerLam
                     lamVis.[0] <- vIdx + 1
@@ -8565,6 +8570,7 @@ let acCheckTokenObligation (scope: int) (rootB: int) (nameTok: int) (fnBody: int
 /// leaf `ReplyToken` reachable solely through records gets full `acCheckTokenObligationPath` (`minU = 1 && maxU = 1`),
 /// and every nested non-record token-carrying field (`option`, `Result`, tuple, DU, collection) gets `AC_USE_DESTRUCT`
 /// on its exact field path (discharged only by `LetTup`, `Match`, or a linear consumer hand-off).
+/// @spec-rule: rule.index.required@0062
 let rec acCheckCompositeTokenPathAt (ty: int) (fldPath: int array) (fldDepth: int) (seen: int array) (scope: int) (rootB: int) (nameTok: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (fldPath.Length >= AC_FLD_PATH_MAX && fldDepth >= 0 && fldDepth <= AC_FLD_PATH_MAX && seen.Length >= SYM_REC_CAP)
     decreases (AC_FLD_PATH_MAX - fldDepth)
@@ -8577,7 +8583,7 @@ let rec acCheckCompositeTokenPathAt (ty: int) (fldPath: int array) (fldDepth: in
         let isRec =
             classifyType ty = TypeKind.Record && ri >= 0 && ri < st.[(stSlotIdx StateSlot.RecCnt)]
             && ri < _sRec.FldStart.Length && ri < SYM_REC_CAP
-        if isRec && fldDepth < AC_FLD_PATH_MAX && seen.[ri] = 0 then
+        if isRec && ri >= 0 && ri < seen.Length && fldDepth < AC_FLD_PATH_MAX && seen.[ri] = 0 then
             seen.[ri] <- 1
             let fStart = _sRec.FldStart.[ri]
             let fCntRaw = _sRec.FldCnt.[ri]
@@ -9183,6 +9189,7 @@ let rec acPatFlattenAndAt (pat: int) (rem: int) (buf: int array) (cur: int) (ovF
 
 /// Verify that a `MatchArm` `when` guard does not consume or destructure a pattern-bound reply token (or any leaf
 /// reply token inside a record bound by the pattern), preventing cross-arm double consumption on guard fall-through.
+/// @spec-rule: rule.index.required@0062
 let rec acCheckGuardNoConsumePathAt (ty: int) (fldPath: int array) (fldDepth: int) (seen: int array) (guard: int) (rootB: int) (nameTok: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (fldPath.Length >= AC_FLD_PATH_MAX && fldDepth >= 0 && fldDepth <= AC_FLD_PATH_MAX && seen.Length >= SYM_REC_CAP)
     decreases (AC_FLD_PATH_MAX - fldDepth)
@@ -9199,7 +9206,7 @@ let rec acCheckGuardNoConsumePathAt (ty: int) (fldPath: int array) (fldDepth: in
             let isRec =
                 classifyType ty = TypeKind.Record && ri >= 0 && ri < st.[(stSlotIdx StateSlot.RecCnt)]
                 && ri < _sRec.FldStart.Length && ri < SYM_REC_CAP
-            if isRec && fldDepth < AC_FLD_PATH_MAX && seen.[ri] = 0 then
+            if isRec && ri >= 0 && ri < seen.Length && fldDepth < AC_FLD_PATH_MAX && seen.[ri] = 0 then
                 seen.[ri] <- 1
                 let fStart = _sRec.FldStart.[ri]
                 let fCntRaw = _sRec.FldCnt.[ri]
@@ -9227,6 +9234,7 @@ let rec acCheckGuardNoConsumePathAt (ty: int) (fldPath: int array) (fldDepth: in
 /// (preferring deeper structural conjuncts over wholesale `PatVar`/`PatWild` bindings, and descending slot-by-slot
 /// across all matching structural conjuncts together so `((a, _) & (_, b) & (c, _))` checks `a` and `b` once each
 /// without spurious wildcard drops, while `((a, _) & (b, _))` flags the slot-1 wildcard drop as `CCS8368`).
+/// @spec-rule: rule.index.required@0062
 let rec acPatTokenBindersConjAt (conjBuf: int array) (cStart: int) (cEnd: int) (ovFlag: int array) (ty: int) (rem: int) (nested: bool) (scrLit: bool) (anchor: int) (arm: int) (fnBody: int) (seenOff: int array) (seenLen: int array) (seenCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0 && 0 <= cStart && cStart <= cEnd && cEnd <= conjBuf.Length
         && ovFlag.Length >= 1 && seenCnt.Length >= 1 && seenOff.Length = seenLen.Length)
@@ -9246,7 +9254,7 @@ let rec acPatTokenBindersConjAt (conjBuf: int array) (cStart: int) (cEnd: int) (
                 let pj = conjBuf.[oi]
                 if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatOr) then orIdx <- oi
                 oi <- oi + 1
-            if orIdx >= 0 then
+            if orIdx >= 0 && orIdx < conjBuf.Length then
                 let orPat = conjBuf.[orIdx]
                 // Branch 1: replace `orPat` with its left disjunct.
                 let mutable end1 = cEnd
@@ -10116,6 +10124,7 @@ let rec acParamMaskOfAt (n: int) (rem: int) (pDepth: int) (pKind: int array) (pA
 /// `acStampedCallFn`), `acParamBit 0`/`1` for first-class `Actor.postAndReply`/`postAndReplyWithPriority`,
 /// helper-returned waiter closures (`let makeWaiter () = fun r -> ...`), and recursive `AC_WM_EXPR` masks for every
 /// reachable local closure (including `let rec` closures). Preserves `wm[0 .. pDepth - 1]` on return.
+/// @spec-rule: rule.index.required@0062
 let rec acWaitMaskAt (nid: int) (rem: int) (mode: int) (pDepth: int) (wmKind: int array) (wmA: int array) (wmB: int array) (wmC: int array) (pmKind: int array) (pmA: int array) (pmB: int array) (pmC: int array) (lamVis: int array) (pStart: int) (pCnt: int) (pBinder: int) (fnBody: int) (waitMask: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (rem >= 0 && pDepth >= 0 && pDepth <= AC_FLD_PATH_MAX
         && wmKind.Length >= AC_FLD_PATH_MAX && wmA.Length >= AC_FLD_PATH_MAX
@@ -10466,7 +10475,7 @@ let rec acWaitMaskAt (nid: int) (rem: int) (mode: int) (pDepth: int) (wmKind: in
                     else 0
                 elif rk = (int NodeKind.Lambda) && ast.F3.[r].Idx >= 0 then
                     if acLamVisHas lamVis r then 0
-                    elif lamVis.[0] >= AC_LAM_VIS_MAX - 1 then acWaitAllMask ()
+                    elif lamVis.[0] < 0 || lamVis.[0] >= AC_LAM_VIS_MAX - 1 then acWaitAllMask ()
                     else
                         let vIdx = lamVis.[0]
                         lamVis.[1 + vIdx] <- r
@@ -10487,7 +10496,7 @@ let rec acWaitMaskAt (nid: int) (rem: int) (mode: int) (pDepth: int) (wmKind: in
                             else -1
                         let gid = -1 - g
                         if gBody < 0 || acLamVisHas lamVis gid then 0
-                        elif lamVis.[0] >= AC_LAM_VIS_MAX - 1 then acWaitAllMask ()
+                        elif lamVis.[0] < 0 || lamVis.[0] >= AC_LAM_VIS_MAX - 1 then acWaitAllMask ()
                         else
                             let vIdx = lamVis.[0]
                             lamVis.[1 + vIdx] <- gid
@@ -10613,6 +10622,7 @@ let acPropagateMonoMasks (masks: int array) (sym: SymStore) : bool =
 /// Bitmask of parameters in `(pStart, pCnt, pBinder)` that subtree `nid` may retire via `Prospero.retireToken`
 /// (directly, via called local closures, or transitively through module helpers summarized in `retireMask`).
 /// Does not descend into uninvoked `Lambda` definitions; expands local closures only at call sites.
+/// @spec-rule: rule.index.required@0062
 let rec acRetireMaskAt (nid: int) (rem: int) (pmKind: int array) (pmA: int array) (pmB: int array) (pmC: int array) (lamVis: int array) (pStart: int) (pCnt: int) (pBinder: int) (fnBody: int) (retireMask: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (rem >= 0 && pmKind.Length >= AC_FLD_PATH_MAX && pmA.Length >= AC_FLD_PATH_MAX
         && pmB.Length >= AC_FLD_PATH_MAX && pmC.Length >= AC_FLD_PATH_MAX
@@ -10638,7 +10648,7 @@ let rec acRetireMaskAt (nid: int) (rem: int) (pmKind: int array) (pmA: int array
                             let lam = acLocalClosureOf ast.F1.[nid].Idx fnBody src tok ast ex
                             if lam >= 0 && lam < lim && ast.F3.[lam].Idx >= 0 then
                                 if acLamVisHas lamVis lam then 0
-                                elif lamVis.[0] >= AC_LAM_VIS_MAX - 1 then acWaitAllMask ()
+                                elif lamVis.[0] < 0 || lamVis.[0] >= AC_LAM_VIS_MAX - 1 then acWaitAllMask ()
                                 else
                                     let vIdx = lamVis.[0]
                                     lamVis.[1 + vIdx] <- lam

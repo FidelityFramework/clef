@@ -358,12 +358,12 @@ let tcInvExprHeapIndependent (root: int) (ast: AstSoA) (ex: int array) (sym: Sym
     ok
 
 /// Validate that a type-invariant pattern `patN` is irrefutable for `targetTy` and push its bound variables.
-/// @spec-rule: rule.invariant.type.irrefutable-and-bool@0159
+/// @spec-rule: rule.invariant.type.irrefutable-and-bool@0159, rule.pattern.tuple.matches@0042, rule.union-case.argument-count@0071
 let rec tcCheckIrrefutableInvPat (patN: int) (targetTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : bool =
     let _sDu = sym.Core.Du
     let _sDuCase = sym.Core.DuCase
     let _sTup = sym.Core.Tup
-    if patN < 0 || depth >= ast.Kind.Length then false
+    if targetTy = int PrimType.Unknown || patN < 0 || depth >= ast.Kind.Length then false
     else
         let po = patN
         if po >= ast.Kind.Length then false
@@ -399,7 +399,7 @@ let rec tcCheckIrrefutableInvPat (patN: int) (targetTy: int) (src: int array) (t
                     let toff = ti
                     let pStart = ast.F1.[po].Idx
                     let pCnt = ast.F2.[po].Idx
-                    if ti < 0 || toff >= _sTup.Arity.Length || _sTup.Arity.[toff] <> pCnt || pCnt <= 0 || pCnt > 6 then false
+                    if ti < 0 || toff >= _sTup.Arity.Length || _sTup.Arity.[toff] <> pCnt || pCnt <= 0 || pStart < 0 || pCnt > ex.Length || pStart > ex.Length - pCnt then false
                     else
                         let mutable ok = true
                         let mutable i = 0
@@ -420,7 +420,7 @@ let rec tcCheckIrrefutableInvPat (patN: int) (targetTy: int) (src: int array) (t
                         let cIdx = _sDu.CaseStart.[doo]
                         let co = cIdx
                         let ctorTok = ast.F1.[po].Idx
-                        if ctorTok < 0 || co >= _sDuCase.NameOff.Length then false
+                        if ctorTok < 0 || ctorTok >= tok.Start.Length || co < 0 || co >= _sDuCase.NameOff.Length then false
                         elif not (bytesEq src (tokStart tok ctorTok) (tokLen tok ctorTok) src _sDuCase.NameOff.[co] _sDuCase.NameLen.[co]) then false
                         else
                             let payCnt = _sDuCase.PayCnt.[co]
@@ -429,7 +429,7 @@ let rec tcCheckIrrefutableInvPat (patN: int) (targetTy: int) (src: int array) (t
                             ast.F4.[po] <- nodeIndex (int PatCtorKind.DuCase)
                             ast.F5.[po] <- cIdx
                             ast.Ty.[po] <- nodeIndex (targetTy)
-                            if payCnt <> pCnt || pCnt < 0 || pCnt > 3 then false
+                            if payCnt <> pCnt || pCnt < 0 || pCnt > ex.Length || (pCnt > 0 && (pStart < 0 || pStart > ex.Length - pCnt)) then false
                             else
                                 let mutable ok = true
                                 let mutable pi = 0

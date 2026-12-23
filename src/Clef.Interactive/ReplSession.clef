@@ -207,9 +207,9 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: 
         if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
             buildPhgFromAst userAstCnt probe tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
             checkContracts probe tok ast ex sym st phgHdr phgObs phgCts
-            runNtuAnalysis probe tok ast ex sym st phgHdr phgNodes
-        let stats : int array = Array.zeroCreate 28
-        diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
+            runNtuAnalysis probe tok ast ex sym st phgHdr phgNodes phgCts
+        let stats : int array = Array.zeroCreate 35
+        diagComputeAnalysisStats ast phgHdr phgObs phgCts sym st stats
         let abuf : int array = Array.zeroCreate 512
         let apos : int array = Array.zeroCreate 1
         diagFormatAnalysisSummary stats abuf apos
@@ -380,7 +380,7 @@ let replEvalPrepareRun
         elif target = CompileTarget.Jsir then
             statusOut.[0] <- 3
         else
-            runNtuAnalysis runSrc tok ast ex sym st2 phgHdr2 phgNodes2
+            runNtuAnalysis runSrc tok ast ex sym st2 phgHdr2 phgNodes2 phgCts2
             emitFile runSrc tok ast ex stk sym strBuf st2 phgNodes2 out
             if target = CompileTarget.Mcu || emitIr then
                 writeStdoutBytes out st2.[(stSlotIdx StateSlot.OutLen)]
@@ -455,10 +455,10 @@ let replCheckScriptSrc
         phgCts <- phgCtsSoaCreate (if phgN > 1024 then phgN else 1024)
         buildPhgFromAst userAstCnt src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
         checkContractsFor (not checkOnly) src tok ast ex sym st phgHdr phgObs phgCts
-        runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
+        runNtuAnalysis src tok ast ex sym st phgHdr phgNodes phgCts
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
-        let stats : int array = Array.zeroCreate 28
-        diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
+        let stats : int array = Array.zeroCreate 35
+        diagComputeAnalysisStats ast phgHdr phgObs phgCts sym st stats
         let diags = diagTableSoaCreate 256
         let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
         diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false (c_isatty 2 <> 0)

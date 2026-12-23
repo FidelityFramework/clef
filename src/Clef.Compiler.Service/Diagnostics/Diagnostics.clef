@@ -134,7 +134,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.DuplicateDecl -> "CCS0037"
     | DiagKind.WrongArity | DiagKind.TypeMismatch | DiagKind.NonUnitIf -> "CCS0001"
     | DiagKind.ImmutBinding -> "CCS8020"
-    | DiagKind.OblDiv0 | DiagKind.OblBounds | DiagKind.OblShift | DiagKind.SmtCounterex -> "CCS8350"
+    | DiagKind.OblDiv0 | DiagKind.OblBounds | DiagKind.OblClamp | DiagKind.OblShift | DiagKind.SmtCounterex -> "CCS8350"
     | DiagKind.SigConform -> "CCS8460"
     | DiagKind.OpaqueType -> "CCS8461"
     | DiagKind.ContractPure -> "CCS8484"
@@ -426,6 +426,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.NonUnitIf -> "NonUnitIfWithoutElse"
     | DiagKind.OblDiv0 -> "DivisorNonZero"
     | DiagKind.OblBounds -> "ArrayIndexBounds"
+    | DiagKind.OblClamp -> "ClampBounds"
     | DiagKind.OblShift -> "BitwiseBounds"
     | DiagKind.SmtCounterex -> "SmtObligationCounterexample"
     | DiagKind.SigConform -> "SignatureConformance"
@@ -448,6 +449,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.ProofRefuted ->
         match toContractKind aux with
         | ContractKind.Require -> "PreconditionRefuted"
+        | ContractKind.Check -> "CheckRefuted"
         | ContractKind.Ensure -> "PostconditionRefuted"
         | ContractKind.Invariant -> "InvariantRefuted"
         | ContractKind.Decreases -> "DecreasesRefuted"
@@ -455,6 +457,8 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
         | _ -> "ContractRefuted"
     | DiagKind.ProofUnsettled ->
         if aux = PROOF_INDEX_UNSETTLED then "ArrayBoundsUnsettled"
+        elif aux = PROOF_SLICE_UNSETTLED then "SliceBoundsUnsettled"
+        elif aux = PROOF_ENUM_RANGE_UNSETTLED then "EnumRangeUnsettled"
         elif aux = PROOF_DIVISOR_UNSETTLED then "DivisorNonZeroUnsettled"
         elif aux = PROOF_MATCH_UNSETTLED then "MatchCoverageUnsettled"
         elif aux = PROOF_SHIFT_UNSETTLED then "ShiftCountUnsettled"
@@ -566,6 +570,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.UndefBuiltin -> "Unknown builtin module member"
     | DiagKind.OblDiv0 -> "Static obligation violated: divisor can be zero"
     | DiagKind.OblBounds -> "Static obligation violated: array or string index out of bounds"
+    | DiagKind.OblClamp -> "The lower bound of clamp must be proved less than or equal to the upper bound"
     | DiagKind.OblShift -> "Static obligation violated: shift amount must be in 0..63"
     | DiagKind.SmtCounterex -> "cvc5 found a counterexample violating this safety obligation"
     | DiagKind.SigConform -> "Signature conformance violation: module does not satisfy declared signature"
@@ -589,6 +594,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.ProofRefuted ->
         match toContractKind aux with
         | ContractKind.Require -> "Precondition (require) refuted statically"
+        | ContractKind.Check -> "Check predicate refuted statically"
         | ContractKind.Ensure -> "Postcondition (ensure) refuted statically"
         | ContractKind.Invariant -> "Loop invariant refuted statically"
         | ContractKind.Decreases -> "Termination measure (decreases) refuted statically"
@@ -604,6 +610,8 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.ProofUnsettled when aux = RC_AUX_UNSETTLED -> "Actor.postAndReplyContract call could not be settled statically"
     | DiagKind.ProofUnsettled ->
         if aux = PROOF_INDEX_UNSETTLED then "The array index could not be proved in bounds at this access or call"
+        elif aux = PROOF_SLICE_UNSETTLED then "The slice could not be proved empty or within its source"
+        elif aux = PROOF_ENUM_RANGE_UNSETTLED then "The enumeration argument could not be proved to fit its carrier"
         elif aux = PROOF_DIVISOR_UNSETTLED then "The divisor or range step could not be proved nonzero"
         elif aux = PROOF_MATCH_UNSETTLED then "The match may select no arm"
         elif aux = PROOF_SHIFT_UNSETTLED then "The shift count could not be proved in range"
@@ -830,10 +838,13 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.AccessWriteOnly -> "WriteOnly parameters can only be written before leaving scope"
     | DiagKind.OblDiv0 -> "Guard the divisor with `if d <> 0` or add `require (d <> 0)`"
     | DiagKind.OblBounds -> "Guard index `0 <= i && i < arr.Length` or add a `require` bound"
+    | DiagKind.OblClamp -> "Establish `lo <= hi` before calling `clamp lo hi x`"
     | DiagKind.OblShift -> "Ensure shift amount is statically within 0 .. 63"
     | DiagKind.ProofRefuted -> "Check the predicate logic and function preconditions; the solver proved a contradiction"
     | DiagKind.ProofUnsettled ->
         if aux = PROOF_INDEX_UNSETTLED then "Guard the index with `0 <= i && i < a.Length` at its current storage version"
+        elif aux = PROOF_SLICE_UNSETTLED then "Prove hi < lo or prove both 0 <= lo and hi < a.Length at this slice"
+        elif aux = PROOF_ENUM_RANGE_UNSETTLED then "Prove both bounds of the argument before converting it to the enumeration type"
         elif aux = PROOF_DIVISOR_UNSETTLED then "Prove the divisor or range step is nonzero at its current storage version"
         elif aux = PROOF_MATCH_UNSETTLED then "Cover the remaining values or prove that the scrutinee is restricted to covered values"
         elif aux = PROOF_SHIFT_UNSETTLED then "Prove the shift count is nonnegative and within the operand width"
@@ -1030,22 +1041,29 @@ let diagTableSoaCreate (cap: int) : DiagTableSoA =
     let c3 : View<NodeIndex> = Arena.alloc ar n
     { Off = c0; Len = c1; Id = c2; Aux = c3 }
 
-let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (diags: DiagTableSoA) (cntRef: int array) (cap: int) : unit =
+/// Frontend diagnostics may precede their PHG row. Claim an unkeyed
+/// entry once, then deduplicate only the same site and predicate.
+/// @spec-rule: rule.saturation.projection@0239, rule.require.obligation@0038
+let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (key: int) (keys: int array) (diags: DiagTableSoA) (cntRef: int array) (cap: int) : unit =
     let c = cntRef.[0]
-    let lim = if cap < diags.Off.Length then cap else diags.Off.Length
+    let lim = min keys.Length (min cap diags.Off.Length)
     if c >= 0 && c < lim then
         let safeOff = if off >= 0 then off else 0
         let safeLen = if len > 0 then len else 1
         let mutable dup = false
         let mutable i = 0
         while i < c && not dup do
-            if diags.Off.[i].Pos = safeOff && diags.Id.[i].N = diagId then dup <- true
+            if diags.Off.[i].Pos = safeOff && diags.Id.[i].N = diagId &&
+               (key = 0 || keys.[i] = 0 || keys.[i] = key) then
+                if keys.[i] = 0 then keys.[i] <- key
+                dup <- true
             i <- i + 1
         if not dup then
             diags.Off.[c] <- sourceOffset safeOff
             diags.Len.[c] <- sourceOffset safeLen
             diags.Id.[c] <- smallCount diagId
             diags.Aux.[c] <- nodeIndex aux
+            keys.[c] <- key
             cntRef.[0] <- c + 1
 
 /// Collect all located diagnostics across Lex/Parse, TypeChecker/Analysis (`SYM_DIAG_BASE`),
@@ -1054,12 +1072,13 @@ let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (diags: DiagTab
 let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (diags: DiagTableSoA) (cap: int) : int =
     let _sDiag = sym.Ext.Diag
     let cntRef : int array = Array.zeroCreate 1
+    let keys : int array = Array.zeroCreate (max 0 (min cap diags.Off.Length))
     // 1. Lex / parse error (upper bits of ST_PARSE_ERR_CODE carry expected TK_* when DIAG_SYNTAX_EXPECT)
     if st.[(stSlotIdx StateSlot.ParseErrCode)] <> 0 then
         let rawCode = st.[(stSlotIdx StateSlot.ParseErrCode)]
         let baseCode = rawCode &&& 255
         let expTok = rawCode >>> 8
-        diagPushDedup st.[(stSlotIdx StateSlot.ParseErrOff)] st.[(stSlotIdx StateSlot.ParseErrLen)] baseCode expTok diags cntRef cap
+        diagPushDedup st.[(stSlotIdx StateSlot.ParseErrOff)] st.[(stSlotIdx StateSlot.ParseErrLen)] baseCode expTok 0 keys diags cntRef cap
     // 1b. Multi-parse / multi-lex error recovery nodes (zero overhead when ErrCnt = 0)
     if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 then
         let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
@@ -1070,7 +1089,7 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
                 let rawCode = ast.F3.[ai].Idx
                 let baseCode = rawCode &&& 255
                 let expTok = rawCode >>> 8
-                diagPushDedup ast.F1.[ai].Idx ast.F2.[ai].Idx baseCode expTok diags cntRef cap
+                diagPushDedup ast.F1.[ai].Idx ast.F2.[ai].Idx baseCode expTok 0 keys diags cntRef cap
             ai <- ai + 1
     // 2. Recorded type / obligation / access / foreign / boundary diagnostics (filtered by file-scoped `#nowarn` for warnings only)
     let dCnt = st.[(stSlotIdx StateSlot.DiagCnt)]
@@ -1080,7 +1099,7 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
         let offD = _sDiag.Off.[o]
         let cidD = _sDiag.CodeId.[o]
         if not (diagIsWarning cidD && dirIsWarningSuppressed sym.Dir offD cidD) then
-            diagPushDedup offD _sDiag.Len.[o] cidD _sDiag.Aux.[o] diags cntRef cap
+            diagPushDedup offD _sDiag.Len.[o] cidD _sDiag.Aux.[o] 0 keys diags cntRef cap
         di <- di + 1
     // 3. Vectorized PHG violated obligations (`OB_ST_VIOLATED`)
     let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
@@ -1097,10 +1116,14 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
                 match ok with
                 | ObligationKind.DivNonZero -> int DiagKind.OblDiv0
                 | ObligationKind.ArrBounds -> int DiagKind.OblBounds
+                // @spec-rule: rule.clamp.required@0082, rule.saturation.projection@0239
+                | ObligationKind.RangeBounds when siteN > 0 && siteN <= ast.Kind.Length &&
+                                                  ast.Kind.[siteN - 1] = NodeKind.Call &&
+                                                  ast.F4.[siteN - 1].Idx = int CallKind.Clamp -> int DiagKind.OblClamp
                 | ObligationKind.BitwiseBounds -> int DiagKind.OblShift
                 | ObligationKind.AbiArgument -> int DiagKind.AbiRangeOverflow
                 | _ -> int DiagKind.OblBounds
-            diagPushDedup off len cid (int ok) diags cntRef cap
+            diagPushDedup off len cid (int ok) 0 keys diags cntRef cap
         oi <- oi + 1
     // 4. Vectorized PHG refuted / unsettled contracts & proofs
     let ctCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
@@ -1117,7 +1140,8 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
                 elif cDs = (int ContractDischarge.Falsifiable) then (int DiagKind.ContractFalsifiable)
                 elif cDs = (int ContractDischarge.Vacuous) then (int DiagKind.ProofVacuous)
                 else (int DiagKind.ProofUnsettled)
-            diagPushDedup off len cid cKind diags cntRef cap
+            let key = (siteN <<< 32) ||| (phgCts.Rows.Pred.[ci].Idx &&& 0xFFFFFFFF)
+            diagPushDedup off len cid cKind key keys diags cntRef cap
         ci <- ci + 1
     cntRef.[0]
 
@@ -1134,14 +1158,43 @@ let diagCountWarnings (diags: DiagTableSoA) (dCnt: int) : int =
         i <- i + 1
     wc
 
+/// The final table partitions all rows by contract kind and discharge.
+/// Entry assumptions and instantiated requirements have separate groups.
+/// Each group records total, order replay, and the three additional
+/// formula sources (closed terms, entry facts and branch selections).
+/// @spec-rule: rule.standing.exactly-one@0009, rule.saturation.projection@0239
+let literal DIAG_EVIDENCE_GROUPS = 15
+let literal DIAG_EVIDENCE_STATES = 9
+let literal DIAG_EVIDENCE_START = 48
+let literal DIAG_EVIDENCE_WIDTH = 5
+let literal DIAG_STATS_COUNT = DIAG_EVIDENCE_START + DIAG_EVIDENCE_WIDTH * DIAG_EVIDENCE_GROUPS * DIAG_EVIDENCE_STATES
+
+let diagJudgmentGroup (ast: AstSoA) (cts: PhgCtsSoA) (row: int) : int =
+    let kind = phgContractKind cts row
+    let site = phgContractSite cts row - 1
+    if kind <> int ContractKind.Require || site < 0 || site >= ast.Kind.Length then kind
+    elif ast.Kind.[site] = NodeKind.Require then 13
+    elif ast.Kind.[site] = NodeKind.Call then 14
+    else kind
+
 /// Compute flat PHG analysis & proof feedback counters in one linear pass.
 /// `outStats` (length >= 16):
 ///   [0]=obTotal [1]=obDischarged [2]=obViolated [3]=obPending
 ///   [4]=ctTotal [5]=ctProved     [6]=ctRefuted  [7]=ctUnsettled
 ///   [8]=fnTotal [9]=fnGradeZero  [10]=fnJsExt   [11]=fnNativeExt
 ///   [12]=ctT2Proved [13]=ctT3Kernel [14]=ctT4Product [15]=fnReadOnly
+///   [33]=ctFalsifiable [34]=ctVacuous, both included in the legacy
+///   unsettled admission count. Only universal refutations enter slot 6.
+///   [35..37] proven T2, proven T3 and refuted rows with an independently
+///   reconstructed constant order. A count is a subset of its standing.
+///   [38..40] settled by the active requirement chain, disjoint from
+///   constant orders. [41] counts rows linked to a requirement, including
+///   those whose standing is not implied by the sign intersection.
+///   [42..44] additionally require branch selection. [45] counts all
+///   rows with evaluated guards, including rows that also have requirements.
+/// @spec-rule: rule.saturation.evidence@0239, rule.saturation.projection@0239
 /// @spec-rule: rule.standing.exactly-one@0009, rule.proof-view.single-authority-six-states@0209
-let diagComputeAnalysisStats (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (sym: SymStore) (st: int array) (outStats: int array) : unit =
+let diagComputeAnalysisStats (ast: AstSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (sym: SymStore) (st: int array) (outStats: int array) : unit =
     let _sFn = sym.Core.Fn
     let mutable k = 0
     while k < 16 do
@@ -1161,19 +1214,108 @@ let diagComputeAnalysisStats (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: Ph
         oi <- oi + 1
     let ctCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
     outStats.[4] <- ctCnt
+    if outStats.Length >= 35 then
+        outStats.[33] <- 0
+        outStats.[34] <- 0
+    if outStats.Length >= 38 then
+        outStats.[35] <- 0
+        outStats.[36] <- 0
+        outStats.[37] <- 0
+    if outStats.Length >= 42 then
+        outStats.[38] <- 0
+        outStats.[39] <- 0
+        outStats.[40] <- 0
+        outStats.[41] <- 0
+    if outStats.Length >= 46 then
+        outStats.[42] <- 0
+        outStats.[43] <- 0
+        outStats.[44] <- 0
+        outStats.[45] <- 0
+    if outStats.Length >= DIAG_STATS_COUNT then
+        let versions = phgInputLength phgCts.Operands.TypedFacts.[0]
+        outStats.[46] <- if versions > 0 then (versions - 1) / PHG_TYPED_FIELDS else 0
+        let mutable clear = 47
+        while clear < DIAG_STATS_COUNT do
+            decreases (DIAG_STATS_COUNT - clear)
+            outStats.[clear] <- 0
+            clear <- clear + 1
     let mutable ci = 0
     while ci < ctCnt do
+        let support = phgCts.Support
+        let at = ci * PHG_SUPPORT_WORDS + PHG_ORDER_RULE
+        let ordered = ci < support.Length / PHG_SUPPORT_WORDS && at >= 0 && at < support.Length &&
+                      support.[at] <> 0
+        let first = ci * PHG_SUPPORT_WORDS + PHG_SCOPE_PARENT
+        let testAt = ci * PHG_SUPPORT_WORDS + PHG_SCOPE_RULE
+        let maskAt = ci * PHG_SUPPORT_WORDS + PHG_SCOPE_MASK
+        let mutable entailed = false
+        let mutable excluded = false
+        let mutable guardRequired = false
+        let pathAt = ci * PHG_SUPPORT_WORDS + PHG_PATH_FIRST
+        let startAt = ci * PHG_SUPPORT_WORDS + PHG_INPUT_FIRST
+        let entryAt = ci * PHG_SUPPORT_WORDS + PHG_ENTRY_SIGNS
+        if ci < support.Length / PHG_SUPPORT_WORDS && first >= 0 && first < support.Length &&
+           pathAt >= 0 && pathAt < support.Length && startAt >= 0 && startAt < support.Length &&
+           entryAt >= 0 && entryAt < support.Length && outStats.Length >= 42 then
+            if support.[first] > 0 then outStats.[41] <- outStats.[41] + 1
+            if support.[pathAt] > 0 && support.[pathAt] < support.[startAt] && outStats.Length >= 46 then
+                outStats.[45] <- outStats.[45] + 1
+            if not ordered && testAt >= 0 && testAt < support.Length && maskAt >= 0 && maskAt < support.Length then
+                let test = support.[testAt]
+                let signs = support.[maskAt]
+                if test > 0 && test < 7 && signs > 0 && signs < 7 then
+                    entailed <- (test &&& signs) = signs
+                    excluded <- (test &&& signs) = 0
+                    let entry = support.[entryAt]
+                    guardRequired <- (entry &&& test) <> 0 && (entry &&& test) <> entry
+        if outStats.Length >= DIAG_STATS_COUNT then
+            let countAt = ci * PHG_SUPPORT_WORDS + PHG_INPUT_COUNT
+            if ci < support.Length / PHG_SUPPORT_WORDS && countAt >= 0 && countAt < support.Length then
+                outStats.[47] <- outStats.[47] + support.[countAt]
+            let group = diagJudgmentGroup ast phgCts ci
+            let ds = phgContractDischarge phgCts ci
+            let slot = DIAG_EVIDENCE_START + DIAG_EVIDENCE_WIDTH * (group * DIAG_EVIDENCE_STATES + ds)
+            if group >= 0 && group < DIAG_EVIDENCE_GROUPS && ds >= 0 && ds < DIAG_EVIDENCE_STATES &&
+               slot >= DIAG_EVIDENCE_START && slot <= outStats.Length - DIAG_EVIDENCE_WIDTH then
+                outStats.[slot] <- outStats.[slot] + 1
+                let proved = ds = int ContractDischarge.Proved || ds = int ContractDischarge.Kernel
+                if (proved && (ordered || entailed)) || (ds = int ContractDischarge.Refuted && (ordered || excluded)) then
+                    outStats.[slot + 1] <- outStats.[slot + 1] + 1
+                elif proved || ds = int ContractDischarge.Refuted then
+                    let formulaAt = ci * PHG_SUPPORT_WORDS + PHG_FORMULA
+                    if ci < support.Length / PHG_SUPPORT_WORDS && formulaAt >= 0 && formulaAt < support.Length then
+                        let evidence = support.[formulaAt]
+                        let source = if proved then evidence else 0 - evidence
+                        if source > 0 && source <= 3 then
+                            let column = slot + 1 + source
+                            if column >= 0 && column < outStats.Length then outStats.[column] <- outStats.[column] + 1
         match toContractDischarge (phgContractDischarge phgCts ci) with
         | ContractDischarge.Proved ->
+            if ordered && outStats.Length >= 38 then outStats.[35] <- outStats.[35] + 1
+            if entailed && not guardRequired && outStats.Length >= 42 then outStats.[38] <- outStats.[38] + 1
+            if entailed && guardRequired && outStats.Length >= 46 then outStats.[42] <- outStats.[42] + 1
             outStats.[5] <- outStats.[5] + 1
             outStats.[12] <- outStats.[12] + 1
         | ContractDischarge.Kernel ->
+            if ordered && outStats.Length >= 38 then outStats.[36] <- outStats.[36] + 1
+            if entailed && not guardRequired && outStats.Length >= 42 then outStats.[39] <- outStats.[39] + 1
+            if entailed && guardRequired && outStats.Length >= 46 then outStats.[43] <- outStats.[43] + 1
             outStats.[5] <- outStats.[5] + 1
             outStats.[13] <- outStats.[13] + 1
         | ContractDischarge.Product ->
             outStats.[5] <- outStats.[5] + 1
             outStats.[14] <- outStats.[14] + 1
-        | ContractDischarge.Refuted | ContractDischarge.Falsifiable | ContractDischarge.Vacuous -> outStats.[6] <- outStats.[6] + 1
+        | ContractDischarge.Refuted ->
+            if ordered && outStats.Length >= 38 then outStats.[37] <- outStats.[37] + 1
+            if excluded && not guardRequired && outStats.Length >= 42 then outStats.[40] <- outStats.[40] + 1
+            if excluded && guardRequired && outStats.Length >= 46 then outStats.[44] <- outStats.[44] + 1
+            outStats.[6] <- outStats.[6] + 1
+        | ContractDischarge.Falsifiable ->
+            outStats.[7] <- outStats.[7] + 1
+            if outStats.Length >= 35 then outStats.[33] <- outStats.[33] + 1
+        | ContractDischarge.Vacuous ->
+            outStats.[7] <- outStats.[7] + 1
+            if outStats.Length >= 35 then outStats.[34] <- outStats.[34] + 1
         | ContractDischarge.Unsettled -> outStats.[7] <- outStats.[7] + 1
         | _ -> ()
         ci <- ci + 1
@@ -1525,8 +1667,16 @@ let diagFormatAnalysisSummary (outStats: int array) (buf: int array) (pos: int a
         bufEmitStr buf pos " ("
         bufEmitInt buf pos outStats.[6]
         bufEmitStr buf pos " refuted, "
-        bufEmitInt buf pos outStats.[7]
-        bufEmitStr buf pos " unsettled)"
+        if outStats.Length >= 35 then
+            bufEmitInt buf pos outStats.[33]
+            bufEmitStr buf pos " falsifiable, "
+            bufEmitInt buf pos outStats.[34]
+            bufEmitStr buf pos " vacuous, "
+            bufEmitInt buf pos (outStats.[7] - outStats.[33] - outStats.[34])
+            bufEmitStr buf pos " unknown)"
+        else
+            bufEmitInt buf pos outStats.[7]
+            bufEmitStr buf pos " unsettled)"
     if outStats.Length >= 24 && outStats.[23] <> 0 then
         let dpTot = outStats.[16] + outStats.[17] + outStats.[18] + outStats.[19] + outStats.[20]
         let lpTot = outStats.[21] + outStats.[22]
@@ -1712,6 +1862,13 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
     bufEmitInt outBuf pos outStats.[6]
     bufEmitStr outBuf pos ",\"unsettled\":"
     bufEmitInt outBuf pos outStats.[7]
+    if outStats.Length >= 35 then
+        bufEmitStr outBuf pos ",\"falsifiable\":"
+        bufEmitInt outBuf pos outStats.[33]
+        bufEmitStr outBuf pos ",\"vacuous\":"
+        bufEmitInt outBuf pos outStats.[34]
+        bufEmitStr outBuf pos ",\"unknown\":"
+        bufEmitInt outBuf pos (outStats.[7] - outStats.[33] - outStats.[34])
     if outStats.Length >= 28 then
         bufEmitStr outBuf pos "},\"proofTables\":{\"cacheHits\":"
         bufEmitInt outBuf pos outStats.[24]
@@ -1721,6 +1878,62 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
         bufEmitInt outBuf pos outStats.[26]
         bufEmitStr outBuf pos ",\"satMask\":"
         bufEmitInt outBuf pos outStats.[27]
+        if outStats.Length >= 38 then
+            bufEmitStr outBuf pos ",\"constantOrderT2\":"
+            bufEmitInt outBuf pos outStats.[35]
+            bufEmitStr outBuf pos ",\"constantOrderT3\":"
+            bufEmitInt outBuf pos outStats.[36]
+            bufEmitStr outBuf pos ",\"constantOrderRefuted\":"
+            bufEmitInt outBuf pos outStats.[37]
+        if outStats.Length >= 42 then
+            bufEmitStr outBuf pos ",\"requirementOrderT2\":"
+            bufEmitInt outBuf pos outStats.[38]
+            bufEmitStr outBuf pos ",\"requirementOrderT3\":"
+            bufEmitInt outBuf pos outStats.[39]
+            bufEmitStr outBuf pos ",\"requirementOrderRefuted\":"
+            bufEmitInt outBuf pos outStats.[40]
+            bufEmitStr outBuf pos ",\"requirementUsers\":"
+            bufEmitInt outBuf pos outStats.[41]
+        if outStats.Length >= 46 then
+            bufEmitStr outBuf pos ",\"guardOrderT2\":"
+            bufEmitInt outBuf pos outStats.[42]
+            bufEmitStr outBuf pos ",\"guardOrderT3\":"
+            bufEmitInt outBuf pos outStats.[43]
+            bufEmitStr outBuf pos ",\"guardOrderRefuted\":"
+            bufEmitInt outBuf pos outStats.[44]
+            bufEmitStr outBuf pos ",\"guardUsers\":"
+            bufEmitInt outBuf pos outStats.[45]
+        if outStats.Length >= DIAG_STATS_COUNT then
+            bufEmitStr outBuf pos ",\"typedVersions\":"
+            bufEmitInt outBuf pos outStats.[46]
+            bufEmitStr outBuf pos ",\"operandUses\":"
+            bufEmitInt outBuf pos outStats.[47]
+            bufEmitStr outBuf pos ",\"judgments\":["
+            let mutable emitted = false
+            let mutable pair = 0
+            while pair < DIAG_EVIDENCE_GROUPS * DIAG_EVIDENCE_STATES do
+                decreases (DIAG_EVIDENCE_GROUPS * DIAG_EVIDENCE_STATES - pair)
+                let slot = DIAG_EVIDENCE_START + pair * DIAG_EVIDENCE_WIDTH
+                if slot >= DIAG_EVIDENCE_START && slot <= outStats.Length - DIAG_EVIDENCE_WIDTH && outStats.[slot] > 0 then
+                    if emitted then bufEmitStr outBuf pos ","
+                    emitted <- true
+                    bufEmitStr outBuf pos "{\"group\":"
+                    bufEmitInt outBuf pos (pair / DIAG_EVIDENCE_STATES)
+                    bufEmitStr outBuf pos ",\"discharge\":"
+                    bufEmitInt outBuf pos (pair % DIAG_EVIDENCE_STATES)
+                    bufEmitStr outBuf pos ",\"total\":"
+                    bufEmitInt outBuf pos outStats.[slot]
+                    bufEmitStr outBuf pos ",\"orderReplay\":"
+                    bufEmitInt outBuf pos outStats.[slot + 1]
+                    bufEmitStr outBuf pos ",\"closedFormula\":"
+                    bufEmitInt outBuf pos outStats.[slot + 2]
+                    bufEmitStr outBuf pos ",\"entryFormula\":"
+                    bufEmitInt outBuf pos outStats.[slot + 3]
+                    bufEmitStr outBuf pos ",\"guardFormula\":"
+                    bufEmitInt outBuf pos outStats.[slot + 4]
+                    bufEmitStr outBuf pos "}"
+                pair <- pair + 1
+            bufEmitStr outBuf pos "]"
     bufEmitStr outBuf pos "}},\"diagnostics\":["
     let dLim = if dCnt < diags.Off.Length then dCnt else diags.Off.Length
     let mutable i = 0

@@ -352,7 +352,7 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                                                 rhsN <- ex.[fStart + li * 2 + 1]
                                             li <- li + 1
                                         if rhsN >= 0 then
-                                            ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool fldB 0
+                                            ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool fldB 0
                                             if fldB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta skFldH fldB.[abSlot ArithBoundSlot.Lo]
                                             if fldB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta skFldH fldB.[abSlot ArithBoundSlot.Hi]
                                             if fldB.[abSlot ArithBoundSlot.Neq0] <> 0 then feAddNeq0 fEnv fMeta skFldH
@@ -408,16 +408,17 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                             let errSiteN = if recN >= 0 then recN elif fCnt > 0 then ex.[fStart + 1] else recN
                             if outc = (int ProofOutcome.Proved) then
                                 if phgHdr.Length > 0 then
-                                    let _ = phgAddContract phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                                    let accepted = phgAddContract ast phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                                    let _ = ccPublished accepted st
                                     ()
                             elif outc = (int ProofOutcome.Refuted) then
                                 if phgHdr.Length > 0 then
-                                    let _ = phgAddContract phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Refuted) 0 (-1)
+                                    let _ = phgAddContract ast phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Refuted) 0 (-1)
                                     ()
                                 ccReportDiagAtAux "CCS8482 [ContractRefuted]: record construction statically violates type invariant" tok ast errSiteN (int DiagKind.ProofRefuted) (int ContractKind.TypeInvariant) sym st
                             else
                                 if phgHdr.Length > 0 then
-                                    let _ = phgAddContract phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Unsettled) 0 (-1)
+                                    let _ = phgAddContract ast phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Unsettled) 0 (-1)
                                     ()
                                 ccReportDiagAtAux "CCS8483 [ContractUnsettled]: record construction does not statically satisfy type invariant" tok ast errSiteN (int DiagKind.ProofUnsettled) (int ContractKind.TypeInvariant) sym st
                         else
@@ -436,57 +437,71 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                     dischargeClause invBlk
 
 /// Discharge type-attached `invariant` at a payload DU constructor (`CallKind.CtorDu`) or nullary DU (`VarKind.NullaryDu`) site.
-/// @spec-rule: rule.invariant.type.obligation-construct@0159, rule.invariant.type.required@0159
+/// @spec-rule: rule.invariant.type.obligation-construct@0159, rule.invariant.type.required@0159, rule.pattern.union-case.matches@0053, rule.read.evaluated-where-passed@0063
 let ccDischargeDuCtorIntroInv (siteN: int) (isPayloadCall: bool) (ownerNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if siteN >= 0 && siteN < ast.Kind.Length then
         let dTy = ast.Ty.[siteN].Idx
         let invBlk = tyDirectInvBlk sym dTy
         if invBlk >= 0 then
-            let subP : int array = Array.zeroCreate 8
-            let subA : int array = Array.zeroCreate 8
             let dischargeDuClause (invN: int) =
                 if invN >= 0 && invN < ast.Kind.Length && (int ast.Kind.[invN]) = (int NodeKind.Invariant) then
                     let predN = ast.F2.[invN].Idx
                     let patN = ast.F3.[invN].Idx
+                    let payload = patN >= 0 && patN < ast.Kind.Length && ast.Kind.[patN] = NodeKind.PatCtor
+                    let count = if payload then ast.F3.[patN].Idx else 0
+                    let capacity = if count > 0 && count <= ex.Length then count else 1
+                    let subP : int array = Array.zeroCreate capacity
+                    let subA : int array = Array.zeroCreate capacity
+                    let mutable complete = true
                     let mutable sc = 0
                     if patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatVar) && ast.F1.[patN].Idx >= 0 then
                         let pTok = ast.F1.[patN].Idx
                         subP.[0] <- pkTokenKey src tok pTok
                         subA.[0] <- siteN
                         sc <- 1
-                    elif isPayloadCall && patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatCtor) then
-                        let aStart = ast.F2.[siteN].Idx
-                        let aCnt = ast.F3.[siteN].Idx
+                    elif isPayloadCall && payload then
+                        // A multi-field constructor can be called with one tuple.
+                        // Bind each pattern position to the corresponding value.
+                        let actual = phgValueArgs ast siteN
+                        let argc = ast.F3.[siteN].Idx
+                        let tuple = if argc = 1 && count > 1 && actual >= 0 && actual < ex.Length then ex.[actual] else -1
+                        let aStart =
+                            if count = argc then actual
+                            elif tuple >= 0 && tuple < siteN && ast.Kind.[tuple] = NodeKind.Tuple &&
+                                 ast.F2.[tuple].Idx = count then ast.F1.[tuple].Idx
+                            else -1
                         let pS = ast.F2.[patN].Idx
-                        let pC = ast.F3.[patN].Idx
-                        let lim = if pC < aCnt then pC else aCnt
-                        let limC = if lim > 6 then 6 elif lim < 0 then 0 else lim
+                        complete <- count >= 0 && count <= ex.Length && pS >= 0 && pS <= ex.Length - count &&
+                                    aStart >= 0 && aStart <= ex.Length - count
+                        let limC = if count < 0 || not complete then 0 else count
                         let mutable pi = 0
                         while pi < limC do
                             invariant (0 <= pi && pi <= limC && sc >= 0 && sc <= pi)
                             decreases (limC - pi)
                             let pp = ex.[pS + pi]
-                            if pp >= 0 && (int ast.Kind.[pp]) = (int NodeKind.PatVar) && ast.F1.[pp].Idx >= 0 then
+                            if pp >= 0 && pp < ast.Kind.Length && (int ast.Kind.[pp]) = (int NodeKind.PatVar) && ast.F1.[pp].Idx >= 0 then
                                 subP.[sc] <- pkTokenKey src tok ast.F1.[pp].Idx
                                 subA.[sc] <- ex.[aStart + pi]
                                 sc <- sc + 1
+                            elif pp < 0 || pp >= ast.Kind.Length || ast.Kind.[pp] <> NodeKind.PatWild then complete <- false
                             pi <- pi + 1
-                    let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
+                    let outc = if not complete then int ProofOutcome.Unsettled else ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
                     if outc = (int ProofOutcome.Proved) then
                         if phgHdr.Length > 0 then
-                            let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                            let accepted = phgAddContract ast phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                            let _ = ccPublished accepted st
                             ()
                     elif outc = (int ProofOutcome.Refuted) then
                         if phgHdr.Length > 0 then
-                            let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Refuted) 0 (-1)
+                            let _ = phgAddContract ast phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Refuted) 0 (-1)
                             ()
-                        ccReportDiagAt "CCS8482 [ContractRefuted]: discriminated union construction statically violates type invariant" tok ast siteN (int DiagKind.ProofRefuted) sym st
+                        ccReportDiagAtAux "CCS8482 [ContractRefuted]: discriminated union construction statically violates type invariant" tok ast siteN (int DiagKind.ProofRefuted) (int ContractKind.TypeInvariant) sym st
                     else
                         if phgHdr.Length > 0 then
-                            let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Unsettled) 0 (-1)
+                            let _ = phgAddContract ast phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Unsettled) 0 (-1)
                             ()
-                        ccReportDiagAt "CCS8483 [ContractUnsettled]: discriminated union construction does not statically satisfy type invariant" tok ast siteN (int DiagKind.ProofUnsettled) sym st
+                        ccReportDiagAtAux "CCS8483 [ContractUnsettled]: discriminated union construction does not statically satisfy type invariant" tok ast siteN (int DiagKind.ProofUnsettled) (int ContractKind.TypeInvariant) sym st
             if (int ast.Kind.[invBlk]) = (int NodeKind.Block) then
                 let s = ast.F1.[invBlk].Idx
                 let cntRaw = ast.F2.[invBlk].Idx
@@ -571,17 +586,18 @@ let ccDischargeZeroInitInv (root: int) (siteN: int) (ownerNid: int) (src: int ar
                                 ccPoolPop ccPool spZ fEnv relEnv fMeta
                                 if outc = (int ProofOutcome.Proved) then
                                     if phgHdr.Length > 0 then
-                                        let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                                        let accepted = phgAddContract ast phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                                        let _ = ccPublished accepted st
                                         ()
                                 elif outc = (int ProofOutcome.Refuted) then
                                     if phgHdr.Length > 0 then
-                                        let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Refuted) 0 (-1)
+                                        let _ = phgAddContract ast phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Refuted) 0 (-1)
                                         ()
                                     ccReportDiagAtAux "CCS8482 [ContractRefuted]: zero-initialization statically violates type invariant" tok ast siteN (int DiagKind.ProofRefuted) (int ContractKind.TypeInvariant) sym st
                                     ccReportDiagAt "CCS8530 [NonZeroInhabited]: zero does not establish the required type invariant" tok ast siteN (int DiagKind.NonZeroInhabited) sym st
                                 else
                                     if phgHdr.Length > 0 then
-                                        let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Unsettled) 0 (-1)
+                                        let _ = phgAddContract ast phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Unsettled) 0 (-1)
                                         ()
                                     ccReportDiagAtAux "CCS8483 [ContractUnsettled]: zero-initialization does not statically satisfy type invariant" tok ast siteN (int DiagKind.ProofUnsettled) (int ContractKind.TypeInvariant) sym st
                                     ccReportDiagAt "CCS8530 [NonZeroInhabited]: zero does not establish the required type invariant" tok ast siteN (int DiagKind.NonZeroInhabited) sym st
