@@ -5086,12 +5086,12 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                         // Sound integer interval boundary tightening: `x <= k && x <> k => x <= k - 1`, `x >= k && x <> k => x >= k + 1`
                         if lh <> 0 && rConst && lB.[abSlot ArithBoundSlot.BaseOff] = 0 then
                             let kv = rB.[abSlot ArithBoundSlot.Lo]
-                            if lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] = kv then feAddLo fEnv fMeta lh (kv + 1)
-                            if lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] = kv then feAddHi fEnv fMeta lh (kv - 1)
+                            if lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] = kv && kv < 9223372036854775807 then feAddLo fEnv fMeta lh (kv + 1)
+                            if lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] = kv && kv > PHG_NO_COMPONENT then feAddHi fEnv fMeta lh (kv - 1)
                         if rh <> 0 && lConst && rB.[abSlot ArithBoundSlot.BaseOff] = 0 then
                             let kv = lB.[abSlot ArithBoundSlot.Lo]
-                            if rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] = kv then feAddLo fEnv fMeta rh (kv + 1)
-                            if rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] = kv then feAddHi fEnv fMeta rh (kv - 1)
+                            if rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] = kv && kv < 9223372036854775807 then feAddLo fEnv fMeta rh (kv + 1)
+                            if rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] = kv && kv > PHG_NO_COMPONENT then feAddHi fEnv fMeta rh (kv - 1)
                         if lh <> 0 && rConst && pkMagnitudeWithin (rB.[abSlot ArithBoundSlot.Lo] - lB.[abSlot ArithBoundSlot.BaseOff]) PK_SAFE_SUM then
                             feAddNeq relEnv lh 0 (rB.[abSlot ArithBoundSlot.Lo] - lB.[abSlot ArithBoundSlot.BaseOff])
                         if rh <> 0 && lConst && pkMagnitudeWithin (lB.[abSlot ArithBoundSlot.Lo] - rB.[abSlot ArithBoundSlot.BaseOff]) PK_SAFE_SUM then

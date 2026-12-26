@@ -57,7 +57,7 @@ let compactLexErrors (tok: TokenSoA) (ast: AstSoA) (st: int array) : unit =
     let mutable r = 0
     let mutable w = 0
     while r < lim do
-        if tok.Kind.[r] = TokenKind.LexErr then
+        if tok.Kind.[r] = TokenKind.LexErr && tok.Meta.[r].Col <> int DiagKind.NumericSuffix then
             let _ = recordParseErrAst ast tok.Start.[r].Pos tok.Len.[r].Pos tok.Meta.[r].Col st
             ()
         else
@@ -2939,6 +2939,10 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
         | TokenKind.Typar ->
             let tpTok = advance tok st
             node <- allocAst ast st (int NodeKind.TyVarRef) tpTok 0 0 0 0
+        | TokenKind.LexErr ->
+            // Keep a malformed number in its expression position for recovery.
+            let t = advance tok st
+            node <- allocAst ast st (int NodeKind.ParseErr) (tokStart tok t) (tokLen tok t) (if t >= 0 && t < tok.Meta.Length then tok.Meta.[t].Col else int DiagKind.NumericSuffix) 0 0
         | TokenKind.Int | TokenKind.Float ->
             let t = advance tok st
             let kind = if tok.Kind.[t] = TokenKind.Int then int NodeKind.Int else int NodeKind.Float

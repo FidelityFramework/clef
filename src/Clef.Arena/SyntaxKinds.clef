@@ -211,6 +211,10 @@ let allocAst (ast: AstSoA) (st: int array) (kind: int) (a: int) (b: int) (c: int
         ast.Definition.[o] <- nodeIndex 0
         id
     else
+        if st.[(stSlotIdx StateSlot.ParseErrCode)] = 0 then
+            st.[(stSlotIdx StateSlot.ParseErrOff)] <- 0
+            st.[(stSlotIdx StateSlot.ParseErrLen)] <- 1
+            st.[(stSlotIdx StateSlot.ParseErrCode)] <- int DiagKind.SyntaxExpr
         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
         if ast.Kind.Length > 0 then ast.Kind.Length - 1 else 0
 

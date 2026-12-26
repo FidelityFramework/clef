@@ -3346,7 +3346,7 @@ let rec egInternPat (patN: int) (eg: RelEnvStore) (src: int array) (tok: TokenSo
             egFreshSkolem eg
         | NodeKind.PatInt ->
             let v = parseIntVal src tok ast.F1.[po].Idx
-            let vv = if ast.F2.[po].Idx <> 0 then 0 - v else v
+            let vv = if ast.F2.[po].Idx <> 0 then phgNegatedLiteral v else v
             egInternRaw eg (int EgNodeKind.Int) vv 0 (-1) (-1) (-1) (-1) (-1)
         | NodeKind.PatBool ->
             egInternRaw eg (int EgNodeKind.Bool) ast.F1.[po].Idx 0 (-1) (-1) (-1) (-1) (-1)

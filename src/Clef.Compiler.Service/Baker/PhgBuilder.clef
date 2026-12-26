@@ -3970,15 +3970,21 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             phgNodes.Ana.RMax.[nid] <- 0
             phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 64 false
 
-            // Constant integer point range, Enum & Tag-Only DU static width stamping
+            // A source magnitude must fit before any point range is published.
+            // A possible signed minimum is checked after indexing parent edges.
+            // @spec-rule: rule.width-inference.from-range@0170, rule.width-inference.no-silent-overflow@0234
             if k = (int NodeKind.Int) then
-                let v = parseIntVal src tok ast.F1.[ao].Idx
-                phgNodes.Ana.RValid.[nid] <- true
-                phgNodes.Ana.RMin.[nid] <- v
-                phgNodes.Ana.RMax.[nid] <- v
-                if v >= 0 && v <= 255 then phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 8 false
-                elif v >= 0 && v <= 65535 then phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 16 false
-                elif v >= -2147483648 && v <= 2147483647 then phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 32 false
+                let ti = ast.F1.[ao].Idx
+                let numeric = ti >= 0 && ti < tok.Kind.Length && tok.Kind.[ti] = TokenKind.Int
+                let v = if numeric then phgMagnitudeInput src tok ti true else parseIntVal src tok ti
+                if not numeric || v >= 0 then
+                    phgNodes.Ana.RValid.[nid] <- true
+                    phgNodes.Ana.RMin.[nid] <- v
+                    phgNodes.Ana.RMax.[nid] <- v
+                    if v >= 0 && v <= 255 then phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 8 false
+                    elif v >= 0 && v <= 65535 then phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 16 false
+                    elif v >= -2147483648 && v <= 2147483647 then phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 32 false
+                elif v = -2 then phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 64 true
             elif k = (int NodeKind.Bool) then
                 phgNodes.Ana.RValid.[nid] <- true
                 phgNodes.Ana.RMin.[nid] <- 0
@@ -4446,6 +4452,20 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                 ast.Escapes.[target - 1] <- true
             ast.NextWrite.[site] <- ast.FirstWrite.[target - 1]
             ast.FirstWrite.[target - 1] <- site
+        // A high magnitude cannot become a negative point by conversion.
+        // @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.boundary-coverage@0170
+        // @spec-diag: CLEF3064@0170
+        if kind = NodeKind.PatInt || (kind = NodeKind.Int && id >= 0 && id < phgNodes.Ana.RValid.Length && not phgNodes.Ana.RValid.[id]) then
+            let ti = ast.F1.[site].Idx
+            if ti >= 0 && ti < tok.Kind.Length && tok.Kind.[ti] = TokenKind.Int && phgMagnitudeInput src tok ti true < 0 then
+                let useNode = if site >= 0 && site < ast.Control.Length then ast.Control.[site] else -1
+                let direct = kind = NodeKind.Int && useNode > site && useNode < astCnt && useNode < ast.Kind.Length &&
+                             useNode < ast.F1.Length && useNode < ast.F2.Length && ast.Kind.[useNode] = NodeKind.Unary &&
+                             ast.F1.[useNode].Idx = int TokenKind.Minus && ast.F2.[useNode].Idx = site
+                let negativePattern = kind = NodeKind.PatInt && ast.F2.[site].Idx = 1
+                let minimum = (direct || negativePattern) && phgMagnitudeInput src tok ti true = -2
+                if not minimum then
+                    reportOblDiagAt "CCS8012 [RangeOverflow]: integer literal exceeds the available signed carrier" (tokStart tok ti) (tokLen tok ti) (int DiagKind.RangeOverflow) sym st
         if site >= startAst then
             if kind = NodeKind.Call && ast.F3.[site].Idx > 0 && (direct ||
                ast.F4.[site].Idx = int CallKind.ArrCreate || ast.F4.[site].Idx = int CallKind.ArrInit ||

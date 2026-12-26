@@ -1989,7 +1989,7 @@ let rec ccFlattenConstPat (patN: int) (src: int array) (tok: TokenSoA) (ast: Ast
             let cnt = outCnt.[0]
             if cnt >= 0 then
                 let rawV = parseIntVal src tok ast.F1.[po].Idx
-                ccAppendItem outVals outCnt (if ast.F2.[po].Idx <> 0 then -rawV else rawV)
+                ccAppendItem outVals outCnt (if ast.F2.[po].Idx <> 0 then phgNegatedLiteral rawV else rawV)
                 true
             else false
         | NodeKind.PatVar ->

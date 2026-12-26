@@ -668,7 +668,7 @@ let rec enumExpression (o: int) (cn: int) (first: int) (count: int) (src: int ar
                     let mutable hit = ast.Kind.[pat] = NodeKind.PatWild
                     if ast.Kind.[pat] = NodeKind.PatInt && key.Kind = PrimType.Int then
                         let k = parseIntVal src tok ast.F1.[pat].Idx
-                        hit <- key.Number = (if ast.F2.[pat].Idx <> 0 then 0 - k else k)
+                        hit <- key.Number = (if ast.F2.[pat].Idx <> 0 then phgNegatedLiteral k else k)
                     elif ast.Kind.[pat] = NodeKind.PatBool && key.Kind = PrimType.Bool then hit <- key.Number = ast.F1.[pat].Idx
                     elif not hit then valid <- false
                     if key.Defined && hit && not picked then

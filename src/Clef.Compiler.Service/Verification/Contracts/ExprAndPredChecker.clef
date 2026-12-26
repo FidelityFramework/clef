@@ -549,6 +549,30 @@ let ccBodyMeasure (ast: AstSoA) (ex: int array) (cond: int) (measure: int) (writ
 /// @spec-rule: rule.require.obligation@0038, rule.require.premise@0038, rule.ensure.premise@0038, rule.prove.obligation@0039, rule.prove.premise@0039, rule.prove.in-expression-position@0039, rule.lemma.only-in-prove@0039, rule.require.predicate-not-in-executable@0039, rule.prove-let.not-in-executable@0011, rule.require-let.not-in-executable@0011, rule.check.obligation@0034, rule.check.backstopped@0034, rule.check.elided-gives-then-branch@0034, rule.decreases.not-negative@0038, rule.decreases.smaller@0038, rule.decreases.in-loop-preamble@0041, rule.decreases.loop.not-negative@0041, rule.decreases.loop.smaller@0041, rule.invariant.in-loop-preamble@0012, rule.invariant.while.obligation-entry@0041, rule.invariant.while.obligation-step@0041, rule.invariant.while.premise@0041, rule.invariant.for.range.obligation-entry@0041, rule.invariant.for.range.obligation-step@0041, rule.invariant.for.range.premise-body@0041, rule.invariant.for.range.premise-after@0041, rule.for.range.premise@0041, rule.while.premise-after@0041, rule.range.step-required@0183, rule.division.required@0044, rule.shift.required@0050, rule.index.required@0062, rule.element-assignment.partial@0062, rule.slice.required@0067, rule.shortcut.and@0030, rule.shortcut.or@0030, rule.premise.definition@0035, rule.mutable-storage.reads-same-value@0040, rule.match.partial-unless-exhaustive@0043, rule.match.required@0043, rule.enumeration.open@0057, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.proved.guard-elided@0013, rule.enforcement.hybrid.backstopped.unknown.accepted@0013, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013
 /// @spec-diag: CLEF5001@0231, CLEF5002@0159, CLEF5004@0032, CLEF5005@0037, CLEF3064@0233
 /// @spec-rule: rule.index.required@0062
+/// A pending check can evaluate a comparison at run time. Inspect its
+/// demanded operands before committing the ordinary signed integer carrier.
+/// @spec-rule: rule.width-inference.no-silent-overflow@0234, rule.arithmetic.integer-exact@0044
+let rec ccCarrierConflict (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) (empty: int array) : bool =
+    require (n >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    decreases n
+    if n >= ast.Kind.Length || n >= ast.F1.Length || n >= ast.F2.Length || n >= ast.F3.Length ||
+       n >= ast.Ty.Length || n >= ast.StorageEffects.Length || ast.Kind.[n] <> NodeKind.Binop then false
+    else
+        let op = ast.F1.[n].Idx
+        let l = ast.F2.[n].Idx
+        let r = ast.F3.[n].Idx
+        if l < 0 || r < 0 || l >= n || r >= n || op = int TokenKind.And || op = int TokenKind.Or then false
+        elif ccCarrierConflict l src tok ast fEnv fMeta empty || ccCarrierConflict r src tok ast fEnv fMeta empty then true
+        elif ast.Ty.[n].Idx <> int PrimType.Int || ast.StorageEffects.[n] <> 0 ||
+             (op <> int TokenKind.Plus && op <> int TokenKind.Minus && op <> int TokenKind.Star && op <> int TokenKind.Slash && op <> int TokenKind.Mod) then false
+        else
+            let a : int array = Array.zeroCreate 8
+            let b : int array = Array.zeroCreate 8
+            ccEvalArith l src tok ast fEnv fMeta empty empty 0 a 0
+            ccEvalArith r src tok ast fEnv fMeta empty empty 0 b 0
+            a.[0] = 1 && a.[2] = 1 && a.[1] = a.[3] && b.[0] = 1 && b.[2] = 1 && b.[1] = b.[3] &&
+            ccIntegerOverflows op false a.[1] b.[1]
+
 let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int array) (ensCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
@@ -883,6 +907,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if outc = (int ProofOutcome.Proved) then ContractDischarge.Proved
                 elif outc = (int ProofOutcome.Refuted) then ContractDischarge.Refuted
                 else ContractDischarge.Dynamic
+            if discharge = ContractDischarge.Dynamic && predN >= 0 && ccCarrierConflict predN src tok ast fEnv fMeta emptyP then
+                ccReportDiagAt "CCS8012 [RangeOverflow]: integer operation exceeds the signed carrier" tok ast predN (int DiagKind.RangeOverflow) sym st
             let accepted = phgCommitCheck ast sym phgHdr phgObs phgCts ownerNid nid discharge
             if not (ccPublished accepted st) then
                 if thenN >= 0 then ccHavocAssigned thenN src tok ast ex sym fEnv relEnv fMeta ccPool 0
@@ -2270,7 +2296,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let mutable missed = false
                 if stable && patN >= 0 && ast.Kind.[patN] = NodeKind.PatInt then
                     let raw = parseIntVal src tok ast.F1.[patN].Idx
-                    let value = if ast.F2.[patN].Idx <> 0 then -raw else raw
+                    let value = if ast.F2.[patN].Idx <> 0 then phgNegatedLiteral raw else raw
                     let row = feFind fEnv fMeta key
                     if ast.Kind.[scrutN] = NodeKind.Int then
                         mustMatch <- value = parseIntVal src tok ast.F1.[scrutN].Idx
@@ -2524,7 +2550,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 if complete && mutCount >= 0 && mutCount <= fEnv.Mut.Length &&
                                    pkStableProjection ast.Values.[0] rhsM changed fEnv.Mut mutCount ast.Values.[0].Rows.Length then
                                     mDecRelRhs.[mi] <- rhsM
-                                    mDecRelOff.[mi] <- if rEdge.Tag.[riM] = 3 then rEdge.Delta.[riM] - 1 else rEdge.Delta.[riM]
+                                    mDecRelOff.[mi] <- if rEdge.Tag.[riM] = 3 && rEdge.Delta.[riM] > PHG_NO_COMPONENT then rEdge.Delta.[riM] - 1 else rEdge.Delta.[riM]
                                     foundRelM <- true
                             riM <- riM + 1
                     mi <- mi + 1
@@ -4052,6 +4078,22 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     let rh = pkTokenKey src tok rTok
                                     ccRecordCallRetEnsure ePred rh ck src tok ast sym st fEnv fMeta 0
                                 eei <- eei + 1
+                    // An external callee can replace elements of a writable buffer.
+                    // Invalidate aliases after checking the incoming arguments.
+                    // @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.premise.only-what-holds@0033
+                    if aCnt >= 0 && pCnt >= 0 then
+                        let mutable actual = 0
+                        while actual < aCnt && actual < pCnt do
+                            invariant (0 <= actual && actual <= aCnt && actual <= pCnt)
+                            decreases (aCnt - actual)
+                            if pStart + actual >= 0 && pStart + actual < ex.Length && aStart + actual >= 0 && aStart + actual < ex.Length then
+                                let fp = ex.[pStart + actual]
+                                let arg = ex.[aStart + actual]
+                                if fp >= 0 && fp < ast.Ty.Length && arg >= 0 && arg < ast.Ty.Length then
+                                    let formal = ast.Ty.[fp].Idx
+                                    if (isByRefTy formal || isOutRefTy formal) && isContiguousTy ast.Ty.[arg].Idx then
+                                        ccSimdInvalidateDst arg src tok ast fEnv relEnv fMeta
+                            actual <- actual + 1
                 elif hasFnFlag flags FnFlag.Erased then
                     // RFC 0006 Phase 2: All 4 erased declarations (`DeclRequire`, `DeclRequireLet`, `DeclProve`, `DeclProveLet`)
                     // enforce 4-branch acyclicity/totality + callee `require` discharge + `ensure` assumption!

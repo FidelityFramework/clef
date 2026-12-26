@@ -3780,7 +3780,7 @@ let rec anFlattenConstPat (pid: int) (src: int array) (tok: TokenSoA) (ast: AstS
             let cnt = outCnt.[0]
             if cnt >= 0 && cnt < outVals.Length && (outDom.[0] = 0 || outDom.[0] = 1) then
                 let rawV = parseIntVal src tok ast.F1.[o].Idx
-                outVals.[cnt] <- if ast.F2.[o].Idx <> 0 then -rawV else rawV
+                outVals.[cnt] <- if ast.F2.[o].Idx <> 0 then phgNegatedLiteral rawV else rawV
                 outCnt.[0] <- cnt + 1
                 outDom.[0] <- 1
                 true
@@ -3841,7 +3841,7 @@ let anTryPureConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
         | NodeKind.Unary ->
             if ast.F1.[o].Idx = (int TokenKind.Minus) && ast.F2.[o].Idx >= 0 && (int ast.Kind.[ast.F2.[o].Idx]) = (int NodeKind.Int) then
                 okOut.[0] <- 1
-                -(parseIntVal src tok ast.F1.[ast.F2.[o].Idx].Idx)
+                phgNegatedLiteral (parseIntVal src tok ast.F1.[ast.F2.[o].Idx].Idx)
             else 0
         | NodeKind.Var ->
             if toVarKind ast.F4.[o].Idx = VarKind.ConstLit && ast.Ty.[o].Idx = int PrimType.Int then

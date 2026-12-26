@@ -263,7 +263,7 @@ let rec ccSynthCollectCondCands (condN: int) (asgnV: int array) (asgnCnt: int) (
                         let entryOk =
                             (loB.[abSlot ArithBoundSlot.BaseH] = rhsH && loB.[abSlot ArithBoundSlot.BaseOff] <= rhsOff) ||
                             (loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo]) ||
-                            (loB.[abSlot ArithBoundSlot.BaseH] <> 0 && feCheckRelLe relEnv fMeta loB.[abSlot ArithBoundSlot.BaseH] rhsH (rhsOff - loB.[abSlot ArithBoundSlot.BaseOff])) ||
+                            (loB.[abSlot ArithBoundSlot.BaseH] <> 0 && pkMagnitudeWithin rhsOff PK_SAFE_SUM && pkMagnitudeWithin loB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM && feCheckRelLe relEnv fMeta loB.[abSlot ArithBoundSlot.BaseH] rhsH (rhsOff - loB.[abSlot ArithBoundSlot.BaseOff])) ||
                             feCheckRelLe relEnv fMeta vh rhsH rhsOff
                         if entryOk then
                             ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 3 rhsH rhsOff
@@ -272,7 +272,7 @@ let rec ccSynthCollectCondCands (condN: int) (asgnV: int array) (asgnCnt: int) (
                             let entryOk1 =
                                 (loB.[abSlot ArithBoundSlot.BaseH] = rhsH && loB.[abSlot ArithBoundSlot.BaseOff] <= rhsOff1) ||
                                 (loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo] + 1) ||
-                                (loB.[abSlot ArithBoundSlot.BaseH] <> 0 && feCheckRelLe relEnv fMeta loB.[abSlot ArithBoundSlot.BaseH] rhsH (rhsOff1 - loB.[abSlot ArithBoundSlot.BaseOff])) ||
+                                (loB.[abSlot ArithBoundSlot.BaseH] <> 0 && pkMagnitudeWithin rhsOff1 PK_SAFE_SUM && pkMagnitudeWithin loB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM && feCheckRelLe relEnv fMeta loB.[abSlot ArithBoundSlot.BaseH] rhsH (rhsOff1 - loB.[abSlot ArithBoundSlot.BaseOff])) ||
                                 feCheckRelLe relEnv fMeta vh rhsH rhsOff1
                             if entryOk1 then
                                 ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 3 rhsH rhsOff1
@@ -404,7 +404,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                         invariant (0 <= ri && ri <= rLim && 0 <= svCnt && svCnt <= rLim && 0 <= inCnt && inCnt <= rLim)
                         decreases (rLim - ri)
                         if rEdge.Tag.[ri] = 1 || rEdge.Tag.[ri] = 3 then
-                            let baseOff = if rEdge.Tag.[ri] = 3 then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
+                            let baseOff = if rEdge.Tag.[ri] = 3 && rEdge.Delta.[ri] > PHG_NO_COMPONENT then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
                             if rEdge.Lhs.[ri] = vh && svCnt < rLim then
                                 let uRhs = rEdge.Rhs.[ri]
                                 if uRhs <> 0 && uRhs <> vh && pkMagnitudeWithin baseOff PK_SAFE_SUM then
@@ -640,12 +640,12 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (asgnV: int array) (asgnCnt:
                     if (rEdge.Tag.[ri] = 1 || rEdge.Tag.[ri] = 3) && rEdge.Lhs.[ri] = vh then
                         let uRhs = rEdge.Rhs.[ri]
                         if uRhs <> 0 && uRhs <> vh && not (ccSynthHashInSet uRhs asgnV asgnCnt) then
-                            let off = if rEdge.Tag.[ri] = 3 then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
+                            let off = if rEdge.Tag.[ri] = 3 && rEdge.Delta.[ri] > PHG_NO_COMPONENT then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
                             ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 3 uRhs off
                     elif (rEdge.Tag.[ri] = 1 || rEdge.Tag.[ri] = 3) && rEdge.Rhs.[ri] = vh then
                         let uLhs = rEdge.Lhs.[ri]
                         if uLhs <> 0 && uLhs <> vh && not (ccSynthHashInSet uLhs asgnV asgnCnt) then
-                            let off = if rEdge.Tag.[ri] = 3 then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
+                            let off = if rEdge.Tag.[ri] = 3 && rEdge.Delta.[ri] > PHG_NO_COMPONENT then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
                             ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox uLhs 3 vh off
                     ri <- ri + 1
                 vi <- vi + 1
@@ -920,12 +920,12 @@ let ccSynthForLoopInvariants (forIdxH: int) (elementH: int) (stride: int) (loN: 
                 if (rEdge.Tag.[ri] = 1 || rEdge.Tag.[ri] = 3) && rEdge.Lhs.[ri] = vh then
                     let uRhs = rEdge.Rhs.[ri]
                     if uRhs <> 0 && uRhs <> vh && uRhs <> forIdxH && not (ccSynthHashInSet uRhs asgnV asgnCnt) then
-                        let off = if rEdge.Tag.[ri] = 3 then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
+                        let off = if rEdge.Tag.[ri] = 3 && rEdge.Delta.[ri] > PHG_NO_COMPONENT then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
                         ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 3 uRhs off
                 elif (rEdge.Tag.[ri] = 1 || rEdge.Tag.[ri] = 3) && rEdge.Rhs.[ri] = vh then
                     let uLhs = rEdge.Lhs.[ri]
                     if uLhs <> 0 && uLhs <> vh && uLhs <> forIdxH && not (ccSynthHashInSet uLhs asgnV asgnCnt) then
-                        let off = if rEdge.Tag.[ri] = 3 then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
+                        let off = if rEdge.Tag.[ri] = 3 && rEdge.Delta.[ri] > PHG_NO_COMPONENT then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
                         ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox uLhs 3 vh off
                 ri <- ri + 1
             vi <- vi + 1

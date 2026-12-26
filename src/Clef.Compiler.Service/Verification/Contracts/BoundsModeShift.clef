@@ -1430,7 +1430,16 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
         // never alias the "unknown" and "waiting" states of the size lattice.
         let arg = ast.F2.[node].Idx
         if ast.F1.[node].Idx = int TokenKind.Minus && ast.Ty.[node].Idx = int PrimType.Int then
-            ccExtentLink w node arg
+            // The unsigned magnitude has no positive signed point. Seed the
+            // value only at its immediate minus and retain the input edge.
+            // @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234
+            let ti = if arg >= 0 && arg < node && arg < ast.Kind.Length && arg < ast.F1.Length && ast.Kind.[arg] = NodeKind.Int then ast.F1.[arg].Idx else -1
+            if ti >= 0 && ti < tok.Kind.Length && tok.Kind.[ti] = TokenKind.Int &&
+               phgMagnitudeInput src tok ti true = -2 then
+                ccExtentInfluence w node arg
+                w.Signed.[node] <- -9223372036854775807 - 1
+                w.Size.[node] <- -3 - node
+            else ccExtentLink w node arg
         elif arg >= 0 && arg < w.Need.Length then
             ccExtentInfluence w node arg
             w.Stable.[node] <- 0
