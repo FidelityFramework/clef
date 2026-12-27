@@ -35,8 +35,11 @@ targets.make text eol=lf
 *.png binary
 
 
-*.clef linguist-language=F# linguist-detectable=false
 
 # Exclude bootstrap and build scripts from Clef language statistics
 *.ps1 linguist-detectable=false
 *.sh linguist-detectable=false
+
+*.clef text eol=lf
+*.clefx text eol=lf
+*.clefc text eol=lf
