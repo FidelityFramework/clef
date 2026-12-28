@@ -8,6 +8,7 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgCertEmitted
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -714,7 +715,8 @@ type RelEnvStore =
       CutSatBase: CutSatStore
       CutSatWork: CutSatStore
       CutSatSplit0: CutSatStore
-      CutSatSplit1: CutSatStore }
+      CutSatSplit1: CutSatStore
+      mutable LiveCerts: LiveCertLedger }
 
 let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
     ensure fun r -> r.Raw.Length >= REL_LIA_ALLOC_LEN
@@ -802,7 +804,8 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       CutSatBase = pkCutSatStoreCreate ()
       CutSatWork = pkCutSatStoreCreate ()
       CutSatSplit0 = pkCutSatStoreCreate ()
-      CutSatSplit1 = pkCutSatStoreCreate () }
+      CutSatSplit1 = pkCutSatStoreCreate ()
+      LiveCerts = liveCertLedgerCreate 16 16 }
 
 /// Independent proof witnesses have no enclosing compiler revision.
 let relEnvStoreCreate (cap: int) : RelEnvStore =

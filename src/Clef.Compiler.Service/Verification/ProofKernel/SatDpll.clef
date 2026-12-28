@@ -93,13 +93,21 @@ let literal CDCL_SEEN_STAMP = 15
 let literal CDCL_ACT_INC = 16
 let literal CDCL_HIT_CAP = 17
 let literal CDCL_MARK_STAMP = 18
-let literal CDCL_HDR_LEN = 24
+/// Monotonic logical clause ID counter (preserved across `pkCdclReduceDb` so `CDCL_NO_REDUCE = 0` stays enabled, `F5`/`I5.4`).
+let literal CDCL_NEXT_LOGICAL_ID = 19
+/// Binary max-heap size for O(log n) VSIDS variable selection (`P5`).
+let literal CDCL_HEAP_SZ = 20
+let literal CDCL_LRAT_LIT_TOP = 21
+let literal CDCL_LRAT_HINT_TOP = 22
+let literal CDCL_LRAT_EMPTY_START = 23
+let literal CDCL_LRAT_EMPTY_LEN = 24
+let literal CDCL_HDR_LEN = 28
 
 // ---- Table geometry (per-column virtual stride `VSPACE`, pre-committed warm floor `WARM`) ----
-let literal CDCL_VAR_COLS = 11
+let literal CDCL_VAR_COLS = 13
 let literal CDCL_VAR_WARM = 512
 let literal CDCL_VAR_VSPACE = 262144
-let literal CDCL_CL_COLS = 4
+let literal CDCL_CL_COLS = 5
 let literal CDCL_CL_WARM = 2048
 let literal CDCL_CL_VSPACE = 1048576
 let literal CDCL_LIT_WARM = 8192
@@ -109,6 +117,7 @@ let literal CDCL_WHEAD_VSPACE = 524288
 let literal CDCL_WATCH_COLS = 3
 let literal CDCL_WATCH_WARM = 4096
 let literal CDCL_WATCH_VSPACE = 4194304
+let literal CDCL_LRAT_CL_COLS = 5
 /// Guaranteed initial variable capacity: keeps `nVars + 2 <= CDCL_VAR_VSPACE` and `2 * nVars + 4 <= CDCL_WHEAD_VSPACE`.
 let literal CDCL_VAR_LIMIT = 262140
 
@@ -135,9 +144,9 @@ prove pk_cdcl_store_geometry_valid =
             CDCL_WHEAD_WARM >= VM_PAGE_ELEMS && CDCL_WATCH_WARM >= VM_PAGE_ELEMS &&
             CDCL_VAR_WARM <= CDCL_VAR_VSPACE && CDCL_CL_WARM <= CDCL_CL_VSPACE && CDCL_LIT_WARM <= CDCL_LIT_VSPACE &&
             CDCL_WHEAD_WARM <= CDCL_WHEAD_VSPACE && CDCL_WATCH_WARM <= CDCL_WATCH_VSPACE &&
-            CDCL_VAR_COLS <= 64 && CDCL_CL_COLS <= 64 && CDCL_WATCH_COLS <= 64 &&
+            CDCL_VAR_COLS <= 64 && CDCL_CL_COLS <= 64 && CDCL_WATCH_COLS <= 64 && CDCL_LRAT_CL_COLS <= 64 &&
             CDCL_VAR_LIMIT + 2 <= CDCL_VAR_VSPACE && CDCL_VAR_LIMIT * 2 + 4 <= CDCL_WHEAD_VSPACE &&
-            CDCL_MARK_STAMP < CDCL_HDR_LEN && CDCL_GLUE_LBD < CDCL_LBD_BUCKETS)
+            CDCL_LRAT_EMPTY_LEN < CDCL_HDR_LEN && CDCL_GLUE_LBD < CDCL_LBD_BUCKETS)
 
 /// VM-reserved SoA CDCL solver state. Column views are sliced ONCE at creation over each table's fixed
 /// per-column stride, so `vmTableEnsure` growth (page commits) never invalidates or re-slices them.
@@ -148,6 +157,9 @@ type CdclStore =
       LitTbl: VmSoaTable
       WHeadTbl: VmSoaTable
       WatchTbl: VmSoaTable
+      LratClTbl: VmSoaTable
+      LratLitTbl: VmSoaTable
+      LratHintTbl: VmSoaTable
       mutable VarVal: View<int>
       mutable VarLevel: View<int>
       mutable VarReason: View<int>
@@ -159,15 +171,25 @@ type CdclStore =
       mutable VarLearnt: View<int>
       mutable VarLbdSeen: View<int>
       mutable VarMark: View<int>
+      mutable HeapData: View<int>
+      mutable HeapPos: View<int>
       mutable ClStart: View<int>
       mutable ClLen: View<int>
       mutable ClFlags: View<int>
       mutable ClLbd: View<int>
+      mutable ClLogicalId: View<int>
       mutable Lits: View<int>
       mutable WHead: View<int>
       mutable WNext: View<int>
       mutable WCl: View<int>
-      mutable WBlk: View<int> }
+      mutable WBlk: View<int>
+      mutable LratClStart: View<int>
+      mutable LratClLen: View<int>
+      mutable LratClIsOrig: View<int>
+      mutable LratHintStart: View<int>
+      mutable LratHintLen: View<int>
+      mutable LratLits: View<int>
+      mutable LratHints: View<int> }
 
 /// Reserve all five CDCL tables and slice every column once. A failed reservation leaves that table retired
 /// over 0-length column views; every later `vmTableEnsure` on it fails closed, so `pkCdclInit` returns `false`.
@@ -192,12 +214,15 @@ let pkCdclStoreCreate () : CdclStore =
     let cLearnt = if vOk then View.slice (8 * CDCL_VAR_VSPACE) (9 * CDCL_VAR_VSPACE - 1) vt.Backing else empty
     let cLbdSeen = if vOk then View.slice (9 * CDCL_VAR_VSPACE) (10 * CDCL_VAR_VSPACE - 1) vt.Backing else empty
     let cMark = if vOk then View.slice (10 * CDCL_VAR_VSPACE) (11 * CDCL_VAR_VSPACE - 1) vt.Backing else empty
+    let cHeapData = if vOk then View.slice (11 * CDCL_VAR_VSPACE) (12 * CDCL_VAR_VSPACE - 1) vt.Backing else empty
+    let cHeapPos = if vOk then View.slice (12 * CDCL_VAR_VSPACE) (13 * CDCL_VAR_VSPACE - 1) vt.Backing else empty
     let ct = vmTableCreate CDCL_CL_COLS CDCL_CL_VSPACE CDCL_CL_WARM
     let cOk = ct.ColVSpaceElems = CDCL_CL_VSPACE && ct.Backing.Length = CDCL_CL_COLS * CDCL_CL_VSPACE
     let cClStart = if cOk then View.slice (0 * CDCL_CL_VSPACE) (1 * CDCL_CL_VSPACE - 1) ct.Backing else empty
     let cClLen = if cOk then View.slice (1 * CDCL_CL_VSPACE) (2 * CDCL_CL_VSPACE - 1) ct.Backing else empty
     let cClFlags = if cOk then View.slice (2 * CDCL_CL_VSPACE) (3 * CDCL_CL_VSPACE - 1) ct.Backing else empty
     let cClLbd = if cOk then View.slice (3 * CDCL_CL_VSPACE) (4 * CDCL_CL_VSPACE - 1) ct.Backing else empty
+    let cClLogId = if cOk then View.slice (4 * CDCL_CL_VSPACE) (5 * CDCL_CL_VSPACE - 1) ct.Backing else empty
     let lt = vmTableCreate 1 CDCL_LIT_VSPACE CDCL_LIT_WARM
     let lOk = lt.ColVSpaceElems = CDCL_LIT_VSPACE && lt.Backing.Length = CDCL_LIT_VSPACE
     let cLits = if lOk then View.slice 0 (CDCL_LIT_VSPACE - 1) lt.Backing else empty
@@ -209,13 +234,29 @@ let pkCdclStoreCreate () : CdclStore =
     let cWNext = if wOk then View.slice (0 * CDCL_WATCH_VSPACE) (1 * CDCL_WATCH_VSPACE - 1) wt.Backing else empty
     let cWCl = if wOk then View.slice (1 * CDCL_WATCH_VSPACE) (2 * CDCL_WATCH_VSPACE - 1) wt.Backing else empty
     let cWBlk = if wOk then View.slice (2 * CDCL_WATCH_VSPACE) (3 * CDCL_WATCH_VSPACE - 1) wt.Backing else empty
-    if not (vOk && cOk && lOk && hOk && wOk) then hdr.[CDCL_HIT_CAP] <- 1
+    let lct = vmTableCreate CDCL_LRAT_CL_COLS CDCL_CL_VSPACE CDCL_CL_WARM
+    let lcOk = lct.ColVSpaceElems = CDCL_CL_VSPACE && lct.Backing.Length = CDCL_LRAT_CL_COLS * CDCL_CL_VSPACE
+    let cLratSt = if lcOk then View.slice (0 * CDCL_CL_VSPACE) (1 * CDCL_CL_VSPACE - 1) lct.Backing else empty
+    let cLratLn = if lcOk then View.slice (1 * CDCL_CL_VSPACE) (2 * CDCL_CL_VSPACE - 1) lct.Backing else empty
+    let cLratOr = if lcOk then View.slice (2 * CDCL_CL_VSPACE) (3 * CDCL_CL_VSPACE - 1) lct.Backing else empty
+    let cLratHs = if lcOk then View.slice (3 * CDCL_CL_VSPACE) (4 * CDCL_CL_VSPACE - 1) lct.Backing else empty
+    let cLratHl = if lcOk then View.slice (4 * CDCL_CL_VSPACE) (5 * CDCL_CL_VSPACE - 1) lct.Backing else empty
+    let llt = vmTableCreate 1 CDCL_LIT_VSPACE CDCL_LIT_WARM
+    let llOk = llt.ColVSpaceElems = CDCL_LIT_VSPACE && llt.Backing.Length = CDCL_LIT_VSPACE
+    let cLratLits = if llOk then View.slice 0 (CDCL_LIT_VSPACE - 1) llt.Backing else empty
+    let lht = vmTableCreate 1 CDCL_LIT_VSPACE CDCL_LIT_WARM
+    let lhOk = lht.ColVSpaceElems = CDCL_LIT_VSPACE && lht.Backing.Length = CDCL_LIT_VSPACE
+    let cLratHints = if lhOk then View.slice 0 (CDCL_LIT_VSPACE - 1) lht.Backing else empty
+    if not (vOk && cOk && lOk && hOk && wOk && lcOk && llOk && lhOk) then hdr.[CDCL_HIT_CAP] <- 1
     { Hdr = hdr
       VarTbl = vt
       ClTbl = ct
       LitTbl = lt
       WHeadTbl = ht
       WatchTbl = wt
+      LratClTbl = lct
+      LratLitTbl = llt
+      LratHintTbl = lht
       VarVal = cVal
       VarLevel = cLevel
       VarReason = cReason
@@ -227,15 +268,25 @@ let pkCdclStoreCreate () : CdclStore =
       VarLearnt = cLearnt
       VarLbdSeen = cLbdSeen
       VarMark = cMark
+      HeapData = cHeapData
+      HeapPos = cHeapPos
       ClStart = cClStart
       ClLen = cClLen
       ClFlags = cClFlags
       ClLbd = cClLbd
+      ClLogicalId = cClLogId
       Lits = cLits
       WHead = cWHead
       WNext = cWNext
       WCl = cWCl
-      WBlk = cWBlk }
+      WBlk = cWBlk
+      LratClStart = cLratSt
+      LratClLen = cLratLn
+      LratClIsOrig = cLratOr
+      LratHintStart = cLratHs
+      LratHintLen = cLratHl
+      LratLits = cLratLits
+      LratHints = cLratHints }
 
 /// Reset the solver to the empty problem (`pkCdclInit` must run before reuse).
 let pkCdclResetHdr (s: CdclStore) : unit =
@@ -258,15 +309,21 @@ let pkCdclStoreTrim (s: CdclStore) : unit =
     if s.LitTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.LitTbl
     if s.WHeadTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.WHeadTbl
     if s.WatchTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.WatchTbl
+    if s.LratClTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.LratClTbl
+    if s.LratLitTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.LratLitTbl
+    if s.LratHintTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.LratHintTbl
     if s.Hdr.Length >= CDCL_HDR_LEN then pkCdclResetHdr s
 
-/// Exact-once retirement of all five reservations; the store fails closed (`HIT_CAP = 1`) afterwards.
+/// Exact-once retirement of all reservations; the store fails closed (`HIT_CAP = 1`) afterwards.
 let pkCdclStoreRelease (s: CdclStore) : unit =
     if s.VarTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.VarTbl
     if s.ClTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.ClTbl
     if s.LitTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.LitTbl
     if s.WHeadTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.WHeadTbl
     if s.WatchTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.WatchTbl
+    if s.LratClTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.LratClTbl
+    if s.LratLitTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.LratLitTbl
+    if s.LratHintTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.LratHintTbl
     if s.Hdr.Length >= CDCL_HDR_LEN then
         pkCdclResetHdr s
         s.Hdr.[CDCL_HIT_CAP] <- 1
@@ -310,6 +367,8 @@ let pkCdclEnsureVarRows (s: CdclStore) (need: int) : bool =
         s.VarLearnt <- pkCdclCopyRows s.VarLearnt count size
         s.VarLbdSeen <- pkCdclCopyRows s.VarLbdSeen count size
         s.VarMark <- pkCdclCopyRows s.VarMark count size
+        s.HeapData <- pkCdclCopyRows s.HeapData count size
+        s.HeapPos <- pkCdclCopyRows s.HeapPos count size
         s.VarVal.Length >= need
 
 let pkCdclEnsureClRows (s: CdclStore) (need: int) : bool =
@@ -325,7 +384,48 @@ let pkCdclEnsureClRows (s: CdclStore) (need: int) : bool =
         s.ClLen <- pkCdclCopyRows s.ClLen count size
         s.ClFlags <- pkCdclCopyRows s.ClFlags count size
         s.ClLbd <- pkCdclCopyRows s.ClLbd count size
+        s.ClLogicalId <- pkCdclCopyRows s.ClLogicalId count size
         s.ClStart.Length >= need
+
+let pkCdclEnsureLratClRows (s: CdclStore) (need: int) : bool =
+    let t = s.LratClTbl
+    let length = s.LratClStart.Length
+    if need < 0 || need > 0x0FFFFFFFFFFFFFFF || t.Meta.Length < VM_META_LEN || not (vmTableIsReady t) then false
+    elif length = t.ColVSpaceElems && need <= length then pkCdclTblEnsure t need
+    elif length > t.ColVSpaceElems && need <= length then true
+    else
+        let count = pkCdclLiveRows t length
+        let size = if length > 0x07FFFFFFFFFFFFFF then need else max need (length * 2)
+        s.LratClStart <- pkCdclCopyRows s.LratClStart count size
+        s.LratClLen <- pkCdclCopyRows s.LratClLen count size
+        s.LratClIsOrig <- pkCdclCopyRows s.LratClIsOrig count size
+        s.LratHintStart <- pkCdclCopyRows s.LratHintStart count size
+        s.LratHintLen <- pkCdclCopyRows s.LratHintLen count size
+        s.LratClStart.Length >= need
+
+let pkCdclEnsureLratLitRows (s: CdclStore) (need: int) : bool =
+    let t = s.LratLitTbl
+    let length = s.LratLits.Length
+    if need < 0 || need > 0x0FFFFFFFFFFFFFFF || t.Meta.Length < VM_META_LEN || not (vmTableIsReady t) then false
+    elif length = t.ColVSpaceElems && need <= length then pkCdclTblEnsure t need
+    elif length > t.ColVSpaceElems && need <= length then true
+    else
+        let count = pkCdclLiveRows t length
+        let size = if length > 0x07FFFFFFFFFFFFFF then need else max need (length * 2)
+        s.LratLits <- pkCdclCopyRows s.LratLits count size
+        s.LratLits.Length >= need
+
+let pkCdclEnsureLratHintRows (s: CdclStore) (need: int) : bool =
+    let t = s.LratHintTbl
+    let length = s.LratHints.Length
+    if need < 0 || need > 0x0FFFFFFFFFFFFFFF || t.Meta.Length < VM_META_LEN || not (vmTableIsReady t) then false
+    elif length = t.ColVSpaceElems && need <= length then pkCdclTblEnsure t need
+    elif length > t.ColVSpaceElems && need <= length then true
+    else
+        let count = pkCdclLiveRows t length
+        let size = if length > 0x07FFFFFFFFFFFFFF then need else max need (length * 2)
+        s.LratHints <- pkCdclCopyRows s.LratHints count size
+        s.LratHints.Length >= need
 
 let pkCdclEnsureLitRows (s: CdclStore) (need: int) : bool =
     let t = s.LitTbl
@@ -408,10 +508,116 @@ let pkCdclLitVal (s: CdclStore) (litCode: int) : int =
         let vv = s.VarVal.[(litCode >>> 1) + 1]
         if (litCode &&& 1) = 0 then vv else 0 - vv
 
+/// Deterministic VSIDS binary max-heap comparator (`P5`): higher `VarAct` wins, lowest var ID breaks ties.
+let pkCdclHeapBetter (s: CdclStore) (vA: int) (vB: int) : bool =
+    let aA = s.VarAct.[vA]
+    let aB = s.VarAct.[vB]
+    aA > aB || (aA = aB && vA < vB)
+
+let pkCdclHeapSiftUp (s: CdclStore) (v: int) : unit =
+    require (s.Hdr.Length >= CDCL_HDR_LEN)
+    if v >= 1 && v < s.HeapPos.Length then
+        let pos0 = s.HeapPos.[v]
+        if pos0 >= 0 && pos0 < s.Hdr.[CDCL_HEAP_SZ] && pos0 < s.HeapData.Length then
+            let mutable pos = pos0
+            let mutable cont = pos > 0
+            let mutable steps = 0
+            while cont && pos > 0 && steps <= pos0 do
+                invariant (0 <= pos && pos <= pos0 && 0 <= steps && steps <= pos0 + 1)
+                decreases (pos0 + 1 - steps)
+                let par = (pos - 1) / 2
+                if par >= 0 && par < pos then
+                    let pv = s.HeapData.[par]
+                    if pv >= 1 && pv < s.VarAct.Length && pkCdclHeapBetter s v pv then
+                        s.HeapData.[pos] <- pv
+                        s.HeapPos.[pv] <- pos
+                        pos <- par
+                    else
+                        cont <- false
+                else
+                    cont <- false
+                steps <- steps + 1
+            s.HeapData.[pos] <- v
+            s.HeapPos.[v] <- pos
+
+let pkCdclHeapSiftDown (s: CdclStore) (startPos: int) : unit =
+    require (s.Hdr.Length >= CDCL_HDR_LEN)
+    let sz = s.Hdr.[CDCL_HEAP_SZ]
+    if startPos >= 0 && startPos < sz && sz <= s.HeapData.Length then
+        let v = s.HeapData.[startPos]
+        let mutable pos = startPos
+        let mutable cont = v >= 1 && v < s.VarAct.Length
+        let mutable steps = 0
+        while cont && steps < sz do
+            invariant (0 <= pos && pos < sz && 0 <= steps && steps <= sz)
+            decreases (sz - steps)
+            steps <- steps + 1
+            let left = pos * 2 + 1
+            if left < 0 || left >= sz then
+                cont <- false
+            else
+                let right = left + 1
+                let lv = s.HeapData.[left]
+                let mutable best = left
+                let mutable bestV = lv
+                if right > 0 && right < sz then
+                    let rv = s.HeapData.[right]
+                    if rv >= 1 && rv < s.VarAct.Length && (bestV < 1 || bestV >= s.VarAct.Length || pkCdclHeapBetter s rv bestV) then
+                        best <- right
+                        bestV <- rv
+                if best >= 0 && best < sz && bestV >= 1 && bestV < s.VarAct.Length && pkCdclHeapBetter s bestV v then
+                    s.HeapData.[pos] <- bestV
+                    s.HeapPos.[bestV] <- pos
+                    pos <- best
+                else
+                    cont <- false
+        if v >= 1 && v < s.HeapPos.Length && pos >= 0 && pos < s.HeapData.Length then
+            s.HeapData.[pos] <- v
+            s.HeapPos.[v] <- pos
+
+let pkCdclHeapInsert (s: CdclStore) (v: int) : unit =
+    require (s.Hdr.Length >= CDCL_HDR_LEN)
+    if v >= 1 && v < s.HeapPos.Length && s.HeapPos.[v] < 0 then
+        let sz = s.Hdr.[CDCL_HEAP_SZ]
+        if sz >= 0 && sz < s.HeapData.Length then
+            s.HeapData.[sz] <- v
+            s.HeapPos.[v] <- sz
+            s.Hdr.[CDCL_HEAP_SZ] <- sz + 1
+            pkCdclHeapSiftUp s v
+
+let pkCdclHeapPopMax (s: CdclStore) : int =
+    require (s.Hdr.Length >= CDCL_HDR_LEN)
+    let sz = s.Hdr.[CDCL_HEAP_SZ]
+    if sz <= 0 || sz > s.HeapData.Length then 0
+    else
+        let topV = s.HeapData.[0]
+        let newSz = sz - 1
+        s.Hdr.[CDCL_HEAP_SZ] <- newSz
+        if topV >= 1 && topV < s.HeapPos.Length then s.HeapPos.[topV] <- -1
+        if newSz > 0 then
+            let lastV = s.HeapData.[newSz]
+            s.HeapData.[0] <- lastV
+            if lastV >= 1 && lastV < s.HeapPos.Length then s.HeapPos.[lastV] <- 0
+            pkCdclHeapSiftDown s 0
+        topV
+
+let pkCdclHeapRebuild (s: CdclStore) : unit =
+    require (s.Hdr.Length >= CDCL_HDR_LEN)
+    let sz = s.Hdr.[CDCL_HEAP_SZ]
+    if sz > 1 && sz <= s.HeapData.Length then
+        let startI = (sz / 2) - 1
+        if startI >= 0 && startI < sz then
+            let mutable i = startI
+            while i >= 0 do
+                invariant (-1 <= i && i <= startI)
+                decreases (i + 1)
+                pkCdclHeapSiftDown s i
+                i <- i - 1
+
 /// Reset variables `lo .. hi` (unassigned, phase `+`, zero activity, cleared stamps) and their literal watch heads.
 let pkCdclInitVarRange (s: CdclStore) (lo: int) (hi: int) : unit =
     require (s.Hdr.Length >= CDCL_HDR_LEN && 0 <= lo)
-    if lo <= hi && hi < s.VarVal.Length && hi <= (s.WHead.Length - 2) / 2 then
+    if lo <= hi && hi < s.VarVal.Length && hi < s.HeapPos.Length && hi <= (s.WHead.Length - 2) / 2 then
         let mutable vi = lo
         while vi <= hi do
             invariant (lo <= vi && vi <= hi + 1)
@@ -427,6 +633,8 @@ let pkCdclInitVarRange (s: CdclStore) (lo: int) (hi: int) : unit =
             s.VarTrail.[vi] <- 0
             s.VarTrailLim.[vi] <- 0
             s.VarLearnt.[vi] <- 0
+            s.HeapData.[vi] <- 0
+            s.HeapPos.[vi] <- -1
             vi <- vi + 1
         let loC = if lo = 0 then 0 else (lo - 1) * 2
         let hiC = hi * 2 + 1
@@ -451,19 +659,33 @@ let pkCdclEnsureVar (s: CdclStore) (v: int) : bool =
     else
         pkCdclInitVarRange s (cur + 1) (v + 1)
         s.Hdr.[CDCL_NVARS] <- v
+        let loN = cur + 1
+        if loN <= v && v < s.HeapPos.Length then
+            let mutable nv = loN
+            while nv <= v do
+                invariant (loN <= nv && nv <= v + 1)
+                decreases (v + 1 - nv)
+                pkCdclHeapInsert s nv
+                nv <- nv + 1
         true
 
 /// Initialize an empty problem over `nVars` variables (more may be added later via `pkCdclEnsureVar`).
 /// Returns `false` if `nVars` is out of range or the VM tables cannot commit `nVars + 2` / `2 * nVars + 4` elements.
 let pkCdclInit (s: CdclStore) (nVars: int) : bool =
     require (s.Hdr.Length >= CDCL_HDR_LEN)
-    if not (pkCdclReserveVars s nVars) then
+    if nVars < 0 || nVars > CDCL_VAR_VSPACE || not (pkCdclReserveVars s nVars) then
         s.Hdr.[CDCL_HIT_CAP] <- 1
         false
     else
         pkCdclResetHdr s
         s.Hdr.[CDCL_NVARS] <- nVars
         pkCdclInitVarRange s 0 (nVars + 1)
+        let mutable vi = 1
+        while vi <= nVars do
+            invariant (1 <= vi && vi <= nVars + 1)
+            decreases (nVars + 1 - vi)
+            pkCdclHeapInsert s vi
+            vi <- vi + 1
         true
 
 /// Push watch node `(clTag, blkLit)` onto literal `watchLit`'s list, growing `WatchTbl` on demand.
@@ -525,6 +747,7 @@ let pkCdclBacktrack (s: CdclStore) (targetLvl: int) : unit =
                     s.VarVal.[v] <- 0
                     s.VarLevel.[v] <- 0
                     s.VarReason.[v] <- -1
+                    pkCdclHeapInsert s v
             s.Hdr.[CDCL_TR_TOP] <- tr
             s.Hdr.[CDCL_QHEAD] <- tr
             s.Hdr.[CDCL_DLVL] <- targetLvl
@@ -552,9 +775,148 @@ let pkCdclComputeLbd (s: CdclStore) (codes: int array) (cnt: int) : int =
         i <- i + 1
     lbd
 
+/// Append a clause (from unsigned literal codes `codes.[0..litCnt-1]`) to the append-only LRAT archive.
+/// Returns the monotonic logical clause ID (`>= 0`), or `-1` on VM exhaustion.
+let pkCdclLratAppendClause (s: CdclStore) (codes: int array) (litCnt: int) (isOrig: bool) : int =
+    require (s.Hdr.Length >= CDCL_HDR_LEN && litCnt >= 0 && litCnt <= codes.Length)
+    let logId = s.Hdr.[CDCL_NEXT_LOGICAL_ID]
+    let litTop = s.Hdr.[CDCL_LRAT_LIT_TOP]
+    if logId < 0 || litTop < 0 || not (pkCdclEnsureLratClRows s (logId + 1)) || not (pkCdclEnsureLratLitRows s (litTop + litCnt)) then
+        s.Hdr.[CDCL_HIT_CAP] <- 1
+        -1
+    else
+        s.LratClStart.[logId] <- litTop
+        s.LratClLen.[logId] <- litCnt
+        s.LratClIsOrig.[logId] <- if isOrig then 1 else 0
+        s.LratHintStart.[logId] <- 0
+        s.LratHintLen.[logId] <- 0
+        let mutable i = 0
+        while i < litCnt do
+            invariant (0 <= i && i <= litCnt)
+            decreases (litCnt - i)
+            let c = codes.[i]
+            let v = (c >>> 1) + 1
+            s.LratLits.[litTop + i] <- if (c &&& 1) = 0 then v else 0 - v
+            i <- i + 1
+        s.Hdr.[CDCL_LRAT_LIT_TOP] <- litTop + litCnt
+        s.Hdr.[CDCL_NEXT_LOGICAL_ID] <- logId + 1
+        logId
+
+/// Append a slice of LRAT logical clause ID hints (`hints.[0..hCnt-1]`) to `LratHintTbl` and attach to `logId`
+/// (or to `CDCL_LRAT_EMPTY_START/LEN` when `logId < 0`).
+let pkCdclLratStoreHints (s: CdclStore) (logId: int) (hints: int array) (hCnt: int) : bool =
+    require (s.Hdr.Length >= CDCL_HDR_LEN && 0 <= hCnt && hCnt <= hints.Length)
+    let hTop = s.Hdr.[CDCL_LRAT_HINT_TOP]
+    if hTop < 0 || not (pkCdclEnsureLratHintRows s (hTop + hCnt)) then
+        s.Hdr.[CDCL_HIT_CAP] <- 1
+        false
+    else
+        let mutable i = 0
+        while i < hCnt do
+            invariant (0 <= i && i <= hCnt)
+            decreases (hCnt - i)
+            s.LratHints.[hTop + i] <- hints.[i]
+            i <- i + 1
+        s.Hdr.[CDCL_LRAT_HINT_TOP] <- hTop + hCnt
+        if logId >= 0 && logId < s.Hdr.[CDCL_NEXT_LOGICAL_ID] && logId < s.LratHintStart.Length then
+            s.LratHintStart.[logId] <- hTop
+            s.LratHintLen.[logId] <- hCnt
+            true
+        elif logId < 0 then
+            s.Hdr.[CDCL_LRAT_EMPTY_START] <- hTop
+            s.Hdr.[CDCL_LRAT_EMPTY_LEN] <- hCnt
+            true
+        else false
+
+/// Compute the transitive closure of marked level-0 variables (`lvl0Mark.[1..nVars]`) in one backward trail pass,
+/// then emit their reason clauses' logical IDs in forward trail order into `outHints.[0..]`.
+/// Returns the number of level-0 hints emitted, or `-1` if any marked level-0 variable lacks a valid reason clause.
+let pkCdclLratEmitLevel0Hints (s: CdclStore) (lvl0Mark: int array) (lvl0Top: int) (outHints: int array) : int =
+    require (s.Hdr.Length >= CDCL_HDR_LEN && lvl0Top >= 0)
+    let nVars = s.Hdr.[CDCL_NVARS]
+    let nCl = s.Hdr.[CDCL_NCL]
+    let nLits = nVars * 2
+    if lvl0Top = 0 then 0
+    elif nVars < 0 || lvl0Mark.Length <= nVars || lvl0Top > s.VarTrail.Length then -1
+    else
+        // 1. Single backward pass over the level-0 trail prefix computes exact transitive closure.
+        let mutable ti = lvl0Top - 1
+        while ti >= 0 do
+            invariant (-1 <= ti && ti < lvl0Top)
+            decreases (ti + 1)
+            let tl = s.VarTrail.[ti]
+            if tl >= 0 && tl < nLits then
+                let tv = (tl >>> 1) + 1
+                if tv >= 1 && tv <= nVars && lvl0Mark.[tv] <> 0 then
+                    let rc = s.VarReason.[tv]
+                    if rc >= 0 && rc < nCl then
+                        let cStart = s.ClStart.[rc]
+                        let cLen = s.ClLen.[rc]
+                        let mutable k = 0
+                        while k < cLen do
+                            invariant (0 <= k)
+                            decreases (cLen - k)
+                            let q = s.Lits.[cStart + k]
+                            if q >= 0 && q < nLits then
+                                let qv = (q >>> 1) + 1
+                                if qv >= 1 && qv <= nVars && qv <> tv && s.VarLevel.[qv] = 0 then
+                                    lvl0Mark.[qv] <- 1
+                            k <- k + 1
+            ti <- ti - 1
+        // 2. Forward pass over the level-0 trail prefix emits each marked reason clause in unit-propagation order.
+        let mutable outC = 0
+        let mutable ok = true
+        let mutable fi = 0
+        while fi < lvl0Top && ok do
+            invariant (0 <= fi && fi <= lvl0Top && 0 <= outC && outC <= fi)
+            decreases (lvl0Top - fi)
+            let tl = s.VarTrail.[fi]
+            if tl >= 0 && tl < nLits then
+                let tv = (tl >>> 1) + 1
+                if tv >= 1 && tv <= nVars && lvl0Mark.[tv] <> 0 then
+                    let rc = s.VarReason.[tv]
+                    if rc >= 0 && rc < nCl && outC < outHints.Length then
+                        outHints.[outC] <- s.ClLogicalId.[rc]
+                        outC <- outC + 1
+                    else
+                        ok <- false
+            fi <- fi + 1
+        if ok then outC else -1
+
+/// Record the LRAT hint chain deriving the empty clause `[]` from a level-0 conflicting clause `conflCl`.
+let pkCdclLratRecordEmptyConflict (s: CdclStore) (conflCl: int) : bool =
+    require (s.Hdr.Length >= CDCL_HDR_LEN)
+    let nVars = s.Hdr.[CDCL_NVARS]
+    let nCl = s.Hdr.[CDCL_NCL]
+    let nLits = nVars * 2
+    if conflCl < 0 || conflCl >= nCl || nVars < 0 || not (pkCdclHasVars s nVars) then false
+    else
+        let lvl0Top = if s.Hdr.[CDCL_DLVL] = 0 then s.Hdr.[CDCL_TR_TOP] else s.VarTrailLim.[0]
+        if lvl0Top < 0 || lvl0Top > nVars then false
+        else
+            let lvl0Mark : int array = Array.zeroCreate (nVars + 1)
+            let cStart = s.ClStart.[conflCl]
+            let cLen = s.ClLen.[conflCl]
+            let mutable k = 0
+            while k < cLen do
+                invariant (0 <= k)
+                decreases (cLen - k)
+                let q = s.Lits.[cStart + k]
+                if q >= 0 && q < nLits then
+                    let qv = (q >>> 1) + 1
+                    if qv >= 1 && qv <= nVars then lvl0Mark.[qv] <- 1
+                k <- k + 1
+            let hints : int array = Array.zeroCreate (lvl0Top + 1)
+            let nL0 = pkCdclLratEmitLevel0Hints s lvl0Mark lvl0Top hints
+            if nL0 < 0 || nL0 >= hints.Length then false
+            else
+                hints.[nL0] <- s.ClLogicalId.[conflCl]
+                pkCdclLratStoreHints s (-1) hints (nL0 + 1)
+
 /// Append clause `codes.[0..litCnt-1]` (unsigned literal codes) to the clause table + literal arena (growing both on
-/// demand) and attach 2WL watches (`len >= 2`). Unit clauses are stored too (for RUP auditing) and enqueued at the
-/// current level. Returns the new clause ID (`>= 0`), `-2` if already UNSAT / empty clause, or `-1` on VM exhaustion.
+/// demand), record its monotonic `ClLogicalId` in the append-only LRAT archive, and attach 2WL watches (`len >= 2`).
+/// Unit clauses are stored too and enqueued with `reasonCl = clId` so level-0 LRAT antecedents are always traceable.
+/// Returns the new clause ID (`>= 0`), `-2` if already UNSAT / empty clause, or `-1` on VM exhaustion.
 let pkCdclAddClauseCodes (s: CdclStore) (codes: int array) (litCnt: int) (isLearned: bool) (lbd: int) : int =
     require (s.Hdr.Length >= CDCL_HDR_LEN && litCnt >= 0 && litCnt <= codes.Length)
     if s.Hdr.[CDCL_HIT_CAP] <> 0 || not (pkCdclCodesValid s codes litCnt) then
@@ -571,33 +933,39 @@ let pkCdclAddClauseCodes (s: CdclStore) (codes: int array) (litCnt: int) (isLear
             s.Hdr.[CDCL_HIT_CAP] <- 1
             -1
         else
-            s.ClStart.[clId] <- aTop
-            s.ClLen.[clId] <- litCnt
-            s.ClFlags.[clId] <- if isLearned then CDCL_FLAG_LEARNT else 0
-            s.ClLbd.[clId] <- if lbd > 0 then lbd else 0
-            let mutable i = 0
-            while i < litCnt do
-                invariant (0 <= i && i <= litCnt)
-                decreases (litCnt - i)
-                s.Lits.[aTop + i] <- codes.[i]
-                i <- i + 1
-            s.Hdr.[CDCL_ARENA_TOP] <- aTop + litCnt
-            s.Hdr.[CDCL_NCL] <- clId + 1
-            if not isLearned then s.Hdr.[CDCL_ORIG_NCL] <- s.Hdr.[CDCL_ORIG_NCL] + 1
-            if litCnt <= 1 then
-                if not (pkCdclEnqueue s codes.[0] (-1)) then
-                    if s.Hdr.[CDCL_HIT_CAP] = 0 then s.Hdr.[CDCL_UNSAT] <- 1
-                if s.Hdr.[CDCL_HIT_CAP] <> 0 then -1 else clId
-            elif codes.Length < 2 then
-                s.Hdr.[CDCL_HIT_CAP] <- 1
-                -1
+            let logId = pkCdclLratAppendClause s codes litCnt (not isLearned)
+            if logId < 0 then -1
             else
-                let l0 = codes.[0]
-                let l1 = codes.[1]
-                let wTag = if litCnt = 2 then 0 - (clId + 1) else clId
-                let okW = pkCdclAddWatch s (l0 ^^^ 1) wTag l1 && pkCdclAddWatch s (l1 ^^^ 1) wTag l0
-                if not okW then -1
-                else clId
+                s.ClStart.[clId] <- aTop
+                s.ClLen.[clId] <- litCnt
+                s.ClFlags.[clId] <- if isLearned then CDCL_FLAG_LEARNT else 0
+                s.ClLbd.[clId] <- if lbd > 0 then lbd else 0
+                s.ClLogicalId.[clId] <- logId
+                let mutable i = 0
+                while i < litCnt do
+                    invariant (0 <= i && i <= litCnt)
+                    decreases (litCnt - i)
+                    s.Lits.[aTop + i] <- codes.[i]
+                    i <- i + 1
+                s.Hdr.[CDCL_ARENA_TOP] <- aTop + litCnt
+                s.Hdr.[CDCL_NCL] <- clId + 1
+                if not isLearned then s.Hdr.[CDCL_ORIG_NCL] <- s.Hdr.[CDCL_ORIG_NCL] + 1
+                if litCnt <= 1 then
+                    if not (pkCdclEnqueue s codes.[0] clId) then
+                        if s.Hdr.[CDCL_HIT_CAP] = 0 then
+                            let _ = pkCdclLratRecordEmptyConflict s clId
+                            s.Hdr.[CDCL_UNSAT] <- 1
+                    if s.Hdr.[CDCL_HIT_CAP] <> 0 then -1 else clId
+                elif codes.Length < 2 then
+                    s.Hdr.[CDCL_HIT_CAP] <- 1
+                    -1
+                else
+                    let l0 = codes.[0]
+                    let l1 = codes.[1]
+                    let wTag = if litCnt = 2 then 0 - (clId + 1) else clId
+                    let okW = pkCdclAddWatch s (l0 ^^^ 1) wTag l1 && pkCdclAddWatch s (l1 ^^^ 1) wTag l0
+                    if not okW then -1
+                    else clId
 
 /// Add a clause of 1-based signed literals `sLits.[0..litCnt-1]`, growing the variable universe to the largest
 /// variable mentioned and filtering 0s, duplicates and tautologies (`x \/ ~x`) in O(|C|) via the `VarMark` stamp.
@@ -751,13 +1119,17 @@ let pkCdclPropagate (s: CdclStore) : int =
         if curW >= 0 && confl < 0 then s.Hdr.[CDCL_HIT_CAP] <- 1
     confl
 
-/// 1-UIP conflict analysis + exact LBD + deterministic EVSIDS bump + non-chronological backjump.
+/// 1-UIP conflict analysis + exact LBD + LRAT hint recording (including level-0 unit antecedents) + deterministic EVSIDS heap bump + non-chronological backjump.
 /// Returns `true` to continue solving, `false` if UNSAT at level 0 (`CDCL_UNSAT = 1`) or VM exhaustion (`CDCL_HIT_CAP = 1`).
 let pkCdclAnalyze (s: CdclStore) (conflCl: int) : bool =
     require (s.Hdr.Length >= CDCL_HDR_LEN)
     let dlvl = s.Hdr.[CDCL_DLVL]
     let nCl0 = s.Hdr.[CDCL_NCL]
-    if dlvl <= 0 || conflCl < 0 || conflCl >= nCl0 then
+    if conflCl < 0 || conflCl >= nCl0 then
+        s.Hdr.[CDCL_UNSAT] <- 1
+        false
+    elif dlvl <= 0 then
+        let _ = pkCdclLratRecordEmptyConflict s conflCl
         s.Hdr.[CDCL_UNSAT] <- 1
         false
     else
@@ -770,20 +1142,27 @@ let pkCdclAnalyze (s: CdclStore) (conflCl: int) : bool =
             let stamp = s.Hdr.[CDCL_SEEN_STAMP] + 1
             s.Hdr.[CDCL_SEEN_STAMP] <- stamp
             let actInc = s.Hdr.[CDCL_ACT_INC]
+            let lvl0Top = s.VarTrailLim.[0]
+            let lvl0Mark : int array = Array.zeroCreate (nVars + 1)
+            let stepEnd = max 0 (nVars + 3)
+            let varEnd = max 1 (nVars + 1)
+            let resChain : int array = Array.zeroCreate (stepEnd + 1)
+            let mutable resLen = 0
             let mutable learntCnt = 1
             let mutable pathC = 0
             let mutable trIdx = if s.Hdr.[CDCL_TR_TOP] > 0 then s.Hdr.[CDCL_TR_TOP] - 1 else -1
             let mutable curCl = conflCl
             let mutable pLit = -1
             let mutable resolved = false
-            let stepEnd = max 0 (nVars + 3)
-            let varEnd = max 1 (nVars + 1)
             let mutable steps = 0
             while not resolved && steps < stepEnd do
-                invariant (0 <= steps && steps <= stepEnd && 1 <= learntCnt && -1 <= trIdx)
+                invariant (0 <= steps && steps <= stepEnd && 1 <= learntCnt && -1 <= trIdx && 0 <= resLen && resLen <= steps)
                 decreases (stepEnd - steps)
                 steps <- steps + 1
                 if curCl >= 0 && curCl < nCl0 then
+                    if resLen < resChain.Length then
+                        resChain.[resLen] <- s.ClLogicalId.[curCl]
+                        resLen <- resLen + 1
                     let cStart = s.ClStart.[curCl]
                     let cLen = s.ClLen.[curCl]
                     let mutable k = 0
@@ -792,10 +1171,15 @@ let pkCdclAnalyze (s: CdclStore) (conflCl: int) : bool =
                         let q = s.Lits.[cStart + k]
                         if q <> pLit && q >= 0 && q < nLits then
                             let v = (q >>> 1) + 1
-                            if s.VarSeen.[v] <> stamp && s.VarLevel.[v] > 0 then
+                            let vLvl = s.VarLevel.[v]
+                            if vLvl = 0 then
+                                // Record level-0 unit antecedent for exact LRAT hint derivation!
+                                if v >= 1 && v < lvl0Mark.Length then lvl0Mark.[v] <- 1
+                            elif s.VarSeen.[v] <> stamp then
                                 s.VarSeen.[v] <- stamp
                                 s.VarAct.[v] <- s.VarAct.[v] + actInc
-                                if s.VarLevel.[v] >= dlvl then
+                                pkCdclHeapSiftUp s v
+                                if vLvl >= dlvl then
                                     pathC <- pathC + 1
                                 elif learntCnt < varEnd then
                                     s.VarLearnt.[learntCnt] <- q
@@ -823,10 +1207,25 @@ let pkCdclAnalyze (s: CdclStore) (conflCl: int) : bool =
                         resolved <- true
                     else
                         curCl <- s.VarReason.[pVar]
-            if pLit < 0 then
+            if pLit < 0 || not resolved then
                 s.Hdr.[CDCL_HIT_CAP] <- 1
                 false
             else
+                // Assemble exact LRAT hint slice before backjumping: transitive level-0 prefix + reversed resolution chain.
+                let safeL0Top = if lvl0Top >= 0 && lvl0Top <= nVars then lvl0Top else 0
+                let fullHints : int array = Array.zeroCreate (safeL0Top + resLen + 1)
+                let nL0 = pkCdclLratEmitLevel0Hints s lvl0Mark safeL0Top fullHints
+                let mutable fullHintCnt = 0
+                if nL0 >= 0 && nL0 + resLen <= fullHints.Length then
+                    fullHintCnt <- nL0
+                    let mutable ri = resLen - 1
+                    while ri >= 0 do
+                        invariant (-1 <= ri && ri < resLen && 0 <= fullHintCnt && fullHintCnt <= fullHints.Length)
+                        decreases (ri + 1)
+                        if fullHintCnt < fullHints.Length then
+                            fullHints.[fullHintCnt] <- resChain.[ri]
+                            fullHintCnt <- fullHintCnt + 1
+                        ri <- ri - 1
                 s.VarLearnt.[0] <- pLit ^^^ 1
                 // Determine the backjump level and swap the highest lower-level literal into watched slot 1
                 let mutable btLvl = 0
@@ -861,6 +1260,9 @@ let pkCdclAnalyze (s: CdclStore) (conflCl: int) : bool =
                 pkCdclBacktrack s btLvl
                 if learntCnt = 1 then
                     let unitCl = pkCdclAddClauseCodes s learntBuf 1 true 1
+                    if unitCl >= 0 && nL0 >= 0 && fullHintCnt <= fullHints.Length then
+                        let _ = pkCdclLratStoreHints s s.ClLogicalId.[unitCl] fullHints fullHintCnt
+                        ()
                     if s.Hdr.[CDCL_UNSAT] <> 0 || unitCl < 0 then false
                     else
                         s.Hdr.[CDCL_CONFLICTS] <- s.Hdr.[CDCL_CONFLICTS] + 1
@@ -869,6 +1271,9 @@ let pkCdclAnalyze (s: CdclStore) (conflCl: int) : bool =
                     let newCl = pkCdclAddClauseCodes s learntBuf learntCnt true lbd
                     if newCl < 0 then false
                     else
+                        if nL0 >= 0 && fullHintCnt <= fullHints.Length then
+                            let _ = pkCdclLratStoreHints s s.ClLogicalId.[newCl] fullHints fullHintCnt
+                            ()
                         let _ = pkCdclEnqueue s learntBuf.[0] newCl
                         // Deterministic integer EVSIDS decay (rescale if approaching 10^9)
                         let nextInc = actInc + (actInc >>> 4) + 1
@@ -879,6 +1284,7 @@ let pkCdclAnalyze (s: CdclStore) (conflCl: int) : bool =
                                 decreases (varEnd - vi)
                                 s.VarAct.[vi] <- s.VarAct.[vi] >>> 10
                                 vi <- vi + 1
+                            pkCdclHeapRebuild s
                             s.Hdr.[CDCL_ACT_INC] <- 64
                         else
                             s.Hdr.[CDCL_ACT_INC] <- nextInc
@@ -1018,6 +1424,7 @@ let pkCdclReduceDb (s: CdclStore) : int =
                     s.ClLen.[newId] <- ln
                     s.ClFlags.[newId] <- fl &&& (~~~CDCL_FLAG_LOCKED)
                     s.ClLbd.[newId] <- lbdV
+                    s.ClLogicalId.[newId] <- s.ClLogicalId.[ci]
                     newTop <- newTop + ln
                     newId <- newId + 1
                 ci <- ci + 1
@@ -1079,21 +1486,23 @@ let pkCdclStepToModel (s: CdclStore) (maxConflicts: int) : int =
                 if s.Hdr.[CDCL_HIT_CAP] <> 0 then
                     res <- -1
                 else
-                    // Pick the unassigned variable maximizing deterministic EVSIDS `Activity` (lowest var-ID tie-break)
+                    // Pick the unassigned variable maximizing deterministic EVSIDS `Activity` in O(log n) via binary max-heap.
                     let mutable bestV = 0
-                    let mutable bestAct = -1
-                    let mutable vi = 1
                     if nVars >= 0 && nVars <= CDCL_ADDRESSABLE_VARS && pkCdclHasVars s nVars then
-                        let varEnd = max 1 (nVars + 1)
-                        while vi < varEnd do
-                            invariant (1 <= vi && vi <= varEnd && 0 <= bestV)
-                            decreases (varEnd - vi)
-                            if s.VarVal.[vi] = 0 then
-                                let a = s.VarAct.[vi]
-                                if bestV = 0 || a > bestAct then
-                                    bestV <- vi
-                                    bestAct <- a
-                            vi <- vi + 1
+                        let hSz = s.Hdr.[CDCL_HEAP_SZ]
+                        let maxPops = if hSz >= 0 && hSz <= nVars then hSz + 1 else nVars + 1
+                        let mutable pops = 0
+                        let mutable donePick = false
+                        while not donePick && pops < maxPops do
+                            invariant (0 <= pops && pops <= maxPops && 0 <= bestV)
+                            decreases (maxPops - pops)
+                            let cand = pkCdclHeapPopMax s
+                            if cand <= 0 then
+                                donePick <- true
+                            elif cand <= nVars && s.VarVal.[cand] = 0 then
+                                bestV <- cand
+                                donePick <- true
+                            pops <- pops + 1
                     else s.Hdr.[CDCL_HIT_CAP] <- 1
                     if s.Hdr.[CDCL_HIT_CAP] <> 0 then res <- -1
                     elif bestV = 0 then
@@ -1198,10 +1607,11 @@ let pkCdclInjectTheoryConflict (s: CdclStore) (sLits: int array) (litCnt: int) :
             elif lvl0 < 0 then -1
             elif lvl0 = 0 then
                 // A root-level theory conflict is the last premise of the
-                // empty-clause replay. Preserve it before setting UNSAT.
+                // empty-clause replay. Preserve it and record its level-0 LRAT chain before setting UNSAT.
                 let root = pkCdclAddClauseCodes s codes outC false 1
                 if root < 0 then -1
                 else
+                    let _ = pkCdclLratRecordEmptyConflict s root
                     s.Hdr.[CDCL_UNSAT] <- 1
                     1
             elif outC < 2 || outC > codes.Length || lvl0 > nVars || lvl1 < 0 || lvl1 > nVars then

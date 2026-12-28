@@ -8,6 +8,7 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgCertEmitted
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -21,6 +22,8 @@ open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
+open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
+open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 
 // =========================================================================
 // RFC 0004 Pure-NTU Erasable Contracts Checker & Obligation Discharge Engine
@@ -804,7 +807,8 @@ type CcPoolStore : struct =
       Frontier: ThmFrontier array
       HitFlags: int array
       FlatC: int array
-      StkC: int array }
+      StkC: int array
+      LiveCerts: LiveCertLedger }
 
 let ccPoolStoreCreate () : CcPoolStore =
     ensure fun r -> r.Raw.Length >= CC_POOL_LEN && r.IfScratch.Length >= CC_POOL_IF_STRIDE && r.ThmKey.Length >= 8 && r.HitFlags.Length >= 1 && r.FlatC.Length >= 64 && r.StkC.Length >= 64
@@ -833,7 +837,61 @@ let ccPoolStoreCreate () : CcPoolStore =
       Frontier = Array.create 1 (ccCreateThmFrontier 16)
       HitFlags = Array.zeroCreate 1
       FlatC = Array.zeroCreate 64
-      StkC = Array.zeroCreate 64 }
+      StkC = Array.zeroCreate 64
+      LiveCerts = liveCertLedgerCreate 4096 2048 }
+
+/// Claim and bind the most recently emitted live solver certificate in `ledger.LastState` to settled obligation `obIdx`.
+/// NEVER fabricates a witness when `LastState` is empty (`LCL_LAST_CERT < 0`); resets `LastState` after claiming
+/// so a certificate can never leak across distinct obligations.
+let ccBindLiveCertToObs (ledger: LiveCertLedger) (obIdx: int) (site: int) (kind: int) : unit =
+    if liveCertIsEnabled ledger && obIdx >= 0 && site >= 0 && ledger.LastState.Length >= LCL_LAST_LEN then
+        let cIdx = ledger.LastState.[LCL_LAST_CERT]
+        let cb = ledger.Buf
+        if cIdx >= 0 && cIdx < cb.Hdr.[CH_CERT_CNT] && cIdx < cb.CertFamily.Length then
+            let premH = ledger.LastState.[LCL_LAST_PREM_HASH]
+            let premOff = ledger.LastState.[LCL_LAST_PREM_OFF]
+            let premLen = ledger.LastState.[LCL_LAST_PREM_LEN]
+            let goalH = certComputeGoalHash CGOAL_OBLIGATION obIdx site kind 0
+            let fam = cb.CertFamily.[cIdx].Val
+            if cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
+                let cPremOff = cb.CertPremiseOff.[cIdx].Idx
+                let cPremLen = cb.CertPremiseLen.[cIdx].Idx
+                let boundPremH = if premOff >= 0 && premLen > 0 then pkHashPremSlice site ledger.SitePremPool premOff premLen else premH
+                if certBindRow cb cIdx obIdx site 0 CGOAL_OBLIGATION boundPremH goalH cPremOff cPremLen &&
+                   certVerifyBoundOne cb cb.Scratch cIdx obIdx site boundPremH goalH ledger.SitePremPool premOff premLen = CERT_VERDICT_ACCEPTED then
+                    liveCertRecordObs ledger obIdx cIdx boundPremH goalH premOff premLen
+            else
+                let premOut : int array = Array.zeroCreate 3
+                let wIdx = pkEmitBoundSequentChild ledger obIdx site 0 CGOAL_OBLIGATION goalH CDAG_HDR_PLAIN cIdx premH premOut
+                if wIdx >= 0 then
+                    liveCertRecordObs ledger obIdx wIdx premOut.[0] goalH premOut.[1] premOut.[2]
+            liveCertResetLast ledger
+
+/// Claim and bind the most recently emitted live solver certificate in `ledger.LastState` to settled contract `ctIdx`.
+/// NEVER fabricates a witness when `LastState` is empty (`LCL_LAST_CERT < 0`); resets `LastState` after claiming.
+let ccBindLiveCertToCt (ledger: LiveCertLedger) (ctIdx: int) (site: int) (owner: int) (clauseKind: int) (predN: int) : unit =
+    if liveCertIsEnabled ledger && ctIdx >= 0 && site >= 0 && ledger.LastState.Length >= LCL_LAST_LEN then
+        let cIdx = ledger.LastState.[LCL_LAST_CERT]
+        let cb = ledger.Buf
+        if cIdx >= 0 && cIdx < cb.Hdr.[CH_CERT_CNT] && cIdx < cb.CertFamily.Length then
+            let premH = ledger.LastState.[LCL_LAST_PREM_HASH]
+            let premOff = ledger.LastState.[LCL_LAST_PREM_OFF]
+            let premLen = ledger.LastState.[LCL_LAST_PREM_LEN]
+            let goalH = certComputeGoalHash CGOAL_CONTRACT ctIdx site clauseKind predN
+            let fam = cb.CertFamily.[cIdx].Val
+            if cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
+                let cPremOff = cb.CertPremiseOff.[cIdx].Idx
+                let cPremLen = cb.CertPremiseLen.[cIdx].Idx
+                let boundPremH = if premOff >= 0 && premLen > 0 then pkHashPremSlice site ledger.SitePremPool premOff premLen else premH
+                if certBindRow cb cIdx ctIdx site owner CGOAL_CONTRACT boundPremH goalH cPremOff cPremLen &&
+                   certVerifyBoundOne cb cb.Scratch cIdx ctIdx site boundPremH goalH ledger.SitePremPool premOff premLen = CERT_VERDICT_ACCEPTED then
+                    liveCertRecordCt ledger ctIdx cIdx boundPremH goalH premOff premLen
+            else
+                let premOut : int array = Array.zeroCreate 3
+                let wIdx = pkEmitBoundSequentChild ledger ctIdx site owner CGOAL_CONTRACT goalH CDAG_HDR_PLAIN cIdx premH premOut
+                if wIdx >= 0 then
+                    liveCertRecordCt ledger ctIdx wIdx premOut.[0] goalH premOut.[1] premOut.[2]
+            liveCertResetLast ledger
 
 /// Decommit every VM-backed region back to its warm floor. Only legal between functions (empty frame stack):
 /// live frames above the warm floor would otherwise be unmapped, so a non-empty stack makes this a no-op.

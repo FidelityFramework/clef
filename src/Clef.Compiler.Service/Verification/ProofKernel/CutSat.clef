@@ -24,10 +24,21 @@ let literal PK_CS_HDR_TMP_RHS = 7
 let literal PK_CS_HDR_TMP_MASK = 8
 let literal PK_CS_HDR_TMP_MAXV = 9
 let literal PK_CS_HDR_STEPS = 10
-let literal PK_CS_HDR_LEN = 11
+let literal PK_CS_HDR_DAG_CNT = 11
+let literal PK_CS_HDR_ORIG_NLE = 12
+let literal PK_CS_HDR_UNSAT_STEP = 13
+let literal PK_CS_HDR_TMP_STEP = 14
+let literal PK_CS_HDR_HAS_NEQ_PROOF = 15
+let literal PK_CS_HDR_LEN = 16
+
+// Explicit unbounded ProofDagSoA step opcodes (replaces colliding 64-bit `SrcMask` for >64 rows, `I4.3`/`N7`):
+let literal CS_DAG_INPUT = 1
+let literal CS_DAG_COMB = 2
+let literal CS_DAG_CUT = 3
+let literal CS_DAG_NEQ_TIGHT = 4
 
 prove pk_cutsat_layout_valid =
-    ensure (PK_CS_HDR_STEPS + 1 = PK_CS_HDR_LEN &&
+    ensure (PK_CS_HDR_HAS_NEQ_PROOF + 1 = PK_CS_HDR_LEN &&
             VM_PAGE_ELEMS <= 512 && VM_GROW_MIN_ELEMS <= 65536 &&
             4096 <= VM_VSPACE_STD && 16384 <= VM_VSPACE_LARGE &&
             VM_VSPACE_STD <= 16777216 && VM_VSPACE_LARGE <= 16777216)
@@ -48,6 +59,7 @@ type CutSatStore : struct =
       Active: View<int>
       MaxVar: View<int>
       RowOff: View<int>
+      StepId: View<int>
       CoeffTbl: VmSoaTable
       Coeffs: View<int>
       NeqTbl: VmSoaTable
@@ -56,8 +68,21 @@ type CutSatStore : struct =
       NeqActive: View<int>
       NeqMaxVar: View<int>
       NeqRowOff: View<int>
+      NeqStepId: View<int>
       NeqCoeffTbl: VmSoaTable
-      NeqCoeffs: View<int> }
+      NeqCoeffs: View<int>
+      DagTbl: VmSoaTable
+      DagOp: View<int>
+      DagA: View<int>
+      DagB: View<int>
+      DagM1: View<int>
+      DagM2: View<int>
+      DagOrigin: View<int>
+      OrigTbl: VmSoaTable
+      OrigRhs: View<int>
+      OrigRowOff: View<int>
+      OrigCoeffTbl: VmSoaTable
+      OrigCoeffs: View<int> }
 
 let pkCutSatStoreCreate () : CutSatStore =
     ensure fun r -> r.Hdr.Length = PK_CS_HDR_LEN
@@ -90,57 +115,104 @@ let pkCutSatStoreCreate () : CutSatStore =
         if varTbl.ColVSpaceElems = 65536 && varTbl.Backing.Length = 7 * 65536 then
             View.slice (6 * 65536) (7 * 65536 - 1) varTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
-    let constrTbl = vmTableCreate 5 65536 512
+    let constrTbl = vmTableCreate 6 65536 512
     let rhs =
-        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 5 * 65536 then
+        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 6 * 65536 then
             View.slice (0 * 65536) (1 * 65536 - 1) constrTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     let srcMask =
-        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 5 * 65536 then
+        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 6 * 65536 then
             View.slice (1 * 65536) (2 * 65536 - 1) constrTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     let active =
-        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 5 * 65536 then
+        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 6 * 65536 then
             View.slice (2 * 65536) (3 * 65536 - 1) constrTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     let maxVar =
-        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 5 * 65536 then
+        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 6 * 65536 then
             View.slice (3 * 65536) (4 * 65536 - 1) constrTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     let rowOff =
-        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 5 * 65536 then
+        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 6 * 65536 then
             View.slice (4 * 65536) (5 * 65536 - 1) constrTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let stepId =
+        if constrTbl.ColVSpaceElems = 65536 && constrTbl.Backing.Length = 6 * 65536 then
+            View.slice (5 * 65536) (6 * 65536 - 1) constrTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     let coeffTbl = vmTableCreate 1 VM_VSPACE_LARGE 16384
     let coeffs =
         if coeffTbl.ColVSpaceElems = VM_VSPACE_LARGE && coeffTbl.Backing.Length = 1 * VM_VSPACE_LARGE then
             View.slice (0 * VM_VSPACE_LARGE) (1 * VM_VSPACE_LARGE - 1) coeffTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
-    let neqTbl = vmTableCreate 5 65536 512
+    let neqTbl = vmTableCreate 6 65536 512
     let neqRhs =
-        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 5 * 65536 then
+        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 6 * 65536 then
             View.slice (0 * 65536) (1 * 65536 - 1) neqTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     let neqSrcMask =
-        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 5 * 65536 then
+        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 6 * 65536 then
             View.slice (1 * 65536) (2 * 65536 - 1) neqTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     let neqActive =
-        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 5 * 65536 then
+        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 6 * 65536 then
             View.slice (2 * 65536) (3 * 65536 - 1) neqTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     let neqMaxVar =
-        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 5 * 65536 then
+        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 6 * 65536 then
             View.slice (3 * 65536) (4 * 65536 - 1) neqTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     let neqRowOff =
-        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 5 * 65536 then
+        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 6 * 65536 then
             View.slice (4 * 65536) (5 * 65536 - 1) neqTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let neqStepId =
+        if neqTbl.ColVSpaceElems = 65536 && neqTbl.Backing.Length = 6 * 65536 then
+            View.slice (5 * 65536) (6 * 65536 - 1) neqTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     let neqCoeffTbl = vmTableCreate 1 VM_VSPACE_STD 4096
     let neqCoeffs =
         if neqCoeffTbl.ColVSpaceElems = VM_VSPACE_STD && neqCoeffTbl.Backing.Length = 1 * VM_VSPACE_STD then
             View.slice (0 * VM_VSPACE_STD) (1 * VM_VSPACE_STD - 1) neqCoeffTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let dagTbl = vmTableCreate 6 262144 512
+    let dagOp =
+        if dagTbl.ColVSpaceElems = 262144 && dagTbl.Backing.Length = 6 * 262144 then
+            View.slice (0 * 262144) (1 * 262144 - 1) dagTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let dagA =
+        if dagTbl.ColVSpaceElems = 262144 && dagTbl.Backing.Length = 6 * 262144 then
+            View.slice (1 * 262144) (2 * 262144 - 1) dagTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let dagB =
+        if dagTbl.ColVSpaceElems = 262144 && dagTbl.Backing.Length = 6 * 262144 then
+            View.slice (2 * 262144) (3 * 262144 - 1) dagTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let dagM1 =
+        if dagTbl.ColVSpaceElems = 262144 && dagTbl.Backing.Length = 6 * 262144 then
+            View.slice (3 * 262144) (4 * 262144 - 1) dagTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let dagM2 =
+        if dagTbl.ColVSpaceElems = 262144 && dagTbl.Backing.Length = 6 * 262144 then
+            View.slice (4 * 262144) (5 * 262144 - 1) dagTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let dagOrigin =
+        if dagTbl.ColVSpaceElems = 262144 && dagTbl.Backing.Length = 6 * 262144 then
+            View.slice (5 * 262144) (6 * 262144 - 1) dagTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let origTbl = vmTableCreate 2 65536 512
+    let origRhs =
+        if origTbl.ColVSpaceElems = 65536 && origTbl.Backing.Length = 2 * 65536 then
+            View.slice (0 * 65536) (1 * 65536 - 1) origTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let origRowOff =
+        if origTbl.ColVSpaceElems = 65536 && origTbl.Backing.Length = 2 * 65536 then
+            View.slice (1 * 65536) (2 * 65536 - 1) origTbl.Backing
+        else View.ofArray (Array.zeroCreate 0)
+    let origCoeffTbl = vmTableCreate 1 VM_VSPACE_LARGE 4096
+    let origCoeffs =
+        if origCoeffTbl.ColVSpaceElems = VM_VSPACE_LARGE && origCoeffTbl.Backing.Length = 1 * VM_VSPACE_LARGE then
+            View.slice (0 * VM_VSPACE_LARGE) (1 * VM_VSPACE_LARGE - 1) origCoeffTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     { Hdr = Array.zeroCreate PK_CS_HDR_LEN
       VarTbl = varTbl
@@ -157,6 +229,7 @@ let pkCutSatStoreCreate () : CutSatStore =
       Active = active
       MaxVar = maxVar
       RowOff = rowOff
+      StepId = stepId
       CoeffTbl = coeffTbl
       Coeffs = coeffs
       NeqTbl = neqTbl
@@ -165,8 +238,21 @@ let pkCutSatStoreCreate () : CutSatStore =
       NeqActive = neqActive
       NeqMaxVar = neqMaxVar
       NeqRowOff = neqRowOff
+      NeqStepId = neqStepId
       NeqCoeffTbl = neqCoeffTbl
-      NeqCoeffs = neqCoeffs }
+      NeqCoeffs = neqCoeffs
+      DagTbl = dagTbl
+      DagOp = dagOp
+      DagA = dagA
+      DagB = dagB
+      DagM1 = dagM1
+      DagM2 = dagM2
+      DagOrigin = dagOrigin
+      OrigTbl = origTbl
+      OrigRhs = origRhs
+      OrigRowOff = origRowOff
+      OrigCoeffTbl = origCoeffTbl
+      OrigCoeffs = origCoeffs }
 
 let pkCutSatStoreTrim (s: CutSatStore) : unit =
     if s.Hdr.Length = PK_CS_HDR_LEN then
@@ -175,11 +261,19 @@ let pkCutSatStoreTrim (s: CutSatStore) : unit =
         s.Hdr.[PK_CS_HDR_NNEQ] <- 0
         s.Hdr.[PK_CS_HDR_UNSAT] <- 0
         s.Hdr.[PK_CS_HDR_STRIDE] <- 0
+        s.Hdr.[PK_CS_HDR_DAG_CNT] <- 0
+        s.Hdr.[PK_CS_HDR_ORIG_NLE] <- 0
+        s.Hdr.[PK_CS_HDR_UNSAT_STEP] <- -1
+        s.Hdr.[PK_CS_HDR_TMP_STEP] <- -1
+        s.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] <- 0
     if s.VarTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.VarTbl
     if s.ConstrTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.ConstrTbl
     if s.CoeffTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.CoeffTbl
     if s.NeqTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.NeqTbl
     if s.NeqCoeffTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.NeqCoeffTbl
+    if s.DagTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.DagTbl
+    if s.OrigTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.OrigTbl
+    if s.OrigCoeffTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm s.OrigCoeffTbl
 
 let pkCutSatStoreRelease (s: CutSatStore) : unit =
     if s.Hdr.Length = PK_CS_HDR_LEN then
@@ -188,11 +282,19 @@ let pkCutSatStoreRelease (s: CutSatStore) : unit =
         s.Hdr.[PK_CS_HDR_NNEQ] <- 0
         s.Hdr.[PK_CS_HDR_UNSAT] <- 0
         s.Hdr.[PK_CS_HDR_STRIDE] <- 0
+        s.Hdr.[PK_CS_HDR_DAG_CNT] <- 0
+        s.Hdr.[PK_CS_HDR_ORIG_NLE] <- 0
+        s.Hdr.[PK_CS_HDR_UNSAT_STEP] <- -1
+        s.Hdr.[PK_CS_HDR_TMP_STEP] <- -1
+        s.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] <- 0
     if s.VarTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.VarTbl
     if s.ConstrTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.ConstrTbl
     if s.CoeffTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.CoeffTbl
     if s.NeqTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.NeqTbl
     if s.NeqCoeffTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.NeqCoeffTbl
+    if s.DagTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.DagTbl
+    if s.OrigTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.OrigTbl
+    if s.OrigCoeffTbl.Meta.Length >= VM_META_LEN then vmTableRelease s.OrigCoeffTbl
 
 // Proof-first soundness law for CutSAT integer lower-bound ceiling: `(-a)*v <= rem && rem < a*(q+1) => v >= -q`.
 prove pk_cutsat_lower_ceil_sound (q: int) (rem: int) (v: int) =
@@ -208,6 +310,22 @@ let pkCutSatEnsureRows (meta: VmSoaTable) (coeff: VmSoaTable) (stride: int) (cou
     stride >= 4 && count >= 0 && count <= coeff.ColVSpaceElems / stride &&
     pkCutSatEnsure meta count && pkCutSatEnsure coeff (count * stride)
 
+/// Append one explicit step to `CutSatStore`'s unbounded `ProofDagSoA` (`I4.3`/`N7`).
+let pkCutSatDagPush (cs: CutSatStore) (op: int) (a: int) (b: int) (m1: int) (m2: int) (origin: int) : int =
+    require (cs.Hdr.Length = PK_CS_HDR_LEN)
+    let sid = cs.Hdr.[PK_CS_HDR_DAG_CNT]
+    if sid < 0 || sid >= cs.DagTbl.ColVSpaceElems || not (pkCutSatEnsure cs.DagTbl (sid + 1)) then
+        -1
+    else
+        cs.DagOp.[sid] <- op
+        cs.DagA.[sid] <- a
+        cs.DagB.[sid] <- b
+        cs.DagM1.[sid] <- m1
+        cs.DagM2.[sid] <- m2
+        cs.DagOrigin.[sid] <- origin
+        cs.Hdr.[PK_CS_HDR_DAG_CNT] <- sid + 1
+        sid
+
 let pkCutSatInit (s: CutSatStore) (nVars: int) : bool =
     if s.Hdr.Length <> PK_CS_HDR_LEN then false
     else
@@ -219,9 +337,15 @@ let pkCutSatInit (s: CutSatStore) (nVars: int) : bool =
         s.Hdr.[PK_CS_HDR_UNSAT_MASK] <- 0
         s.Hdr.[PK_CS_HDR_OVF] <- 0
         s.Hdr.[PK_CS_HDR_STEPS] <- 0
+        s.Hdr.[PK_CS_HDR_DAG_CNT] <- 0
+        s.Hdr.[PK_CS_HDR_ORIG_NLE] <- 0
+        s.Hdr.[PK_CS_HDR_UNSAT_STEP] <- -1
+        s.Hdr.[PK_CS_HDR_TMP_STEP] <- -1
+        s.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] <- 0
         if nVars < 0 || nVars > s.VarTbl.ColVSpaceElems ||
            not (pkCutSatEnsure s.VarTbl nVars && pkCutSatEnsure s.ConstrTbl 0 && pkCutSatEnsure s.CoeffTbl 0 &&
-                pkCutSatEnsure s.NeqTbl 0 && pkCutSatEnsure s.NeqCoeffTbl 0) then false
+                pkCutSatEnsure s.NeqTbl 0 && pkCutSatEnsure s.NeqCoeffTbl 0 &&
+                pkCutSatEnsure s.DagTbl 0 && pkCutSatEnsure s.OrigTbl 0 && pkCutSatEnsure s.OrigCoeffTbl 0) then false
         else
             s.Hdr.[PK_CS_HDR_NVARS] <- nVars
             s.Hdr.[PK_CS_HDR_STRIDE] <- if nVars < 4 then 4 else ((nVars + 3) / 4) * 4
@@ -245,13 +369,17 @@ let pkCutSatClone (dst: CutSatStore) (src: CutSatStore) : bool =
         let stride = src.Hdr.[PK_CS_HDR_STRIDE]
         let nr = src.Hdr.[PK_CS_HDR_NLE]
         let nn = src.Hdr.[PK_CS_HDR_NNEQ]
-        if stride < 4 || nv < 0 || nv > stride || nr < 0 || nn < 0 ||
-           nr > src.Coeffs.Length / stride || nn > src.NeqCoeffs.Length / stride ||
+        let ndag = src.Hdr.[PK_CS_HDR_DAG_CNT]
+        let norig = src.Hdr.[PK_CS_HDR_ORIG_NLE]
+        if stride < 4 || nv < 0 || nv > stride || nr < 0 || nn < 0 || ndag < 0 || norig < 0 ||
+           nr > src.Coeffs.Length / stride || nn > src.NeqCoeffs.Length / stride || norig > src.OrigCoeffs.Length / stride ||
            not (pkCutSatEnsure dst.VarTbl nv && pkCutSatEnsureRows dst.ConstrTbl dst.CoeffTbl stride nr &&
-                pkCutSatEnsureRows dst.NeqTbl dst.NeqCoeffTbl stride nn) then false
+                pkCutSatEnsureRows dst.NeqTbl dst.NeqCoeffTbl stride nn &&
+                pkCutSatEnsure dst.DagTbl ndag && pkCutSatEnsureRows dst.OrigTbl dst.OrigCoeffTbl stride norig) then false
         else
             let nc = nr * stride
             let nd = nn * stride
+            let noC = norig * stride
             if pkCutSatCopyColumn dst.Assign src.Assign nv &&
                pkCutSatCopyColumn dst.Elim src.Elim nv &&
                pkCutSatCopyColumn dst.Order src.Order nv &&
@@ -262,13 +390,24 @@ let pkCutSatClone (dst: CutSatStore) (src: CutSatStore) : bool =
                pkCutSatCopyColumn dst.Active src.Active nr &&
                pkCutSatCopyColumn dst.MaxVar src.MaxVar nr &&
                pkCutSatCopyColumn dst.RowOff src.RowOff nr &&
+               pkCutSatCopyColumn dst.StepId src.StepId nr &&
                pkCutSatCopyColumn dst.Coeffs src.Coeffs nc &&
                pkCutSatCopyColumn dst.NeqRhs src.NeqRhs nn &&
                pkCutSatCopyColumn dst.NeqSrcMask src.NeqSrcMask nn &&
                pkCutSatCopyColumn dst.NeqActive src.NeqActive nn &&
                pkCutSatCopyColumn dst.NeqMaxVar src.NeqMaxVar nn &&
                pkCutSatCopyColumn dst.NeqRowOff src.NeqRowOff nn &&
+               pkCutSatCopyColumn dst.NeqStepId src.NeqStepId nn &&
                pkCutSatCopyColumn dst.NeqCoeffs src.NeqCoeffs nd &&
+               pkCutSatCopyColumn dst.DagOp src.DagOp ndag &&
+               pkCutSatCopyColumn dst.DagA src.DagA ndag &&
+               pkCutSatCopyColumn dst.DagB src.DagB ndag &&
+               pkCutSatCopyColumn dst.DagM1 src.DagM1 ndag &&
+               pkCutSatCopyColumn dst.DagM2 src.DagM2 ndag &&
+               pkCutSatCopyColumn dst.DagOrigin src.DagOrigin ndag &&
+               pkCutSatCopyColumn dst.OrigRhs src.OrigRhs norig &&
+               pkCutSatCopyColumn dst.OrigRowOff src.OrigRowOff norig &&
+               pkCutSatCopyColumn dst.OrigCoeffs src.OrigCoeffs noC &&
                pkCutSatCopyColumn dst.HasAssign src.HasAssign nv &&
                pkCutSatCopyColumn dst.Reason src.Reason nv then
                 Array.blit src.Hdr 0 dst.Hdr 0 PK_CS_HDR_LEN
@@ -317,6 +456,21 @@ let pkCutSatAddLe (cs: CutSatStore) (varIds: int array) (coeffs: int array) (tCn
                 cs.Hdr.[PK_CS_HDR_OVF] <- 1
                 false
             else
+                // Save immutable raw input row into `OrigTbl`/`OrigCoeffTbl` and push `CS_DAG_INPUT` step (`I4.3`/`N7`).
+                let origIdx = cs.Hdr.[PK_CS_HDR_ORIG_NLE]
+                let mutable inStep = -1
+                if origIdx >= 0 && pkCutSatEnsureRows cs.OrigTbl cs.OrigCoeffTbl stride (origIdx + 1) then
+                    let oRo = origIdx * stride
+                    cs.OrigRowOff.[origIdx] <- oRo
+                    cs.OrigRhs.[origIdx] <- rhs
+                    let mutable oz = 0
+                    while oz < stride do
+                        invariant (0 <= oz && oz <= stride)
+                        decreases (stride - oz)
+                        cs.OrigCoeffs.[oRo + oz] <- cs.Coeffs.[ro + oz]
+                        oz <- oz + 1
+                    cs.Hdr.[PK_CS_HDR_ORIG_NLE] <- origIdx + 1
+                    inStep <- pkCutSatDagPush cs CS_DAG_INPUT origIdx 0 0 0 originMask
                 let mutable g = 0
                 let mutable maxV = -1
                 let mutable v = 0
@@ -333,8 +487,10 @@ let pkCutSatAddLe (cs: CutSatStore) (varIds: int array) (coeffs: int array) (tCn
                     if rhs < 0 then
                         cs.Hdr.[PK_CS_HDR_UNSAT] <- 1
                         cs.Hdr.[PK_CS_HDR_UNSAT_MASK] <- originMask
+                        cs.Hdr.[PK_CS_HDR_UNSAT_STEP] <- inStep
                     true
                 else
+                    let mutable rowStep = inStep
                     let finalRhs =
                         if g > 1 then
                             let mutable v2 = 0
@@ -343,6 +499,8 @@ let pkCutSatAddLe (cs: CutSatStore) (varIds: int array) (coeffs: int array) (tCn
                                 decreases (nVars - v2)
                                 if cs.Coeffs.[ro + v2] <> 0 then cs.Coeffs.[ro + v2] <- cs.Coeffs.[ro + v2] / g
                                 v2 <- v2 + 1
+                            if inStep >= 0 then
+                                rowStep <- pkCutSatDagPush cs CS_DAG_CUT inStep 0 g 0 originMask
                             pkFloorDiv rhs g
                         else rhs
                     // Deduplicate / tighten identical coefficient rows to avoid redundant cuts
@@ -362,12 +520,14 @@ let pkCutSatAddLe (cs: CutSatStore) (varIds: int array) (coeffs: int array) (tCn
                         if finalRhs < cs.Rhs.[dupIdx] then
                             cs.Rhs.[dupIdx] <- finalRhs
                             cs.SrcMask.[dupIdx] <- originMask
+                            cs.StepId.[dupIdx] <- rowStep
                         true
                     else
                         cs.Rhs.[nLe] <- finalRhs
                         cs.SrcMask.[nLe] <- originMask
                         cs.Active.[nLe] <- 1
                         cs.MaxVar.[nLe] <- maxV
+                        cs.StepId.[nLe] <- rowStep
                         cs.Hdr.[PK_CS_HDR_NLE] <- nLe + 1
                         true
 
@@ -445,6 +605,7 @@ let pkCutSatAddNeq (cs: CutSatStore) (varIds: int array) (coeffs: int array) (tC
                     cs.NeqSrcMask.[nNeq] <- originMask
                     cs.NeqActive.[nNeq] <- 1
                     cs.NeqMaxVar.[nNeq] <- maxV
+                    cs.NeqStepId.[nNeq] <- nNeq
                     cs.Hdr.[PK_CS_HDR_NNEQ] <- nNeq + 1
                     true
 
@@ -477,15 +638,18 @@ let pkCutSatRemainder (nonzero: bool) (cs: CutSatStore) (divisor: int) (varIds: 
         let oldStride = cs.Hdr.[PK_CS_HDR_STRIDE]
         let nLe = cs.Hdr.[PK_CS_HDR_NLE]
         let nNeq = cs.Hdr.[PK_CS_HDR_NNEQ]
+        let nOrig = cs.Hdr.[PK_CS_HDR_ORIG_NLE]
         let newStride = ((nVars + 4) / 4) * 4
         if nVars < 0 || oldStride < 4 || nVars > oldStride ||
            not (pkCutSatEnsure cs.VarTbl (nVars + 1) &&
                 pkCutSatEnsureRows cs.ConstrTbl cs.CoeffTbl newStride nLe &&
-                pkCutSatEnsureRows cs.NeqTbl cs.NeqCoeffTbl newStride nNeq) then false
+                pkCutSatEnsureRows cs.NeqTbl cs.NeqCoeffTbl newStride nNeq &&
+                pkCutSatEnsureRows cs.OrigTbl cs.OrigCoeffTbl newStride nOrig) then false
         else
             let qVar = nVars
             pkCutSatExtendRows cs.Coeffs cs.RowOff nLe nVars oldStride newStride
             pkCutSatExtendRows cs.NeqCoeffs cs.NeqRowOff nNeq nVars oldStride newStride
+            pkCutSatExtendRows cs.OrigCoeffs cs.OrigRowOff nOrig nVars oldStride newStride
             cs.Hdr.[PK_CS_HDR_NVARS] <- nVars + 1
             cs.Hdr.[PK_CS_HDR_STRIDE] <- newStride
             let vBuf : int array = Array.zeroCreate (tCnt + 1)
@@ -594,9 +758,17 @@ let pkCutSatResolvePair (cs: CutSatStore) (nVars: int) (rowPos: int) (rowNeg: in
                     else
                         let mask = cs.SrcMask.[rowPos] ||| cs.SrcMask.[rowNeg]
                         cs.Hdr.[PK_CS_HDR_TMP_MASK] <- mask
+                        let stepP = cs.StepId.[rowPos]
+                        let stepN = cs.StepId.[rowNeg]
                         if gRow = 0 then
                             if nr >= 0 then 0
-                            elif pkVerifyCut cs nVars rowPos rowNeg mp mn 1 nr (-1) then 2
+                            elif pkVerifyCut cs nVars rowPos rowNeg mp mn 1 nr (-1) then
+                                let cStep =
+                                    if stepP >= 0 && stepN >= 0 then pkCutSatDagPush cs CS_DAG_COMB stepP stepN mp mn mask
+                                    else -1
+                                cs.Hdr.[PK_CS_HDR_TMP_STEP] <- cStep
+                                cs.Hdr.[PK_CS_HDR_UNSAT_STEP] <- cStep
+                                2
                             else -1
                         else
                             let finalRhs =
@@ -608,8 +780,14 @@ let pkCutSatResolvePair (cs: CutSatStore) (nVars: int) (rowPos: int) (rowNeg: in
                                     pkFloorDiv nr gRow
                                 else nr
                             if pkVerifyCut cs nVars rowPos rowNeg mp mn gRow finalRhs maxV then
+                                let mutable dStep =
+                                    if stepP >= 0 && stepN >= 0 then pkCutSatDagPush cs CS_DAG_COMB stepP stepN mp mn mask
+                                    else -1
+                                if gRow > 1 && dStep >= 0 then
+                                    dStep <- pkCutSatDagPush cs CS_DAG_CUT dStep 0 gRow 0 mask
                                 cs.Hdr.[PK_CS_HDR_TMP_RHS] <- finalRhs
                                 cs.Hdr.[PK_CS_HDR_TMP_MAXV] <- maxV
+                                cs.Hdr.[PK_CS_HDR_TMP_STEP] <- dStep
                                 1
                             else -1
 
@@ -637,6 +815,7 @@ let pkCutSatCommitTmp (cs: CutSatStore) (nVars: int) : bool =
         if rhs < cs.Rhs.[dupIdx] then
             cs.Rhs.[dupIdx] <- rhs
             cs.SrcMask.[dupIdx] <- mask
+            cs.StepId.[dupIdx] <- cs.Hdr.[PK_CS_HDR_TMP_STEP]
         true
     elif pkCutSatEnsureRows cs.ConstrTbl cs.CoeffTbl cs.Hdr.[PK_CS_HDR_STRIDE] (nLe + 1) then
         cs.RowOff.[nLe] <- nLe * cs.Hdr.[PK_CS_HDR_STRIDE]
@@ -653,6 +832,7 @@ let pkCutSatCommitTmp (cs: CutSatStore) (nVars: int) : bool =
         cs.SrcMask.[nLe] <- mask
         cs.Active.[nLe] <- 1
         cs.MaxVar.[nLe] <- maxV
+        cs.StepId.[nLe] <- cs.Hdr.[PK_CS_HDR_TMP_STEP]
         cs.Hdr.[PK_CS_HDR_NLE] <- nLe + 1
         true
     else false
@@ -711,11 +891,19 @@ let pkCutSatTightenNeqBoundaries (cs: CutSatStore) (nVars: int) (outCoreMask: in
                                 k <- k + 1
                             if eqPos && cs.Rhs.[ri] = cs.NeqRhs.[ni] then
                                 cs.Rhs.[ri] <- cs.Rhs.[ri] - 1
-                                cs.SrcMask.[ri] <- cs.SrcMask.[ri] ||| cs.NeqSrcMask.[ni]
+                                let nMask = cs.SrcMask.[ri] ||| cs.NeqSrcMask.[ni]
+                                cs.SrcMask.[ri] <- nMask
+                                if cs.StepId.[ri] >= 0 then
+                                    cs.StepId.[ri] <- pkCutSatDagPush cs CS_DAG_NEQ_TIGHT cs.StepId.[ri] ni 1 0 nMask
+                                cs.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] <- 1
                                 changed <- true
                             elif eqNeg && cs.Rhs.[ri] = (0 - cs.NeqRhs.[ni]) then
                                 cs.Rhs.[ri] <- cs.Rhs.[ri] - 1
-                                cs.SrcMask.[ri] <- cs.SrcMask.[ri] ||| cs.NeqSrcMask.[ni]
+                                let nMask = cs.SrcMask.[ri] ||| cs.NeqSrcMask.[ni]
+                                cs.SrcMask.[ri] <- nMask
+                                if cs.StepId.[ri] >= 0 then
+                                    cs.StepId.[ri] <- pkCutSatDagPush cs CS_DAG_NEQ_TIGHT cs.StepId.[ri] ni (-1) 0 nMask
+                                cs.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] <- 1
                                 changed <- true
                         ni <- ni + 1
                 ri <- ri + 1
@@ -731,7 +919,10 @@ let pkCutSatTightenNeqBoundaries (cs: CutSatStore) (nVars: int) (outCoreMask: in
                     while k >= 0 && cs.Coeffs.[rOff + k] = (0 - cs.Coeffs.[jOff + k]) do
                         k <- k - 1
                     if k < 0 then
-                        outCoreMask.[0] <- cs.SrcMask.[row] ||| cs.SrcMask.[other]
+                        let cMask = cs.SrcMask.[row] ||| cs.SrcMask.[other]
+                        outCoreMask.[0] <- cMask
+                        if cs.StepId.[row] >= 0 && cs.StepId.[other] >= 0 then
+                            cs.Hdr.[PK_CS_HDR_UNSAT_STEP] <- pkCutSatDagPush cs CS_DAG_COMB cs.StepId.[row] cs.StepId.[other] 1 1 cMask
                         unsat <- 1
                 other <- links.[other]
             row <- row + 1
@@ -972,15 +1163,25 @@ let pkCutSatSubstUnitEqs (cs: CutSatStore) (nVars: int) (outCoreMask: int array)
                             nk <- nk + 1
                         if safeAll then
                             // Apply substitution `x_piv := pivRhs - sum (sgn*c_j)*x_j` into every other `Le` row + GCD-tighten!
+                            // Mathematically, substituting `sgn*x_piv + P = r1` is an exact non-negative `CS_DAG_COMB`
+                            // (`1 * rk + |a| * eqPair` when `a*sgn > 0`, or `1 * rk + |a| * ri` when `a*sgn < 0`) + optional `CS_DAG_CUT`!
+                            let stepRi = cs.StepId.[ri]
+                            let stepEq = cs.StepId.[eqPair]
                             rk <- 0
                             while rk < nLe && not foundUnsat do
                                 if rk <> ri && rk <> eqPair then
                                     let okO = cs.RowOff.[rk]
                                     if cs.Active.[rk] <> 0 && cs.Coeffs.[okO + piv] <> 0 then
                                         let a = cs.Coeffs.[okO + piv]
+                                        let absA = pkAbs a
+                                        let cancelStep = if (a > 0 && sgn > 0) || (a < 0 && sgn < 0) then stepEq else stepRi
                                         cs.Coeffs.[okO + piv] <- 0
                                         let nr = cs.Rhs.[rk] - a * pivRhs
                                         let nMask = cs.SrcMask.[rk] ||| eqMask
+                                        let mutable dStep =
+                                            if cs.StepId.[rk] >= 0 && cancelStep >= 0 then
+                                                pkCutSatDagPush cs CS_DAG_COMB cs.StepId.[rk] cancelStep 1 absA nMask
+                                            else -1
                                         let mutable g = 0
                                         let mutable nMaxV = -1
                                         let mutable j = 0
@@ -997,6 +1198,7 @@ let pkCutSatSubstUnitEqs (cs: CutSatStore) (nVars: int) (outCoreMask: int array)
                                         if g = 0 then
                                             if nr < 0 then
                                                 outCoreMask.[0] <- nMask
+                                                cs.Hdr.[PK_CS_HDR_UNSAT_STEP] <- dStep
                                                 foundUnsat <- true
                                             else
                                                 cs.Active.[rk] <- 0
@@ -1006,10 +1208,13 @@ let pkCutSatSubstUnitEqs (cs: CutSatStore) (nVars: int) (outCoreMask: int array)
                                                 while j2 < nVars do
                                                     if cs.Coeffs.[okO + j2] <> 0 then cs.Coeffs.[okO + j2] <- cs.Coeffs.[okO + j2] / g
                                                     j2 <- j2 + 1
+                                                if dStep >= 0 then
+                                                    dStep <- pkCutSatDagPush cs CS_DAG_CUT dStep 0 g 0 nMask
                                                 cs.Rhs.[rk] <- pkFloorDiv nr g
                                             else
                                                 cs.Rhs.[rk] <- nr
                                             cs.MaxVar.[rk] <- nMaxV
+                                            cs.StepId.[rk] <- dStep
                                 rk <- rk + 1
                             // Substitute into every active `Neq` row too!
                             nk <- 0
@@ -1036,6 +1241,8 @@ let pkCutSatSubstUnitEqs (cs: CutSatStore) (nVars: int) (outCoreMask: int array)
                                     if g = 0 then
                                         if nr = 0 then
                                             outCoreMask.[0] <- nMask
+                                            cs.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] <- 1
+                                            cs.Hdr.[PK_CS_HDR_UNSAT_STEP] <- -1
                                             foundUnsat <- true
                                         else
                                             cs.NeqActive.[nk] <- 0
@@ -1073,7 +1280,9 @@ let pkCutSatSolveCore (cs: CutSatStore) (numVars: int) (outCoreMask: int array) 
     else
         let nVars = cs.Hdr.[PK_CS_HDR_NVARS]
         if nVars <= 0 then 0
-        elif pkCutSatTightenNeqBoundaries cs nVars outCoreMask = 1 then 1
+        elif pkCutSatTightenNeqBoundaries cs nVars outCoreMask = 1 then
+            cs.Hdr.[PK_CS_HDR_UNSAT] <- 1
+            1
         else
             // Initialize elimination flags
             let mutable v0 = 0
@@ -1157,8 +1366,12 @@ let pkCutSatSolveCore (cs: CutSatStore) (numVars: int) (outCoreMask: int array) 
                         cs.Elim.[bestV] <- 1
                     elif not foundUnsat then
                         elimMore <- false
-            if foundUnsat then 1
-            elif pkCutSatTightenNeqBoundaries cs nVars outCoreMask = 1 then 1
+            if foundUnsat then
+                cs.Hdr.[PK_CS_HDR_UNSAT] <- 1
+                1
+            elif pkCutSatTightenNeqBoundaries cs nVars outCoreMask = 1 then
+                cs.Hdr.[PK_CS_HDR_UNSAT] <- 1
+                1
             else
                 // Stage 2: Model-Constructing CutSAT Search over remaining active variables
                 let mutable remCnt = 0
@@ -1193,7 +1406,10 @@ let pkCutSatSolveCore (cs: CutSatStore) (numVars: int) (outCoreMask: int array) 
                             // reduced problem again cannot refute this model.
                             if rLvl = remLim then finished.[0] <- 1
                             lvl <- rLvl
-                    if foundUnsat then 1 else 0
+                    if foundUnsat then
+                        cs.Hdr.[PK_CS_HDR_UNSAT] <- 1
+                        1
+                    else 0
 
 /// At zero every linear left side vanishes, including quotient columns.
 let pkCutSatZeroModel (cs: CutSatStore) : bool =
@@ -1267,6 +1483,8 @@ let rec pkCutSatSolveDepthPooled (level: int) (cs: CutSatStore) (numVars: int) (
                                    pkCutSatSolveDepthPooled (level + 1) branch numVars rightMask (splitDepth - 1) split0 split1 <> 1 then 0
                                 else
                                     outCoreMask.[0] <- leftMask.[0] ||| rightMask.[0] ||| neqMask
+                                    cs.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] <- 1
+                                    cs.Hdr.[PK_CS_HDR_UNSAT] <- 1
                                     1
                     if level > 1 then pkCutSatStoreRelease branch
                     if result = 1 then 1 else 0

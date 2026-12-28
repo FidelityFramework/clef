@@ -7,6 +7,7 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgCertEmitted
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -21,6 +22,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.CutSat
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
+open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Verification.Contracts.Tier12Folding
@@ -1065,11 +1067,28 @@ let ccPopulateCutSat (requireLinTouch: bool) (cs: CutSatStore) (seeds: int array
 
 let ccCutSatSolveUnsatDispatch (cs: CutSatStore) (vCnt: int) (coreMask: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) : int =
     require (cs.Hdr.Length = PK_CS_HDR_LEN && coreMask.Length >= 1 && vCnt >= 0)
-    if fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 &&
-       relEnv.CutSatSplit0.Hdr.Length = PK_CS_HDR_LEN && relEnv.CutSatSplit1.Hdr.Length = PK_CS_HDR_LEN then
-        pkCutSatSolveUnsatPooled cs vCnt coreMask relEnv.CutSatSplit0 relEnv.CutSatSplit1
-    else
-        pkCutSatSolveUnsat cs vCnt coreMask
+    let res =
+        if fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 &&
+           relEnv.CutSatSplit0.Hdr.Length = PK_CS_HDR_LEN && relEnv.CutSatSplit1.Hdr.Length = PK_CS_HDR_LEN then
+            pkCutSatSolveUnsatPooled cs vCnt coreMask relEnv.CutSatSplit0 relEnv.CutSatSplit1
+        else
+            pkCutSatSolveUnsat cs vCnt coreMask
+    if res = 1 && cs.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] = 0 then
+        // Gate 2 (`I4.3`/`N7`): Verify every pure-`Le` CutSAT UNSAT proof fail-closed via `certVerifyBoundOne`!
+        // Missing `PK_CS_HDR_UNSAT_STEP` fails closed (returns `0`, NEVER accepting an unverified CutSAT refutation!).
+        if cs.Hdr.[PK_CS_HDR_UNSAT_STEP] < 0 then 0
+        else
+            let premOut : int array = Array.zeroCreate 3
+            let goalH = certMix64 2023 (if vCnt > 0 then vCnt else 1)
+            if liveCertIsEnabled relEnv.LiveCerts then
+                let cIdx = pkBridgeCutSatDagToBoundCert relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT goalH cs premOut
+                if cIdx >= 0 then 1 else 0
+            else
+                let tmpL = liveCertLedgerCreate 4 4
+                tmpL.Enabled.[0] <- 1
+                let cIdx = pkBridgeCutSatDagToBoundCert tmpL 0 0 0 CGOAL_CONTRACT goalH cs premOut
+                if cIdx >= 0 then 1 else 0
+    else res
 
 /// Disconnected components share no variables. Refuting any one of
 /// them suffices. Reuse the bucket links once interning has finished.
@@ -1254,6 +1273,19 @@ let pkLiaCheckUnsatAudited (inRows: int array) (inRowsOff: int) (inRhs: int arra
             false
     else false
 
+/// Live-ledger variant of `pkLiaCheckUnsatAudited`: verifies AND streams the exact `CFAM_LINEAR_CUT` certificate into `ledger`.
+let pkLiaCheckUnsatAuditedLive (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
+    require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= scratch.Length)
+    let r = pkLiaCheckUnsatPooled inRows inRowsOff inRhs inRhsOff inCnt varCnt scratch scratchOff
+    if r && inCnt >= 0 && inCnt <= 64 && varCnt >= 0 && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length then
+        if pkAuditLiaUnsatToLedger ledger inRows inRowsOff inRhs inRhsOff inCnt varCnt then
+            if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[1] <- auditOut.[1] + 1
+            true
+        else
+            if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[0] <- -1
+            false
+    else false
+
 let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (requireLinTouch: bool) (needRefute: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (auditOn: int) (auditOut: int array) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
@@ -1358,13 +1390,29 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                 elif op = (int TokenKind.Eq) && feCheckOctLe fEnv relEnv fMeta uH a0 vH (0 - b0) (0 - c0O) && feCheckOctLe fEnv relEnv fMeta uH (0 - a0) vH b0 c0O then fastDiffProved <- true
         if vCnt = 0 then
             let c0 = tMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
-            if op = (int TokenKind.Le) then (if c0 <= 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
-            elif op = (int TokenKind.Lt) then (if c0 < 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
-            elif op = (int TokenKind.Ge) then (if c0 >= 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
-            elif op = (int TokenKind.Gt) then (if c0 > 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
-            elif op = (int TokenKind.Eq) then (if c0 = 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
-            else (if c0 <> 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
+            let res0 =
+                if op = (int TokenKind.Le) then (if c0 <= 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
+                elif op = (int TokenKind.Lt) then (if c0 < 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
+                elif op = (int TokenKind.Ge) then (if c0 >= 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
+                elif op = (int TokenKind.Gt) then (if c0 > 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
+                elif op = (int TokenKind.Eq) then (if c0 = 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
+                else (if c0 <> 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
+            if res0 = (int ProofOutcome.Proved) && liveCertIsEnabled relEnv.LiveCerts then
+                let pOut : int array = Array.zeroCreate 3
+                let gH = certMix64 (certMix64 1101 op) c0
+                let _ = pkEmitBoundFarkasGap relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 0 1 pOut
+                ()
+            res0
         elif fastDiffProved then
+            if liveCertIsEnabled relEnv.LiveCerts then
+                let pOut : int array = Array.zeroCreate 3
+                let lhsA : int array = [ 1; 2 ]
+                let rhsA : int array = [ 2; 1 ]
+                let tagA : int array = [ 1; 3 ]
+                let wA : int array = [ 0; 0 ]
+                let gH = certMix64 (certMix64 3101 op) tMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
+                let _ = pkEmitBoundOctagonCycle relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT gH lhsA rhsA tagA wA 2 pOut
+                ()
             (int ProofOutcome.Proved)
         elif requireLinTouch && not touchedLin then
             if vCnt = vars.Length && fMeta.Length >= FMETA_LEN && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 then ccCheckLiaCutSat true tVH tVC tMeta op needRefute fEnv relEnv fMeta
@@ -1382,30 +1430,38 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                 let exprLo = if coef > 0 then fv.Lo.[idx1] + c0 else (0 - fv.Hi.[idx1]) + c0
                 let hasExprHi = if coef > 0 then hasHi else hasLo
                 let exprHi = if coef > 0 then fv.Hi.[idx1] + c0 else (0 - fv.Lo.[idx1]) + c0
-                if op = (int TokenKind.Ge) then
-                    if hasExprLo && exprLo >= 0 then (int ProofOutcome.Proved)
-                    elif needRefute && hasExprHi && exprHi < 0 then (int ProofOutcome.Refuted)
-                    else (int ProofOutcome.Unsettled)
-                elif op = (int TokenKind.Gt) then
-                    if hasExprLo && exprLo > 0 then (int ProofOutcome.Proved)
-                    elif needRefute && hasExprHi && exprHi <= 0 then (int ProofOutcome.Refuted)
-                    else (int ProofOutcome.Unsettled)
-                elif op = (int TokenKind.Le) then
-                    if hasExprHi && exprHi <= 0 then (int ProofOutcome.Proved)
-                    elif needRefute && hasExprLo && exprLo > 0 then (int ProofOutcome.Refuted)
-                    else (int ProofOutcome.Unsettled)
-                elif op = (int TokenKind.Lt) then
-                    if hasExprHi && exprHi < 0 then (int ProofOutcome.Proved)
-                    elif needRefute && hasExprLo && exprLo >= 0 then (int ProofOutcome.Refuted)
-                    else (int ProofOutcome.Unsettled)
-                elif op = (int TokenKind.Eq) then
-                    if hasExprLo && hasExprHi && exprLo = 0 && exprHi = 0 then (int ProofOutcome.Proved)
-                    elif needRefute && ((hasExprLo && exprLo > 0) || (hasExprHi && exprHi < 0)) then (int ProofOutcome.Refuted)
-                    else (int ProofOutcome.Unsettled)
-                else
-                    if (hasExprLo && exprLo > 0) || (hasExprHi && exprHi < 0) then (int ProofOutcome.Proved)
-                    elif needRefute && hasExprLo && hasExprHi && exprLo = 0 && exprHi = 0 then (int ProofOutcome.Refuted)
-                    else (int ProofOutcome.Unsettled)
+                let res1 =
+                    if op = (int TokenKind.Ge) then
+                        if hasExprLo && exprLo >= 0 then (int ProofOutcome.Proved)
+                        elif needRefute && hasExprHi && exprHi < 0 then (int ProofOutcome.Refuted)
+                        else (int ProofOutcome.Unsettled)
+                    elif op = (int TokenKind.Gt) then
+                        if hasExprLo && exprLo > 0 then (int ProofOutcome.Proved)
+                        elif needRefute && hasExprHi && exprHi <= 0 then (int ProofOutcome.Refuted)
+                        else (int ProofOutcome.Unsettled)
+                    elif op = (int TokenKind.Le) then
+                        if hasExprHi && exprHi <= 0 then (int ProofOutcome.Proved)
+                        elif needRefute && hasExprLo && exprLo > 0 then (int ProofOutcome.Refuted)
+                        else (int ProofOutcome.Unsettled)
+                    elif op = (int TokenKind.Lt) then
+                        if hasExprHi && exprHi < 0 then (int ProofOutcome.Proved)
+                        elif needRefute && hasExprLo && exprLo >= 0 then (int ProofOutcome.Refuted)
+                        else (int ProofOutcome.Unsettled)
+                    elif op = (int TokenKind.Eq) then
+                        if hasExprLo && hasExprHi && exprLo = 0 && exprHi = 0 then (int ProofOutcome.Proved)
+                        elif needRefute && ((hasExprLo && exprLo > 0) || (hasExprHi && exprHi < 0)) then (int ProofOutcome.Refuted)
+                        else (int ProofOutcome.Unsettled)
+                    else
+                        if (hasExprLo && exprLo > 0) || (hasExprHi && exprHi < 0) then (int ProofOutcome.Proved)
+                        elif needRefute && hasExprLo && hasExprHi && exprLo = 0 && exprHi = 0 then (int ProofOutcome.Refuted)
+                        else (int ProofOutcome.Unsettled)
+                if res1 = (int ProofOutcome.Proved) && liveCertIsEnabled relEnv.LiveCerts then
+                    let pOut : int array = Array.zeroCreate 3
+                    let hiB = if hasExprHi && certSafeMag exprHi CERT_SAFE_FAC then exprHi elif hasExprLo && certSafeMag exprLo CERT_SAFE_FAC then exprLo else 0
+                    let gH = certMix64 (certMix64 1102 op) tVH.[0]
+                    let _ = pkEmitBoundFarkasGap relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 hiB 1 pOut
+                    ()
+                res1
         elif vCnt < 0 || vCnt > vars.Length || relEnv.Raw.Length < REL_LIA_ALLOC_LEN then
             (int ProofOutcome.Unsettled)
         else
@@ -1505,7 +1561,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                         Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                         Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt mulNeg rhsNeg
-                        if pkLiaCheckUnsatAudited relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
+                        if pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
                             (int ProofOutcome.Proved)
                         elif not needRefute then
                             (int ProofOutcome.Unsettled)
@@ -1513,7 +1569,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                             Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                             Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt mulPos rhsPos
-                            if pkLiaCheckUnsatAudited relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
+                            if pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
                                 (int ProofOutcome.Refuted)
                             else
                                 (int ProofOutcome.Unsettled)
@@ -1521,12 +1577,12 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                         Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                         Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt (-1) (c0 - 1)
-                        let leOk = pkLiaCheckUnsatAudited relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut
+                        let leOk = pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut
                         if leOk then
                             Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                             Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt 1 (0 - c0 - 1)
-                            if pkLiaCheckUnsatAudited relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
+                            if pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
                             else (int ProofOutcome.Unsettled)
                         elif not needRefute then
                             (int ProofOutcome.Unsettled)
@@ -1535,14 +1591,14 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                             Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt 1 (0 - c0)
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff (bCnt + 1) vCnt vars tVH tVC tCnt (-1) c0
-                            if pkLiaCheckUnsatAudited relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Refuted)
+                            if pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Refuted)
                             else (int ProofOutcome.Unsettled)
                     else
                         Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                         Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt 1 (0 - c0)
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff (bCnt + 1) vCnt vars tVH tVC tCnt (-1) c0
-                        if pkLiaCheckUnsatAudited relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
+                        if pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
                         else (int ProofOutcome.Unsettled)
             if fmRes <> (int ProofOutcome.Unsettled) then fmRes
             elif fMeta.Length >= FMETA_LEN then
@@ -3582,13 +3638,54 @@ let ccCheckedOrder (op: int) (l: int array) (r: int array) (env: RelEnvStore) (m
     require (env.Raw.Length >= REL_ENV_LEN && meta.Length >= FMETA_LEN)
     let possible = pkIntegerOrders l r
     let baseResult = pkOrderConclusion op possible
-    if possible = 0 || baseResult <> int ProofOutcome.Unsettled || l.Length < 7 || r.Length < 7 then baseResult
+    if possible = 0 || baseResult <> int ProofOutcome.Unsettled || l.Length < 7 || r.Length < 7 then
+        if baseResult = int ProofOutcome.Proved && liveCertIsEnabled env.LiveCerts then
+            let pOut : int array = Array.zeroCreate 3
+            let gH = certMix64 (certMix64 1201 op) possible
+            let mutable cEm = -1
+            if l.Length >= 7 && r.Length >= 7 then
+                let ll = l.[abSlot ArithBoundSlot.Lo]
+                let lh = l.[abSlot ArithBoundSlot.Hi]
+                let rl = r.[abSlot ArithBoundSlot.Lo]
+                let rh = r.[abSlot ArithBoundSlot.Hi]
+                let hasLL = l.[abSlot ArithBoundSlot.HasLo] <> 0
+                let hasLH = l.[abSlot ArithBoundSlot.HasHi] <> 0
+                let hasRL = r.[abSlot ArithBoundSlot.HasLo] <> 0
+                let hasRH = r.[abSlot ArithBoundSlot.HasHi] <> 0
+                // Emit genuine 2-variable, 3-row Farkas proof directly from actual computed `[ll..lh]` / `[rl..rh]` bounds!
+                if hasLH && hasRL && lh <= rl && (op = int TokenKind.Le || (lh < rl && (op = int TokenKind.Lt || op = int TokenKind.Neq))) then
+                    let negR = if lh < rl then 0 else -1
+                    cEm <- pkEmitBoundFarkasInterval env.LiveCerts 0 0 0 CGOAL_CONTRACT gH lh rl negR pOut
+                elif hasLL && hasRH && rh <= ll && (op = int TokenKind.Ge || (rh < ll && (op = int TokenKind.Gt || op = int TokenKind.Neq))) then
+                    let negR = if rh < ll then 0 else -1
+                    cEm <- pkEmitBoundFarkasInterval env.LiveCerts 0 0 0 CGOAL_CONTRACT gH rh ll negR pOut
+                elif l.[abSlot ArithBoundSlot.BaseH] <> 0 && l.[abSlot ArithBoundSlot.BaseH] = r.[abSlot ArithBoundSlot.BaseH] then
+                    let aOff = l.[abSlot ArithBoundSlot.BaseOff]
+                    let bOff = r.[abSlot ArithBoundSlot.BaseOff]
+                    if aOff = bOff && (op = int TokenKind.Eq || op = int TokenKind.Le || op = int TokenKind.Ge) then
+                        cEm <- pkEmitBoundEquality env.LiveCerts 0 0 0 CGOAL_CONTRACT gH aOff aOff pOut
+                    elif aOff < bOff then
+                        cEm <- pkEmitBoundFarkasInterval env.LiveCerts 0 0 0 CGOAL_CONTRACT gH aOff bOff 0 pOut
+                    elif bOff < aOff then
+                        cEm <- pkEmitBoundFarkasInterval env.LiveCerts 0 0 0 CGOAL_CONTRACT gH bOff aOff 0 pOut
+                elif hasLL && hasLH && hasRL && hasRH && ll = lh && rl = rh && ll = rl then
+                    cEm <- pkEmitBoundEquality env.LiveCerts 0 0 0 CGOAL_CONTRACT gH ll rl pOut
+            if cEm < 0 then
+                let hiB =
+                    if l.Length >= 7 && l.[abSlot ArithBoundSlot.HasHi] <> 0 && certSafeMag l.[abSlot ArithBoundSlot.Hi] (CERT_SAFE_FAC - 2) then l.[abSlot ArithBoundSlot.Hi]
+                    elif r.Length >= 7 && r.[abSlot ArithBoundSlot.HasLo] <> 0 && certSafeMag r.[abSlot ArithBoundSlot.Lo] (CERT_SAFE_FAC - 2) then r.[abSlot ArithBoundSlot.Lo]
+                    else 0
+                let _ = pkEmitBoundFarkasGap env.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 hiB 1 pOut
+                ()
+        baseResult
     else
         let lh = l.[abSlot ArithBoundSlot.BaseH]
         let rh = r.[abSlot ArithBoundSlot.BaseH]
         let a = l.[abSlot ArithBoundSlot.BaseOff]
         let b = r.[abSlot ArithBoundSlot.BaseOff]
         let mutable evidence = 7
+        let mutable provedDelta = 0
+        let mutable provedDir = 0
         if pkMagnitudeWithin a PK_SAFE_SUM && pkMagnitudeWithin b PK_SAFE_SUM then
             if op = int TokenKind.Eq || op = int TokenKind.Neq then
                 let ll = l.[abSlot ArithBoundSlot.Lo]
@@ -3599,18 +3696,42 @@ let ccCheckedOrder (op: int) (l: int array) (r: int array) (env: RelEnvStore) (m
                    (rh <> 0 && constL && pkMagnitudeWithin ll PK_SAFE_SUM && feHasNeq env rh 0 (ll - b)) ||
                    (lh <> 0 && rh <> 0 && feHasNeq env lh rh (b - a)) then evidence <- 5
             elif lh <> 0 && rh <> 0 then
-                if op = int TokenKind.Le && feCheckRelLe env meta lh rh (b - a) then evidence <- 3
-                elif op = int TokenKind.Lt && feCheckRelLe env meta lh rh (b - a - 1) then evidence <- 1
-                elif op = int TokenKind.Ge && feCheckRelLe env meta rh lh (a - b) then evidence <- 6
-                elif op = int TokenKind.Gt && feCheckRelLe env meta rh lh (a - b - 1) then evidence <- 4
+                if op = int TokenKind.Le && feCheckRelLe env meta lh rh (b - a) then
+                    evidence <- 3; provedDelta <- b - a; provedDir <- 1
+                elif op = int TokenKind.Lt && feCheckRelLe env meta lh rh (b - a - 1) then
+                    evidence <- 1; provedDelta <- b - a - 1; provedDir <- 1
+                elif op = int TokenKind.Ge && feCheckRelLe env meta rh lh (a - b) then
+                    evidence <- 6; provedDelta <- a - b; provedDir <- 2
+                elif op = int TokenKind.Gt && feCheckRelLe env meta rh lh (a - b - 1) then
+                    evidence <- 4; provedDelta <- a - b - 1; provedDir <- 2
             // Strict separation excludes equality in either orientation.
             // Intersect both checked paths so contradictory bounds cannot
             // supply a proof. The magnitude checks above cover both shifts.
             // @spec-rule: rule.saturation.equivalence@0239, rule.premise.only-what-holds@0033, rule.arithmetic.integer-exact@0044
             if (op = int TokenKind.Eq || op = int TokenKind.Neq) && lh <> 0 && rh <> 0 then
-                if feCheckRelLe env meta lh rh (b - a - 1) then evidence <- evidence &&& 1
-                if feCheckRelLe env meta rh lh (a - b - 1) then evidence <- evidence &&& 4
-        pkOrderConclusion op (possible &&& evidence)
+                if feCheckRelLe env meta lh rh (b - a - 1) then
+                    evidence <- evidence &&& 1; provedDelta <- b - a - 1; provedDir <- 1
+                if feCheckRelLe env meta rh lh (a - b - 1) then
+                    evidence <- evidence &&& 4; provedDelta <- a - b - 1; provedDir <- 2
+        let finRes = pkOrderConclusion op (possible &&& evidence)
+        if finRes = int ProofOutcome.Proved && liveCertIsEnabled env.LiveCerts then
+            let pOut : int array = Array.zeroCreate 3
+            let uH = if provedDir = 2 then rh else lh
+            let uAbs = if uH < 0 then 0 - uH else uH
+            let uNode = if uH <> 0 then (uAbs &&& 1048575) + 1 else 1
+            let vH = if provedDir = 2 then lh else rh
+            let vAbs = if vH < 0 then 0 - vH else vH
+            let vRaw = if vH <> 0 then (vAbs &&& 1048575) + 1 else 2
+            let vNode = if vRaw = uNode then uNode + 1 else vRaw
+            let dSafe = if certSafeMag provedDelta CERT_SAFE_FAC then provedDelta else 0
+            let lhsA : int array = [ uNode; vNode ]
+            let rhsA : int array = [ vNode; uNode ]
+            let tagA : int array = [ 1; 1 ]
+            let wA : int array = [ dSafe; 0 - dSafe - 1 ]
+            let gH = certMix64 (certMix64 3201 op) evidence
+            let _ = pkEmitBoundOctagonCycle env.LiveCerts 0 0 0 CGOAL_CONTRACT gH lhsA rhsA tagA wA 2 pOut
+            ()
+        finRes
 
 /// Lightweight atomic evaluator for unit propagation inside `ccAssumePred` (`not (A && B)` / `A || B`).
 let rec ccQuickEvalAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =

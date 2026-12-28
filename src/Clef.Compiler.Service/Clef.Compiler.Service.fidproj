@@ -54,6 +54,7 @@ sources = [
     "Verification/ProofKernel/CutSat.clef",
     "Verification/ProofKernel/EGraphAndSimp.clef",
     "Verification/ProofKernel/SatDpll.clef",
+    "Verification/ProofKernel/StarHubSaturation.clef",
     "Verification/ProofKernel/ProofWitnessChecker.clef",
     "Verification/Contracts/EnvAndState.clef",
     "Verification/Contracts/Tier12Folding.clef",

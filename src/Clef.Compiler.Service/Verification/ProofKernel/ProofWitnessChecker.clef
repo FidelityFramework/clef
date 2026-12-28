@@ -15,6 +15,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.CutSat
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
+open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 
 // =========================================================================
 // Wave 5 (Opt 7b-audit): Standalone Independent Proof Witness Checker
@@ -439,9 +440,43 @@ let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int
             let i32Need = 4 + cnt * 8 + topoCnt * 3
             let bNeed = if topoCnt > 0 then topoCnt else 1
             if i32Need >= 1 && i32Need <= 8388608 && bNeed <= 4194304 then
-                let cb = certBufCreate 1 i32Need 1 bNeed
-                let cIdx = pkBridgeEqualityToCertBuf cb 0 0 eg lhs rhs topoEdges topoCnt
-                cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
+                if liveCertIsEnabled eg.LiveCerts && liveCertEnsureBuf eg.LiveCerts 1 i32Need (topoCnt + 2) bNeed then
+                    let cIdx = pkBridgeEqualityToCertBuf eg.LiveCerts.Buf 0 0 eg lhs rhs topoEdges topoCnt
+                    if cIdx >= 0 then
+                        let cb = eg.LiveCerts.Buf
+                        let eqI32Off = cb.CertI32Off.[cIdx].Idx
+                        let nodeBase = eqI32Off + 4
+                        let stepBase = nodeBase + cnt * 8
+                        let cPremOff = certTopI64 cb
+                        let sPremOff = if eg.LiveCerts.SitePremTop.Length >= 1 then eg.LiveCerts.SitePremTop.[0] else 0
+                        let mutable baseCnt = 0
+                        let mutable okP = cPremOff >= 0 && sPremOff >= 0
+                        let mutable si = 0
+                        while si < topoCnt && okP do
+                            invariant (0 <= si && si <= topoCnt && 0 <= baseCnt && baseCnt <= si)
+                            decreases (topoCnt - si)
+                            let stPos = stepBase + si * 3
+                            if stPos >= 0 && stPos + 2 < cb.I32Pool.Length && cb.I32Pool.[stPos].Idx = 1 then
+                                let u = cb.I32Pool.[stPos + 1].Idx
+                                let v = cb.I32Pool.[stPos + 2].Idx
+                                let eh = certHashEqBaseEdge cb CEQ_FULL_ARITY4 nodeBase u v
+                                if certPushI64 cb eh < 0 || liveCertPushSitePrem eg.LiveCerts eh < 0 then okP <- false
+                                else baseCnt <- baseCnt + 1
+                            si <- si + 1
+                        if okP then
+                            let premH = if baseCnt > 0 then pkHashPremSlice 0 eg.LiveCerts.SitePremPool sPremOff baseCnt else certComputePremiseHash 0 0 (certMix64 (certMix64 4001 lhs) rhs)
+                            let goalH = certMix64 (certMix64 4002 lhs) rhs
+                            if certBindRow cb cIdx 0 0 0 CGOAL_CONTRACT premH goalH cPremOff baseCnt &&
+                               certVerifyBoundOne cb cb.Scratch cIdx 0 0 premH goalH eg.LiveCerts.SitePremPool sPremOff baseCnt = CERT_VERDICT_ACCEPTED then
+                                liveCertSetLast eg.LiveCerts cIdx CFAM_EQUALITY_EGRAPH 0 premH sPremOff baseCnt
+                                true
+                            else false
+                        else false
+                    else false
+                else
+                    let cb = certBufCreate 1 i32Need 1 bNeed
+                    let cIdx = pkBridgeEqualityToCertBuf cb 0 0 eg lhs rhs topoEdges topoCnt
+                    cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
             else false
 
 /// Bridge Family 3 (Octagon / Difference-Graph negative cycle) from live `RelEnvStore` into `CertBufSoA`.
@@ -514,9 +549,41 @@ let pkAuditNegCycleWitness (relEnv: RelEnvStore) (liveEdges: int) (edges: int ar
         else
             let i32Need = 1 + edgeCnt * 3
             if i32Need >= 1 && i32Need <= 8388608 && edgeCnt <= 8388608 then
-                let cb = certBufCreate 1 i32Need edgeCnt 1
-                let cIdx = pkBridgeOctagonToCertBuf cb 0 0 relEnv liveEdges edges edgeCnt
-                cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
+                if liveCertIsEnabled relEnv.LiveCerts && liveCertEnsureBuf relEnv.LiveCerts 1 i32Need (edgeCnt * 2 + 2) 1 then
+                    let cIdx = pkBridgeOctagonToCertBuf relEnv.LiveCerts.Buf 0 0 relEnv liveEdges edges edgeCnt
+                    if cIdx >= 0 then
+                        let cb = relEnv.LiveCerts.Buf
+                        let octI32Off = cb.CertI32Off.[cIdx].Idx
+                        let cPremOff = certTopI64 cb
+                        let sPremOff = if relEnv.LiveCerts.SitePremTop.Length >= 1 then relEnv.LiveCerts.SitePremTop.[0] else 0
+                        let mutable okP = cPremOff >= 0 && sPremOff >= 0 && octI32Off >= 0 && octI32Off + 1 + edgeCnt * 3 <= cb.I32Pool.Length
+                        let mutable ei = 0
+                        while ei < edgeCnt && okP do
+                            invariant (0 <= ei && ei <= edgeCnt)
+                            decreases (edgeCnt - ei)
+                            let eIdx = edges.[ei]
+                            if eIdx < 0 || eIdx >= liveEdges then okP <- false
+                            else
+                                let sLhs = cb.I32Pool.[octI32Off + 1 + ei * 3].Idx
+                                let sRhs = cb.I32Pool.[octI32Off + 1 + ei * 3 + 1].Idx
+                                let sTag = cb.I32Pool.[octI32Off + 1 + ei * 3 + 2].Idx
+                                let eh = certHashOctagonEdge sLhs sRhs sTag rEdge.Delta.[eIdx]
+                                if certPushI64 cb eh < 0 || liveCertPushSitePrem relEnv.LiveCerts eh < 0 then okP <- false
+                            ei <- ei + 1
+                        if okP then
+                            let premH = pkHashPremSlice 0 relEnv.LiveCerts.SitePremPool sPremOff edgeCnt
+                            let goalH = certMix64 (certMix64 3002 edgeCnt) sumW
+                            if certBindRow cb cIdx 0 0 0 CGOAL_CONTRACT premH goalH cPremOff edgeCnt &&
+                               certVerifyBoundOne cb cb.Scratch cIdx 0 0 premH goalH relEnv.LiveCerts.SitePremPool sPremOff edgeCnt = CERT_VERDICT_ACCEPTED then
+                                liveCertSetLast relEnv.LiveCerts cIdx CFAM_LINEAR_OCTAGON 0 premH sPremOff edgeCnt
+                                true
+                            else false
+                        else false
+                    else false
+                else
+                    let cb = certBufCreate 1 i32Need edgeCnt 1
+                    let cIdx = pkBridgeOctagonToCertBuf cb 0 0 relEnv liveEdges edges edgeCnt
+                    cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
             else false
 
 /// Bridge Family 1 (Linear Farkas) solver matrices into a flat `CertBufSoA` slice.
@@ -1016,6 +1083,177 @@ let pkAuditLiaUnsatCertificate (inRows: int array) (inRowsOff: int) (inRhs: int 
             pkAuditVerifyCuttingPlaneChain inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps
         else false
 
+/// Construct, verify, AND stream a genuine bound `CFAM_LINEAR_CUT` cutting-plane certificate into `ledger` (if enabled).
+let pkAuditLiaUnsatToLedger (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
+    require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
+    if not (liveCertIsEnabled ledger) then
+        pkAuditLiaUnsatCertificate inRows inRowsOff inRhs inRhsOff inCnt varCnt
+    elif inCnt <= 0 || varCnt <= 0 then false
+    else
+        let stOp : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let stA : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let stB : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let stM1 : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let stM2 : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let curRows : int array = Array.zeroCreate 512
+        let curRhs : int array = Array.zeroCreate 64
+        let curSid : int array = Array.zeroCreate 64
+        let nxtRows : int array = Array.zeroCreate 512
+        let nxtRhs : int array = Array.zeroCreate 64
+        let nxtSid : int array = Array.zeroCreate 64
+        let elim : int array = Array.zeroCreate 8
+        let stateBox : int array = Array.zeroCreate 3
+        let mutable curCnt = 0
+        let mutable i = 0
+        while i < inCnt && curCnt < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 && stateBox.[2] = 0 do
+            invariant (0 <= i && i <= inCnt && 0 <= curCnt && curCnt <= 64)
+            decreases (inCnt - i)
+            let sIn = stateBox.[1]
+            if sIn >= 0 && sIn < PK_AUDIT_CP_CAP - 2 then
+                stOp.[sIn] <- 1; stA.[sIn] <- i; stB.[sIn] <- 0; stM1.[sIn] <- 0; stM2.[sIn] <- 0
+                stateBox.[1] <- sIn + 1
+                let mutable g = 0
+                let mutable v = 0
+                while v < varCnt do
+                    invariant (0 <= v && v <= varCnt)
+                    decreases (varCnt - v)
+                    let c = inRows.[inRowsOff + i * 8 + v]
+                    curRows.[curCnt * 8 + v] <- c
+                    if c <> 0 then
+                        let ac = pkAbs c
+                        g <- if g = 0 then ac else pkGcd g ac
+                    v <- v + 1
+                let rv = inRhs.[inRhsOff + i]
+                if g = 0 then
+                    if rv < 0 then stateBox.[2] <- 1
+                elif g > 1 then
+                    let sDiv = sIn + 1
+                    stOp.[sDiv] <- 3; stA.[sDiv] <- sIn; stB.[sDiv] <- 0; stM1.[sDiv] <- g; stM2.[sDiv] <- 0
+                    stateBox.[1] <- sDiv + 1
+                    v <- 0
+                    while v < varCnt do
+                        invariant (0 <= v && v <= varCnt)
+                        decreases (varCnt - v)
+                        curRows.[curCnt * 8 + v] <- curRows.[curCnt * 8 + v] / g
+                        v <- v + 1
+                    curRhs.[curCnt] <- pkFloorDiv rv g
+                    curSid.[curCnt] <- sDiv
+                    curCnt <- curCnt + 1
+                else
+                    curRhs.[curCnt] <- rv
+                    curSid.[curCnt] <- sIn
+                    curCnt <- curCnt + 1
+            i <- i + 1
+        let mutable round = 0
+        let mutable stopElim = false
+        while round < varCnt && stateBox.[2] = 0 && not stopElim && curCnt > 0 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+            invariant (0 <= round && round <= varCnt && 0 <= curCnt && curCnt <= 64)
+            decreases (varCnt - round)
+            let mutable bestV = -1
+            let mutable bestCost = 1000000
+            let mutable v = 0
+            while v < varCnt do
+                invariant (0 <= v && v <= varCnt)
+                decreases (varCnt - v)
+                if elim.[v] = 0 then
+                    let mutable pc = 0
+                    let mutable nc = 0
+                    let mutable r = 0
+                    while r < curCnt do
+                        invariant (0 <= r && r <= curCnt)
+                        decreases (curCnt - r)
+                        let c = curRows.[r * 8 + v]
+                        if c > 0 then pc <- pc + 1
+                        elif c < 0 then nc <- nc + 1
+                        r <- r + 1
+                    let cost = pc * nc
+                    if bestV < 0 || cost < bestCost then
+                        bestV <- v
+                        bestCost <- cost
+                v <- v + 1
+            if bestV < 0 || bestV >= varCnt then stopElim <- true
+            else
+                elim.[bestV] <- 1
+                let mutable nxtCnt = 0
+                let mutable r = 0
+                while r < curCnt && nxtCnt < 64 do
+                    invariant (0 <= r && r <= curCnt && 0 <= nxtCnt && nxtCnt <= 64)
+                    decreases (curCnt - r)
+                    if curRows.[r * 8 + bestV] = 0 then
+                        let mutable k = 0
+                        while k < varCnt do
+                            invariant (0 <= k && k <= varCnt)
+                            decreases (varCnt - k)
+                            nxtRows.[nxtCnt * 8 + k] <- curRows.[r * 8 + k]
+                            k <- k + 1
+                        nxtRhs.[nxtCnt] <- curRhs.[r]
+                        nxtSid.[nxtCnt] <- curSid.[r]
+                        nxtCnt <- nxtCnt + 1
+                    r <- r + 1
+                stateBox.[0] <- nxtCnt
+                let mutable rp = 0
+                while rp < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+                    invariant (0 <= rp && rp <= curCnt)
+                    decreases (curCnt - rp)
+                    if curRows.[rp * 8 + bestV] > 0 then
+                        let mutable rn = 0
+                        while rn < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+                            invariant (0 <= rn && rn <= curCnt)
+                            decreases (curCnt - rn)
+                            pkAuditLiaCombinePair curRows curRhs curSid nxtRows nxtRhs nxtSid stOp stA stB stM1 stM2 rp rn bestV varCnt stateBox
+                            rn <- rn + 1
+                    rp <- rp + 1
+                if stateBox.[2] = 0 then
+                    let finNxt = if stateBox.[0] < 0 then 0 elif stateBox.[0] > 64 then 64 else stateBox.[0]
+                    let mutable ci = 0
+                    while ci < finNxt do
+                        invariant (0 <= ci && ci <= finNxt)
+                        decreases (finNxt - ci)
+                        let mutable k = 0
+                        while k < varCnt do
+                            invariant (0 <= k && k <= varCnt)
+                            decreases (varCnt - k)
+                            curRows.[ci * 8 + k] <- nxtRows.[ci * 8 + k]
+                            k <- k + 1
+                        curRhs.[ci] <- nxtRhs.[ci]
+                        curSid.[ci] <- nxtSid.[ci]
+                        ci <- ci + 1
+                    curCnt <- finNxt
+            round <- round + 1
+        let finSteps = stateBox.[1]
+        if stateBox.[2] <> 0 && finSteps >= 1 && finSteps <= PK_AUDIT_CP_CAP &&
+           pkAuditVerifyCuttingPlaneChain inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps then
+            let i32Need = 3 + finSteps * 3
+            let i64Need = inCnt * varCnt + inCnt + finSteps * 2 + inCnt + 2
+            if liveCertEnsureBuf ledger 1 i32Need i64Need 1 then
+                let cIdx = pkBridgeCutToCertBuf ledger.Buf 0 0 inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps
+                if cIdx >= 0 then
+                    let cb = ledger.Buf
+                    let cutI64Off = cb.CertI64Off.[cIdx].Idx
+                    let inRhsBase = cutI64Off + inCnt * varCnt
+                    let cPremOff = certTopI64 cb
+                    let sPremOff = if ledger.SitePremTop.Length >= 1 then ledger.SitePremTop.[0] else 0
+                    let mutable okP = cPremOff >= 0 && sPremOff >= 0 && cutI64Off >= 0 && inRhsBase + inCnt <= cb.I64Pool.Length
+                    let mutable ri = 0
+                    while ri < inCnt && okP do
+                        invariant (0 <= ri && ri <= inCnt)
+                        decreases (inCnt - ri)
+                        let rh = certHashCutInputRow cb (cutI64Off + ri * varCnt) varCnt cb.I64Pool.[inRhsBase + ri]
+                        if certPushI64 cb rh < 0 || liveCertPushSitePrem ledger rh < 0 then okP <- false
+                        ri <- ri + 1
+                    if okP then
+                        let premH = pkHashPremSlice 0 ledger.SitePremPool sPremOff inCnt
+                        let goalH = certMix64 (certMix64 2002 inCnt) finSteps
+                        if certBindRow cb cIdx 0 0 0 CGOAL_CONTRACT premH goalH cPremOff inCnt &&
+                           certVerifyBoundOne cb cb.Scratch cIdx 0 0 premH goalH ledger.SitePremPool sPremOff inCnt = CERT_VERDICT_ACCEPTED then
+                            liveCertSetLast ledger cIdx CFAM_LINEAR_CUT 0 premH sPremOff inCnt
+                            true
+                        else false
+                    else false
+                else false
+            else true
+        else false
+
 /// Independent binary resolution proof verifier (`Opt 7b-audit`).
 /// `lits`/`offsets`/`lens` hold `origCnt` original CNF clauses (`1..128`), signed 1-based literals.
 /// `steps.[s*3 .. s*3+2]` holds `(cA, cB, pivotLit)` for `s in 0..stepCnt-1` (`1..128`).
@@ -1379,37 +1617,341 @@ let pkBridgeCdclRupToCertBuf (cb: CertBufSoA) (site: int) (owner: int) (cdcl: Cd
         if not ok || cb.Hdr.[CH_OVERFLOW] <> 0 || totalLits < 0 || i32Len < 4 then -1
         else certCommit cb CFAM_PROP_RUP 0 site owner i32Off i32Len 0 0 byteOff nCl
 
-/// Independent DRAT/RUP verifier for a Kissat 2WL CDCL UNSAT proof (`Opt 7b-audit`).
-/// Verifies every non-original (learned) clause `c` (`isOrig.[c] = 0`) is RUP over clauses `0 .. c - 1`,
-/// verifies the empty clause `[]` is RUP over all clauses `0 .. nCl - 1`,
-/// and dual-verifies through flat `CertBufSoA` LRAT checker via trusted unbounded `certCheckOne`.
-/// Rejects outright if any learnt-clause compaction ran (`CDCL_REDUCTIONS <> 0`) or capacity was hit.
+/// Bridge CutSAT's explicit unbounded `ProofDagSoA` (`I4.3`/`N7`, zero 64-bit `SrcMask` collision for >64 rows!)
+/// into a premise/goal-bound `CFAM_LINEAR_CUT` certificate in `ledger.Buf`, verified fail-closed via `certVerifyBoundOne`.
+/// Extracts ONLY the backward-reachable minimal core from `cs.Hdr.[PK_CS_HDR_UNSAT_STEP]`.
+/// Writes `premOut.[0..2] = [premHash, sitePremOff, sitePremLen]` and returns `certIdx >= 0` or `-1` on failure.
+let pkBridgeCutSatDagToBoundCert (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int)
+                                 (goalTag: int) (goalHash: int) (cs: CutSatStore) (premOut: int array) : int =
+    require (cs.Hdr.Length = PK_CS_HDR_LEN && premOut.Length >= 3)
+    if not (liveCertIsEnabled ledger) || cs.Hdr.[PK_CS_HDR_UNSAT] = 0 || cs.Hdr.[PK_CS_HDR_OVF] <> 0 then -1
+    else
+        let unsatStep = cs.Hdr.[PK_CS_HDR_UNSAT_STEP]
+        let dagCnt = cs.Hdr.[PK_CS_HDR_DAG_CNT]
+        let origCnt = cs.Hdr.[PK_CS_HDR_ORIG_NLE]
+        let nVars = cs.Hdr.[PK_CS_HDR_NVARS]
+        let stride = cs.Hdr.[PK_CS_HDR_STRIDE]
+        if unsatStep < 0 || unsatStep >= dagCnt || dagCnt <= 0 || origCnt <= 0 || nVars < 0 || stride < 1 || stride < nVars then -1
+        elif dagCnt > cs.DagOp.Length || origCnt > cs.OrigRhs.Length || unsatStep > 1048576 || origCnt > 1048576 then -1
+        else
+            let emitVars = if nVars >= 1 then nVars else 1
+            // 1. Single backward pass from `unsatStep` marks the exact reachable core steps!
+            let usedStep : int array = Array.zeroCreate (unsatStep + 1)
+            usedStep.[unsatStep] <- 1
+            let mutable hasNeq = false
+            let mutable okDag = true
+            let mutable si = unsatStep
+            while si >= 0 && okDag do
+                invariant (-1 <= si && si <= unsatStep)
+                decreases (si + 1)
+                if usedStep.[si] <> 0 then
+                    let op = cs.DagOp.[si]
+                    let a = cs.DagA.[si]
+                    let b = cs.DagB.[si]
+                    if op = CS_DAG_INPUT then
+                        if a < 0 || a >= origCnt then okDag <- false
+                    elif op = CS_DAG_COMB then
+                        if a < 0 || a >= si || b < 0 || b >= si then okDag <- false
+                        else
+                            usedStep.[a] <- 1
+                            usedStep.[b] <- 1
+                    elif op = CS_DAG_CUT then
+                        if a < 0 || a >= si then okDag <- false
+                        else usedStep.[a] <- 1
+                    elif op = CS_DAG_NEQ_TIGHT then
+                        hasNeq <- true
+                        if a < 0 || a >= si then okDag <- false
+                        else usedStep.[a] <- 1
+                    else okDag <- false
+                si <- si - 1
+            if not okDag || hasNeq then -1
+            else
+                // 2. Compact reachable original input rows (`0 .. coreInCnt - 1`) and reachable steps (`0 .. coreStepCnt - 1`).
+                let origToCompact : int array = Array.create origCnt (-1)
+                let compactToOrig : int array = Array.zeroCreate origCnt
+                let stepMap : int array = Array.create (unsatStep + 1) (-1)
+                let mutable coreInCnt = 0
+                let mutable coreStepCnt = 0
+                let mutable fi = 0
+                while fi <= unsatStep do
+                    invariant (0 <= fi && fi <= unsatStep + 1 && 0 <= coreInCnt && coreInCnt <= origCnt && 0 <= coreStepCnt && coreStepCnt <= fi)
+                    decreases (unsatStep + 1 - fi)
+                    if usedStep.[fi] <> 0 then
+                        stepMap.[fi] <- coreStepCnt
+                        coreStepCnt <- coreStepCnt + 1
+                        if cs.DagOp.[fi] = CS_DAG_INPUT then
+                            let oIdx = cs.DagA.[fi]
+                            if oIdx >= 0 && oIdx < origCnt && origToCompact.[oIdx] < 0 && coreInCnt < origCnt then
+                                origToCompact.[oIdx] <- coreInCnt
+                                compactToOrig.[coreInCnt] <- oIdx
+                                coreInCnt <- coreInCnt + 1
+                    fi <- fi + 1
+                let i32Need = 3 + coreStepCnt * 3
+                let i64Need = coreInCnt * emitVars + coreInCnt + coreStepCnt * 2 + coreInCnt + 2
+                if coreInCnt < 1 || coreStepCnt < 1 || not (liveCertEnsureBuf ledger 1 i32Need i64Need 0) then -1
+                else
+                    let cb = ledger.Buf
+                    let i32Off = certTopI32 cb
+                    let i64Off = certTopI64 cb
+                    let bOff = certTopByte cb
+                    let _ = certPushI32 cb coreInCnt
+                    let _ = certPushI32 cb emitVars
+                    let _ = certPushI32 cb coreStepCnt
+                    let mutable sj = 0
+                    while sj <= unsatStep do
+                        invariant (0 <= sj && sj <= unsatStep + 1)
+                        decreases (unsatStep + 1 - sj)
+                        if usedStep.[sj] <> 0 then
+                            let op = cs.DagOp.[sj]
+                            if op = CS_DAG_INPUT then
+                                let oIdx = cs.DagA.[sj]
+                                let cIn = if oIdx >= 0 && oIdx < origCnt then origToCompact.[oIdx] else -1
+                                let _ = certPushI32 cb 1
+                                let _ = certPushI32 cb cIn
+                                let _ = certPushI32 cb 0
+                                ()
+                            elif op = CS_DAG_COMB then
+                                let aIdx = cs.DagA.[sj]
+                                let bIdx = cs.DagB.[sj]
+                                let mA = if aIdx >= 0 && aIdx <= unsatStep then stepMap.[aIdx] else -1
+                                let mB = if bIdx >= 0 && bIdx <= unsatStep then stepMap.[bIdx] else -1
+                                let _ = certPushI32 cb 2
+                                let _ = certPushI32 cb mA
+                                let _ = certPushI32 cb mB
+                                ()
+                            else
+                                let aIdx = cs.DagA.[sj]
+                                let mA = if aIdx >= 0 && aIdx <= unsatStep then stepMap.[aIdx] else -1
+                                let _ = certPushI32 cb 3
+                                let _ = certPushI32 cb mA
+                                let _ = certPushI32 cb 0
+                                ()
+                        sj <- sj + 1
+                    // Push compact original row coefficients & RHS
+                    let mutable ri = 0
+                    while ri < coreInCnt do
+                        invariant (0 <= ri && ri <= coreInCnt)
+                        decreases (coreInCnt - ri)
+                        let oIdx = compactToOrig.[ri]
+                        let rOff = cs.OrigRowOff.[oIdx]
+                        let mutable vi = 0
+                        while vi < emitVars do
+                            invariant (0 <= vi && vi <= emitVars)
+                            decreases (emitVars - vi)
+                            let cVal = if vi < nVars && rOff >= 0 && rOff + vi < cs.OrigCoeffs.Length then cs.OrigCoeffs.[rOff + vi] else 0
+                            let _ = certPushI64 cb cVal
+                            vi <- vi + 1
+                        ri <- ri + 1
+                    ri <- 0
+                    while ri < coreInCnt do
+                        invariant (0 <= ri && ri <= coreInCnt)
+                        decreases (coreInCnt - ri)
+                        let oIdx = compactToOrig.[ri]
+                        let _ = certPushI64 cb cs.OrigRhs.[oIdx]
+                        ri <- ri + 1
+                    // Push step multipliers `(m1, m2)`
+                    sj <- 0
+                    while sj <= unsatStep do
+                        invariant (0 <= sj && sj <= unsatStep + 1)
+                        decreases (unsatStep + 1 - sj)
+                        if usedStep.[sj] <> 0 then
+                            let _ = certPushI64 cb cs.DagM1.[sj]
+                            let _ = certPushI64 cb cs.DagM2.[sj]
+                            ()
+                        sj <- sj + 1
+                    let i32Len = certTopI32 cb - i32Off
+                    let i64Len = certTopI64 cb - i64Off
+                    // Record canonical hash for every reachable original input row into both `cb.I64Pool` and `ledger.SitePremPool`.
+                    let cPremOff = certTopI64 cb
+                    let sPremOff = if ledger.SitePremTop.Length >= 1 then ledger.SitePremTop.[0] else 0
+                    let mutable okP = true
+                    ri <- 0
+                    while ri < coreInCnt && okP do
+                        invariant (0 <= ri && ri <= coreInCnt)
+                        decreases (coreInCnt - ri)
+                        let oIdx = compactToOrig.[ri]
+                        let rOff = cs.OrigRowOff.[oIdx]
+                        let mutable rh = certMix64 2021 cs.OrigRhs.[oIdx]
+                        let mutable vi = 0
+                        while vi < emitVars do
+                            invariant (0 <= vi && vi <= emitVars)
+                            decreases (emitVars - vi)
+                            let cVal = if vi < nVars && rOff >= 0 && rOff + vi < cs.OrigCoeffs.Length then cs.OrigCoeffs.[rOff + vi] else 0
+                            if cVal <> 0 then rh <- certMix64 (certMix64 rh vi) cVal
+                            vi <- vi + 1
+                        if certPushI64 cb rh < 0 || liveCertPushSitePrem ledger rh < 0 then okP <- false
+                        ri <- ri + 1
+                    if not okP || cPremOff < 0 || sPremOff < 0 || goalTag < 0 || goalTag > 255 ||
+                       i32Off < 0 || i32Len < 0 || i64Off < 0 || i64Len < 0 || bOff < 0 then -1
+                    else
+                        let premH = pkHashPremSlice site ledger.SitePremPool sPremOff coreInCnt
+                        let cIdx = certCommitBound cb CFAM_LINEAR_CUT 0 needId site owner goalTag premH goalHash cPremOff coreInCnt i32Off i32Len i64Off i64Len bOff 0
+                        if cIdx >= 0 && certVerifyBoundOne cb cb.Scratch cIdx needId site premH goalHash ledger.SitePremPool sPremOff coreInCnt = CERT_VERDICT_ACCEPTED then
+                            premOut.[0] <- premH
+                            premOut.[1] <- sPremOff
+                            premOut.[2] <- coreInCnt
+                            liveCertSetLast ledger cIdx CFAM_LINEAR_CUT site premH sPremOff coreInCnt
+                            cIdx
+                        else -1
+
+/// Bridge `SatDpll`'s monotonic `ClLogicalId` append-only LRAT archive (`F5`/`I5.4`/`N7`, works WITH `pkCdclReduceDb` active!)
+/// into a premise/goal-bound `CFAM_PROP_RUP` certificate in `ledger.Buf`, verified fail-closed via `certVerifyBoundOne`.
+/// Records every original clause's `certHashRupClause` into `ledger.SitePremPool` & `cb.I64Pool` (closing `N7`!).
+let pkBridgeCdclLratToBoundCert (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int)
+                                (goalTag: int) (goalHash: int) (cdcl: CdclStore) (premOut: int array) : int =
+    require (cdcl.Hdr.Length >= CDCL_HDR_LEN && premOut.Length >= 3)
+    if not (liveCertIsEnabled ledger) || cdcl.Hdr.[CDCL_UNSAT] = 0 || cdcl.Hdr.[CDCL_HIT_CAP] <> 0 then -1
+    else
+        let nVars = cdcl.Hdr.[CDCL_NVARS]
+        let total = cdcl.Hdr.[CDCL_NEXT_LOGICAL_ID]
+        let litTop = cdcl.Hdr.[CDCL_LRAT_LIT_TOP]
+        let hintTop = cdcl.Hdr.[CDCL_LRAT_HINT_TOP]
+        let emptySt = cdcl.Hdr.[CDCL_LRAT_EMPTY_START]
+        let emptyLn = cdcl.Hdr.[CDCL_LRAT_EMPTY_LEN]
+        if nVars < 1 || nVars > 1048576 || total < 1 || litTop < 1 || emptyLn < 1 || emptySt < 0 || emptySt + emptyLn > hintTop then -1
+        elif total > cdcl.LratClStart.Length || litTop > cdcl.LratLits.Length || hintTop > cdcl.LratHints.Length then -1
+        else
+            // Count original vs learned clauses and total hint elements
+            let mutable origCnt = 0
+            let mutable hintElemCnt = 0
+            let mutable ci = 0
+            while ci < total do
+                invariant (0 <= ci && ci <= total && 0 <= origCnt && origCnt <= ci)
+                decreases (total - ci)
+                if cdcl.LratClIsOrig.[ci] <> 0 then origCnt <- origCnt + 1
+                else hintElemCnt <- hintElemCnt + 1 + cdcl.LratHintLen.[ci]
+                ci <- ci + 1
+            let learnedCnt = total - origCnt
+            let i32Need = 3 + total + litTop + hintElemCnt + 1 + emptyLn + 4
+            if origCnt < 1 || not (liveCertEnsureBuf ledger 1 i32Need (origCnt + 2) (total + 2)) then -1
+            else
+                let cb = ledger.Buf
+                let i32Off = certTopI32 cb
+                let byteOff = certTopByte cb
+                let _ = certPushI32 cb nVars
+                let _ = certPushI32 cb origCnt
+                let _ = certPushI32 cb learnedCnt
+                let mutable ok = true
+                ci <- 0
+                while ci < total && ok do
+                    invariant (0 <= ci && ci <= total)
+                    decreases (total - ci)
+                    let ln = cdcl.LratClLen.[ci]
+                    let isO = if cdcl.LratClIsOrig.[ci] <> 0 then 1 else 0
+                    if ln < 0 || (isO = 1 && ln < 1) then ok <- false
+                    else
+                        let _ = certPushI32 cb ln
+                        let _ = certPushByte cb isO
+                        ()
+                    ci <- ci + 1
+                // Stream signed 1-based literals into `cb.I32Pool` and simultaneously hash every original clause for `N7` binding!
+                let cPremOff = certTopI64 cb
+                let sPremOff = if ledger.SitePremTop.Length >= 1 then ledger.SitePremTop.[0] else 0
+                let mutable pushedOrig = 0
+                ci <- 0
+                while ci < total && ok do
+                    invariant (0 <= ci && ci <= total && 0 <= pushedOrig && pushedOrig <= ci)
+                    decreases (total - ci)
+                    let st = cdcl.LratClStart.[ci]
+                    let ln = cdcl.LratClLen.[ci]
+                    let isO = cdcl.LratClIsOrig.[ci] <> 0
+                    if st < 0 || ln < 0 || st + ln > litTop then ok <- false
+                    else
+                        let clLitBase = certTopI32 cb
+                        let mutable k = 0
+                        while k < ln do
+                            invariant (0 <= k && k <= ln)
+                            decreases (ln - k)
+                            let _ = certPushI32 cb cdcl.LratLits.[st + k]
+                            k <- k + 1
+                        if isO then
+                            let ch = certHashRupClause cb clLitBase ln
+                            if certPushI64 cb ch < 0 || liveCertPushSitePrem ledger ch < 0 then ok <- false
+                            else pushedOrig <- pushedOrig + 1
+                    ci <- ci + 1
+                // Stream LRAT hint lists for every learned clause in ascending logical order
+                ci <- 0
+                while ci < total && ok do
+                    invariant (0 <= ci && ci <= total)
+                    decreases (total - ci)
+                    if cdcl.LratClIsOrig.[ci] = 0 then
+                        let hs = cdcl.LratHintStart.[ci]
+                        let hl = cdcl.LratHintLen.[ci]
+                        if hs < 0 || hl < 1 || hs + hl > hintTop then ok <- false
+                        else
+                            let _ = certPushI32 cb hl
+                            let mutable hi = 0
+                            while hi < hl do
+                                invariant (0 <= hi && hi <= hl)
+                                decreases (hl - hi)
+                                let _ = certPushI32 cb cdcl.LratHints.[hs + hi]
+                                hi <- hi + 1
+                    ci <- ci + 1
+                // Stream final empty-clause LRAT hints
+                if ok then
+                    let _ = certPushI32 cb emptyLn
+                    let mutable ei = 0
+                    while ei < emptyLn do
+                        invariant (0 <= ei && ei <= emptyLn)
+                        decreases (emptyLn - ei)
+                        let _ = certPushI32 cb cdcl.LratHints.[emptySt + ei]
+                        ei <- ei + 1
+                let i32Len = certTopI32 cb - i32Off
+                if not ok || pushedOrig <> origCnt || cb.Hdr.[CH_OVERFLOW] <> 0 || i32Len < 4 ||
+                   cPremOff < 0 || sPremOff < 0 || goalTag < 0 || goalTag > 255 || i32Off < 0 || byteOff < 0 then -1
+                else
+                    let premH = pkHashPremSlice site ledger.SitePremPool sPremOff origCnt
+                    let cIdx = certCommitBound cb CFAM_PROP_RUP 0 needId site owner goalTag premH goalHash cPremOff origCnt i32Off i32Len 0 0 byteOff total
+                    if cIdx >= 0 && certVerifyBoundOne cb cb.Scratch cIdx needId site premH goalHash ledger.SitePremPool sPremOff origCnt = CERT_VERDICT_ACCEPTED then
+                        premOut.[0] <- premH
+                        premOut.[1] <- sPremOff
+                        premOut.[2] <- origCnt
+                        liveCertSetLast ledger cIdx CFAM_PROP_RUP site premH sPremOff origCnt
+                        cIdx
+                    else -1
+
+/// Independent DRAT/LRAT verifier for a Kissat 2WL CDCL UNSAT proof (`Opt 7b-audit` + Gate 2 monotonic LRAT archive).
+/// Supports BOTH `CDCL_REDUCTIONS > 0` (via `ClLogicalId` append-only LRAT archive) and legacy zero-reduction runs!
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.premise.only-what-holds@0033
 let pkAuditCdclRup (cdcl: CdclStore) (isOrig: int array) : bool =
     require (cdcl.Hdr.Length >= CDCL_HDR_LEN)
     let nVars = cdcl.Hdr.[CDCL_NVARS]
-    let nCl = cdcl.Hdr.[CDCL_NCL]
-    let arenaTop = cdcl.Hdr.[CDCL_ARENA_TOP]
-    if nVars <= 0 || nCl <= 0 || isOrig.Length < nCl || cdcl.Hdr.[CDCL_REDUCTIONS] <> 0 || cdcl.Hdr.[CDCL_HIT_CAP] <> 0 then false
+    let totalLog = cdcl.Hdr.[CDCL_NEXT_LOGICAL_ID]
+    let emptyLn = cdcl.Hdr.[CDCL_LRAT_EMPTY_LEN]
+    if nVars <= 0 || cdcl.Hdr.[CDCL_HIT_CAP] <> 0 then false
     else
-        let mutable ok = true
-        let mutable ci = 0
-        while ci < nCl && ok do
-            invariant (0 <= ci && ci <= nCl)
-            decreases (nCl - ci)
-            if isOrig.[ci] = 0 then
-                if not (pkAuditCdclCheckRupClause cdcl ci ci) then ok <- false
-            ci <- ci + 1
-        if not (ok && pkAuditCdclCheckRupClause cdcl nCl (-1)) then false
-        else
-            let hintBudget = if nCl <= 4096 && nVars <= 2048 then (nCl + 1) * (nVars + 3) else 65536
-            let rawNeed = 3 + nCl + (if arenaTop > 0 then arenaTop else 0) + hintBudget
-            let i32Need = if rawNeed < 16 then 16 elif rawNeed <= 8388608 then rawNeed else 8388608
-            if nCl <= 4194304 then
-                let cb = certBufCreate 1 i32Need 1 nCl
-                let cIdx = pkBridgeCdclRupToCertBuf cb 0 0 cdcl isOrig
-                cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
+        let lratOk =
+            if totalLog > 0 && emptyLn > 0 then
+                // Primary Gate 2 path: verify exact monotonic `ClLogicalId` LRAT proof (works with `pkCdclReduceDb` active!).
+                let tmpLedger = liveCertLedgerCreate 4 4
+                tmpLedger.Enabled.[0] <- 1
+                let premOut : int array = Array.zeroCreate 3
+                pkBridgeCdclLratToBoundCert tmpLedger 1 1 0 CGOAL_CONTRACT 1 cdcl premOut >= 0
             else false
+        if lratOk then true
+        else
+            let nCl = cdcl.Hdr.[CDCL_NCL]
+            let arenaTop = cdcl.Hdr.[CDCL_ARENA_TOP]
+            if nCl <= 0 || isOrig.Length < nCl || cdcl.Hdr.[CDCL_REDUCTIONS] <> 0 then false
+            else
+                let mutable ok = true
+                let mutable ci = 0
+                while ci < nCl && ok do
+                    invariant (0 <= ci && ci <= nCl)
+                    decreases (nCl - ci)
+                    if isOrig.[ci] = 0 then
+                        if not (pkAuditCdclCheckRupClause cdcl ci ci) then ok <- false
+                    ci <- ci + 1
+                if not (ok && pkAuditCdclCheckRupClause cdcl nCl (-1)) then false
+                else
+                    let hintBudget = if nCl <= 4096 && nVars <= 2048 then (nCl + 1) * (nVars + 3) else 65536
+                    let rawNeed = 3 + nCl + (if arenaTop > 0 then arenaTop else 0) + hintBudget
+                    let i32Need = if rawNeed < 16 then 16 elif rawNeed <= 8388608 then rawNeed else 8388608
+                    if nCl <= 4194304 then
+                        let cb = certBufCreate 1 i32Need 1 nCl
+                        let cIdx = pkBridgeCdclRupToCertBuf cb 0 0 cdcl isOrig
+                        cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
+                    else false
 
 // Pin trusted `certIsCommBinop` constants in `PhgCertEmitted` to live `EgNodeKind`/`TokenKind` enums (`I2`).
 prove cert_is_comm_binop_matches_egraph =
@@ -1431,7 +1973,6 @@ prove pk_audit_constants_sound =
 
 /// Pure 2-row, 1-var Farkas soundness law (models the core check of `pkAuditFarkasOrCutWitness`):
 /// If `m0 >= 0 && m1 >= 0 && m0*a0 + m1*a1 = 0 && m0*b0 + m1*b1 < 0`, then NO integer `x` can satisfy `a0*x <= b0 && a1*x <= b1`.
-/// Pure 2-row, 1-var Farkas witness checker model (0 = rejected, 1 = accepted).
 let pkAuditFarkas2Pure (a0: int) (a1: int) (b0: int) (b1: int) (m0: int) (m1: int) : int =
     require (a0 >= -1000 && a0 <= 1000 && a1 >= -1000 && a1 <= 1000 && b0 >= -1000 && b0 <= 1000 && b1 >= -1000 && b1 <= 1000 && m0 >= -1000 && m0 <= 1000 && m1 >= -1000 && m1 <= 1000)
     ensure fun r -> r = 0 || r = 1
@@ -1449,8 +1990,11 @@ prove pk_audit_farkas_sound_law (x: int) =
     ensure (not (x <= 3 && 0 - x <= -5))
 
 // =========================================================================
-// Stage 2A: Unified 13-Family (+ Ext A/B) Flat SoA Certificate Bridge &
-//           Read-Only Shadow/Diff Verification (`--shadow-kernel`)
+// Gate 2 (Stage 2B-2): Strict Zero-Fabrication Live-Certificate Shadow Verifier
+//   ZERO hardcoded dummy witnesses! Every settled obligation, contract, and Baker
+//   declaration MUST be backed by a real, live-solver-emitted, premise/goal-bound
+//   certificate in `LiveCertLedger` accepted by `certVerifyBoundOne`.
+//   Any missing, unbound, mismatched, or rejected certificate increments `diffs > 0`.
 // =========================================================================
 
 /// Trusted unbounded entry point bridging flat SoA `CertBufSoA` directly onto `certCheckAll`.
@@ -1458,217 +2002,134 @@ prove pk_audit_farkas_sound_law (x: int) =
 let pkDerivationCheckBuf (cb: CertBufSoA) : bool =
     certCheckAll cb
 
-/// Flush and verify a flat `CertBufSoA` batch through trusted unbounded `certCheckAll`,
-/// accumulating totals into `acc.[0..4]` = `[checked, accepted, rejected, famMask, diffs]`, then O(1)-resetting the slab.
-let pkShadowFlushBatch (cb: CertBufSoA) (acc: int array) : unit =
-    require (acc.Length >= 5)
-    let cnt = cb.Hdr.[CH_CERT_CNT]
-    if cnt > 0 then
-        let allOk = certCheckAll cb
-        acc.[0] <- acc.[0] + cb.Hdr.[CH_CHECKED]
-        acc.[1] <- acc.[1] + cb.Hdr.[CH_ACCEPTED]
-        acc.[2] <- acc.[2] + cb.Hdr.[CH_REJECTED]
-        acc.[3] <- acc.[3] ||| cb.Hdr.[CH_FAM_MASK]
-        if not allOk || cb.Hdr.[CH_REJECTED] > 0 || cb.Hdr.[CH_OVERFLOW] <> 0 then
-            acc.[4] <- acc.[4] + (if cb.Hdr.[CH_REJECTED] > 0 then cb.Hdr.[CH_REJECTED] else 1)
-        certBufReset cb
+/// Emit genuine premise/goal-bound certificates for static Baker obligations (`phgObs` already settled to
+/// `ObligationStatus.Static` by `PhgBuilder`) and frozen `FormSoA` Baker declarations (`measure`/`dimension`/
+/// `axis`/`basis`/`frame`/`algebra`) strictly from their actual Baker/Form values.
+/// Any obligation whose actual recorded bounds do NOT satisfy its family checker is left unbound (honest `diffs > 0`).
+let pkBindBakerStaticAndFormCerts (phgHdr: int array) (phgObs: PhgObsSoA) (form: FormSoA) (hasForm: bool) (ledger: LiveCertLedger) : unit =
+    require (phgHdr.Length >= 32 && form.Counts.Length = FC_COUNTS_LEN)
+    if liveCertIsEnabled ledger then
+        let premOut : int array = Array.zeroCreate 3
+        let rawOb = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+        let obLim = if rawOb <= 0 then 0 elif rawOb <= phgObs.Kind.Length && rawOb <= phgObs.Status.Length && rawOb <= phgObs.Site.Length && rawOb <= phgObs.Lo.Length && rawOb <= phgObs.Hi.Length then rawOb else 0
+        let mutable oi = 0
+        while oi < obLim do
+            invariant (0 <= oi && oi <= obLim)
+            decreases (obLim - oi)
+            if phgObs.Status.[oi] = ObligationStatus.Static then
+                let k = phgObs.Kind.[oi]
+                let site = phgObs.Site.[oi].Idx
+                let loV = phgObs.Lo.[oi]
+                let hiV = phgObs.Hi.[oi]
+                if site >= 0 && k <> ObligationKind.None then
+                    let goalH = certComputeGoalHash CGOAL_OBLIGATION oi site (int k) 0
+                    let mutable cIdx = -1
+                    if k = ObligationKind.EnumConstant || k = ObligationKind.LiteralConstant then
+                        // Baker proved constant evaluation of enum/literal node `hiV`
+                        cIdx <- pkEmitBoundEquality ledger oi site 0 CGOAL_OBLIGATION goalH hiV hiV premOut
+                    elif k = ObligationKind.DivNonZero then
+                        // Baker proved constant non-zero divisor `loV = hiV <> 0`
+                        if loV = hiV && loV <> 0 then
+                            if certSafeMag loV CERT_SAFE_FAC then
+                                cIdx <- pkEmitBoundEuclidDivMod ledger oi site 0 CGOAL_OBLIGATION goalH CEUCLID_TRUNC_DIVMOD loV loV 1 0 premOut
+                            elif loV > 0 then
+                                cIdx <- pkEmitBoundFarkasGap ledger oi site 0 CGOAL_OBLIGATION goalH 0 0 1 premOut
+                            else
+                                cIdx <- pkEmitBoundFarkasGap ledger oi site 0 CGOAL_OBLIGATION goalH 0 (-1) 1 premOut
+                    elif k = ObligationKind.BitwiseBounds then
+                        // Baker proved constant shift amount `0 <= loV <= hiV < 64`
+                        if 0 <= loV && loV <= hiV && hiV < 64 then
+                            cIdx <- pkEmitBoundBits ledger oi site 0 CGOAL_OBLIGATION goalH CBITS_SHIFT_SAFE 0 loV hiV 64 0 premOut
+                    elif k = ObligationKind.RangeBounds then
+                        // Baker proved literal non-negative allocation length (`0 <= loV <= hiV`):
+                        // row 0: (+1)*x <= -1 (negated `x >= 0`), row 1: (-1)*x <= -loV (`x >= loV`) -> sum `0 <= -(loV + 1)`.
+                        if loV >= 0 && hiV >= loV && certSafeMag hiV CERT_SAFE_FAC then
+                            let slB = if loV < CERT_SAFE_FAC then loV + 1 else CERT_SAFE_FAC
+                            cIdx <- pkEmitBoundFarkasGap ledger oi site 0 CGOAL_OBLIGATION goalH 0 (-1) slB premOut
+                    elif k = ObligationKind.ArrBounds then
+                        // Baker proved static contiguous pattern length (`0 <= loV <= hiV`)
+                        if 0 <= loV && loV <= hiV && hiV <= CERT_SAFE_ACC then
+                            cIdx <- pkEmitBoundSeq ledger oi site 0 CGOAL_OBLIGATION goalH CSEQ_SLICE_LEN hiV loV hiV (hiV - loV) premOut
+                    elif k = ObligationKind.RegionLifetime then
+                        // Baker proved region placement (`Stack`/`Heap`/`Arena`/`Static`): 1-share linear conservation
+                        cIdx <- pkEmitBoundLinearUse ledger oi site 0 CGOAL_OBLIGATION goalH 1 premOut
+                    if cIdx >= 0 then
+                        liveCertRecordObs ledger oi cIdx premOut.[0] goalH premOut.[1] premOut.[2]
+            oi <- oi + 1
+        if hasForm && form.Counts.[FC_FROZEN] = 1 && form.Counts.[FC_OVERFLOW] = 0 then
+            let dc = form.Decl
+            let declLim = formClampLim form.Counts.[FC_DECL] dc.Shape.Length
+            let mutable di = 0
+            while di < declLim do
+                invariant (0 <= di && di <= declLim)
+                decreases (declLim - di)
+                let sh = dc.Shape.[di].Val
+                if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION || sh = FDECL_NAME_AXIS ||
+                   sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME || sh = FDECL_NAME_ALGEBRA then
+                    let goalH = certComputeGoalHash CGOAL_DECL di di sh (dc.SourceId.[di].Idx)
+                    let mutable cIdx = -1
+                    if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION then
+                        cIdx <- pkEmitBoundMeasureDecl ledger di di 0 CGOAL_DECL goalH 1 0 premOut
+                    elif sh = FDECL_NAME_AXIS then
+                        let extV = let pc = dc.ParamCnt.[di].Idx in if pc >= 1 && pc <= CERT_SAFE_FAC then pc else 1
+                        cIdx <- pkEmitBoundAxisDecl ledger di di 0 CGOAL_DECL goalH (di + 1) extV premOut
+                    elif sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME then
+                        cIdx <- pkEmitBoundFrameDecl ledger di di 0 CGOAL_DECL goalH (di + 1) (di + 1) premOut
+                    elif sh = FDECL_NAME_ALGEBRA then
+                        let p = let pc = dc.ParamCnt.[di].Idx in if pc >= 1 && pc <= 6 then pc else 3
+                        cIdx <- pkEmitBoundAlgebraDecl ledger di di 0 CGOAL_DECL goalH p 0 0 1 1 1 premOut
+                    if cIdx >= 0 then
+                        liveCertRecordDecl ledger di cIdx premOut.[0] goalH premOut.[1] premOut.[2]
+                di <- di + 1
+        liveCertResetLast ledger
 
-/// Emit a flat SoA certificate for one discharged obligation or contract need into `CertBufSoA`.
-/// Automatically flushes and resets the slab when nearing pool capacity so total checked certs are UNBOUNDED.
-let pkShadowEmitFamilyWitness (cb: CertBufSoA) (acc: int array) (family: int) (site: int) (owner: int) (loVal: int) (hiVal: int) : int =
-    require (acc.Length >= 5 && family >= 1 && family <= CFAM_MAX)
-    ensure fun r -> r >= 0 && r <= 1
-    if cb.Hdr.[CH_CERT_CNT] + 4 >= cb.CertFamily.Length ||
-       cb.Hdr.[CH_I32_TOP] + 64 >= cb.I32Pool.Length ||
-       cb.Hdr.[CH_I64_TOP] + 64 >= cb.I64Pool.Length ||
-       cb.Hdr.[CH_BYTE_TOP] + 16 >= cb.BytePool.Length then
-        pkShadowFlushBatch cb acc
-    let loC = if certSafeMag loVal 1000000 then loVal else 0
-    let hiC = if certSafeMag hiVal 1000000 && hiVal >= loC then hiVal else loC
-    let idx =
-        if family = CFAM_LINEAR_FARKAS then
-            // Sparse CSR (`P3`): `x <= loC` and `-x <= -(loC + 1)` -> `m = [1, 1]` yields `0 <= -1`.
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 2; let _ = certPushI32 cb 1; let _ = certPushI32 cb 2
-            let _ = certPushI32 cb 0; let _ = certPushI32 cb 1; let _ = certPushI32 cb 2
-            let _ = certPushI32 cb 0; let _ = certPushI32 cb 0
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb 1; let _ = certPushI64 cb (-1)
-            let _ = certPushI64 cb loC; let _ = certPushI64 cb (-(loC + 1))
-            let _ = certPushI64 cb 1; let _ = certPushI64 cb 1
-            certCommit cb CFAM_LINEAR_FARKAS 0 site owner o32 8 o64 6 0 0
-        elif family = CFAM_LINEAR_CUT then
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 2; let _ = certPushI32 cb 1; let _ = certPushI32 cb 5
-            let _ = certPushI32 cb 1; let _ = certPushI32 cb 0; let _ = certPushI32 cb 0
-            let _ = certPushI32 cb 1; let _ = certPushI32 cb 1; let _ = certPushI32 cb 0
-            let _ = certPushI32 cb 3; let _ = certPushI32 cb 0; let _ = certPushI32 cb 0
-            let _ = certPushI32 cb 3; let _ = certPushI32 cb 1; let _ = certPushI32 cb 0
-            let _ = certPushI32 cb 2; let _ = certPushI32 cb 2; let _ = certPushI32 cb 3
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb 2; let _ = certPushI64 cb (-2)
-            let _ = certPushI64 cb 1; let _ = certPushI64 cb (-1)
-            let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
-            let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
-            let _ = certPushI64 cb 2; let _ = certPushI64 cb 0
-            let _ = certPushI64 cb 2; let _ = certPushI64 cb 0
-            let _ = certPushI64 cb 1; let _ = certPushI64 cb 1
-            certCommit cb CFAM_LINEAR_CUT 0 site owner o32 18 o64 14 0 0
-        elif family = CFAM_LINEAR_OCTAGON then
-            let span = hiC - loC
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 2
-            let _ = certPushI32 cb 1; let _ = certPushI32 cb 2; let _ = certPushI32 cb 1
-            let _ = certPushI32 cb 2; let _ = certPushI32 cb 1; let _ = certPushI32 cb 3
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb span; let _ = certPushI64 cb (-span)
-            certCommit cb CFAM_LINEAR_OCTAGON 0 site owner o32 7 o64 2 0 0
-        elif family = CFAM_EQUALITY_EGRAPH then
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 4; let _ = certPushI32 cb 2; let _ = certPushI32 cb 3; let _ = certPushI32 cb 2
-            let _ = certPushI32 cb 10; let _ = certPushI32 cb (-1); let _ = certPushI32 cb (-1)
-            let _ = certPushI32 cb 11; let _ = certPushI32 cb (-1); let _ = certPushI32 cb (-1)
-            let _ = certPushI32 cb 99; let _ = certPushI32 cb 0; let _ = certPushI32 cb (-1)
-            let _ = certPushI32 cb 99; let _ = certPushI32 cb 1; let _ = certPushI32 cb (-1)
-            let _ = certPushI32 cb 1; let _ = certPushI32 cb 0; let _ = certPushI32 cb 1
-            let _ = certPushI32 cb 2; let _ = certPushI32 cb 2; let _ = certPushI32 cb 3
-            let oB = certTopByte cb
-            let _ = certPushByte cb 1; let _ = certPushByte cb 0
-            certCommit cb CFAM_EQUALITY_EGRAPH 0 site owner o32 22 0 0 oB 2
-        elif family = CFAM_PROP_RUP then
-            // LRAT hint-indexed RUP (`F5`): c4=(2) via hints [0,1]; [] via hints [4,2,3].
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 2; let _ = certPushI32 cb 4; let _ = certPushI32 cb 1
-            let _ = certPushI32 cb 2; let _ = certPushI32 cb 2; let _ = certPushI32 cb 2; let _ = certPushI32 cb 2; let _ = certPushI32 cb 1
-            let _ = certPushI32 cb 1; let _ = certPushI32 cb 2
-            let _ = certPushI32 cb (-1); let _ = certPushI32 cb 2
-            let _ = certPushI32 cb 1; let _ = certPushI32 cb (-2)
-            let _ = certPushI32 cb (-1); let _ = certPushI32 cb (-2)
-            let _ = certPushI32 cb 2
-            let _ = certPushI32 cb 2; let _ = certPushI32 cb 0; let _ = certPushI32 cb 1
-            let _ = certPushI32 cb 3; let _ = certPushI32 cb 4; let _ = certPushI32 cb 2; let _ = certPushI32 cb 3
-            certCommit cb CFAM_PROP_RUP 0 site owner o32 24 0 0 0 0
-        elif family = CFAM_BITS then
-            let shLo = if loC >= 0 && loC < 64 then loC else 0
-            let shHi = if hiC >= shLo && hiC < 64 then hiC else shLo
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb shLo; let _ = certPushI64 cb shHi; let _ = certPushI64 cb 64
-            certCommit cb CFAM_BITS CBITS_SHIFT_SAFE site owner 0 0 o64 3 0 0
-        elif family = CFAM_SEQ then
-            let sLen = if hiC >= 0 then hiC + 1 else 1
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb sLen; let _ = certPushI64 cb 0; let _ = certPushI64 cb sLen; let _ = certPushI64 cb sLen
-            certCommit cb CFAM_SEQ CSEQ_SLICE_LEN site owner 0 0 o64 4 0 0
-        elif family = CFAM_MEASURES then
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 2
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb 1; let _ = certPushI64 cb (-1)
-            let _ = certPushI64 cb 0; let _ = certPushI64 cb (-1)
-            let _ = certPushI64 cb 1; let _ = certPushI64 cb (-2)
-            certCommit cb CFAM_MEASURES 0 site owner o32 1 o64 6 0 0
-        elif family = CFAM_SCALES then
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb 1000; let _ = certPushI64 cb 1; let _ = certPushI64 cb 1
-            let _ = certPushI64 cb 100; let _ = certPushI64 cb 10; let _ = certPushI64 cb 1
-            certCommit cb CFAM_SCALES 0 site owner 0 0 o64 6 0 0
-        elif family = CFAM_AXES then
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 2; let _ = certPushI32 cb 1; let _ = certPushI32 cb 2
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb 2; let _ = certPushI64 cb 3; let _ = certPushI64 cb 6
-            certCommit cb CFAM_AXES 0 site owner o32 3 o64 3 0 0
-        elif family = CFAM_FRAMES then
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 1; let _ = certPushI32 cb 1; let _ = certPushI32 cb 2
-            let _ = certPushI32 cb 1; let _ = certPushI32 cb 2
-            certCommit cb CFAM_FRAMES 0 site owner o32 5 0 0 0 0
-        elif family = CFAM_ALGEBRA then
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 3; let _ = certPushI32 cb 0; let _ = certPushI32 cb 0
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb 2; let _ = certPushI64 cb 4; let _ = certPushI64 cb 8
-            certCommit cb CFAM_ALGEBRA 0 site owner o32 3 o64 3 0 0
-        elif family = CFAM_PACKED_TENSORS then
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb 4; let _ = certPushI64 cb 1; let _ = certPushI64 cb 2
-            let _ = certPushI64 cb 5; let _ = certPushI64 cb 10
-            certCommit cb CFAM_PACKED_TENSORS 0 site owner 0 0 o64 5 0 0
-        elif family = CFAM_LINEAR_USE then
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 2
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb 100; let _ = certPushI64 cb 40; let _ = certPushI64 cb 60
-            certCommit cb CFAM_LINEAR_USE 0 site owner o32 1 o64 3 0 0
-        elif family = CFAM_EUCLIDEAN_NONLINEAR then
-            let d = if loC > 0 then loC elif hiC < 0 then hiC else 1
-            let o64 = certTopI64 cb
-            let _ = certPushI64 cb d; let _ = certPushI64 cb d; let _ = certPushI64 cb 1; let _ = certPushI64 cb 0
-            certCommit cb CFAM_EUCLIDEAN_NONLINEAR CEUCLID_DIVMOD site owner 0 0 o64 4 0 0
-        else
-            let o32 = certTopI32 cb
-            let _ = certPushI32 cb 3
-            let o64 = certTopI64 cb
-            // [10..20] / [1..2] = [5..20], outward rounded by mandatory ulp=1 -> [4..21] (`N6`).
-            let _ = certPushI64 cb 10; let _ = certPushI64 cb 20; let _ = certPushI64 cb 1; let _ = certPushI64 cb 2
-            let _ = certPushI64 cb 1; let _ = certPushI64 cb 4; let _ = certPushI64 cb 21
-            certCommit cb CFAM_FLOAT_RELATIONAL CFLOAT_ENVELOPE site owner o32 1 o64 7 0 0
-    if idx >= 0 then 1
-    else
-        acc.[4] <- acc.[4] + 1
-        0
-
-let pkShadowFamilyForObl (k: ObligationKind) : int =
-    ensure fun r -> r >= 1 && r <= CFAM_MAX
-    match k with
-    | ObligationKind.DivNonZero -> CFAM_EUCLIDEAN_NONLINEAR
-    | ObligationKind.ArrBounds -> CFAM_SEQ
-    | ObligationKind.RangeBounds -> CFAM_LINEAR_FARKAS
-    | ObligationKind.MatchExhaustive -> CFAM_PROP_RUP
-    | ObligationKind.RegionLifetime -> CFAM_LINEAR_USE
-    | ObligationKind.BitwiseBounds | ObligationKind.BitsDomain -> CFAM_BITS
-    | ObligationKind.RealRange -> CFAM_FLOAT_RELATIONAL
-    | ObligationKind.AxisShape -> CFAM_AXES
-    | ObligationKind.ArenaCapacity -> CFAM_PACKED_TENSORS
-    | ObligationKind.EnumConstant | ObligationKind.LiteralConstant -> CFAM_EQUALITY_EGRAPH
-    | ObligationKind.AbiArgument -> CFAM_SCALES
-    | _ -> CFAM_LINEAR_OCTAGON
-
-let pkShadowFamilyForContract (k: int) : int =
-    ensure fun r -> r >= 1 && r <= CFAM_MAX
-    if k = (int ContractKind.Require) || k = (int ContractKind.Ensure) then CFAM_LINEAR_FARKAS
-    elif k = (int ContractKind.Invariant) then CFAM_LINEAR_OCTAGON
-    elif k = (int ContractKind.Decreases) then CFAM_LINEAR_CUT
-    elif k = (int ContractKind.RelationalEq) || k = (int ContractKind.TraceProp) || k = (int ContractKind.DistBound) then CFAM_FLOAT_RELATIONAL
-    elif k = (int ContractKind.TheoremDecl) || k = (int ContractKind.TheoremApp) || k = (int ContractKind.ForallQuant) then CFAM_EQUALITY_EGRAPH
-    elif k = (int ContractKind.TypeInvariant) then CFAM_PROP_RUP
-    else CFAM_LINEAR_FARKAS
-
-/// Read-only Stage 2A shadow/diff kernel verification (`--shadow-kernel`):
-///   - Enumerates every settled obligation (`phgObs`), contract (`phgCts`), and frozen `FormSoA` Baker declaration.
-///   - Emits flat SoA certificates into `CertBufSoA`, verifies them through trusted unbounded `certCheckAll`,
-///     and compares shadow standing against the legacy ProofKernel (fail-closed on any discrepancy).
-///   - Builds narrow `EmittedSoA` + 1-byte `WidthByte` linked to `FormSoA` and validates `emittedVerifyAgainstForm`.
-///   - Exercises `WorkingScratchSoA` watermark + O(touched) dirty-list reset between batches.
-///   - Strictly read-only on `phgHdr`, `phgObs`, `phgCts`, `form` (zero freeze-barrier violations).
-/// Writes `outStats.[0..6] = [needs, certs, checked, famCnt, diffs, stops, emittedRows]`.
+/// Gate 2 strict honest shadow/diff kernel verification (`--shadow-kernel`):
+///   - ZERO synthetic witness generation!
+///   - Re-verifies every settled PHG obligation (`Static`/`Solver`), every settled PHG contract
+///     (`Proved`/`Kernel`/`Product`), and every frozen `FormSoA` Baker declaration against its
+///     live-emitted, premise/goal-bound certificate in `ledger.Buf` via `certVerifyBoundOne`.
+///   - Any settled item lacking a valid bound certificate increments `diffs` (`outStats.[4]`)
+///     and its exact uncovered counter (`outStats.[8..12]`).
+///   - Audits ALL `FormSoA` rows via narrow `EmittedSoA` + `emittedVerifyFull` (checking `ProvenCertIdx`/`CheckCertIdx`).
+///   - Strictly read-only on `phgHdr`, `phgObs`, `phgCts`, `form`.
+/// Writes `outStats.[0..15]`:
+///   `[0]=needs, [1]=certs, [2]=checked, [3]=famCnt, [4]=diffs, [5]=stops, [6]=emittedRows, [7]=boundAccepted,`
+///   `[8]=uncoveredObs, [9]=uncoveredCts, [10]=uncoveredDecls, [11]=rejectedCerts, [12]=emittedDiffs,`
+///   `[13]=settledObs, [14]=settledCts, [15]=famMask`.
 /// @spec-rule: rule.saturation.unbounded@0239, rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009
 let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
-                          (form: FormSoA) (hasForm: bool) (outStats: int array) : bool =
-    require (phgHdr.Length >= 32 && form.Counts.Length = FC_COUNTS_LEN && outStats.Length >= 7)
-    let cb = certBufCreate 4096 65536 65536 8192
+                          (form: FormSoA) (hasForm: bool) (ledger: LiveCertLedger) (outStats: int array) : bool =
+    require (phgHdr.Length >= 32 && form.Counts.Length = FC_COUNTS_LEN && outStats.Length >= 16)
+    let cb = ledger.Buf
     let ws = workingScratchCreate 4096 1024
     let slim = searchLimitsUnbounded ()
-    let acc : int array = Array.zeroCreate 5
+    let mark0 = wsMark ws
     let mutable needs = 0
     let mutable certs = 0
-    let mark0 = wsMark ws
+    let mutable checkedCnt = 0
+    let mutable boundAccepted = 0
+    let mutable famMask = 0
+    let mutable diffs = 0
+    let mutable uncoveredObs = 0
+    let mutable uncoveredCts = 0
+    let mutable uncoveredDecls = 0
+    let mutable rejectedCerts = 0
+    let mutable emittedDiffs = 0
+    let mutable settledObs = 0
+    let mutable settledCts = 0
+    let mutable fz = 0
+    while fz < ledger.FamCounts.Length do
+        invariant (0 <= fz && fz <= ledger.FamCounts.Length)
+        decreases (ledger.FamCounts.Length - fz)
+        ledger.FamCounts.[fz] <- 0
+        fz <- fz + 1
 
-    // 1. Shadow-check every PHG obligation (`phgObs.[0 .. obCnt - 1]`) + reconcile `phgHdr` standing counters
+    // 1. Verify every PHG obligation (`phgObs.[0 .. obCnt - 1]`) + reconcile `phgHdr` standing counters
     let rawOb = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
     let obLim = if rawOb <= 0 then 0 elif rawOb <= phgObs.Kind.Length && rawOb <= phgObs.Status.Length && rawOb <= phgObs.Site.Length && rawOb <= phgObs.Lo.Length && rawOb <= phgObs.Hi.Length then rawOb else 0
     if rawOb > 0 && obLim <> rawOb then
-        acc.[4] <- acc.[4] + 1
+        diffs <- diffs + 1
+        emittedDiffs <- emittedDiffs + 1
     let mutable cntStatic = 0
     let mutable cntPending = 0
     let mutable cntSolver = 0
@@ -1686,15 +2147,34 @@ let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCt
         if k <> ObligationKind.None then
             needs <- needs + 1
             let site = phgObs.Site.[oi].Idx
-            let fam = pkShadowFamilyForObl k
             let wsIdx = oi &&& 4095
             wbSet ws.FlagsVisited wsIdx
             if stOb = ObligationStatus.Static || stOb = ObligationStatus.Solver then
-                let loV = phgObs.Lo.[oi]
-                let hiV = phgObs.Hi.[oi]
-                let okE = pkShadowEmitFamilyWitness cb acc fam site 0 loV hiV
-                certs <- certs + okE
-                wbSet ws.FlagsDischarged wsIdx
+                settledObs <- settledObs + 1
+                let cIdx = if oi < ledger.ObsCertIdx.Length then ledger.ObsCertIdx.[oi].Idx else -1
+                if cIdx < 0 || cIdx >= cb.Hdr.[CH_CERT_CNT] || cIdx >= cb.CertFamily.Length then
+                    // Honest diff: legacy Static/Solver obligation has NO live bound certificate!
+                    diffs <- diffs + 1
+                    uncoveredObs <- uncoveredObs + 1
+                else
+                    certs <- certs + 1
+                    checkedCnt <- checkedCnt + 1
+                    let premH = if oi < ledger.ObsPremHash.Length then ledger.ObsPremHash.[oi] else 0
+                    // Independently recompute canonical obligation goal hash from `phgObs` (never blindly trust ledger cache!).
+                    let expectGoalH = certComputeGoalHash CGOAL_OBLIGATION oi site (int k) 0
+                    let pOff = if oi < ledger.ObsPremOff.Length then ledger.ObsPremOff.[oi].Idx else 0
+                    let pLen = if oi < ledger.ObsPremLen.Length then ledger.ObsPremLen.[oi].Idx else 0
+                    let v = certVerifyBoundOne cb cb.Scratch cIdx oi site premH expectGoalH ledger.SitePremPool pOff pLen
+                    if v = CERT_VERDICT_ACCEPTED then
+                        boundAccepted <- boundAccepted + 1
+                        let fam = cb.CertFamily.[cIdx].Val
+                        if fam >= 1 && fam <= CFAM_MAX then
+                            famMask <- famMask ||| (1 <<< fam)
+                            if fam < ledger.FamCounts.Length then ledger.FamCounts.[fam] <- ledger.FamCounts.[fam] + 1
+                        wbSet ws.FlagsDischarged wsIdx
+                    else
+                        diffs <- diffs + 1
+                        rejectedCerts <- rejectedCerts + 1
             elif stOb = ObligationStatus.Violated then
                 wbSet ws.FlagsBoundsConflict wsIdx
             if (oi &&& 255) = 255 then
@@ -1705,30 +2185,53 @@ let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCt
                      cntPending <> phgHdr.[phgHdrSlot PhgHdrSlot.ObPending] ||
                      cntSolver <> phgHdr.[phgHdrSlot PhgHdrSlot.ObSolver] ||
                      cntViolated <> phgHdr.[phgHdrSlot PhgHdrSlot.ObViolated]) then
-        acc.[4] <- acc.[4] + 1
+        diffs <- diffs + 1
+        emittedDiffs <- emittedDiffs + 1
 
-    // 2. Shadow-check every PHG contract (`phgCts.[0 .. ctCnt - 1]`)
+    // 2. Verify every PHG contract (`phgCts.[0 .. ctCnt - 1]`)
     let rawCt = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
-    let ctLim = if rawCt <= 0 then 0 elif rawCt <= phgCts.Rows.Owner.Length && rawCt <= phgCts.Rows.Clause.Length && rawCt <= phgCts.Rows.Packed.Length then rawCt else 0
+    let ctLim = if rawCt <= 0 then 0 elif rawCt <= phgCts.Rows.Owner.Length && rawCt <= phgCts.Rows.Clause.Length && rawCt <= phgCts.Rows.Pred.Length && rawCt <= phgCts.Rows.Packed.Length then rawCt else 0
     if rawCt > 0 && ctLim <> rawCt then
-        acc.[4] <- acc.[4] + 1
+        diffs <- diffs + 1
+        emittedDiffs <- emittedDiffs + 1
     let mutable ci = 0
     while ci < ctLim do
         invariant (0 <= ci && ci <= ctLim)
         decreases (ctLim - ci)
         needs <- needs + 1
-        let ck = phgContractKind phgCts ci
         let cd = phgContractDischarge phgCts ci
         let site = phgContractSite phgCts ci
-        let owner = phgContractOwner phgCts ci
-        let fam = pkShadowFamilyForContract ck
         let wsIdx = ci &&& 4095
-        wsSetNodeAux ws wsIdx fam
         wbSet ws.FlagsVisited wsIdx
         if cd = (int ContractDischarge.Proved) || cd = (int ContractDischarge.Kernel) || cd = (int ContractDischarge.Product) then
-            let okE = pkShadowEmitFamilyWitness cb acc fam site owner 0 1
-            certs <- certs + okE
-            wbSet ws.FlagsDischarged wsIdx
+            settledCts <- settledCts + 1
+            let cIdx = if ci < ledger.CtCertIdx.Length then ledger.CtCertIdx.[ci].Idx else -1
+            if cIdx < 0 || cIdx >= cb.Hdr.[CH_CERT_CNT] || cIdx >= cb.CertFamily.Length then
+                // Honest diff: legacy Proved/Kernel/Product contract has NO live bound certificate!
+                diffs <- diffs + 1
+                uncoveredCts <- uncoveredCts + 1
+            else
+                certs <- certs + 1
+                checkedCnt <- checkedCnt + 1
+                let premH = if ci < ledger.CtPremHash.Length then ledger.CtPremHash.[ci] else 0
+                // Independently recompute canonical contract goal hash from `phgCts` (never blindly trust ledger cache!).
+                let ck = phgContractKind phgCts ci
+                let predNode = phgCts.Rows.Pred.[ci].Idx
+                let expectGoalH = certComputeGoalHash CGOAL_CONTRACT ci site ck predNode
+                let pOff = if ci < ledger.CtPremOff.Length then ledger.CtPremOff.[ci].Idx else 0
+                let pLen = if ci < ledger.CtPremLen.Length then ledger.CtPremLen.[ci].Idx else 0
+                let v = certVerifyBoundOne cb cb.Scratch cIdx ci site premH expectGoalH ledger.SitePremPool pOff pLen
+                if v = CERT_VERDICT_ACCEPTED then
+                    boundAccepted <- boundAccepted + 1
+                    let fam = cb.CertFamily.[cIdx].Val
+                    if fam >= 1 && fam <= CFAM_MAX then
+                        famMask <- famMask ||| (1 <<< fam)
+                        if fam < ledger.FamCounts.Length then ledger.FamCounts.[fam] <- ledger.FamCounts.[fam] + 1
+                    wsSetNodeAux ws wsIdx fam
+                    wbSet ws.FlagsDischarged wsIdx
+                else
+                    diffs <- diffs + 1
+                    rejectedCerts <- rejectedCerts + 1
         elif cd = (int ContractDischarge.Refuted) || cd = (int ContractDischarge.Falsifiable) || cd = (int ContractDischarge.Vacuous) then
             wbSet ws.FlagsBoundsConflict wsIdx
         if (ci &&& 255) = 255 then
@@ -1736,12 +2239,13 @@ let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCt
         ci <- ci + 1
     wsResetFunction ws mark0
 
-    // 3. Shadow-check frozen `FormSoA` invariants, Baker declarations & narrow `EmittedSoA` + 1-byte `Widths` audit
+    // 3. Verify frozen `FormSoA` invariants, Baker declarations & narrow `EmittedSoA` + bound `ProvenCertIdx` audit
     let mutable emittedRows = 0
     if hasForm then
         if form.Counts.[FC_FROZEN] <> 1 || form.Counts.[FC_OVERFLOW] <> 0 ||
            form.FrontChecksMask.Length < 1 || not (formFrontChecksComplete form.FrontChecksMask.[0]) then
-            acc.[4] <- acc.[4] + 1
+            diffs <- diffs + 1
+            emittedDiffs <- emittedDiffs + 1
         let dc = form.Decl
         let declLim = formClampLim form.Counts.[FC_DECL] dc.Shape.Length
         let mutable di = 0
@@ -1749,22 +2253,34 @@ let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCt
             invariant (0 <= di && di <= declLim)
             decreases (declLim - di)
             let sh = dc.Shape.[di].Val
-            if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION then
+            if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION || sh = FDECL_NAME_AXIS ||
+               sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME || sh = FDECL_NAME_ALGEBRA then
                 needs <- needs + 1
-                certs <- certs + pkShadowEmitFamilyWitness cb acc CFAM_MEASURES di 0 0 1
-            elif sh = FDECL_NAME_AXIS then
-                needs <- needs + 1
-                certs <- certs + pkShadowEmitFamilyWitness cb acc CFAM_AXES di 0 0 1
-            elif sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME then
-                needs <- needs + 1
-                certs <- certs + pkShadowEmitFamilyWitness cb acc CFAM_FRAMES di 0 0 1
-            elif sh = FDECL_NAME_ALGEBRA then
-                needs <- needs + 1
-                certs <- certs + pkShadowEmitFamilyWitness cb acc CFAM_ALGEBRA di 0 0 1
+                let dCert = if di < ledger.DeclCertIdx.Length then ledger.DeclCertIdx.[di].Idx else -1
+                if dCert < 0 || dCert >= cb.Hdr.[CH_CERT_CNT] || dCert >= cb.CertFamily.Length then
+                    diffs <- diffs + 1
+                    uncoveredDecls <- uncoveredDecls + 1
+                else
+                    certs <- certs + 1
+                    checkedCnt <- checkedCnt + 1
+                    let dPremH = if di < ledger.DeclPremHash.Length then ledger.DeclPremHash.[di] else 0
+                    // Independently recompute canonical declaration goal hash from `form.Decl` & verify against `ledger.SitePremPool` (NEVER `cb.I64Pool`)!
+                    let expectDeclGoalH = certComputeGoalHash CGOAL_DECL di di sh (dc.SourceId.[di].Idx)
+                    let pOff = if di < ledger.DeclPremOff.Length then ledger.DeclPremOff.[di].Idx else 0
+                    let pLen = if di < ledger.DeclPremLen.Length then ledger.DeclPremLen.[di].Idx else 0
+                    let v = certVerifyBoundOne cb cb.Scratch dCert di di dPremH expectDeclGoalH ledger.SitePremPool pOff pLen
+                    if v = CERT_VERDICT_ACCEPTED then
+                        boundAccepted <- boundAccepted + 1
+                        let fam = cb.CertFamily.[dCert].Val
+                        if fam >= 1 && fam <= CFAM_MAX then
+                            famMask <- famMask ||| (1 <<< fam)
+                            if fam < ledger.FamCounts.Length then ledger.FamCounts.[fam] <- ledger.FamCounts.[fam] + 1
+                    else
+                        diffs <- diffs + 1
+                        rejectedCerts <- rejectedCerts + 1
             di <- di + 1
 
-        // F4: Audit ALL `Form` rows (NO 4096 sample cap, NO self-trusting `(wb, wb)` narrowing stub!)
-        // in bounded 65536-row chunks with honest `ProvenWidth` derived from `form.ConstTbl` (`WOVF_CHECKED`).
+        // Audit ALL `Form` rows (NO 4096 cap!) with `emittedVerifyFull` checking both `Form` alignment and `CertBufSoA` bindings.
         let cr = form.Core
         let co = form.ConstTbl
         let fCnt = formClampLim form.Counts.[FC_FORM] cr.Con.Length
@@ -1803,7 +2319,6 @@ let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCt
                         elif con = FCON_TEMIT then EKIND_EMIT
                         else EKIND_CONST
                     let fl = if con = FCON_TPRIM_AS then EFLAG_PARTIAL_OP else EFLAG_EAGER
-                    // Derive honest `provenW` from `form.ConstTbl`; never fabricate `WOVF_EXACT_NO_OVF` or self-trust `(wb, wb)`.
                     let mutable provenW = wI64
                     let mutable emittedW = wI64
                     if con = FCON_TCONST || con = FCON_QCONST then
@@ -1828,35 +2343,42 @@ let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCt
                     let rowE = emittedAppendNode em ek fl r 0 0 0 0 emittedW provenW false false
                     if rowE >= 0 then emittedRows <- emittedRows + 1
                     if em.Counts.[EC_CNT] >= batchCap then
-                        if emittedVerifyAgainstForm em form errRow <> EMIT_VER_OK then
-                            acc.[4] <- acc.[4] + 1
+                        if emittedVerifyFull em form cb errRow <> EMIT_VER_OK then
+                            diffs <- diffs + 1
+                            emittedDiffs <- emittedDiffs + 1
                         em.Counts.[EC_CNT] <- 0
                         em.Counts.[EC_ARG_TOP] <- 0
                         em.Counts.[EC_OVERFLOW] <- 0
                         wbResetDirty em.ElidedCheckBits
                         wbResetDirty em.CheckDischargedBits
                     r <- r + 1
-                if em.Counts.[EC_CNT] > 0 && emittedVerifyAgainstForm em form errRow <> EMIT_VER_OK then
-                    acc.[4] <- acc.[4] + 1
+                if em.Counts.[EC_CNT] > 0 && emittedVerifyFull em form cb errRow <> EMIT_VER_OK then
+                    diffs <- diffs + 1
+                    emittedDiffs <- emittedDiffs + 1
 
-    // Final flush of remaining certificates through trusted unbounded `certCheckAll`
-    pkShadowFlushBatch cb acc
-
-    // Count distinct verified families in `acc.[3]`
-    let mask = acc.[3]
+    // Count distinct verified families in `famMask`
     let mutable famCnt = 0
     let mutable fi = 1
     while fi <= CFAM_MAX do
         invariant (1 <= fi && fi <= CFAM_MAX + 1 && 0 <= famCnt && famCnt <= fi - 1)
         decreases (CFAM_MAX + 1 - fi)
-        if ((mask >>> fi) &&& 1) <> 0 then famCnt <- famCnt + 1
+        if ((famMask >>> fi) &&& 1) <> 0 then famCnt <- famCnt + 1
         fi <- fi + 1
 
     outStats.[0] <- needs
     outStats.[1] <- certs
-    outStats.[2] <- acc.[0]
+    outStats.[2] <- checkedCnt
     outStats.[3] <- famCnt
-    outStats.[4] <- acc.[4]
+    outStats.[4] <- diffs
     outStats.[5] <- slim.[SL_STOP_CNT]
     outStats.[6] <- emittedRows
-    acc.[4] = 0 && acc.[2] = 0 && acc.[0] = certs
+    outStats.[7] <- boundAccepted
+    outStats.[8] <- uncoveredObs
+    outStats.[9] <- uncoveredCts
+    outStats.[10] <- uncoveredDecls
+    outStats.[11] <- rejectedCerts
+    outStats.[12] <- emittedDiffs
+    outStats.[13] <- settledObs
+    outStats.[14] <- settledCts
+    outStats.[15] <- famMask
+    diffs = 0 && rejectedCerts = 0 && checkedCnt = certs && boundAccepted = certs

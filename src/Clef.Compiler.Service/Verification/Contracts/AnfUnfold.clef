@@ -1711,6 +1711,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
             let outc = ccEvalPred predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool emptyP emptyA 0 0
             if outc = (int ProofOutcome.Proved) then
                 let accepted = phgAddContract ast phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+                ccBindLiveCertToCt ccPool.LiveCerts accepted (mdn + 1) 0 (int ContractKind.Prove) (predN + 1)
                 if ccPublished accepted st then ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
             elif outc = (int ProofOutcome.Refuted) then
                 let _ = phgAddContract ast phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
@@ -1816,6 +1817,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                 let pov = ccEvalPred bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                 if pov = (int ProofOutcome.Proved) then
                     let accepted = phgAddContract ast phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+                    ccBindLiveCertToCt ccPool.LiveCerts accepted (dn + 1) (dn + 1) (int ContractKind.Prove) (bodyN + 1)
                     let _ = ccPublished accepted st
                     ()
                 elif pov = (int ProofOutcome.Refuted) then

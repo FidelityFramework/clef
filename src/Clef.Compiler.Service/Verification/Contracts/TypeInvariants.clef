@@ -409,6 +409,7 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                             if outc = (int ProofOutcome.Proved) then
                                 if phgHdr.Length > 0 then
                                     let accepted = phgAddContract ast phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                                    ccBindLiveCertToCt ccPool.LiveCerts accepted (recN + 1) ownerNid (int ContractKind.TypeInvariant) (predN + 1)
                                     let _ = ccPublished accepted st
                                     ()
                             elif outc = (int ProofOutcome.Refuted) then
@@ -490,6 +491,7 @@ let ccDischargeDuCtorIntroInv (siteN: int) (isPayloadCall: bool) (ownerNid: int)
                     if outc = (int ProofOutcome.Proved) then
                         if phgHdr.Length > 0 then
                             let accepted = phgAddContract ast phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                            ccBindLiveCertToCt ccPool.LiveCerts accepted (siteN + 1) ownerNid (int ContractKind.TypeInvariant) (predN + 1)
                             let _ = ccPublished accepted st
                             ()
                     elif outc = (int ProofOutcome.Refuted) then
@@ -587,6 +589,7 @@ let ccDischargeZeroInitInv (root: int) (siteN: int) (ownerNid: int) (src: int ar
                                 if outc = (int ProofOutcome.Proved) then
                                     if phgHdr.Length > 0 then
                                         let accepted = phgAddContract ast phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                                        ccBindLiveCertToCt ccPool.LiveCerts accepted (siteN + 1) ownerNid (int ContractKind.TypeInvariant) (predN + 1)
                                         let _ = ccPublished accepted st
                                         ()
                                 elif outc = (int ProofOutcome.Refuted) then
