@@ -2914,6 +2914,41 @@ let tcCheckEntryMode (mode: EntryMode) (prelude: int) (tok: TokenSoA) (ast: AstS
                 recordTypeDiag start 1 (int DiagKind.InvalidEntryPoint) sym st
             j <- j + 1
 
+/// Pre-intern `Option<OctetView>` / `Option<OctetRoView>` before freeze whenever the file contains
+/// `Option<View<int>>` / `Option<ReadOnlyView<int>>`, so post-freeze `runNtuAnalysis` never mutates `OptBase`/`OptCnt`.
+let tcPreInternOctetOptTypes (sym: SymStore) (st: int array) : unit =
+    let optCnt = st.[stSlotIdx StateSlot.OptCnt]
+    let optLim = if optCnt < 0 then 0 elif optCnt > SYM_OPT_CAP then SYM_OPT_CAP else optCnt
+    let optBase = symSlot SymRegion.OptBase
+    let viewBase = symSlot SymRegion.ViewBase
+    let roViewBase = symSlot SymRegion.RoViewBase
+    let mutable needOctView = false
+    let mutable needOctRoView = false
+    let mutable i = 0
+    while i < optLim do
+        invariant (0 <= i && i <= optLim)
+        decreases (optLim - i)
+        let elem = sym.Raw.[optBase + i]
+        if elem >= (int TypeRange.ViewBase) && elem <= (int TypeRangeMax.ViewMax) then
+            let vi = elem - (int TypeRange.ViewBase)
+            if vi >= 0 && vi < SYM_VIEW_CAP && sym.Raw.[viewBase + vi] = (int PrimType.Int) then
+                needOctView <- true
+        elif elem >= (int TypeRange.RoViewBase) && elem <= (int TypeRangeMax.RoViewMax) then
+            let rvi = elem - (int TypeRange.RoViewBase)
+            if rvi >= 0 && rvi < SYM_ROVIEW_CAP && sym.Raw.[roViewBase + rvi] = (int PrimType.Int) then
+                needOctRoView <- true
+        i <- i + 1
+    if needOctView && findOptType sym st (int PrimType.OctetView) = (int PrimType.Unknown) then
+        let c1 = st.[stSlotIdx StateSlot.OptCnt]
+        if c1 >= 0 && c1 < SYM_OPT_CAP then
+            sym.Raw.[optBase + c1] <- int PrimType.OctetView
+            st.[stSlotIdx StateSlot.OptCnt] <- c1 + 1
+    if needOctRoView && findOptType sym st (int PrimType.OctetRoView) = (int PrimType.Unknown) then
+        let c2 = st.[stSlotIdx StateSlot.OptCnt]
+        if c2 >= 0 && c2 < SYM_OPT_CAP then
+            sym.Raw.[optBase + c2] <- int PrimType.OctetRoView
+            st.[stSlotIdx StateSlot.OptCnt] <- c2 + 1
+
 let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let zeroPfx : int array = Array.zeroCreate 10
     checkFileCore false zeroPfx src tok ast ex sym strBuf st
@@ -2921,6 +2956,9 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
     bakeNamedTensors st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
     bakeStaticBasis st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
     bakeGeometricFrames st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
+    tcPreInternOctetOptTypes sym st
+    if sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <> 0 || sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <> 0 then
+        csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
 
 let checkFileSuffix (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (pfx.Length >= 10)
@@ -2929,6 +2967,9 @@ let checkFileSuffix (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstS
     bakeNamedTensors st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
     bakeStaticBasis st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
     bakeGeometricFrames st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
+    tcPreInternOctetOptTypes sym st
+    if sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <> 0 || sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <> 0 then
+        csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
 
 let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int array) (pos: int array) : unit =
     let _sRec = sym.Core.Rec

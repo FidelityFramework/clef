@@ -65,7 +65,7 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 let gCnt = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
                 if gCnt < SYM_GTYPE_CAP then
                     let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
-                    if tpStart + tpCnt > SYM_TPARAM_CAP then
+                    if tpCnt > 45 || tpStart + tpCnt > SYM_TPARAM_CAP then
                         csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
                     let mutable ti = 0
                     while ti < tpCnt && (tpStart + ti) < SYM_TPARAM_CAP do
@@ -170,12 +170,12 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 let rNs = tokStart tok nt
                 let rNl = tokLen tok nt
                 let ri = st.[(stSlotIdx StateSlot.RecCnt)]
-                if ri < 0 || ri >= SYM_REC_CAP then
-                    reportOblDiagAt "CCS8514 [CsResourceBudget]: record symbol table capacity exhausted (max 1000 records)" rNs rNl (int DiagKind.CsResourceBudget) sym st
+                let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
+                if ri < 0 || ri >= SYM_REC_CAP || fldStart < 0 || fCnt < 0 || fldStart > SYM_REC_FLD_CAP - fCnt then
+                    reportOblDiagAt "CCS8514 [CsResourceBudget]: record symbol table capacity exhausted (max 1000 records / 4096 fields)" rNs rNl (int DiagKind.CsResourceBudget) sym st
                     ast.F4.[o] <- nodeIndex (-1)
                 else
                     st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
-                    let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
                     st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
                     let ro = ri
                     _sRec.NameOff.[ro] <- rNs
@@ -217,10 +217,13 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                         if lk = LayoutKind.BitPacked && not isStructRec then
                             lFlags <- lFlags ||| (int RecLayoutFlag.NonStructBitPacked)
                             reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: `layout = BitPacked` requires a `struct` record" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
+                        let isSoaRec = (rawAttrW &&& ((int TypeTraitFlag.StructOfArrays) <<< 9)) <> 0
+                        let soaTierInit = if isSoaRec then int SoaTier.SharedLength else int SoaTier.None
+                        let soaColInit = if isSoaRec && fCnt >= 0 && fCnt <= 255 then fCnt else 0
                         let packVal = if hasPack1 then 1 else 0
                         let flagMask = lFlags &&& 15
                         _sRecLayout.LayoutKind.[lo] <- int lk
-                        _sRecLayout.AlignAndMeta.[lo] <- packRecLayoutMeta (int ak) packVal (int SoaTier.None) 0 flagMask
+                        _sRecLayout.AlignAndMeta.[lo] <- packRecLayoutMeta (int ak) packVal soaTierInit soaColInit flagMask
                         _sRecLayout.TotalBits.[lo] <- 0
                         _sRecLayout.CarrierBits.[lo] <- 0
                     if ri >= 0 && ri < SYM_REC_INV_CAP then
@@ -242,35 +245,39 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 let isIntDu = (rawDuW &&& ((int TypeTraitFlag.Internal) <<< 9)) <> 0
                 let invBlkD = ast.Ty.[o].Idx
                 let di = st.[(stSlotIdx StateSlot.DuCnt)]
-                st.[(stSlotIdx StateSlot.DuCnt)] <- di + 1
                 let caseStart = st.[(stSlotIdx StateSlot.DuCaseCnt)]
-                st.[(stSlotIdx StateSlot.DuCaseCnt)] <- caseStart + cCnt
-                let doo = di
                 let dNs = tokStart tok nt
                 let dNl = tokLen tok nt
-                if (isNoEqDu && (isCustEqDu || isCustCmpDu)) || (isNoCmpDu && isCustCmpDu) || (isCustEqDu && not isNoCmpDu && not isCustCmpDu) then
-                    reportOblDiagAt "CLEF4009 [InvalidComparisonTraitCombination]: contradictory or incomplete equality/comparison trait combination" dNs dNl (int DiagKind.InvalidComparisonTraitCombo) sym st
-                _sDu.NameOff.[doo] <- dNs
-                _sDu.NameLen.[doo] <- dNl
-                _sDu.CaseStart.[doo] <- caseStart
-                _sDu.CaseCnt.[doo] <- cCnt
-                _sDu.DeclNode.[doo] <- 1
-                _sDu.OwnerMod.[doo] <- ownerModId
-                if di >= 0 && di < SYM_DU_FLAGS_CAP then
-                    sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] <-
-                        (if isStructDu then (int DuFlag.Struct) else 0)
-                        ||| (if isNoCopyDu then (int DuFlag.NoCopy) else 0)
-                        ||| (if isNoEqDu then (int DuFlag.NoEquality) else 0)
-                        ||| (if isNoCmpDu then (int DuFlag.NoComparison) else 0)
-                        ||| (if isCustEqDu then (int DuFlag.CustomEquality) else 0)
-                        ||| (if isCustCmpDu then (int DuFlag.CustomComparison) else 0)
-                        ||| (if isRqaDu then (int DuFlag.RequireQualifiedAccess) else 0)
-                        ||| (if isPrivDu then (int DuFlag.Private) else 0)
-                        ||| (if isIntDu then (int DuFlag.Internal) else 0)
-                if di >= 0 && di < SYM_DU_INV_CAP then
-                    sym.Raw.[(symSlot SymRegion.DuInvBase) + di] <- if invBlkD >= 0 then invBlkD + 1 else 0
-                insertDuHash src sym di dNs dNl
-                ast.F4.[o] <- nodeIndex (di)
+                if di < 0 || di >= SYM_DU_CAP || caseStart < 0 || cCnt < 0 || caseStart > SYM_DU_CASE_CAP - cCnt then
+                    csRecordDiag dNs dNl (int DiagKind.CsResourceBudget) sym st
+                    ast.F4.[o] <- nodeIndex (-1)
+                else
+                    st.[(stSlotIdx StateSlot.DuCnt)] <- di + 1
+                    st.[(stSlotIdx StateSlot.DuCaseCnt)] <- caseStart + cCnt
+                    let doo = di
+                    if (isNoEqDu && (isCustEqDu || isCustCmpDu)) || (isNoCmpDu && isCustCmpDu) || (isCustEqDu && not isNoCmpDu && not isCustCmpDu) then
+                        reportOblDiagAt "CLEF4009 [InvalidComparisonTraitCombination]: contradictory or incomplete equality/comparison trait combination" dNs dNl (int DiagKind.InvalidComparisonTraitCombo) sym st
+                    _sDu.NameOff.[doo] <- dNs
+                    _sDu.NameLen.[doo] <- dNl
+                    _sDu.CaseStart.[doo] <- caseStart
+                    _sDu.CaseCnt.[doo] <- cCnt
+                    _sDu.DeclNode.[doo] <- 1
+                    _sDu.OwnerMod.[doo] <- ownerModId
+                    if di >= 0 && di < SYM_DU_FLAGS_CAP then
+                        sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] <-
+                            (if isStructDu then (int DuFlag.Struct) else 0)
+                            ||| (if isNoCopyDu then (int DuFlag.NoCopy) else 0)
+                            ||| (if isNoEqDu then (int DuFlag.NoEquality) else 0)
+                            ||| (if isNoCmpDu then (int DuFlag.NoComparison) else 0)
+                            ||| (if isCustEqDu then (int DuFlag.CustomEquality) else 0)
+                            ||| (if isCustCmpDu then (int DuFlag.CustomComparison) else 0)
+                            ||| (if isRqaDu then (int DuFlag.RequireQualifiedAccess) else 0)
+                            ||| (if isPrivDu then (int DuFlag.Private) else 0)
+                            ||| (if isIntDu then (int DuFlag.Internal) else 0)
+                    if di >= 0 && di < SYM_DU_INV_CAP then
+                        sym.Raw.[(symSlot SymRegion.DuInvBase) + di] <- if invBlkD >= 0 then invBlkD + 1 else 0
+                    insertDuHash src sym di dNs dNl
+                    ast.F4.[o] <- nodeIndex (di)
         elif dk = (int NodeKind.DeclEnum) then
             let nt = ast.F1.[o].Idx
             let rawEnumW = ast.F4.[o].Idx
@@ -280,9 +287,9 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: type invariant is forbidden on enum types" (if nt >= 0 then tokStart tok nt else 0) (if nt >= 0 then tokLen tok nt else 1) (int DiagKind.TypeInvInvalid) sym st
             let cCnt = ast.F3.[o].Idx
             let ei = sym.Raw.[(symSlot SymRegion.EnumCnt)]
-            if ei >= 0 && ei < SYM_ENUM_CAP then
+            let caseStart = sym.Raw.[(symSlot SymRegion.EnumCaseCnt)]
+            if ei >= 0 && ei < SYM_ENUM_CAP && caseStart >= 0 && cCnt >= 0 && caseStart <= SYM_ENUM_CASE_CAP - cCnt then
                 sym.Raw.[(symSlot SymRegion.EnumCnt)] <- ei + 1
-                let caseStart = sym.Raw.[(symSlot SymRegion.EnumCaseCnt)]
                 sym.Raw.[(symSlot SymRegion.EnumCaseCnt)] <- caseStart + cCnt
                 let eo = ei
                 _sEnum.NameOff.[eo] <- tokStart tok nt
@@ -301,6 +308,9 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 insertEnumHash src sym ei (tokStart tok nt) (tokLen tok nt)
                 ast.F4.[o] <- nodeIndex (ei)
                 ast.Ty.[o] <- nodeIndex ((int TypeRange.EnumBase) + ei)
+            else
+                csRecordDiag (if nt >= 0 then tokStart tok nt else 0) (if nt >= 0 then tokLen tok nt else 1) (int DiagKind.CsResourceBudget) sym st
+                ast.F4.[o] <- nodeIndex (-1)
         i <- i + 1
 
 /// @spec-rule: rule.union.case-scope@0074

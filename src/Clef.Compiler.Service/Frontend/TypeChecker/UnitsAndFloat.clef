@@ -41,36 +41,49 @@ let isWidthNamedType (src: int array) (tok: TokenSoA) (nt: int) : bool =
     || tokEqLit src tok nt "single" || tokEqLit src tok nt "double"
 
 let internDimVec (vec: int array) (sym: SymStore) (st: int array) : int =
+    require (vec.Length >= SYM_DIM_STRIDE)
+    ensure fun r -> 0 <= r && r < SYM_DIM_CAP
     let mutable allZero = true
     let mutable z = 0
     while z < SYM_DIM_STRIDE do
+        invariant (0 <= z && z <= SYM_DIM_STRIDE)
+        decreases (SYM_DIM_STRIDE - z)
         if vec.[z] <> 0 then allZero <- false
         z <- z + 1
     if allZero then 0
     else
         let cnt = st.[(stSlotIdx StateSlot.DimCnt)]
+        let lim = if cnt < 0 then 0 elif cnt >= SYM_DIM_CAP then SYM_DIM_CAP - 1 else cnt
         let mutable found = -1
         let mutable di = 1
-        while di <= cnt && found < 0 do
+        while di <= lim && found < 0 do
+            invariant (1 <= di && di <= lim + 1 && -1 <= found && found <= lim)
+            decreases (lim + 1 - di)
             let baseOff = (symSlot SymRegion.DimBase) + di * SYM_DIM_STRIDE
             let mutable eq = true
             let mutable j = 0
             while j < SYM_DIM_STRIDE && eq do
+                invariant (0 <= j && j <= SYM_DIM_STRIDE)
+                decreases (SYM_DIM_STRIDE - j)
                 if sym.Raw.[baseOff + j] <> vec.[j] then eq <- false
                 j <- j + 1
             if eq then found <- di
             di <- di + 1
-        if found >= 0 then found
-        elif cnt + 1 < SYM_DIM_CAP then
+        if found >= 0 && found < SYM_DIM_CAP then found
+        elif cnt >= 0 && cnt + 1 < SYM_DIM_CAP then
             let nid = cnt + 1
             st.[(stSlotIdx StateSlot.DimCnt)] <- nid
             let baseOff = (symSlot SymRegion.DimBase) + nid * SYM_DIM_STRIDE
             let mutable j = 0
             while j < SYM_DIM_STRIDE do
+                invariant (0 <= j && j <= SYM_DIM_STRIDE)
+                decreases (SYM_DIM_STRIDE - j)
                 sym.Raw.[baseOff + j] <- vec.[j]
                 j <- j + 1
             nid
-        else 0
+        else
+            csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+            0
 
 // ---- RFC 0011 measure registry (`SymRegion.MeasBase`, 4 ints per entry) ----------------
 // [nameOff; nameLen; interned M-vector id; kind]. Generator `j` owns M-vector slot `j`, which is

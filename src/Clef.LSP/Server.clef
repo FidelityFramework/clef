@@ -472,7 +472,7 @@ let lspAnalyzeWorkBuf
     (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array)
     (tokCache: LspTokCacheSoA) (tokCacheMeta: int array) (prefixSnap: LspPrefixSnap) : bool =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_LIA_ALLOC_LEN && fMeta.Length >= FMETA_LEN && modFEnv.Raw.Length >= CC_POOL_FENV_LEN && modRelEnv.Raw.Length >= REL_LIA_ALLOC_LEN && modFMeta.Length >= FMETA_LEN)
-    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && tokCacheMeta.Length >= 5)
+    require (st.Length >= 64 && fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && tokCacheMeta.Length >= 5)
     let mutable aborted = false
     let ownerIdx = tokCacheMeta.[2]
     let fileCnt = tokCacheMeta.[3]
@@ -527,6 +527,8 @@ let lspAnalyzeWorkBuf
                     lexRange workBuf 0 splitOff tok st
                     let tokBeforeEof = st.[(stSlotIdx StateSlot.TokCnt)]
                     pushTok tok st (int TokenKind.Eof) splitOff 0 0 1
+                    astUnfreezeForSuffix ast 0
+                    symWorkResetForSuffix sym 0 0 0
                     parseFileWithSpans isCoreDoc fileSpans prefixSnap.RtTrust fileCnt workBuf tok ast ex stk st
                     let pDeclStart = st.[(stSlotIdx StateSlot.DeclStart)]
                     let pDeclCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
@@ -535,6 +537,7 @@ let lspAnalyzeWorkBuf
                         checkFile workBuf tok ast ex sym strBuf st
                         if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                             let userAstCnt = preparePhgAst workBuf tok ast ex sym st
+                            phgFreezeStated false ast ex sym st
                             buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
                             runNtuAnalysisForLspInc 0 0 prefixSnap.FnRetAcc workBuf tok ast ex sym st phgHdr phgNodes phgCts
                             if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
@@ -579,6 +582,8 @@ let lspAnalyzeWorkBuf
                         lspCopyIntArr4 st prefixSnap.St 64
                         lspCopyIntArr4 phgHdr prefixSnap.PhgHdr 24
                         lspCopyIntArr4 sym.Raw prefixSnap.SymRaw SYM_CAP
+                    astUnfreezeForSuffix ast prefixSnap.Meta.[6]
+                    symWorkResetForSuffix sym prefixSnap.Pfx.[2] st.[(stSlotIdx StateSlot.RecFldCnt)] sym.Raw.[(symSlot SymRegion.CapCnt)]
                     st.[(stSlotIdx StateSlot.SrcLen)] <- workLen
                     st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
                     st.[(stSlotIdx StateSlot.TokCnt)] <- prefixSnap.Meta.[5]
@@ -596,6 +601,7 @@ let lspAnalyzeWorkBuf
                         if lspPollSuperseded pq then aborted <- true
                     if not aborted then
                         let userAstCnt = preparePhgAst workBuf tok ast ex sym st
+                        phgFreezeStated false ast ex sym st
                         buildPhgSuffix userAstCnt prefixSnap.Meta.[6] prefixSnap.Pfx.[2] workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
                         if lspPollSuperseded pq then aborted <- true
                     if not aborted then
@@ -608,6 +614,8 @@ let lspAnalyzeWorkBuf
                         tokCacheMeta.[0] <- -1
                     didCheckpointPath <- true
     if not didCheckpointPath then
+        astUnfreezeForSuffix ast 0
+        symWorkResetForSuffix sym 0 0 0
         let mutable zi = 0
         while zi < 64 do
             st.[zi] <- 0
@@ -623,6 +631,7 @@ let lspAnalyzeWorkBuf
             if lspPollSuperseded pq then aborted <- true
         if not aborted then
             let userAstCnt = preparePhgAst workBuf tok ast ex sym st
+            phgFreezeStated false ast ex sym st
             buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
             if lspPollSuperseded pq then aborted <- true
         if not aborted then
@@ -892,6 +901,7 @@ let lspRecomputeDownstreamProject
             parseFileWithSpans (hostIsClefCorePath wsProjPaths.[projIdx]) pSpans pRtTrust dagCnt pBuf pTok pAst pEx pStk pSt
             checkFile pBuf pTok pAst pEx pSym pStr pSt
             let userAstCnt = preparePhgAst pBuf pTok pAst pEx pSym pSt
+            phgFreezeStated false pAst pEx pSym pSt
             let phgN = pSt.[(stSlotIdx StateSlot.AstCnt)] + 1
             let obsCap = if phgN > 2048 then phgN else 2048
             let ctsCap = if phgN / 2 > 1024 then phgN / 2 else 1024

@@ -155,7 +155,7 @@ let rec phgIsOwnedHeapProducerRec (nid: int) (ast: AstSoA) (sym: SymStore) (dept
             | CallKind.ArrInit | CallKind.ArrMap | CallKind.ArrFilter | CallKind.ArrZero | CallKind.ArrCreate | CallKind.ArrCopy | CallKind.ArrSlice | CallKind.ViewToArray | CallKind.ArrTake | CallKind.ArrSkip | CallKind.StrTobytes | CallKind.StrFrombytes | CallKind.FmtInt | CallKind.FmtFloat | CallKind.FmtChar | CallKind.StrCat2 -> true
             | CallKind.User | CallKind.FnLambda ->
                 let cfi = ast.F5.[o]
-                cfi >= 0 && cfi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[cfi] FnFlag.ReturnsFreshOwned
+                symFnReturnsFreshOwned sym cfi
             | _ -> false
         elif k = (int NodeKind.Binop) then
             ast.F1.[o].Idx = (int TokenKind.Plus) && ast.Ty.[o].Idx = (int PrimType.Str)
@@ -248,7 +248,7 @@ let rec phgIsFreshHeapNode (nid: int) (ast: AstSoA) (ex: int array) (sym: SymSto
             | CallKind.ArrInit | CallKind.ArrMap | CallKind.ArrFilter | CallKind.ArrZero | CallKind.ArrCreate | CallKind.ArrCopy | CallKind.ArrSlice | CallKind.ViewToArray | CallKind.ArrTake | CallKind.ArrSkip | CallKind.StrTobytes | CallKind.StrFrombytes | CallKind.FmtInt | CallKind.FmtFloat | CallKind.FmtChar | CallKind.StrCat2 -> true
             | CallKind.User | CallKind.FnLambda ->
                 let cfi = ast.F5.[o]
-                cfi >= 0 && cfi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[cfi] FnFlag.ReturnsFreshOwned
+                symFnReturnsFreshOwned sym cfi
             | CallKind.CtorSome -> not (isNicheOptCHandleTy sym ty) && not (isUnboxedOptTy sym ty)
             | CallKind.CtorOk | CallKind.CtorErr -> not (isUnboxedResTy sym ty)
             | CallKind.CtorDu -> phgIsPayloadDuTy sym ty
@@ -3227,31 +3227,37 @@ let phgArgumentValues (site: int) (ast: AstSoA) (ex: int array) (st: int array) 
                 ast.Kind.[arg] = NodeKind.Call &&
                 (ast.F4.[arg].Idx = int CallKind.ArrZero || ast.F4.[arg].Idx = int CallKind.ArrCreate)
             if allocation || (effects &&& writes &&& STORAGE_ALL) <> 0 then
-                let basePos = st.[stSlotIdx StateSlot.ExCnt]
-                let next = st.[stSlotIdx StateSlot.AstCnt]
-                if next < 0 || next >= ast.Kind.Length || basePos < 0 ||
-                   (ast.ValueArgs.[site] = 0 && count > ex.Length - basePos) then
+                let curEx = astCurExCnt ast st
+                let curAst = astCurAstCnt ast st
+                if curAst < 0 || curAst >= ast.Kind.Length || curEx < 0 ||
+                   (ast.ValueArgs.[site] = 0 && count > ex.Length - curEx) then
                     reportOblDiagAt "CCS8483 [ProofUnsettled]: no storage for argument identity" 0 1 (int DiagKind.ProofUnsettled) sym st
                 else
+                    let mutable okArgs = true
                     if ast.ValueArgs.[site] = 0 then
-                        Array.blit ex first ex basePos count
-                        ast.ValueArgs.[site] <- basePos + 1
-                        st.[stSlotIdx StateSlot.ExCnt] <- basePos + count
-                    let key = -2 - ast.Kind.Length - next
-                    let value = allocAst ast st (int NodeKind.Var) key 0 0 (int VarKind.Local) (-1)
-                    if value < 0 || value >= ast.Kind.Length || value <> next then
-                        sym.Journal.State.[7] <- 1
-                    else
-                        ast.Ty.[value] <- ast.Ty.[arg]
-                        ast.Owner.[value] <- ast.Owner.[site]
-                        ast.Target.[value] <- -1
-                        ast.Control.[value] <- site
-                        ast.Pure.[value] <- true
-                        ast.ValueArgs.[value] <- 0
-                        ast.StorageEffects.[value] <- 0
-                        ast.ResolvedWrites.[value] <- 0
-                        ex.[ast.ValueArgs.[site] - 1 + pos] <- value
-                        phgRecord sym.Journal PhgInference.ArgumentValue site arg pos value
+                        let basePos = astAllocWorkEx ast ex st count
+                        if basePos < 0 || basePos > ex.Length - count then
+                            okArgs <- false
+                            sym.Journal.State.[7] <- 1
+                        else
+                            Array.blit ex first ex basePos count
+                            ast.ValueArgs.[site] <- basePos + 1
+                    if okArgs then
+                        let key = -2 - ast.Kind.Length - curAst
+                        let value = astAllocWorkRow ast st (int NodeKind.Var) key 0 0 (int VarKind.Local) (-1)
+                        if value < 0 || value >= ast.Kind.Length || value <> curAst then
+                            sym.Journal.State.[7] <- 1
+                        else
+                            ast.Ty.[value] <- ast.Ty.[arg]
+                            ast.Owner.[value] <- ast.Owner.[site]
+                            ast.Target.[value] <- -1
+                            ast.Control.[value] <- site
+                            ast.Pure.[value] <- true
+                            ast.ValueArgs.[value] <- 0
+                            ast.StorageEffects.[value] <- 0
+                            ast.ResolvedWrites.[value] <- 0
+                            ex.[ast.ValueArgs.[site] - 1 + pos] <- value
+                            phgRecord sym.Journal PhgInference.ArgumentValue site arg pos value
             writes <- writes ||| (effects >>> STORAGE_WRITE_SHIFT)
         pos <- pos - 1
 
@@ -3419,7 +3425,9 @@ let phgSettlePurityRequests (ast: AstSoA) (ex: int array) (sym: SymStore) (st: i
         let pure = dn >= 0 && dn < st.[stSlotIdx StateSlot.AstCnt] && ast.Pure.[dn] && not (hasAnyForeignFnFlag fns.Flags.[fi])
         if kind = int PhgPurityUse.ValueKey then
             if pure && site >= 0 && site < ast.Kind.Length && ast.Target.[site] = fi then
-                ast.Aux.[site] <- -(detail + 2)
+                let wk = ast.Work.[0]
+                if site < wk.PureValueKey.Length then
+                    wk.PureValueKey.[site] <- -(detail + 2)
         elif kind = int PhgPurityUse.ActivePattern then
             if not pure then
                 reportOblDiagAt "CLEF4042 [ActivePatternNotPure]: active pattern body must be pure" site detail (int DiagKind.ActivePatNotPure) sym st
@@ -3460,7 +3468,7 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
         while ci < fnCnt && not hasStartup do
             invariant (0 <= ci && ci <= fnCnt)
             decreases (fnCnt - ci)
-            let cfl = _sFn.Flags.[ci]
+            let cfl = symEffFnFlags sym ci
             if (cfl &&& (int FnFlag.CExport)) <> 0 && (cfl &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 then
                 hasCExportRoot <- true
             if (entryFi >= 0 || entryFi = ENTRY_IMPLICIT_NATIVE) && hasFnFlag cfl FnFlag.Eager then hasStartup <- true
@@ -3478,7 +3486,7 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
         let mutable eiRoot = 0
         while eiRoot < fnCnt do
             let efo = eiRoot
-            let efl = _sFn.Flags.[efo]
+            let efl = symEffFnFlags sym efo
             let isEagerRoot = (efl &&& (int FnFlag.Eager)) <> 0 && _sFn.ParamCnt.[efo] = 0
             let isCExportRoot = (efl &&& (int FnFlag.CExport)) <> 0
             if (isEagerRoot || isCExportRoot) && (efl &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 then
@@ -3498,7 +3506,7 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
             phgDequeued sym.Journal
             qHead <- qHead + 1
             let fo = fi
-            let flags = _sFn.Flags.[fo]
+            let flags = symEffFnFlags sym fo
             let dn = _sFn.DeclNode.[fo]
             if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && dn >= 0 then
                 if hasStartup then
@@ -3515,19 +3523,21 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
                     if not ast.Erased.[site] then
                         reachMarkFn ast.Target.[site] fnCnt reachBits qBuf qTail sym.Journal fi site
                     site <- ast.NextUse.[site]
+        sym.Work.State.[SYM_WORK_REACH_SETTLED] <- 1
         let mutable fi2 = 0
         while fi2 < fnCnt do
             let wi = fi2 >>> 6
             let bit = 1 <<< (fi2 &&& 63)
             if (reachBits.[wi] &&& bit) = 0 then
-                let fo = fi2
-                _sFn.Flags.[fo] <- _sFn.Flags.[fo] ||| (int FnFlag.Unreachable)
+                if fi2 < sym.Work.FnFlags.Length then
+                    sym.Work.FnFlags.[fi2] <- sym.Work.FnFlags.[fi2] ||| (int FnFlag.Unreachable)
                 let dn = _sFn.DeclNode.[fi2]
                 if dn >= 0 && dn + 1 < nodes.Ana.Reach.Length then
                     nodes.Ana.Reach.[dn + 1] <- false
                     phgBitsetClear nodeBits (dn + 1)
             else
-                _sFn.Flags.[fi2] <- _sFn.Flags.[fi2] &&& (~~~(int FnFlag.Unreachable))
+                if fi2 < sym.Work.FnFlags.Length then
+                    sym.Work.FnFlags.[fi2] <- sym.Work.FnFlags.[fi2] &&& (~~~(int FnFlag.Unreachable))
             fi2 <- fi2 + 1
 
 /// Promote strictly local, non-escaping, non-loop constant-size `TY_INT_ARR` scratch buffers (`1 <= K <= 32`) to `PLC_STACK`.
@@ -3816,7 +3826,10 @@ let phgArenaDemand (ast: AstSoA) (ex: int array) (sym: SymStore) (tok: TokenSoA)
                 if ast.F4.[root].Idx = int CallKind.ArenaFromArray then
                     let t = tcAstTok ast site 0
                     reportOblDiagAt "CCS8534 [ArenaAlignmentInsufficient]: external backing cannot satisfy the allocation alignment" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.ArenaAlignmentInsufficient) sym st
-                else ast.Aux.[root] <- ast.Aux.[root] ||| flag
+                else
+                    let wk = ast.Work.[0]
+                    if root < wk.ArenaAlign.Length then
+                        wk.ArenaAlign.[root] <- nodeIndex (wk.ArenaAlign.[root].Idx ||| flag)
 
 let phgArenaLayout (ast: AstSoA) (ex: int array) (sym: SymStore) (tok: TokenSoA) (st: int array) (first: int) (count: int) : unit =
     let mutable site = first
@@ -3861,7 +3874,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
     let n = astCnt + 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] <- n
-    sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt] <- n
+    sym.Work.State.[SYM_WORK_PHG_NODE_CNT] <- n
     if not isSuffix then
         phgHdr.[(phgHdrSlot PhgHdrSlot.EdgeCnt)] <- 0
         phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] <- 0
@@ -4614,7 +4627,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         valueHead <- -1 - ast.ValueArgs.[call]
         ast.ValueArgs.[call] <- 0
         phgArgumentValues call ast ex st sym
-    phgIndexArgumentValues ast phgCts startAst astCnt st.[stSlotIdx StateSlot.AstCnt]
+    phgIndexArgumentValues ast phgCts startAst astCnt (astCurAstCnt ast st)
     if not isSuffix then
         phgCloseReachability ast sym st phgNodes reachBits
 
@@ -4664,7 +4677,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         let nonStaticBits = (int FnFlag.Extern) ||| (int FnFlag.Entry) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsExtern)
         let mutable fniS = if isSuffix && startFn > 0 then startFn else 0
         while fniS < fnCntAll do
-            let flagsS = _sFn.Flags.[fniS]
+            let flagsS = symEffFnFlags sym fniS
             let dnS = _sFn.DeclNode.[fniS]
             if _sFn.ParamCnt.[fniS] = 0 && fniS <> entryFn && (flagsS &&& nonStaticBits) = 0 && dnS >= 0 && dnS < astCnt && (int ast.Kind.[dnS]) <> (int NodeKind.DeclDo) then
                 let bodyS = ast.F5.[dnS]
@@ -4855,7 +4868,8 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                     let bNR = if isLamR then ast.F3.[dnR].Idx else ast.F5.[dnR]
                     if bNR >= 0 && phgExprReturnsFreshOwned bNR fiR retTyR fnRetFresh fnEscMask fnCntAll src tok ast ex sym phgNodes 0 then
                         fnRetFresh.[fiR] <- 1
-                        _sFn.Flags.[fiR] <- setFnFlag flagsR FnFlag.ReturnsFreshOwned
+                        if fiR >= 0 && fiR < sym.Work.FnFlags.Length then
+                            sym.Work.FnFlags.[fiR] <- sym.Work.FnFlags.[fiR] ||| (int FnFlag.ReturnsFreshOwned)
                         phgScheduleCallers freshWork ast dnR
 
         // Closed-world higher-order function-parameter callee non-escape fixed point (`Composer#221`):
@@ -4871,7 +4885,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         let nodeOwnerFn : int array = Array.create (if astCnt > 0 then astCnt else 1) (-1)
         let mutable fiH = 0
         while fiH < fnCntAll do
-            let flH = _sFn.Flags.[fiH]
+            let flH = symEffFnFlags sym fiH
             let dnH = _sFn.DeclNode.[fiH]
             if (flH &&& hoNonEligible) <> 0 || fiH = entryFn || dnH < 0 || dnH >= astCnt then
                 hoAddrTaken.[fiH] <- 1

@@ -194,11 +194,14 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: 
         let st : int array = Array.zeroCreate 64
         st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
         st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
+        astUnfreezeForSuffix ast 0
+        symWorkResetForSuffix sym 0 0 0
         lexAll probe tok st
         parseFile probe tok ast ex stk st
         checkFile probe tok ast ex sym strBuf st
         let phgHdr : int array = Array.zeroCreate 32
         let userAstCnt = preparePhgAst probe tok ast ex sym st
+        phgFreezeStated false ast ex sym st
         let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
         let phgNodes = phgNodesSoaCreate (phgN + 2)
         let phgEdges = phgEdgesSoaCreate (phgN * 2 + 32)
@@ -227,6 +230,8 @@ let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: Ast
         let st : int array = Array.zeroCreate 64
         st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
         st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
+        astUnfreezeForSuffix ast 0
+        symWorkResetForSuffix sym 0 0 0
         lexAll probe tok st
         parseFile probe tok ast ex stk st
         checkFile probe tok ast ex sym strBuf st
@@ -289,11 +294,14 @@ let replEvalProbeExpr
     bufEmitStr probe ppos ")\n    0\n"
     stProbe.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
     stProbe.[(stSlotIdx StateSlot.SilentDiags)] <- 2
+    astUnfreezeForSuffix ast 0
+    symWorkResetForSuffix sym 0 0 0
     lexAll probe tok stProbe
     parseFile probe tok ast ex stk stProbe
     checkFile probe tok ast ex sym strBuf stProbe
     let phgHdr1 : int array = Array.zeroCreate 32
     let probeAstCnt = preparePhgAst probe tok ast ex sym stProbe
+    phgFreezeStated false ast ex sym stProbe
     let phgN1 = stProbe.[(stSlotIdx StateSlot.AstCnt)] + 1
     let phgNodes1 = phgNodesSoaCreate (phgN1 + 2)
     let phgEdges1 = phgEdgesSoaCreate (phgN1 * 2 + 32)
@@ -354,6 +362,8 @@ let replEvalPrepareRun
         bufEmitStr runSrc rpos tyName
         bufEmitStr runSrc rpos "\"\n"
     bufEmitStr runSrc rpos "    0\n"
+    astUnfreezeForSuffix ast 0
+    symWorkResetForSuffix sym 0 0 0
     st2.[(stSlotIdx StateSlot.SrcLen)] <- rpos.[0]
     lexAll runSrc tok st2
     parseFile runSrc tok ast ex stk st2
@@ -365,6 +375,7 @@ let replEvalPrepareRun
     else
         let phgHdr2 : int array = Array.zeroCreate 32
         let userAstCnt = preparePhgAst runSrc tok ast ex sym st2
+        phgFreezeStated false ast ex sym st2
         let phgN2 = st2.[(stSlotIdx StateSlot.AstCnt)] + 1
         let phgNodes2 = phgNodesSoaCreate (phgN2 + 2)
         let phgEdges2 = phgEdgesSoaCreate (phgN2 * 2 + 32)
@@ -439,6 +450,8 @@ let replCheckScriptSrc
             recordTypeDiag scrErrCode.[ei] scrErrOff.[ei] scrErrLen.[ei] sym st
             st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             ei <- ei + 1
+    astUnfreezeForSuffix ast 0
+    symWorkResetForSuffix sym 0 0 0
     lexAll src tok st
     parseFile src tok ast ex stk st
     checkFile src tok ast ex sym strBuf st
@@ -448,6 +461,7 @@ let replCheckScriptSrc
     let mutable phgCts = phgCtsSoaCreate 1
     if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
         let userAstCnt = preparePhgAst src tok ast ex sym st
+        phgFreezeStated false ast ex sym st
         let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
         phgNodes <- phgNodesSoaCreate (phgN + 2)
         let phgEdges = phgEdgesSoaCreate (phgN * 2 + 32)
@@ -618,11 +632,14 @@ let replStepInputLine
             let st : int array = Array.zeroCreate 64
             st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
             st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
+            astUnfreezeForSuffix ast 0
+            symWorkResetForSuffix sym 0 0 0
             lexAll probe tok st
             parseFile probe tok ast ex stk st
             checkFile probe tok ast ex sym strBuf st
             let phgHdrD : int array = Array.zeroCreate 32
             let userAstCnt = preparePhgAst probe tok ast ex sym st
+            phgFreezeStated false ast ex sym st
             let phgND = st.[(stSlotIdx StateSlot.AstCnt)] + 1
             let phgNodesD = phgNodesSoaCreate (phgND + 2)
             let phgEdgesD = phgEdgesSoaCreate (phgND * 2 + 32)

@@ -49,7 +49,7 @@ let csRecordDiag (off: int) (len: int) (diagId: int) (sym: SymStore) (st: int ar
 /// Intern a homogeneous array type `array<elemTy>` (`TY_INT_ARR` for `TY_INT`, `TY_STR_ARR` for `TY_STR`,
 /// else `TY_ARR_BASE + i`). `elemTy = TY_UNKNOWN` interns a distinct wildcard slot for empty `[]` refinement.
 let internArrType (sym: SymStore) (elemTy: int) : int =
-    ensure (fun r -> r >= 0)
+    ensure (fun r -> r = (int PrimType.Unknown) || r = (int PrimType.IntArr) || r = (int PrimType.StrArr) || (r >= (int TypeRange.ArrBase) && r <= (int TypeRangeMax.ArrMax)))
     if elemTy = (int PrimType.Int) then (int PrimType.IntArr)
     elif elemTy = (int PrimType.Str) then (int PrimType.StrArr)
     else
@@ -75,11 +75,14 @@ let internArrType (sym: SymStore) (elemTy: int) : int =
             sym.Raw.[(symSlot SymRegion.ArrBase) + cnt] <- elemTy
             sym.Raw.[(symSlot SymRegion.ArrCnt)] <- cnt + 1
             (int TypeRange.ArrBase) + cnt
-        else (int PrimType.IntArr)
+        else
+            sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <- 1
+            sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <- 1
+            (int PrimType.Unknown)
 
 /// Intern a mutable zero-copy view type `View<elemTy>` (`TY_VIEW_BASE + i`) and flag `@__clef_empty_i64`.
 let internViewType (sym: SymStore) (elemTy: int) : int =
-    ensure (fun r -> r >= 0)
+    ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.ViewBase) && r <= (int TypeRangeMax.ViewMax)))
     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
     let cnt = sym.Raw.[(symSlot SymRegion.ViewCnt)]
     let lim = if cnt < 0 then 0 elif cnt > SYM_VIEW_CAP then SYM_VIEW_CAP else cnt
@@ -95,11 +98,14 @@ let internViewType (sym: SymStore) (elemTy: int) : int =
         sym.Raw.[(symSlot SymRegion.ViewBase) + cnt] <- elemTy
         sym.Raw.[(symSlot SymRegion.ViewCnt)] <- cnt + 1
         (int TypeRange.ViewBase) + cnt
-    else (int TypeRange.ViewBase)
+    else
+        sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <- 1
+        sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <- 1
+        (int PrimType.Unknown)
 
 /// Intern a read-only zero-copy view type `ReadOnlyView<elemTy>` (`TY_ROVIEW_BASE + i`) and flag `@__clef_empty_i64`.
 let internRoViewType (sym: SymStore) (elemTy: int) : int =
-    ensure (fun r -> r >= 0)
+    ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.RoViewBase) && r <= (int TypeRangeMax.RoViewMax)))
     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
     let cnt = sym.Raw.[(symSlot SymRegion.RoViewCnt)]
     let lim = if cnt < 0 then 0 elif cnt > SYM_ROVIEW_CAP then SYM_ROVIEW_CAP else cnt
@@ -115,11 +121,14 @@ let internRoViewType (sym: SymStore) (elemTy: int) : int =
         sym.Raw.[(symSlot SymRegion.RoViewBase) + cnt] <- elemTy
         sym.Raw.[(symSlot SymRegion.RoViewCnt)] <- cnt + 1
         (int TypeRange.RoViewBase) + cnt
-    else (int TypeRange.RoViewBase)
+    else
+        sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <- 1
+        sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <- 1
+        (int PrimType.Unknown)
 
 /// Intern a built-in singly-linked list type `list<elemTy>` (`TY_LIST_BASE + i`) and flag `@__clef_empty_list`.
 let internListType (sym: SymStore) (elemTy: int) : int =
-    ensure (fun r -> r >= 0)
+    ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.ListBase) && r <= (int TypeRangeMax.ListMax)))
     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 1
     let cnt = sym.Raw.[(symSlot SymRegion.ListCnt)]
     let lim = if cnt < 0 then 0 elif cnt > SYM_LIST_CAP then SYM_LIST_CAP else cnt
@@ -135,7 +144,10 @@ let internListType (sym: SymStore) (elemTy: int) : int =
         sym.Raw.[(symSlot SymRegion.ListBase) + cnt] <- elemTy
         sym.Raw.[(symSlot SymRegion.ListCnt)] <- cnt + 1
         (int TypeRange.ListBase) + cnt
-    else (int TypeRange.ListBase)
+    else
+        sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <- 1
+        sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <- 1
+        (int PrimType.Unknown)
 
 /// True iff `ty` is an unresolved empty array `array<TY_UNKNOWN>` or empty list `list<TY_UNKNOWN>`.
 let isUnresolvedEmptyContainer (ty: int) (sym: SymStore) : bool =

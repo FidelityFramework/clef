@@ -248,14 +248,14 @@ let rec ccGroundTriggerTerm (nid: int) (src: int array) (tok: TokenSoA) (ast: As
                         elif kind = int NodeKind.Index && ccSameTriggerTerm ast.F1.[n].Idx a src tok ast ex 0 && ccSameTriggerTerm ast.F2.[n].Idx b src tok ast ex 0 then found <- n
                     i <- i + 1
                 if found >= 0 then found
-                elif allowNew && st.[stSlotIdx StateSlot.AstCnt] >= 0 && st.[stSlotIdx StateSlot.AstCnt] < ast.Kind.Length && (not isCall || (st.[stSlotIdx StateSlot.ExCnt] >= 0 && st.[stSlotIdx StateSlot.ExCnt] < ex.Length)) then
+                elif allowNew && astCurAstCnt ast st >= 0 && astCurAstCnt ast st < ast.Kind.Length && (not isCall || (astCurExCnt ast st >= 0 && astCurExCnt ast st < ex.Length)) then
                     if isCall then
-                        b <- st.[stSlotIdx StateSlot.ExCnt]
-                        ex.[b] <- arg
-                        st.[stSlotIdx StateSlot.ExCnt] <- b + 1
-                    let n = allocAst ast st kind a b c ast.F4.[nid].Idx ast.F5.[nid]
-                    ast.Ty.[n] <- ast.Ty.[nid]
-                    ast.Aux.[n] <- ast.Aux.[nid]
+                        b <- astAllocWorkEx ast ex st 1
+                        if b >= 0 && b < ex.Length then ex.[b] <- arg
+                    let n = if isCall && b < 0 then -1 else astAllocWorkRow ast st kind a b c ast.F4.[nid].Idx ast.F5.[nid]
+                    if n >= 0 then
+                        ast.Ty.[n] <- ast.Ty.[nid]
+                        ast.Aux.[n] <- ast.Aux.[nid]
                     n
                 else -1
 
@@ -938,7 +938,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     if pCnt >= 0 && pCnt = aCnt then
                         let nSubP : int array = Array.zeroCreate pCnt
                         let nSubA : int array = Array.zeroCreate pCnt
-                        let savedAstCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+                        let savedAstCnt = astCurAstCnt ast st
                         let mutable captureRisk = false
                         let mutable pi = 0
                         while pi < pCnt do
@@ -964,9 +964,8 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                                         if subParamH.[oi] = rh then hitOi <- oi
                                         oi <- oi + 1
                                     if hitOi >= 0 && hitOi < subArgNode.Length then
-                                        let curA = st.[(stSlotIdx StateSlot.AstCnt)]
-                                        if (curA + 1) <= ast.Kind.Length then
-                                            let tmpN = allocAst ast st (int NodeKind.Field) subArgNode.[hitOi] ast.F2.[rawArg].Idx ast.F3.[rawArg].Idx ast.F4.[rawArg].Idx ast.F5.[rawArg]
+                                        let tmpN = astAllocWorkRow ast st (int NodeKind.Field) subArgNode.[hitOi] ast.F2.[rawArg].Idx ast.F3.[rawArg].Idx ast.F4.[rawArg].Idx ast.F5.[rawArg]
+                                        if tmpN >= 0 then
                                             ast.Ty.[tmpN] <- nodeIndex (ast.Ty.[rawArg].Idx)
                                             ast.Aux.[tmpN] <- ast.Aux.[rawArg]
                                             mappedArg <- tmpN
@@ -978,7 +977,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         let evRes =
                             if captureRisk then (int ProofOutcome.Unsettled)
                             else ccEvalPredCore ast.F5.[dn] src tok ast ex sym st fEnv relEnv fMeta ccPool nSubP nSubA pCnt (depth + 1)
-                        st.[(stSlotIdx StateSlot.AstCnt)] <- savedAstCnt
+                        astSetWorkAstCnt ast st savedAstCnt
                         evRes
                     else (int ProofOutcome.Unsettled)
                 elif fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] > 0 then
@@ -1562,15 +1561,15 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     if res = (int ProofOutcome.Unsettled) && fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 then
                         let spQC = ccPoolPush ccPool fEnv relEnv fMeta
                         if spQC >= 0 then
-                            let astMark = st.[stSlotIdx StateSlot.AstCnt]
-                            let exMark = st.[stSlotIdx StateSlot.ExCnt]
+                            let astMark = astCurAstCnt ast st
+                            let exMark = astCurExCnt ast st
                             if ccMaterializeTriggered true nid src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt then
                                 fMeta.[fmSlot FMetaSlot.QFactCnt] <- 0
                                 fMeta.[fmSlot FMetaSlot.ArrBitMask] <- 0
                                 res <- ccEvalPredCore nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                             ccPoolPop ccPool spQC fEnv relEnv fMeta
-                            st.[stSlotIdx StateSlot.AstCnt] <- astMark
-                            st.[stSlotIdx StateSlot.ExCnt] <- exMark
+                            astSetWorkAstCnt ast st astMark
+                            astSetWorkExCnt ast st exMark
                 // Stage 3b: Pooled SoA e-graph + ADT beta-reduction + T2<->T3 Nelson-Oppen equality check!
                 if res = (int ProofOutcome.Unsettled) && not bothSimpleLeaves && (op = (int TokenKind.Le) || op = (int TokenKind.Lt) || op = (int TokenKind.Ge) || op = (int TokenKind.Gt)) then
                     let qv = ccCheckQuadSos leftForm rightForm op src tok ast ex fEnv fMeta subParamH subArgNode subCnt

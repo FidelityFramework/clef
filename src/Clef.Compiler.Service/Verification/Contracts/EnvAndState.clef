@@ -1412,12 +1412,12 @@ let ccHashSlice (src: int array) (off: int) (len: int) : int =
 /// source declaration and every use in the published graph keep their role.
 /// @spec-rule: rule.saturation.authority@0239, rule.saturation.identity@0239
 let ccProofReference (site: int) (token: int) (kind: NodeKind) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
-    let next = st.[stSlotIdx StateSlot.AstCnt]
+    let next = astCurAstCnt ast st
     if site < 0 || site >= next || next >= ast.Kind.Length then
         reportOblDiagAt "CCS8483 [ProofUnsettled]: proof reference storage exhausted" 0 1 (int DiagKind.ProofUnsettled) sym st
         -1
     else
-        let row = allocAst ast st (int kind) token 0 0 (int VarKind.Local) (-1)
+        let row = astAllocWorkRow ast st (int kind) token 0 0 (int VarKind.Local) (-1)
         if row < 0 || row >= ast.Kind.Length || row <> next then
             reportOblDiagAt "CCS8483 [ProofUnsettled]: invalid proof reference slot" 0 1 (int DiagKind.ProofUnsettled) sym st
             -1

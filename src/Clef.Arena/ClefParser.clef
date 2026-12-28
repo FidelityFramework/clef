@@ -1723,7 +1723,10 @@ let rec convertCompForallToFor (ast: AstSoA) (ex: int array) (st: int array) (ni
                     allocAst ast st (int NodeKind.CeYield) convPred 0 0 0 0
             // @spec-rule: rule.array-comprehension.is-array-expression@0069, rule.range.step-required@0183
             let modeFlag =
-                if ast.F5.[o] > 0 && ast.F5.[o] <= 268435455 then packForLoopStepped ast.F5.[o]
+                if ast.F5.[o] > 0 && ast.F5.[o] <= FOR_STEP_NODE_MAX then packForLoopStepped ast.F5.[o]
+                elif ast.F5.[o] > FOR_STEP_NODE_MAX then
+                    let _ = recordParseErrAst ast 0 1 (int DiagKind.SyntaxExpr) st
+                    int ForLoopMode.RangeUp
                 elif hiN >= 0 then int ForLoopMode.RangeUp
                 else int ForLoopMode.ContigIn
             ast.Kind.[o] <- toNodeKind ((int NodeKind.For))
@@ -2193,7 +2196,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                                         hiExpr <- parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
                                 else
                                     hiExpr <- e1
-                        if stepExpr > 268435454 then
+                        if stepExpr >= FOR_STEP_NODE_MAX then
                             recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SyntaxExpr) st
                         elif forAborted then
                             recordParseErrAst ast (tokStart tok abortTok) (tokLen tok abortTok) (int DiagKind.SyntaxExpr) st
@@ -2205,7 +2208,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                                 if minPrec <> PAREN_SEQUENCE_ITEM || curIsLineStart tok st then parseRec ParserMode.Block (fCol + 1) 0 src tok ast ex stk st
                                 else parseRec ParserMode.Stmt (fCol + 1) 0 src tok ast ex stk st
                             let modeFlag =
-                                if stepExpr >= 0 && stepExpr <= 268435454 then packForLoopStepped (stepExpr + 1)
+                                if stepExpr >= 0 && stepExpr < FOR_STEP_NODE_MAX then packForLoopStepped (stepExpr + 1)
                                 elif hiExpr >= 0 then int ForLoopMode.RangeUp
                                 else int ForLoopMode.ContigIn
                             let fnid = allocAst ast st (int NodeKind.For) finalVar domExpr hiExpr modeFlag body

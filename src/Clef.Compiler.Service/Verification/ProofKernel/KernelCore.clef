@@ -584,8 +584,9 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                     if bh = 0 then 0 else pkProjection ast.Values bh ".Length"
                 else 0
             | CallKind.User ->
-                if ast.F5.[o] >= 0 && ast.Aux.[o] <= -2 && ast.Pure.[o] && ast.StorageEffects.[o] = 0 then
-                    let a0N = -2 - ast.Aux.[o]
+                let pk = astPureValueKey ast o
+                if ast.F5.[o] >= 0 && pk <= -2 && ast.Pure.[o] && ast.StorageEffects.[o] = 0 then
+                    let a0N = -2 - pk
                     let a0H = pkKeyHash a0N src tok ast subParamH subArgNode subCnt (depth + 1)
                     if a0H = 0 then 0 else phgInternValue ast.Values (-15) ast.Ty.[o].Idx ast.F5.[o] a0H
                 else 0

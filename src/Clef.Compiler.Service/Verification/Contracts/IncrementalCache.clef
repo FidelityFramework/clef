@@ -749,12 +749,13 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                         let invBlk = recInvBlk sym ri
                         let invNode0 = if (int ast.Kind.[invBlk]) = (int NodeKind.Block) && ast.F2.[invBlk].Idx > 0 then ex.[ast.F1.[invBlk].Idx] else invBlk
                         let selfTok = if invNode0 >= 0 && (int ast.Kind.[invNode0]) = (int NodeKind.Invariant) then ast.F1.[invNode0].Idx else -1
-                        let savedAstCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+                        let savedAstCnt = astCurAstCnt ast st
                         if selfTok >= 0 && (savedAstCnt + 1) <= ast.Kind.Length then
-                            let selfN = allocAst ast st (int NodeKind.Var) selfTok 0 0 0 0
+                            let selfN = astAllocWorkRow ast st (int NodeKind.Var) selfTok 0 0 0 0
                             let rTy = makeTypeId TypeRange.RecBase ri
-                            ast.Ty.[selfN] <- nodeIndex (rTy)
-                            ccAssumeTypeInvForNode selfN rTy src tok ast ex sym st fEnv relEnv fMeta ccPool
+                            if selfN >= 0 then
+                                ast.Ty.[selfN] <- nodeIndex (rTy)
+                                ccAssumeTypeInvForNode selfN rTy src tok ast ex sym st fEnv relEnv fMeta ccPool
                             let selfH = pkTokenKey src tok selfTok
                             let lenBase = symSlot SymRegion.PhgLenClassBase
                             if lenBase + 68 <= sym.Raw.Length then
@@ -821,7 +822,7 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                                     let flgV = (prevMeta >>> 20) &&& 15
                                     let pureBit = if ccSoaInvIsPure sym rTy ast ex then 16777216 else 0
                                     _sRecLayout.AlignAndMeta.[lo] <- (packRecLayoutMeta akV packV tierV fCnt flgV) ||| pureBit
-                        st.[(stSlotIdx StateSlot.AstCnt)] <- savedAstCnt
+                        astSetWorkAstCnt ast st savedAstCnt
                         ccPoolPop ccPool spSoa fEnv relEnv fMeta
         ri <- ri + 1
 

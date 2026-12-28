@@ -639,6 +639,7 @@ let lspCheckOneProject (reportMissing: string -> string -> unit) (fidprojPath: s
         parseFileWithSpans (hostIsClefCorePath fidprojPath) fileSpans rtTrust dagCnt combined tok ast ex stk pSt
         checkFile combined tok ast ex sym strBuf pSt
         let userAstCnt = preparePhgAst combined tok ast ex sym pSt
+        phgFreezeStated false ast ex sym pSt
         let phgN = pSt.[(stSlotIdx StateSlot.AstCnt)] + 1
         let obsCap = if phgN > 2048 then phgN else 2048
         let ctsCap = if phgN / 2 > 1024 then phgN / 2 else 1024

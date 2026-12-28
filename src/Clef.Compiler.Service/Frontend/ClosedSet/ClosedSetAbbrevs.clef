@@ -452,7 +452,7 @@ let csRegisterAbbrev (dn: int) (ownerScope: int) (src: int array) (tok: TokenSoA
         let csStart = ast.F5.[o]
         let csCnt = ast.Aux.[o]
         let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
-        if tpStart + tpCnt > SYM_TPARAM_CAP then
+        if tpCnt > 45 || tpStart + tpCnt > SYM_TPARAM_CAP then
             csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
         let mutable ti = 0
         while ti < tpCnt && (tpStart + ti) < SYM_TPARAM_CAP do

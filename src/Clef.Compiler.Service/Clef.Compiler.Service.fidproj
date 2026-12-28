@@ -43,6 +43,7 @@ sources = [
     "Frontend/TypeChecker/DeclAndSigChecker.clef",
     "Frontend/TypeChecker/TypeInvariants.clef",
     "Frontend/TypeChecker/FileChecker.clef",
+    "Baker/FormBuilder.clef",
     "Verification/Contracts/DContContractVerifier.clef",
     "Baker/DContAndActorElaborator.clef",
     "Baker/TurnFuelInstrumentation.clef",

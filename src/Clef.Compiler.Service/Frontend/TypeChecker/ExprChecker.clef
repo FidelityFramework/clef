@@ -8909,6 +8909,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
         | NodeKind.Eager ->
             let innerN = ast.F1.[o].Idx
             let finalTy = checkExpr innerN expectedTy src tok ast ex sym strBuf st
+            ast.EagerMark.[o] <- true
             ceReplaceNodeInPlace nid innerN ast
             ty <- finalTy
         | NodeKind.CeSeqFor ->

@@ -132,7 +132,7 @@ let ccCondScanEscapes (ast: AstSoA) (sym: SymStore) (st: int array) (ccPool: CcP
             invariant (0 <= fi && fi <= fLim)
             decreases (fLim - fi)
             let fo = fi
-            let flags = _sFn.Flags.[fo]
+            let flags = symEffFnFlags sym fo
             let dn = _sFn.DeclNode.[fo]
             let external = ccOpenBoundsInputs entryFi fi flags ast dn
             let isExtOrLam = (flags &&& ((int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.JsExtern) ||| (int FnFlag.GenericTmpl))) <> 0
@@ -1382,7 +1382,7 @@ let ccAllocationFloor (ast: AstSoA) (sym: SymStore) (fnCnt: int) (entry: int) (c
                 else
                     let fi = ast.Owner.[d]
                     let fns = sym.Core.Fn
-                    if fi >= 0 && fi < fnCnt && ccOpenBoundsInputs entry fi fns.Flags.[fi] ast fns.DeclNode.[fi] then k
+                    if fi >= 0 && fi < fnCnt && ccOpenBoundsInputs entry fi (symEffFnFlags sym fi) ast fns.DeclNode.[fi] then k
                     else -1
 
 /// A direct constructor with a literal subscript cannot be named by
@@ -1562,7 +1562,7 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
         let fi = ast.Owner.[node]
         if fi >= 0 && fi < fnCnt then
             let dn = fns.DeclNode.[fi]
-            let flags = fns.Flags.[fi]
+            let flags = symEffFnFlags sym fi
             if ccOpenBoundsInputs st.[stSlotIdx StateSlot.EntryFn] fi flags ast dn then
                 w.External.[node] <- node + 1
                 w.Alternatives.[w.Count.[2]] <- node
@@ -2250,7 +2250,7 @@ let ccArenaStart (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array)
         if floor < 0 || floor > 1152921504606846975 then false
         else
             q.Position <- floor * 8
-            q.Padding <- (0 - q.Position) &&& (arenaAlignBytesOfMask ast.Aux.[root] - 1)
+            q.Padding <- (0 - q.Position) &&& (arenaAlignBytesOfMask (astEffArenaAlign ast root) - 1)
             ccArenaTerm q n (0 - q.Position) true
     else true
 
@@ -2261,7 +2261,7 @@ let ccArenaSpend (q: ArenaBalance) (w: ExtentWork) (ast: AstSoA) (ex: int array)
     let start = ast.F2.[site].Idx
     let count = ex.[start + 1]
     let stride = containerStrideBytes sym ast.Ty.[site].Idx
-    let alignment = if ast.F4.[root].Idx = int CallKind.ArenaFromArray then 8 else arenaAlignBytesOfMask ast.Aux.[root]
+    let alignment = if ast.F4.[root].Idx = int CallKind.ArenaFromArray then 8 else arenaAlignBytesOfMask (astEffArenaAlign ast root)
     let requested = if ast.F4.[site].Idx = int CallKind.ArenaAllocAligned then ccArenaNumber w ex.[start + 2] else alignment
     if requested <= 0 || requested > alignment || (requested &&& (requested - 1)) <> 0 then false
     else
@@ -2787,8 +2787,9 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
         let site = phgObs.Site.[oi].Idx - 1
         if site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.ArrBounds &&
            (ast.Kind.[site] = NodeKind.Index || ast.Kind.[site] = NodeKind.AssignIdx) then
-            ast.Extent.[site] <- -1
-            ast.BoundsConflict.[site] <- false
+            let wkB = ast.Work.[0]
+            if site < wkB.Extent.Length then wkB.Extent.[site] <- -1
+            if site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- false
             if phgObs.Status.[oi] = ObligationStatus.Pending then
                 ccExtentDemand w ast.F1.[site].Idx
                 ccExtentDemand w ast.F2.[site].Idx
@@ -2952,16 +2953,17 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
             ccCommitSliceExtent w floor ast ex phgHdr phgObs oi site
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.AxisShape then
             let owner = ast.Owner.[site]
-            if owner >= 0 && owner < st.[stSlotIdx StateSlot.FnCnt] && hasFnFlag sym.Core.Fn.Flags.[owner] FnFlag.Unreachable then
+            if owner >= 0 && owner < st.[stSlotIdx StateSlot.FnCnt] && symFnIsUnreachable sym owner then
                 phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.AxisShape ObligationStatus.Static
             else phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.AxisShape ObligationStatus.Pending
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.ArrBounds && phgObs.Status.[oi] = ObligationStatus.Pending &&
            (ast.Kind.[site] = NodeKind.Index || ast.Kind.[site] = NodeKind.AssignIdx) then
+            let wkB = ast.Work.[0]
             let a = ast.F1.[site].Idx
             let cyclic = a >= 0 && a < n && w.Need.[a] > 0 && floor.[a] >= 0
             let extent = if cyclic then floor.[a] elif a >= 0 && a < n then w.Size.[a] else -1
             if cyclic || (a >= 0 && a < n && w.Need.[a] = 0 && extent >= 0 && w.Stable.[a] <> 0) then
-                if not cyclic && not w.Minimum.[a] then ast.Extent.[site] <- w.Size.[a]
+                if not cyclic && not w.Minimum.[a] && site < wkB.Extent.Length then wkB.Extent.[site] <- w.Size.[a]
                 let inference = if cyclic then PhgInference.RecursiveExtent elif w.Minimum.[a] then PhgInference.MinimumExtent else PhgInference.Extent
                 phgRecord sym.Journal inference site a ast.F2.[site].Idx extent
                 let idx = ast.F2.[site].Idx
@@ -2973,12 +2975,12 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                         elif value <= -3 && w.Signed.[-3 - value] < 0 then -3 - value
                         else -1
                     if negative >= 0 && phgObs.IndexSign.[oi] <> 1 then
-                        ast.BoundsConflict.[site] <- true
+                        if site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- true
                         phgRecord sym.Journal PhgInference.BoundsConflict site idx extent w.Signed.[negative]
                     elif value >= 0 && value < extent && w.Stable.[idx] <> 0 && changed = -2 then
                         phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.ExtentDischarge oi site idx extent value
                     elif value >= extent || changed >= extent || extent = 0 then
-                        ast.BoundsConflict.[site] <- true
+                        if site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- true
                         phgRecord sym.Journal PhgInference.BoundsConflict site idx extent (if changed >= extent then changed else value)
                     elif w.Mask.[idx] >= 0 && w.Mask.[idx] < extent then
                         phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.MaskDischarge oi site idx extent w.Mask.[idx]
@@ -2992,18 +2994,18 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                         elif fromEnd > 0 && fromEnd <= extent then
                             phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.FromEndDischarge oi site idx extent fromEnd
                         else
-                            ast.BoundsConflict.[site] <- true
+                            if site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- true
                             phgRecord sym.Journal PhgInference.ExtentUnsettled site idx extent (if w.Unsettled.[idx] >= 0 then w.Unsettled.[idx] else idx)
             elif a >= 0 && a < n && (floor.[a] <= -3 || w.External.[a] > 0 || (w.Need.[a] = 0 && w.Size.[a] >= 0 && w.Stable.[a] = 0)) then
                 let idx = ast.F2.[site].Idx
-                ast.BoundsConflict.[site] <- true
+                if site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- true
                 phgRecord sym.Journal PhgInference.ExternalExtent site a idx (-1)
                 let origin = if floor.[a] <= -3 then -3 - floor.[a] elif w.External.[a] > 0 then w.External.[a] - 1 else a
                 phgRecord sym.Journal PhgInference.ExtentUnsettled site idx (-1) origin
             else
                 let coverage = ccCallerFieldBounds w site src tok ast ex sym
                 if coverage > 0 then phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.ArrBounds ObligationStatus.Static
-                elif coverage < 0 then ast.BoundsConflict.[site] <- true
+                elif coverage < 0 && site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- true
         elif site >= 0 && site < n && (phgObs.Kind.[oi] = ObligationKind.DivNonZero || phgObs.Kind.[oi] = ObligationKind.BitwiseBounds) &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ast.Kind.[site] = NodeKind.Binop then
             let d = ast.F3.[site].Idx
@@ -3059,7 +3061,7 @@ let ccRejectExtentConflicts (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: i
     while i < phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] do
         let site = phgObs.Site.[i].Idx - 1
         if site >= 0 && site < ast.Kind.Length && phgObs.Kind.[i] = ObligationKind.ArrBounds &&
-           phgObs.Status.[i] = ObligationStatus.Pending && ast.BoundsConflict.[site] then
+           phgObs.Status.[i] = ObligationStatus.Pending && site < ast.Work.[0].BoundsConflict.Length && ast.Work.[0].BoundsConflict.[site] then
             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: a required array index has an unresolved out-of-bounds input" tok ast site (int DiagKind.ProofUnsettled) PROOF_INDEX_UNSETTLED sym st
         elif site >= 0 && site < ast.Kind.Length && phgSliceSite ast site &&
              phgObs.Kind.[i] = ObligationKind.ArrBounds && phgObs.Status.[i] <> ObligationStatus.Static then
@@ -3189,14 +3191,14 @@ let ccAssumeMatchCallEnsure (scrutN: int) (patN: int) (src: int array) (tok: Tok
                     let callerSubP = ex.[ast.F2.[patN].Idx]
                     if callerSubP >= 0 && (int ast.Kind.[callerSubP]) = (int NodeKind.PatVar) && ast.F4.[callerSubP].Idx = int PatVarKind.Bind && ast.F1.[callerSubP].Idx >= 0 then
                         let callerVarTok = ast.F1.[callerSubP].Idx
-                        let callerVarNode = allocAst ast st (int NodeKind.Var) callerVarTok 0 0 0 0
+                        let callerVarNode = astAllocWorkRow ast st (int NodeKind.Var) callerVarTok 0 0 0 0
                         let pStart = _sFn.ParamStart.[cfo]
                         let pCnt = _sFn.ParamCnt.[cfo]
                         let aStart = phgValueArgs ast callN
                         let aCnt = ast.F3.[callN].Idx
                         // Never substitute the present value of mutable storage
                         // for an argument evaluated at the earlier call.
-                        let mutable stable = pCnt = aCnt
+                        let mutable stable = callerVarNode >= 0 && pCnt = aCnt
                         let mutable ai = 0
                         while stable && ai < aCnt do
                             stable <- ccTransparentGuard ex.[aStart + ai] ast true

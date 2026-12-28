@@ -602,33 +602,31 @@ let rec ccValidateCheckReqLetHygiene
 
 let ccAnfAllocAst (k: int) (a1: int) (a2: int) (a3: int) (a4: int) (a5: int) (ty: int) (aux: int) (ast: AstSoA) (st: int array) (budget: int array) : int =
     require (budget.Length >= 1)
-    let curN = st.[(stSlotIdx StateSlot.AstCnt)]
-    if budget.[0] <= 0 || curN < 0 || (curN + 1) > ast.Kind.Length then
+    if budget.[0] <= 0 then
         budget.[0] <- -1
         -1
     else
-        budget.[0] <- budget.[0] - 1
-        st.[(stSlotIdx StateSlot.AstCnt)] <- curN + 1
-        let o = curN
-        ast.Kind.[o] <- toNodeKind (k)
-        ast.F1.[o] <- nodeIndex (a1)
-        ast.F2.[o] <- nodeIndex (a2)
-        ast.F3.[o] <- nodeIndex (a3)
-        ast.F4.[o] <- nodeIndex (a4)
-        ast.F5.[o] <- a5
-        ast.Ty.[o] <- nodeIndex (ty)
-        ast.Aux.[o] <- aux
-        curN
+        let row = astAllocWorkRow ast st k a1 a2 a3 a4 a5
+        if row < 0 then
+            budget.[0] <- -1
+            -1
+        else
+            budget.[0] <- budget.[0] - 1
+            ast.Ty.[row] <- nodeIndex (ty)
+            ast.Aux.[row] <- aux
+            row
 
-let ccAnfAllocEx (cnt: int) (ex: int array) (st: int array) (budget: int array) : int =
-    require (budget.Length >= 1 && cnt >= 0)
-    let curE = st.[(stSlotIdx StateSlot.ExCnt)]
-    if budget.[0] < 0 || curE < 0 || curE + cnt > ex.Length then
+let ccAnfAllocEx (cnt: int) (ast: AstSoA) (ex: int array) (st: int array) (budget: int array) : int =
+    require (budget.Length >= 1)
+    if budget.[0] < 0 || cnt < 0 then
         budget.[0] <- -1
         -1
     else
-        st.[(stSlotIdx StateSlot.ExCnt)] <- curE + cnt
-        curE
+        let curE = astAllocWorkEx ast ex st cnt
+        if curE < 0 then
+            budget.[0] <- -1
+            -1
+        else curE
 
 let rec ccExprNeedsAnf (nid: int) (rlTbl: ReqLetTrackSoA) (rlCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length && rlCnt >= 0 && rlCnt <= rlTbl.Head.NameH.Length)
@@ -796,8 +794,8 @@ let rec ccAnfUnfoldExpr
                                 let arity = ast.F2.[declN].Idx
                                 if arity > 0 && tIdx >= 0 && tIdx < arity then
                                     let uRhs = ccAnfUnfoldExpr rhsN envH envSynth envCnt rlTbl rlHit src tok ast ex sym st synthCtr budget (depth + 1)
-                                    let sStart = ccAnfAllocEx arity ex st budget
-                                    let blkStart = ccAnfAllocEx 2 ex st budget
+                                    let sStart = ccAnfAllocEx arity ast ex st budget
+                                    let blkStart = ccAnfAllocEx 2 ast ex st budget
                                     if sStart < 0 || blkStart < 0 || uRhs < 0 then -1
                                     else
                                         let mutable si = 0
@@ -898,7 +896,7 @@ let rec ccAnfUnfoldExpr
                     if uBody < 0 then -1
                     elif aCnt = 0 then uBody
                     else
-                        let blkS = ccAnfAllocEx (aCnt + 1) ex st budget
+                        let blkS = ccAnfAllocEx (aCnt + 1) ast ex st budget
                         if blkS < 0 then -1
                         else
                             let mutable bi = 0
@@ -911,7 +909,7 @@ let rec ccAnfUnfoldExpr
                             ccAnfAllocAst (int NodeKind.Block) blkS (aCnt + 1) 0 0 0 ty 0 ast st budget
             else
                 let uCallee = if ck = (int CallKind.User) then ast.F1.[o].Idx else ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
-                let newAS = if aCnt > 0 then ccAnfAllocEx aCnt ex st budget else 0
+                let newAS = if aCnt > 0 then ccAnfAllocEx aCnt ast ex st budget else 0
                 if aCnt > 0 && newAS < 0 then -1
                 else
                     let mutable ai = 0
@@ -968,7 +966,7 @@ let rec ccAnfUnfoldExpr
                     let arity = ast.F2.[sn].Idx
                     let uRhs = ccAnfUnfoldExpr ast.F3.[sn].Idx bEnvH bEnvS bEnvCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
                     if uRhs >= 0 && arity > 0 then
-                        let sStart = ccAnfAllocEx arity ex st budget
+                        let sStart = ccAnfAllocEx arity ast ex st budget
                         if sStart >= 0 then
                             let mutable ti = 0
                             while ti < arity do
@@ -998,7 +996,7 @@ let rec ccAnfUnfoldExpr
             elif outCnt = 1 then outStmts.[0]
             elif outCnt = 0 then ccAnfAllocAst (int NodeKind.Unit) 0 0 0 0 0 (int PrimType.Unit) 0 ast st budget
             else
-                let outS = ccAnfAllocEx outCnt ex st budget
+                let outS = ccAnfAllocEx outCnt ast ex st budget
                 if outS < 0 then -1
                 else
                     let mutable oi = 0
@@ -1038,7 +1036,7 @@ let rec ccAnfUnfoldExpr
         | NodeKind.Tuple | NodeKind.ArrLit ->
             let eS = ast.F1.[o].Idx
             let eC = if ast.F2.[o].Idx > 0 then ast.F2.[o].Idx else 0
-            let newS = if eC > 0 then ccAnfAllocEx eC ex st budget else 0
+            let newS = if eC > 0 then ccAnfAllocEx eC ast ex st budget else 0
             if eC > 0 && newS < 0 then -1
             else
                 let mutable i = 0
@@ -1052,7 +1050,7 @@ let rec ccAnfUnfoldExpr
             let uBase = if ast.F1.[o].Idx >= 0 then ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1) else -1
             let fS = ast.F2.[o].Idx
             let fC = if ast.F3.[o].Idx > 0 then ast.F3.[o].Idx else 0
-            let newFS = if fC > 0 then ccAnfAllocEx (fC * 2) ex st budget else 0
+            let newFS = if fC > 0 then ccAnfAllocEx (fC * 2) ast ex st budget else 0
             if fC > 0 && newFS < 0 then -1
             else
                 let mutable i = 0
@@ -1067,7 +1065,7 @@ let rec ccAnfUnfoldExpr
             let uScr = ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
             let aS = ast.F2.[o].Idx
             let aC = if ast.F3.[o].Idx > 0 then ast.F3.[o].Idx else 0
-            let newAS = if aC > 0 then ccAnfAllocEx aC ex st budget else 0
+            let newAS = if aC > 0 then ccAnfAllocEx aC ast ex st budget else 0
             if aC > 0 && newAS < 0 then -1
             else
                 let mutable i = 0
@@ -1167,7 +1165,7 @@ let rec ccAnfWalkFn
                     let budget : int array = Array.zeroCreate 1
                     // No artificial node cap: the only budget is the physical AST arena headroom (acyclic `require let`
                     // chains are well-founded via `rlCnt := rlHit`; recursive callee inlining is bounded by the depth guard).
-                    let astUsed = st.[(stSlotIdx StateSlot.AstCnt)]
+                    let astUsed = astCurAstCnt ast st
                     budget.[0] <- (if astUsed >= 0 && astUsed < ast.Kind.Length then ast.Kind.Length - astUsed else 0)
                     let emptyH : int array = Array.zeroCreate 1
                     let unfoldedN = ccAnfUnfoldExpr predN emptyH emptyH 0 rlTbl curRl src tok ast ex sym st synthCtr budget 0

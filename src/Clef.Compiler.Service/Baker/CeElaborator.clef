@@ -241,18 +241,25 @@ let ceLookupArrTy (sym: SymStore) (elemTy: int) : int =
     else internArrType sym elemTy
 
 let ceLookupOptTy (sym: SymStore) (st: int array) (elemTy: int) : int =
+    ensure fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.OptBase) && r < (int TypeRange.ResBase))
     let et = if elemTy = (int PrimType.Unknown) then (int PrimType.Int) else elemTy
     let cnt = st.[(stSlotIdx StateSlot.OptCnt)]
+    let lim = if cnt < 0 then 0 elif cnt > SYM_OPT_CAP then SYM_OPT_CAP else cnt
     let mutable i = 0
     let mutable found = -1
-    while i < cnt && found < 0 do
+    while i < lim && found < 0 do
+        invariant (0 <= i && i <= lim && -1 <= found && found < lim)
+        decreases (lim - i)
         if sym.Raw.[(symSlot SymRegion.OptBase) + i] = et then found <- i
         i <- i + 1
-    if found >= 0 then (int TypeRange.OptBase) + found
-    else
+    if found >= 0 && found < SYM_OPT_CAP then (int TypeRange.OptBase) + found
+    elif cnt >= 0 && cnt < SYM_OPT_CAP then
         sym.Raw.[(symSlot SymRegion.OptBase) + cnt] <- et
         st.[(stSlotIdx StateSlot.OptCnt)] <- cnt + 1
         (int TypeRange.OptBase) + cnt
+    else
+        csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+        (int PrimType.Unknown)
 
 let ceLookupResTy (sym: SymStore) (st: int array) (okTy: int) (errTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || r >= (int TypeRange.ResBase))
@@ -293,9 +300,9 @@ let ceLookupTupTyArr (sym: SymStore) (st: int array) (arity: int) (elems: int ar
         let cnt = st.[(stSlotIdx StateSlot.TupCnt)]
         let mutable i = 0
         let mutable found = -1
-        while i < cnt && i < 1000 && found < 0 do
-            invariant (0 <= i && i <= 1000 && -1 <= found && found < 1000)
-            decreases (1000 - i)
+        while i < cnt && i < SYM_TUP_CAP && found < 0 do
+            invariant (0 <= i && i <= SYM_TUP_CAP && -1 <= found && found < SYM_TUP_CAP)
+            decreases (SYM_TUP_CAP - i)
             let o = i
             let oFlag = int (toTupleKind _sTup.Kind.[o])
             if _sTup.Arity.[o] = arity && oFlag = stFlag && _sTup.E0.[o] = t0 && _sTup.E1.[o] = t1 && (arity < 3 || _sTup.E2.[o] = t2) && (arity < 4 || _sTup.E3.[o] = t3) then
@@ -315,7 +322,7 @@ let ceLookupTupTyArr (sym: SymStore) (st: int array) (arity: int) (elems: int ar
                         if eq then found <- i
             i <- i + 1
         if found >= 0 then (int TypeRange.TupBase) + found
-        elif cnt < 0 || cnt >= 1000 then
+        elif cnt < 0 || cnt >= SYM_TUP_CAP then
             csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
             (int PrimType.Unknown)
         else

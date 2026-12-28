@@ -2496,7 +2496,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                         outB.[outOff + abSlot ArithBoundSlot.BaseH] <- fv.EqBase.[cIdx]
                         outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- fv.EqOff.[cIdx]
                 // Also merge symbolic pure 1-arg user call assumptions (e.g. `if Set.count s > 0 then Set.minElement s`).
-                if callCk = (int CallKind.User) && ast.F5.[o] >= 0 && ast.Aux.[o] <= -2 then
+                if callCk = (int CallKind.User) && ast.F5.[o] >= 0 && astPureValueKey ast o <= -2 then
                     let khU = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
                     if khU <> 0 then
                         if outB.[outOff + abSlot ArithBoundSlot.BaseH] = 0 then
@@ -3904,9 +3904,8 @@ let rec ccClonePredWithSub (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                     if argN < 0 || argN >= ast.Kind.Length then -1
                     elif (int ast.Kind.[argN]) = (int NodeKind.Var) then
                         // Materialize a permanent `NodeKind.Var` node in case `argN` is a temporarily flipped `NodeKind.Let`.
-                        let curA = st.[(stSlotIdx StateSlot.AstCnt)]
-                        if curA >= 0 && (curA + 1) <= ast.Kind.Length then
-                            let freshN = allocAst ast st (int NodeKind.Var) ast.F1.[argN].Idx 0 0 0 0
+                        let freshN = astAllocWorkRow ast st (int NodeKind.Var) ast.F1.[argN].Idx 0 0 0 0
+                        if freshN >= 0 then
                             ast.Ty.[freshN] <- nodeIndex (ast.Ty.[argN].Idx)
                             ast.Aux.[freshN] <- 0
                             freshN
@@ -3916,9 +3915,8 @@ let rec ccClonePredWithSub (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
             let cInn = ccClonePredWithSub ast.F2.[nid].Idx src tok ast ex st subParamH subArgNode subCnt (depth + 1)
             if cInn < 0 then -1
             else
-                let curA = st.[(stSlotIdx StateSlot.AstCnt)]
-                if curA >= 0 && (curA + 1) <= ast.Kind.Length then
-                    let fn = allocAst ast st (int NodeKind.Unary) ast.F1.[nid].Idx cInn ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                let fn = astAllocWorkRow ast st (int NodeKind.Unary) ast.F1.[nid].Idx cInn ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                if fn >= 0 then
                     ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
                     ast.Aux.[fn] <- ast.Aux.[nid]
                     fn
@@ -3930,9 +3928,8 @@ let rec ccClonePredWithSub (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                 let cR = ccClonePredWithSub ast.F3.[nid].Idx src tok ast ex st subParamH subArgNode subCnt (depth + 1)
                 if cR < 0 then -1
                 else
-                    let curA = st.[(stSlotIdx StateSlot.AstCnt)]
-                    if curA >= 0 && (curA + 1) <= ast.Kind.Length then
-                        let fn = allocAst ast st (int NodeKind.Binop) ast.F1.[nid].Idx cL cR ast.F4.[nid].Idx ast.F5.[nid]
+                    let fn = astAllocWorkRow ast st (int NodeKind.Binop) ast.F1.[nid].Idx cL cR ast.F4.[nid].Idx ast.F5.[nid]
+                    if fn >= 0 then
                         ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
                         ast.Aux.[fn] <- ast.Aux.[nid]
                         fn
@@ -3941,9 +3938,8 @@ let rec ccClonePredWithSub (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
             let cObj = ccClonePredWithSub ast.F1.[nid].Idx src tok ast ex st subParamH subArgNode subCnt (depth + 1)
             if cObj < 0 then -1
             else
-                let curA = st.[(stSlotIdx StateSlot.AstCnt)]
-                if curA >= 0 && (curA + 1) <= ast.Kind.Length then
-                    let fn = allocAst ast st (int ast.Kind.[nid]) cObj ast.F2.[nid].Idx ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                let fn = astAllocWorkRow ast st (int ast.Kind.[nid]) cObj ast.F2.[nid].Idx ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                if fn >= 0 then
                     ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
                     ast.Aux.[fn] <- ast.Aux.[nid]
                     fn
@@ -3955,13 +3951,44 @@ let rec ccClonePredWithSub (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                 let cIdx = ccClonePredWithSub ast.F2.[nid].Idx src tok ast ex st subParamH subArgNode subCnt (depth + 1)
                 if cIdx < 0 then -1
                 else
-                    let curA = st.[(stSlotIdx StateSlot.AstCnt)]
-                    if curA >= 0 && (curA + 1) <= ast.Kind.Length then
-                        let fn = allocAst ast st (int NodeKind.Index) cArr cIdx ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                    let fn = astAllocWorkRow ast st (int NodeKind.Index) cArr cIdx ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                    if fn >= 0 then
                         ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
                         ast.Aux.[fn] <- ast.Aux.[nid]
                         fn
                     else -1
+        | NodeKind.EnumCast ->
+            let cInn = ccClonePredWithSub ast.F3.[nid].Idx src tok ast ex st subParamH subArgNode subCnt (depth + 1)
+            if cInn < 0 then -1
+            else
+                let fn = astAllocWorkRow ast st (int NodeKind.EnumCast) ast.F1.[nid].Idx ast.F2.[nid].Idx cInn ast.F4.[nid].Idx ast.F5.[nid]
+                if fn >= 0 then
+                    ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                    ast.Aux.[fn] <- ast.Aux.[nid]
+                    fn
+                else -1
+        | NodeKind.TyAnnot ->
+            let cInn = ccClonePredWithSub ast.F1.[nid].Idx src tok ast ex st subParamH subArgNode subCnt (depth + 1)
+            if cInn < 0 then -1
+            else
+                let fn = astAllocWorkRow ast st (int NodeKind.TyAnnot) cInn ast.F2.[nid].Idx ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                if fn >= 0 then
+                    ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                    ast.Aux.[fn] <- ast.Aux.[nid]
+                    fn
+                else -1
+        | NodeKind.Call ->
+            if ast.F4.[nid].Idx = (int CallKind.CastInt) && ast.F5.[nid] >= 0 then
+                let cInn = ccClonePredWithSub ast.F5.[nid] src tok ast ex st subParamH subArgNode subCnt (depth + 1)
+                if cInn < 0 then -1
+                else
+                    let fn = astAllocWorkRow ast st (int NodeKind.Call) ast.F1.[nid].Idx ast.F2.[nid].Idx ast.F3.[nid].Idx ast.F4.[nid].Idx cInn
+                    if fn >= 0 then
+                        ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                        ast.Aux.[fn] <- ast.Aux.[nid]
+                        fn
+                    else -1
+            else -1
         | _ -> -1
 
 /// Only a translation by a literal has the same free storage as the binder.
@@ -4642,7 +4669,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                     if pCnt >= 0 && pCnt = aCnt then
                         let nSubP : int array = Array.zeroCreate pCnt
                         let nSubA : int array = Array.zeroCreate pCnt
-                        let savedAstCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+                        let savedAstCnt = astCurAstCnt ast st
                         let mutable captureRisk = false
                         let mutable pi = 0
                         while pi < pCnt do
@@ -4669,9 +4696,8 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                                         if subParamH.[oi] = rh then hitOi <- oi
                                         oi <- oi + 1
                                     if hitOi >= 0 && hitOi < subArgNode.Length then
-                                        let curA = st.[(stSlotIdx StateSlot.AstCnt)]
-                                        if (curA + 1) <= ast.Kind.Length then
-                                            let tmpN = allocAst ast st (int NodeKind.Field) subArgNode.[hitOi] ast.F2.[rawArg].Idx ast.F3.[rawArg].Idx ast.F4.[rawArg].Idx ast.F5.[rawArg]
+                                        let tmpN = astAllocWorkRow ast st (int NodeKind.Field) subArgNode.[hitOi] ast.F2.[rawArg].Idx ast.F3.[rawArg].Idx ast.F4.[rawArg].Idx ast.F5.[rawArg]
+                                        if tmpN >= 0 then
                                             ast.Ty.[tmpN] <- nodeIndex (ast.Ty.[rawArg].Idx)
                                             ast.Aux.[tmpN] <- ast.Aux.[rawArg]
                                             mappedArg <- tmpN
@@ -4684,7 +4710,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                         if not captureRisk then
                             ccAssumePred (if guard then guardN else ast.F5.[dn]) truth src tok ast ex sym st fEnv relEnv fMeta nSubP nSubA pCnt (depth + 1)
                         if fEnv.Raw.[(feSlot FeRegion.OrCnt)] = orCntBefore then
-                            st.[(stSlotIdx StateSlot.AstCnt)] <- savedAstCnt
+                            astSetWorkAstCnt ast st savedAstCnt
             | _ -> ()
         | NodeKind.Binop ->
             let rawOp = ast.F1.[o].Idx
