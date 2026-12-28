@@ -1829,6 +1829,45 @@ let ccParseFloatScaledNode (o: int) (src: int array) (tok: TokenSoA) (ast: AstSo
             true
         else false
 
+let fePairDirectlyDisjoint (relEnv: RelEnvStore) (h1: int) (h2: int) : bool =
+    require (relEnv.Raw.Length >= REL_ENV_LEN)
+    if h1 = 0 || h2 = 0 || h1 = h2 then false
+    else
+        let rDisj = relEnv.Disj
+        let rawCnt = relEnv.Raw.[relSlot RelRegion.DisjCnt]
+        let cnt = ccClampCnt rawCnt (feTblCap relEnv.DisjTbl)
+        let mutable hit = false
+        let mutable i = 0
+        while i < cnt && not hit do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            let a = rDisj.H1.[i]
+            let b = rDisj.H2.[i]
+            if (a = h1 && b = h2) || (a = h2 && b = h1) then hit <- true
+            i <- i + 1
+        hit
+
+let ccIsFreshAllocRhs (rhs: int) (ast: AstSoA) : bool =
+    if rhs < 0 || rhs >= ast.Kind.Length then false
+    else
+        let rk = ast.Kind.[rhs]
+        if rk = NodeKind.ArrLit || rk = NodeKind.ArrComp then true
+        elif rk = NodeKind.Call then
+            let ck = ast.F4.[rhs].Idx
+            ck = int CallKind.ArrZero || ck = int CallKind.ArrCreate || ck = int CallKind.ArrInit ||
+            ck = int CallKind.ArrCopy || ck = int CallKind.ArrSlice || ck = int CallKind.ArrTake ||
+            ck = int CallKind.ArrSkip || ck = int CallKind.ArrFilter || ck = int CallKind.ArrMap ||
+            ck = int CallKind.ViewToArray
+        else false
+
+let ccWrittenLocalFreshAlloc (nid: int) (fi: int) (ast: AstSoA) : bool =
+    if nid < 0 || nid >= ast.Kind.Length || ast.Kind.[nid] <> NodeKind.Var then false
+    else
+        let decl = ast.Definition.[nid].Idx - 1
+        if decl < 0 || decl >= ast.Kind.Length || ast.Kind.[decl] <> NodeKind.Let then false
+        else
+            ast.F2.[decl].Idx = 0 && ast.Owner.[decl] = fi && ccIsFreshAllocRhs ast.F4.[decl].Idx ast
+
 /// @spec-rule: rule.index.required@0062
 let rec ccIsFloatExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0)
@@ -3617,18 +3656,24 @@ let ccEgStoreArrayWrite (arrN: int) (arrH: int) (idxN: int) (valN: int) (src: in
                                 // The old class may include both the written name and other
                                 // binders. Equal values do not establish disjoint storage.
                                 if egCore.Kind.[ai2] = int EgNodeKind.Var && egFind relEnv ai2 = oldArrRoot && ai2 <> arrNode then
-                                    if hasVarGens then aliasedUnknown <- true
-                                    else
-                                        let sk = egFreshSkolem relEnv
-                                        if sk < 0 || not (feSetArrEgId fEnv egCore.Sym.[ai2] sk) then aliasedUnknown <- true
+                                    let vH = egCore.Sym.[ai2]
+                                    if vH <> arrEgH && not (ccArraysDisjoint fEnv arrH vH || fePairDirectlyDisjoint relEnv arrH vH) then
+                                        if hasVarGens then aliasedUnknown <- true
+                                        else
+                                            let sk = egFreshSkolem relEnv
+                                            if sk < 0 || not (feSetArrEgId fEnv vH sk) then aliasedUnknown <- true
                                 if egCore.Kind.[ai2] = (int EgNodeKind.Index) then
                                     let oBase = egCore.Arg0.[ai2]
                                     if egFind relEnv oBase <> oldArrRoot then
-                                        if not hasVarGens && egCore.Kind.[oBase] = (int EgNodeKind.Var) then
+                                        if egCore.Kind.[oBase] = (int EgNodeKind.Var) then
                                             let oH = egCore.Sym.[oBase]
-                                            if oH <> 0 && oH <> arrEgH then
+                                            if oH = arrEgH || (oH <> 0 && (ccArraysDisjoint fEnv arrH oH || fePairDirectlyDisjoint relEnv arrH oH)) then
+                                                ()
+                                            elif not hasVarGens && oH <> 0 then
                                                 let skO = egFreshSkolem relEnv
                                                 if skO < 0 || not (feSetArrEgId fEnv oH skO) then aliasedUnknown <- true
+                                            else
+                                                aliasedUnknown <- true
                                         else
                                             aliasedUnknown <- true
                                 ai2 <- ai2 + 1
@@ -3774,9 +3819,10 @@ let rec ccScanLocalWriteEff (nid: int) (fi: int) (src: int array) (tok: TokenSoA
                 ccScanLocalWriteEff ast.F1.[o].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
                 ccScanLocalWriteEff ast.F3.[o].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
             | NodeKind.AssignIdx ->
-                fnEff.[fi] <- fnEff.[fi] ||| 1
-                if not (ccWrittenFormal ast.F1.[o].Idx fi ast ex sym) then
-                    fnEff.[fi] <- fnEff.[fi] ||| 8
+                if not (ccWrittenLocalFreshAlloc ast.F1.[o].Idx fi ast) then
+                    fnEff.[fi] <- fnEff.[fi] ||| 1
+                    if not (ccWrittenFormal ast.F1.[o].Idx fi ast ex sym) then
+                        fnEff.[fi] <- fnEff.[fi] ||| 8
                 ccScanLocalWriteEff ast.F1.[o].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
                 ccScanLocalWriteEff ast.F2.[o].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
                 ccScanLocalWriteEff ast.F3.[o].Idx fi src tok ast ex sym fnEff summary fnLim (depth + 1)
@@ -3970,26 +4016,35 @@ let ccComputeFnWriteEffects (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
                           changed <- true
                       else
                           if (curE &&& 1) <> 0 then
-                              if (fnEff.[cr] &&& 1) = 0 then
-                                  fnEff.[cr] <- fnEff.[cr] ||| 1
-                                  changed <- true
                               if (curE &&& 8) <> 0 then
-                                  if (fnEff.[cr] &&& 8) = 0 then
-                                      fnEff.[cr] <- fnEff.[cr] ||| 8
+                                  if (fnEff.[cr] &&& 9) <> 9 then
+                                      fnEff.[cr] <- fnEff.[cr] ||| 9
                                       changed <- true
-                              elif (fnEff.[cr] &&& 8) = 0 then
+                              elif (fnEff.[cr] &&& 9) <> 9 then
                                   let mutable pi = 0
                                   let mutable matched = false
+                                  let mutable writesFormal = false
                                   let mutable unknown = ast.Kind.[site] <> NodeKind.Call
                                   while pi < _sFn.ParamCnt.[ce] && not unknown do
                                       if phgParamWritten sym.Writes.Current sym ex ce pi then
                                           matched <- true
-                                          if pi >= ast.F3.[site].Idx || not (ccWrittenFormal ex.[ast.F2.[site].Idx + pi] cr ast ex sym) then
+                                          if pi >= ast.F3.[site].Idx then
                                               unknown <- true
+                                          else
+                                              let argN = ex.[ast.F2.[site].Idx + pi]
+                                              if ccWrittenFormal argN cr ast ex sym then
+                                                  writesFormal <- true
+                                              elif not (ccWrittenLocalFreshAlloc argN cr ast) then
+                                                  unknown <- true
                                       pi <- pi + 1
                                   if unknown || not matched then
-                                      fnEff.[cr] <- fnEff.[cr] ||| 8
-                                      changed <- true
+                                      if (fnEff.[cr] &&& 9) <> 9 then
+                                          fnEff.[cr] <- fnEff.[cr] ||| 9
+                                          changed <- true
+                                  elif writesFormal then
+                                      if (fnEff.[cr] &&& 1) = 0 then
+                                          fnEff.[cr] <- fnEff.[cr] ||| 1
+                                          changed <- true
                           if (curE &&& 2) <> 0 && (fnEff.[cr] &&& 4) = 0 then
                               let mutable fk = 0
                               while fk < summary.Count.[ce] && (fnEff.[cr] &&& 4) = 0 do

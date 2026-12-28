@@ -575,6 +575,31 @@ let rec ccCarrierConflict (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             a.[0] = 1 && a.[2] = 1 && a.[1] = a.[3] && b.[0] = 1 && b.[2] = 1 && b.[1] = b.[3] &&
             ccIntegerOverflows op false a.[1] b.[1]
 
+/// A fresh immutable local allocation cannot alias any contiguous incoming parameter
+/// of its enclosing function, even when the local allocation escapes by return or record.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
+let ccMarkFreshAllocDisjointFromParams (vh: int) (ownerNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (relEnv: RelEnvStore) : unit =
+    require (relEnv.Raw.Length >= REL_ENV_LEN)
+    if vh <> 0 && ownerNid > 0 && ownerNid <= ast.Kind.Length then
+        let dn = ownerNid - 1
+        let dk = int ast.Kind.[dn]
+        if dk = int NodeKind.DeclFn || dk = int NodeKind.Lambda then
+            let pStart = if dk = int NodeKind.Lambda then ast.F1.[dn].Idx else ast.F2.[dn].Idx
+            let pCnt = if dk = int NodeKind.Lambda then ast.F2.[dn].Idx else ast.F3.[dn].Idx
+            let mutable pi = 0
+            while pi < pCnt do
+                invariant (0 <= pi)
+                decreases (pCnt - pi)
+                if pStart + pi >= 0 && pStart + pi < ex.Length then
+                    let pn = ex.[pStart + pi]
+                    if pn >= 0 && pn < ast.Kind.Length && ast.Kind.[pn] = NodeKind.Param && pn < ast.Ty.Length && isContiguousTy ast.Ty.[pn].Idx then
+                        let pTok = ast.F1.[pn].Idx
+                        if pTok >= 0 then
+                            let pH = pkTokenKey src tok pTok
+                            if pH <> 0 && pH <> vh then
+                                feAddDisjointPair relEnv vh pH
+                pi <- pi + 1
+
 let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int array) (ensCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
@@ -1829,6 +1854,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     fQb.HiOff.[qiM] <- 0
                                     fQb.Arr2H.[qiM] <- 0
                                     fQb.Flags.[qiM] <- outMB.[abSlot ArithBoundSlot.Neq0]
+                if isMut = 0 && ccIsFreshAllocRhs rhsN ast then
+                    ccMarkFreshAllocDisjointFromParams vh ownerNid src tok ast ex relEnv
                 // Propagate refined HOF `ensure fun r -> P` onto bound local variable `vh` (`let y = f v`)!
                 if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && ast.F4.[rhsN].Idx = (int CallKind.FnIndirect) then
                     let calN = ast.F1.[rhsN].Idx
