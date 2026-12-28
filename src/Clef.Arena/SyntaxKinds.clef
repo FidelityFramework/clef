@@ -268,27 +268,31 @@ let recordParseErrAst (ast: AstSoA) (off: int) (len: int) (codeId: int) (st: int
     else -1
 
 let recordTypeDiagAux (off: int) (len: int) (codeId: int) (aux: int) (sym: SymStore) (st: int array) : unit =
-    let _sDiag = sym.Ext.Diag
     let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
-    if cnt >= 0 && cnt < SYM_DIAG_CAP then
-        let o = cnt
-        _sDiag.Off.[o] <- if off >= 0 then off else 0
-        _sDiag.Len.[o] <- if len > 0 then len else 1
-        _sDiag.CodeId.[o] <- codeId
-        _sDiag.Aux.[o] <- aux
-        st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
+    if cnt >= 0 then
+        symEnsureDiagCap sym (cnt + 1)
+        let _sDiag = sym.Ext.Diag
+        if cnt < _sDiag.Off.Length then
+            let o = cnt
+            _sDiag.Off.[o] <- if off >= 0 then off else 0
+            _sDiag.Len.[o] <- if len > 0 then len else 1
+            _sDiag.CodeId.[o] <- codeId
+            _sDiag.Aux.[o] <- aux
+            st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
 
 let recordTypeDiag (off: int) (len: int) (codeId: int) (sym: SymStore) (st: int array) : unit =
     recordTypeDiagAux off len codeId 0 sym st
 
 let recordWarnDiag (off: int) (len: int) (codeId: int) (aux: int) (sym: SymStore) (st: int array) : unit =
-    let _sDiag = sym.Ext.Diag
     let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
-    if cnt >= 0 && cnt < SYM_DIAG_CAP then
-        let o = cnt
-        _sDiag.Off.[o] <- if off >= 0 then off else 0
-        _sDiag.Len.[o] <- if len > 0 then len else 1
-        _sDiag.CodeId.[o] <- codeId
-        _sDiag.Aux.[o] <- aux
-        st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
+    if cnt >= 0 then
+        symEnsureDiagCap sym (cnt + 1)
+        let _sDiag = sym.Ext.Diag
+        if cnt < _sDiag.Off.Length then
+            let o = cnt
+            _sDiag.Off.[o] <- if off >= 0 then off else 0
+            _sDiag.Len.[o] <- if len > 0 then len else 1
+            _sDiag.CodeId.[o] <- codeId
+            _sDiag.Aux.[o] <- aux
+            st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1

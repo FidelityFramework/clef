@@ -338,7 +338,7 @@ let ccPoolOwnerSlot (idx: int) : int =
     int CcPoolRegion.OwnerStackBase + idx
 
 let ccPoolCondPremIdx (fi: int) (pi: int) : int =
-    require (fi >= 0 && fi < COND_FN_CAP && pi >= 0 && pi < COND_PREM_PER_FN)
+    require (fi >= 0 && fi < COND_FN_INIT && pi >= 0 && pi < COND_PREM_PER_FN)
     ensure fun r -> r >= int CcPoolRegion.CondPrems && r + COND_PREM_STRIDE <= CC_POOL_LEN
     int CcPoolRegion.CondPrems + fi * (COND_PREM_PER_FN * COND_PREM_STRIDE) + pi * COND_PREM_STRIDE
 
@@ -349,9 +349,9 @@ prove rel_lia_scratch_layout =
 prove cc_pool_cond_layout_slots =
     ensure (
         int CcPoolRegion.CondCurFn + 4 = int CcPoolRegion.CondFnMeta
-        && int CcPoolRegion.CondFnMeta + COND_FN_CAP * COND_FN_META_STRIDE = int CcPoolRegion.CondPrems
-        && int CcPoolRegion.CondPrems + COND_FN_CAP * COND_PREM_PER_FN * COND_PREM_STRIDE = int CcPoolRegion.CondObLink
-        && int CcPoolRegion.CondObLink + COND_OB_CAP = int CcPoolRegion.CondEdges
+        && int CcPoolRegion.CondFnMeta + COND_FN_INIT * COND_FN_META_STRIDE = int CcPoolRegion.CondPrems
+        && int CcPoolRegion.CondPrems + COND_FN_INIT * COND_PREM_PER_FN * COND_PREM_STRIDE = int CcPoolRegion.CondObLink
+        && int CcPoolRegion.CondObLink + COND_OB_INIT = int CcPoolRegion.CondEdges
         && int CcPoolRegion.CondEdges + COND_EDGE_CAP * COND_EDGE_STRIDE = int CcPoolRegion.CondCache
         && int CcPoolRegion.CondCache + CC_INC_FN_CAP * COND_CACHE_STRIDE = int CcPoolRegion.CondEdgeCacheCnt
         && int CcPoolRegion.CondEdgeCacheCnt + 4 = int CcPoolRegion.CondEdgeCache
@@ -360,10 +360,10 @@ prove cc_pool_cond_layout_slots =
         && int CcPoolRegion.OwnerStackBase + CC_OWNER_STACK_CAP <= CC_POOL_LEN
     )
 prove cc_theorem_page_width =
-    ensure (THM_CAP = (1 <<< 12))
+    ensure (THM_PAGE_SIZE = (1 <<< 12))
 
 prove cc_pool_layout_slots =
-    ensure (REL_ENV_LEN >= EG_TOTAL_LEN && CC_POOL_FENV_LEN = 16 && int FeRegion.EgEnabled + 1 = int FeRegion.OrCnt && int FeRegion.OrCnt < CC_POOL_FENV_LEN && int CcPoolRegion.StackTop + 1 = int CcPoolRegion.SlabTop && int CcPoolRegion.SlabTop < int CcPoolRegion.ThmHdr && int CcPoolRegion.ThmHdr + 2 = int CcPoolRegion.SatCnt && int CcPoolRegion.ThmHdr + 3 = int CcPoolRegion.SatMask && int CcPoolRegion.ThmHdr + 4 = int CcPoolRegion.ThmBase && (int CcPoolRegion.ThmBase &&& 3) = 0 && int CcPoolRegion.ThmBase + THM_STRIDE * THM_CAP = int CcPoolRegion.RwCnt && int CcPoolRegion.RwCnt + 4 = int CcPoolRegion.RwBase && (int CcPoolRegion.RwBase &&& 3) = 0 && int CcPoolRegion.RwBase + EG_RW_CAP * EG_RW_STRIDE = int CcPoolRegion.AutoCnt && int CcPoolRegion.AutoCnt + 4 = int CcPoolRegion.AutoBase)
+    ensure (REL_ENV_LEN >= EG_TOTAL_LEN && CC_POOL_FENV_LEN = 16 && int FeRegion.EgEnabled + 1 = int FeRegion.OrCnt && int FeRegion.OrCnt < CC_POOL_FENV_LEN && int CcPoolRegion.StackTop + 1 = int CcPoolRegion.SlabTop && int CcPoolRegion.SlabTop < int CcPoolRegion.ThmHdr && int CcPoolRegion.ThmHdr + 2 = int CcPoolRegion.SatCnt && int CcPoolRegion.ThmHdr + 3 = int CcPoolRegion.SatMask && int CcPoolRegion.ThmHdr + 4 = int CcPoolRegion.ThmBase && (int CcPoolRegion.ThmBase &&& 3) = 0 && int CcPoolRegion.ThmBase + THM_STRIDE * THM_PAGE_SIZE = int CcPoolRegion.RwCnt && int CcPoolRegion.RwCnt + 4 = int CcPoolRegion.RwBase && (int CcPoolRegion.RwBase &&& 3) = 0 && int CcPoolRegion.RwBase + EG_RW_CAP * EG_RW_STRIDE = int CcPoolRegion.AutoCnt && int CcPoolRegion.AutoCnt + 4 = int CcPoolRegion.AutoBase)
 // Compact `FEnvStore.Raw` scalar header: 10 dense, distinct slots `0..9` inside `CC_POOL_FENV_LEN` (discharged statically; 0 runtime MLIR ops).
 prove fe_layout_slots_a =
     ensure (int FeRegion.BmEqCnt = 0 && int FeRegion.BmEqCnt + 1 = int FeRegion.FldCnt && int FeRegion.FldCnt + 1 = int FeRegion.Ovf && int FeRegion.Ovf + 1 = int FeRegion.FreshCnt && int FeRegion.FreshCnt + 1 = int FeRegion.IdxCnt && int FeRegion.IdxCnt + 1 = int FeRegion.ArrEgCnt)
@@ -606,15 +606,15 @@ type CondFnMetaSoA : struct(alignment = CacheLine) = {
 
 let ccCondFnMetaSoaOfPool (ccPool: int array) : CondFnMetaSoA =
     require (ccPool.Length >= CC_POOL_LEN)
-    ensure fun r -> r.PremCnt.Length = COND_FN_CAP
-    let c0 = View.slice ((int CcPoolRegion.CondFnMeta) + 0 * COND_FN_CAP) ((int CcPoolRegion.CondFnMeta) + 1 * COND_FN_CAP - 1) ccPool
-    let c1 = View.slice ((int CcPoolRegion.CondFnMeta) + 1 * COND_FN_CAP) ((int CcPoolRegion.CondFnMeta) + 2 * COND_FN_CAP - 1) ccPool
-    let c2 = View.slice ((int CcPoolRegion.CondFnMeta) + 2 * COND_FN_CAP) ((int CcPoolRegion.CondFnMeta) + 3 * COND_FN_CAP - 1) ccPool
-    let c3 = View.slice ((int CcPoolRegion.CondFnMeta) + 3 * COND_FN_CAP) ((int CcPoolRegion.CondFnMeta) + 4 * COND_FN_CAP - 1) ccPool
-    let c4 = View.slice ((int CcPoolRegion.CondFnMeta) + 4 * COND_FN_CAP) ((int CcPoolRegion.CondFnMeta) + 5 * COND_FN_CAP - 1) ccPool
-    let c5 = View.slice ((int CcPoolRegion.CondFnMeta) + 5 * COND_FN_CAP) ((int CcPoolRegion.CondFnMeta) + 6 * COND_FN_CAP - 1) ccPool
-    let c6 = View.slice ((int CcPoolRegion.CondFnMeta) + 6 * COND_FN_CAP) ((int CcPoolRegion.CondFnMeta) + 7 * COND_FN_CAP - 1) ccPool
-    let c7 = View.slice ((int CcPoolRegion.CondFnMeta) + 7 * COND_FN_CAP) ((int CcPoolRegion.CondFnMeta) + 8 * COND_FN_CAP - 1) ccPool
+    ensure fun r -> r.PremCnt.Length = COND_FN_INIT
+    let c0 = View.slice ((int CcPoolRegion.CondFnMeta) + 0 * COND_FN_INIT) ((int CcPoolRegion.CondFnMeta) + 1 * COND_FN_INIT - 1) ccPool
+    let c1 = View.slice ((int CcPoolRegion.CondFnMeta) + 1 * COND_FN_INIT) ((int CcPoolRegion.CondFnMeta) + 2 * COND_FN_INIT - 1) ccPool
+    let c2 = View.slice ((int CcPoolRegion.CondFnMeta) + 2 * COND_FN_INIT) ((int CcPoolRegion.CondFnMeta) + 3 * COND_FN_INIT - 1) ccPool
+    let c3 = View.slice ((int CcPoolRegion.CondFnMeta) + 3 * COND_FN_INIT) ((int CcPoolRegion.CondFnMeta) + 4 * COND_FN_INIT - 1) ccPool
+    let c4 = View.slice ((int CcPoolRegion.CondFnMeta) + 4 * COND_FN_INIT) ((int CcPoolRegion.CondFnMeta) + 5 * COND_FN_INIT - 1) ccPool
+    let c5 = View.slice ((int CcPoolRegion.CondFnMeta) + 5 * COND_FN_INIT) ((int CcPoolRegion.CondFnMeta) + 6 * COND_FN_INIT - 1) ccPool
+    let c6 = View.slice ((int CcPoolRegion.CondFnMeta) + 6 * COND_FN_INIT) ((int CcPoolRegion.CondFnMeta) + 7 * COND_FN_INIT - 1) ccPool
+    let c7 = View.slice ((int CcPoolRegion.CondFnMeta) + 7 * COND_FN_INIT) ((int CcPoolRegion.CondFnMeta) + 8 * COND_FN_INIT - 1) ccPool
     { PremCnt = c0; CovLeafCnt = c1; ModeShift = c2; ClosedCallCnt = c3; DischargedCallCnt = c4; FirstFailSite = c5; FirstFailPrem = c6; Flags = c7 }
 
 let literal COND_PREM_TOT = 16384
@@ -665,15 +665,15 @@ let ccCondEdgeSoaOfPool (ccPool: int array) : CondEdgeSoA =
 /// Project the pooled `PhgTheoremSoA` (`8` disjoint `CacheLine`-aligned columns) out of `ccPool.[CcPoolRegion.ThmBase..]`.
 let ccThmSoaOfPool (ccPool: int array) : PhgTheoremSoA =
     require (ccPool.Length >= CC_POOL_LEN)
-    ensure fun r -> r.Id.Length = THM_CAP
-    let c0 = View.slice (int CcPoolRegion.ThmBase) ((int CcPoolRegion.ThmBase) + THM_CAP - 1) ccPool
-    let c1 = View.slice ((int CcPoolRegion.ThmBase) + THM_CAP) ((int CcPoolRegion.ThmBase) + 2 * THM_CAP - 1) ccPool
-    let c2 = View.slice ((int CcPoolRegion.ThmBase) + 2 * THM_CAP) ((int CcPoolRegion.ThmBase) + 3 * THM_CAP - 1) ccPool
-    let c3 = View.slice ((int CcPoolRegion.ThmBase) + 3 * THM_CAP) ((int CcPoolRegion.ThmBase) + 4 * THM_CAP - 1) ccPool
-    let c4 = View.slice ((int CcPoolRegion.ThmBase) + 4 * THM_CAP) ((int CcPoolRegion.ThmBase) + 5 * THM_CAP - 1) ccPool
-    let c5 = View.slice ((int CcPoolRegion.ThmBase) + 5 * THM_CAP) ((int CcPoolRegion.ThmBase) + 6 * THM_CAP - 1) ccPool
-    let c6 = View.slice ((int CcPoolRegion.ThmBase) + 6 * THM_CAP) ((int CcPoolRegion.ThmBase) + 7 * THM_CAP - 1) ccPool
-    let c7 = View.slice ((int CcPoolRegion.ThmBase) + 7 * THM_CAP) ((int CcPoolRegion.ThmBase) + 8 * THM_CAP - 1) ccPool
+    ensure fun r -> r.Id.Length = THM_PAGE_SIZE
+    let c0 = View.slice (int CcPoolRegion.ThmBase) ((int CcPoolRegion.ThmBase) + THM_PAGE_SIZE - 1) ccPool
+    let c1 = View.slice ((int CcPoolRegion.ThmBase) + THM_PAGE_SIZE) ((int CcPoolRegion.ThmBase) + 2 * THM_PAGE_SIZE - 1) ccPool
+    let c2 = View.slice ((int CcPoolRegion.ThmBase) + 2 * THM_PAGE_SIZE) ((int CcPoolRegion.ThmBase) + 3 * THM_PAGE_SIZE - 1) ccPool
+    let c3 = View.slice ((int CcPoolRegion.ThmBase) + 3 * THM_PAGE_SIZE) ((int CcPoolRegion.ThmBase) + 4 * THM_PAGE_SIZE - 1) ccPool
+    let c4 = View.slice ((int CcPoolRegion.ThmBase) + 4 * THM_PAGE_SIZE) ((int CcPoolRegion.ThmBase) + 5 * THM_PAGE_SIZE - 1) ccPool
+    let c5 = View.slice ((int CcPoolRegion.ThmBase) + 5 * THM_PAGE_SIZE) ((int CcPoolRegion.ThmBase) + 6 * THM_PAGE_SIZE - 1) ccPool
+    let c6 = View.slice ((int CcPoolRegion.ThmBase) + 6 * THM_PAGE_SIZE) ((int CcPoolRegion.ThmBase) + 7 * THM_PAGE_SIZE - 1) ccPool
+    let c7 = View.slice ((int CcPoolRegion.ThmBase) + 7 * THM_PAGE_SIZE) ((int CcPoolRegion.ThmBase) + 8 * THM_PAGE_SIZE - 1) ccPool
     { Id = c0; PremiseFp = c1; BodyFp = c2; Verdict = c3; Kind = c4; Owner = c5; Flags = c6; Hits = c7 }
 
 /// Slice the sole column of a 1-column `VmSoaTable` ONCE (the reservation never moves, so growth needs no re-slice).
@@ -821,7 +821,7 @@ let ccPoolStoreCreate () : CcPoolStore =
       Thm = { Pages = Array.create 1 (ccThmSoaOfPool raw) }
       Rw = Array.create 1 { Head = (ccRwSoaOfPool raw).Head; Keys = Array.create EG_RW_CAP { Hashes = Array.zeroCreate 0 } }
       Auto = Array.create 1 (ccAutoSoaOfPool raw)
-      Conditions = Array.create 1 { Meta = ccCondFnMetaSoaOfPool raw; Rows = Array.create COND_FN_CAP (ccCondPremSoaOfPool raw); Edges = ccCondEdgeSoaOfPool raw; Links = Array.zeroCreate COND_OB_CAP }
+      Conditions = Array.create 1 { Meta = ccCondFnMetaSoaOfPool raw; Rows = Array.create COND_FN_INIT (ccCondPremSoaOfPool raw); Edges = ccCondEdgeSoaOfPool raw; Links = Array.zeroCreate COND_OB_INIT }
       FrameTbl = frameTbl
       OwnerTbl = ownerTbl
       Owners = ccVmSoleCol ownerTbl VM_VSPACE_STD
@@ -3317,8 +3317,8 @@ let feDropAllFlds (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : u
 /// Record type borrowed by a `byref`/`outref` argument type `aty`, or `-1` when `aty` is not a reference to a record.
 let ccRefTargetRecTy (aty: int) (sym: SymStore) : int =
     let inner =
-        if aty >= (int TypeRange.ByRefBase) && aty <= (int TypeRangeMax.ByRefMax) then sym.Raw.[(symSlot SymRegion.ByRefBase) + (aty - (int TypeRange.ByRefBase))]
-        elif aty >= (int TypeRange.OutRefBase) && aty <= (int TypeRangeMax.OutRefMax) then sym.Raw.[(symSlot SymRegion.OutRefBase) + (aty - (int TypeRange.OutRefBase))]
+        if aty >= (int TypeRange.ByRefBase) && aty <= (int TypeRangeMax.ByRefMax) then sym.Aux.ByRef.[aty - (int TypeRange.ByRefBase)]
+        elif aty >= (int TypeRange.OutRefBase) && aty <= (int TypeRangeMax.OutRefMax) then sym.Aux.OutRef.[aty - (int TypeRange.OutRefBase)]
         else -1
     if inner >= (int TypeRange.RecBase) && inner < (int TypeRange.DuBase) then inner else -1
 
@@ -3450,8 +3450,8 @@ let ccFnBodyNode (fi: int) (ast: AstSoA) (sym: SymStore) : int =
     let fo = fi
     let dn = _sFn.DeclNode.[fo]
     if (_sFn.Flags.[fo] &&& 1) <> 0 then
-        if fi >= 0 && fi < SYM_FN_CAP then
-            let ec = sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi]
+        if fi >= 0 && fi < _sFn.ExternCt.Length then
+            let ec = _sFn.ExternCt.[fi]
             if ec > 0 then ec - 1 else -1
         else -1
     elif dn < 0 then -1
@@ -4459,7 +4459,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                     ccHavocReachableCells sym cfi fEnv relEnv fMeta ccPool
                     let cfo = cfi
                     let lamId = _sFn.Aux.[cfo]
-                    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                    if lamId >= 0 && lamId < _sLamMeta.CapStart.Length then
                         let mo = lamId
                         let capStart = _sLamMeta.CapStart.[mo]
                         let capCnt = _sLamMeta.CapCnt.[mo]

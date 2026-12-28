@@ -1360,25 +1360,25 @@ let ccVerifyAllTypeInvariants (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                 checkClause invBlk
             ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- prevSup
     let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
-    let recLim = if recCnt < 0 then 0 elif recCnt > SYM_REC_INV_CAP then SYM_REC_INV_CAP else recCnt
+    let recLim = if recCnt < 0 then 0 elif recCnt > _sRec.Inv.Length then _sRec.Inv.Length else recCnt
     let mutable ri = 0
     while ri < recLim do
         invariant (0 <= ri && ri <= recLim)
         decreases (recLim - ri)
         let invBlkR = recInvBlk sym ri
-        if invBlkR >= 0 then
+        if invBlkR >= 0 && ri < TYPE_RANGE_STRIDE then
             let ro = ri
             let declPosR = if ro < _sRec.NameOff.Length then _sRec.NameOff.[ro] else 0
             verifyOneInvBlk invBlkR (makeTypeId TypeRange.RecBase ri) declPosR
         ri <- ri + 1
     let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
-    let duLim = if duCnt < 0 then 0 elif duCnt > SYM_DU_INV_CAP then SYM_DU_INV_CAP else duCnt
+    let duLim = if duCnt < 0 then 0 elif duCnt > _sDu.Inv.Length then _sDu.Inv.Length else duCnt
     let mutable di = 0
     while di < duLim do
         invariant (0 <= di && di <= duLim)
         decreases (duLim - di)
         let invBlkD = duInvBlk sym di
-        if invBlkD >= 0 then
+        if invBlkD >= 0 && di < TYPE_RANGE_STRIDE then
             let doo = di
             let declPosD = if doo < _sDu.NameOff.Length then _sDu.NameOff.[doo] else 0
             verifyOneInvBlk invBlkD (makeTypeId TypeRange.DuBase di) declPosD
@@ -1785,7 +1785,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                         feAddLo fEnv fMeta pLenH 0
                     elif isEnumTy pTy then
                         let pei = pTy - (int TypeRange.EnumBase)
-                        if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && pei < SYM_ENUM_CAP then
+                        if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && pei < sym.Ext.Enum.NameOff.Length then
                             enumCarrierEnvelope sym pei pEnvB
                             feAddLo fEnv fMeta ph pEnvB.[ivSlot IntervalSlot.Lo]
                             feAddHi fEnv fMeta ph pEnvB.[ivSlot IntervalSlot.Hi]
@@ -1851,6 +1851,10 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                 let _ = ccRegisterAutoLemma fi ast.F2.[reqList.[0]].Idx ast.F2.[ensList.[0]].Idx pStart src tok ast ex ccPool
                 ()
             ccFlushSat ccPool fEnv relEnv
+            if (fi &&& 127) = 127 then
+                ccPoolStoreTrim ccPool
+                fEnvStoreTrim fEnv
+                relEnvStoreTrim relEnv
         fi <- fi + 1
     if st.[(stSlotIdx StateSlot.SigCnt)] > 0 then
         ccCheckSignatureSubtyping src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool

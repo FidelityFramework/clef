@@ -15,7 +15,18 @@ open Clef.Arena.SyntaxKinds
 // =========================================================================
 
 let literal DIR_COND_MAX_DEPTH = 32
-let literal DIR_ERR_CAP = 64
+
+type DirErrBuf =
+    { mutable Off: int array
+      mutable Len: int array
+      mutable Code: int array
+      mutable Cnt: int }
+
+let dirErrBufCreate () : DirErrBuf =
+    { Off = symInitIntCol 16
+      Len = symInitIntCol 16
+      Code = symInitIntCol 16
+      Cnt = 0 }
 
 let dirIsIdentStart (c: int) : bool =
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95
@@ -50,14 +61,20 @@ let dirSliceToString (src: int array) (off: int) (len: int) : string =
             i <- i + 1
         String.fromBytes buf
 
-let dirRecordErr (off: int) (len: int) (code: int) (errOff: int array) (errLen: int array) (errCode: int array) (errCnt: int array) : unit =
-    require (errCnt.Length >= 1 && errOff.Length = errLen.Length && errOff.Length = errCode.Length)
-    let c = errCnt.[0]
-    if c >= 0 && c < errOff.Length then
-        errOff.[c] <- if off >= 0 then off else 0
-        errLen.[c] <- if len > 0 then len else 1
-        errCode.[c] <- code
-        errCnt.[0] <- c + 1
+let dirRecordErr (off: int) (len: int) (code: int) (errs: DirErrBuf) : unit =
+    let c = errs.Cnt
+    if c >= 0 then
+        if c >= errs.Off.Length || c >= errs.Len.Length || c >= errs.Code.Length then
+            let cur = errs.Off.Length
+            let nextCap = if cur < 16 then 16 elif c + 1 > cur * 2 then c + 1 else cur * 2
+            errs.Off <- symGrowIntColAll errs.Off nextCap
+            errs.Len <- symGrowIntColAll errs.Len nextCap
+            errs.Code <- symGrowIntColAll errs.Code nextCap
+        if c < errs.Off.Length && c < errs.Len.Length && c < errs.Code.Length then
+            errs.Off.[c] <- if off >= 0 then off else 0
+            errs.Len.[c] <- if len > 0 then len else 1
+            errs.Code.[c] <- code
+            errs.Cnt <- c + 1
 
 /// Check compilation symbol status: `2` = defined (`true`), `1` = declared in `known_defines` (`false`), `0` = undeclared (`CLEF2010`).
 /// @spec-rule: rule.compilation-symbol.builtins@0221, rule.directive.conditional.declared-symbol@0221
@@ -352,16 +369,18 @@ let dirProcessLineDir (dir: DirState) (src: int array) (fileIdx: int) (physLine:
                 mappedName <- dirSliceToString src sStart (sEnd - sStart)
         if dir.LineCnt.Length >= 1 then
             let lc = dir.LineCnt.[0]
-            if lc >= 0 && lc < dir.LineFileIdx.Length && lc < dir.LinePhys.Length && lc < dir.LineLog.Length && lc < dir.LineName.Length then
-                dir.LineFileIdx.[lc] <- fileIdx
-                dir.LinePhys.[lc] <- physLine + 1
-                dir.LineLog.[lc] <- lineVal
-                dir.LineName.[lc] <- mappedName
-                dir.LineCnt.[0] <- lc + 1
+            if lc >= 0 then
+                dirEnsureLineCap dir (lc + 1)
+                if lc < dir.LineFileIdx.Length && lc < dir.LinePhys.Length && lc < dir.LineLog.Length && lc < dir.LineName.Length then
+                    dir.LineFileIdx.[lc] <- fileIdx
+                    dir.LinePhys.[lc] <- physLine + 1
+                    dir.LineLog.[lc] <- lineVal
+                    dir.LineName.[lc] <- mappedName
+                    dir.LineCnt.[0] <- lc + 1
         dirBlankLine src ls lineEnd
 
-let dirProcessNoWarnDir (dir: DirState) (src: int array) (fileIdx: int) (ls: int) (pHash: int) (kwEnd: int) (lineEnd: int) (le: int) (errOff: int array) (errLen: int array) (errCode: int array) (errCnt: int array) : unit =
-    require (0 <= ls && ls <= pHash && pHash < lineEnd && ls <= kwEnd && kwEnd <= lineEnd && lineEnd <= src.Length && errCnt.Length >= 1 && errOff.Length = errLen.Length && errOff.Length = errCode.Length)
+let dirProcessNoWarnDir (dir: DirState) (src: int array) (fileIdx: int) (ls: int) (pHash: int) (kwEnd: int) (lineEnd: int) (le: int) (errs: DirErrBuf) : unit =
+    require (0 <= ls && ls <= pHash && pHash < lineEnd && ls <= kwEnd && kwEnd <= lineEnd && lineEnd <= src.Length)
     let mutable ap = dirSkipSpaces src kwEnd lineEnd
     let mutable argCntNw = 0
     while ap < lineEnd && not (src.[ap] = 47 && ap + 1 < lineEnd && src.[ap + 1] = 47) do
@@ -373,27 +392,29 @@ let dirProcessNoWarnDir (dir: DirState) (src: int array) (fileIdx: int) (ls: int
             argCntNw <- argCntNw + 1
             let dk = dirParseNoWarnArg src aStart (aEnd - aStart)
             if dk < 0 then
-                dirRecordErr aStart (aEnd - aStart) (int DiagKind.InvalidNoWarn) errOff errLen errCode errCnt
+                dirRecordErr aStart (aEnd - aStart) (int DiagKind.InvalidNoWarn) errs
             elif dir.NoWarnCnt.Length >= 1 then
                 let nc = dir.NoWarnCnt.[0]
-                if nc >= 0 && nc < dir.NoWarnFileIdx.Length && nc < dir.NoWarnOff.Length && nc < dir.NoWarnDiagId.Length then
-                    dir.NoWarnFileIdx.[nc] <- fileIdx
-                    dir.NoWarnOff.[nc] <- le
-                    dir.NoWarnDiagId.[nc] <- dk
-                    dir.NoWarnCnt.[0] <- nc + 1
+                if nc >= 0 then
+                    dirEnsureNoWarnCap dir (nc + 1)
+                    if nc < dir.NoWarnFileIdx.Length && nc < dir.NoWarnOff.Length && nc < dir.NoWarnDiagId.Length then
+                        dir.NoWarnFileIdx.[nc] <- fileIdx
+                        dir.NoWarnOff.[nc] <- le
+                        dir.NoWarnDiagId.[nc] <- dk
+                        dir.NoWarnCnt.[0] <- nc + 1
         let afterTok = if aEnd > aStart then aEnd else aStart + 1
         let nextAp = dirSkipSpaces src afterTok lineEnd
         ap <- nextAp
     if argCntNw = 0 then
-        dirRecordErr pHash 7 (int DiagKind.InvalidNoWarn) errOff errLen errCode errCnt
+        dirRecordErr pHash 7 (int DiagKind.InvalidNoWarn) errs
     dirBlankLine src ls lineEnd
 
 /// Byte-preserving per-file preprocessor for `#if`/`#else`/`#endif`, `#line`, and `#nowarn` directives.
 /// Blanked directive and discarded-branch lines are overwritten with ASCII spaces (`0x20`), preserving `\n`/`\r` and all byte offsets.
 /// @spec-rule: rule.directive.conditional.keeps-one-branch@0021, rule.directive.conditional.discarded-text@0021, rule.directive.conditional.alone-on-line@0021, rule.directive.conditional.balanced@0221, rule.directive.conditional.declared-symbol@0221, rule.directive.conditional.eval@0221, rule.directive.line.applies-to-next-line@0021, rule.directive.nowarn.code-forms@0236, rule.directive.nowarn.warnings-only@0236
 /// @spec-diag: CLEF2001@0021, CLEF2010@0221, CLEF2011@0221, CLEF2012@0236
-let preprocessFileDirectives (src: int array) (fileIdx: int) (fileStart: int) (fileEnd: int) (dir: DirState) (defs: string array) (defCnt: int) (knowns: string array) (knownCnt: int) (errOff: int array) (errLen: int array) (errCode: int array) (errCnt: int array) : unit =
-    require (fileStart >= 0 && fileEnd >= fileStart && fileEnd <= src.Length && defCnt >= 0 && defCnt <= defs.Length && knownCnt >= 0 && knownCnt <= knowns.Length && errCnt.Length >= 1 && errOff.Length = errLen.Length && errOff.Length = errCode.Length)
+let preprocessFileDirectives (src: int array) (fileIdx: int) (fileStart: int) (fileEnd: int) (dir: DirState) (defs: string array) (defCnt: int) (knowns: string array) (knownCnt: int) (errs: DirErrBuf) : unit =
+    require (fileStart >= 0 && fileEnd >= fileStart && fileEnd <= src.Length && defCnt >= 0 && defCnt <= defs.Length && knownCnt >= 0 && knownCnt <= knowns.Length)
     if dirBufHasHash src fileStart fileEnd then
         let stParentAct : int array = Array.zeroCreate DIR_COND_MAX_DEPTH
         let stTaken : int array = Array.zeroCreate DIR_COND_MAX_DEPTH
@@ -434,10 +455,10 @@ let preprocessFileDirectives (src: int array) (fileIdx: int) (fileStart: int) (f
                     let afterP = if evalState.[0] >= 0 && evalState.[0] <= lineEnd then evalState.[0] else lineEnd
                     let trailingOk = dirRestIsTrivia src afterP lineEnd
                     if evalState.[2] >= 0 then
-                        dirRecordErr evalState.[2] evalState.[3] (int DiagKind.CompSymbolUndeclared) errOff errLen errCode errCnt
+                        dirRecordErr evalState.[2] evalState.[3] (int DiagKind.CompSymbolUndeclared) errs
                     elif evalState.[1] >= 0 || not trailingOk then
                         let badOff = if evalState.[1] >= 0 then evalState.[1] else dirSkipSpaces src afterP lineEnd
-                        dirRecordErr badOff 1 (int DiagKind.DirectiveNotAlone) errOff errLen errCode errCnt
+                        dirRecordErr badOff 1 (int DiagKind.DirectiveNotAlone) errs
                     if sp < DIR_COND_MAX_DEPTH then
                         stParentAct.[sp] <- curAct
                         let effCond = if curAct <> 0 && condV then 1 else 0
@@ -448,17 +469,17 @@ let preprocessFileDirectives (src: int array) (fileIdx: int) (fileStart: int) (f
                         sp <- sp + 1
                         curAct <- effCond
                     else
-                        dirRecordErr pHash 3 (int DiagKind.DirectiveUnbalanced) errOff errLen errCode errCnt
+                        dirRecordErr pHash 3 (int DiagKind.DirectiveUnbalanced) errs
                     dirBlankLine src ls lineEnd
                 elif kwLen = 4 && src.[kwStart] = 101 && src.[kwStart + 1] = 108 && src.[kwStart + 2] = 115 && src.[kwStart + 3] = 101 then
                     // #else
                     if not (dirRestIsTrivia src kwEnd lineEnd) then
                         let badOff = dirSkipSpaces src kwEnd lineEnd
-                        dirRecordErr badOff 1 (int DiagKind.DirectiveNotAlone) errOff errLen errCode errCnt
+                        dirRecordErr badOff 1 (int DiagKind.DirectiveNotAlone) errs
                     if sp <= 0 then
-                        dirRecordErr pHash 5 (int DiagKind.DirectiveUnbalanced) errOff errLen errCode errCnt
+                        dirRecordErr pHash 5 (int DiagKind.DirectiveUnbalanced) errs
                     elif stSawElse.[sp - 1] <> 0 then
-                        dirRecordErr pHash 5 (int DiagKind.DirectiveUnbalanced) errOff errLen errCode errCnt
+                        dirRecordErr pHash 5 (int DiagKind.DirectiveUnbalanced) errs
                     else
                         stSawElse.[sp - 1] <- 1
                         curAct <- if stParentAct.[sp - 1] <> 0 && stTaken.[sp - 1] = 0 then 1 else 0
@@ -467,9 +488,9 @@ let preprocessFileDirectives (src: int array) (fileIdx: int) (fileStart: int) (f
                     // #endif
                     if not (dirRestIsTrivia src kwEnd lineEnd) then
                         let badOff = dirSkipSpaces src kwEnd lineEnd
-                        dirRecordErr badOff 1 (int DiagKind.DirectiveNotAlone) errOff errLen errCode errCnt
+                        dirRecordErr badOff 1 (int DiagKind.DirectiveNotAlone) errs
                     if sp <= 0 then
-                        dirRecordErr pHash 6 (int DiagKind.DirectiveUnbalanced) errOff errLen errCode errCnt
+                        dirRecordErr pHash 6 (int DiagKind.DirectiveUnbalanced) errs
                     else
                         sp <- sp - 1
                         curAct <- stParentAct.[sp]
@@ -482,14 +503,14 @@ let preprocessFileDirectives (src: int array) (fileIdx: int) (fileStart: int) (f
                     dirProcessLineDir dir src fileIdx physLine ls kwEnd lineEnd
                 elif kwLen = 6 && src.[kwStart] = 110 && src.[kwStart + 1] = 111 && src.[kwStart + 2] = 119 && src.[kwStart + 3] = 97 && src.[kwStart + 4] = 114 && src.[kwStart + 5] = 110 then
                     // #nowarn <arg1> [<arg2> ...]
-                    dirProcessNoWarnDir dir src fileIdx ls pHash kwEnd lineEnd le errOff errLen errCode errCnt
+                    dirProcessNoWarnDir dir src fileIdx ls pHash kwEnd lineEnd le errs
             else
                 if curAct = 0 then
                     dirBlankLine src ls lineEnd
                 else
                     let midBad = dirFindMidLineCond src ls lineEnd
                     if midBad >= 0 then
-                        dirRecordErr midBad 1 (int DiagKind.DirectiveNotAlone) errOff errLen errCode errCnt
+                        dirRecordErr midBad 1 (int DiagKind.DirectiveNotAlone) errs
             if le < fileEnd && src.[le] = 10 then
                 pos <- le + 1
                 physLine <- physLine + 1
@@ -499,7 +520,7 @@ let preprocessFileDirectives (src: int array) (fileIdx: int) (fileStart: int) (f
             invariant (0 <= sp && sp <= DIR_COND_MAX_DEPTH)
             decreases sp
             sp <- sp - 1
-            dirRecordErr stIfOff.[sp] stIfLen.[sp] (int DiagKind.DirectiveUnbalanced) errOff errLen errCode errCnt
+            dirRecordErr stIfOff.[sp] stIfLen.[sp] (int DiagKind.DirectiveUnbalanced) errs
 
 let dirFindFileIdx (dir: DirState) (off: int) : int =
     let fc0 = dir.FileCnt.[0]

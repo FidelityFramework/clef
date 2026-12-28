@@ -118,10 +118,10 @@ let rcEnter (fi: int) (sym: SymStore) (st: int array) : unit =
 let rcSameScope (a: int) (b: int) (sym: SymStore) : bool =
     ensure fun r -> a = b || (a >= 0 && b >= 0) || r = false
     if a = b then true
-    elif a < 0 || b < 0 || a >= SYM_FN_CAP || b >= SYM_FN_CAP || a >= sym.Core.Fn.Flags.Length || b >= sym.Core.Fn.Flags.Length then false
+    elif a < 0 || b < 0 || a >= sym.Core.Fn.Flags.Length || b >= sym.Core.Fn.Flags.Length then false
     else
         ((sym.Core.Fn.Flags.[a] >>> 16) &&& 4095) = ((sym.Core.Fn.Flags.[b] >>> 16) &&& 4095)
-        && sym.Raw.[(symSlot SymRegion.FnOpenSnapBase) + a] = sym.Raw.[(symSlot SymRegion.FnOpenSnapBase) + b]
+        && sym.Core.Fn.OpenSnap.[a] = sym.Core.Fn.OpenSnap.[b]
 
 /// A function known statically: its parameters (`PCnt = -1` when unknown), its body, its lambda node `Lam` (`-1` for a
 /// module-level function), and the declaration its names resolve in: body `Root`, node `Dn`, function index `Fi`.
@@ -780,9 +780,8 @@ let rcElaborateDecl (fi: int) (dn: int) (parTok: int) (fnSkip: int) (src: int ar
 /// typed. A call left over (more than `RC_SITE_CAP` in one declaration) is rejected when it is typed.
 let elaborateReplyContracts (fnSkip: int) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if rcHasContractCalls src tok ast then
-        let _sFn = sym.Core.Fn
         let parTok = dsmFindIdentTok "postAndReply" src tok st
-        let lim = if fnCnt < 0 then 0 elif fnCnt < _sFn.DeclNode.Length then fnCnt else _sFn.DeclNode.Length
+        let lim = if fnCnt < 0 then 0 elif fnCnt < sym.Core.Fn.DeclNode.Length then fnCnt else sym.Core.Fn.DeclNode.Length
         let seen : int array = Array.zeroCreate (lim * 2 + 1)
         let savedMod = st.[(stSlotIdx StateSlot.CurMod)]
         let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
@@ -791,8 +790,8 @@ let elaborateReplyContracts (fnSkip: int) (fnCnt: int) (src: int array) (tok: To
         while fi < lim do
             invariant (0 <= fi && fi <= lim)
             decreases (lim - fi)
-            let flags = _sFn.Flags.[fi]
-            let dn = _sFn.DeclNode.[fi]
+            let flags = sym.Core.Fn.Flags.[fi]
+            let dn = sym.Core.Fn.DeclNode.[fi]
             let isDecl = fi >= fnSkip && dn >= 0 && dn < ast.Kind.Length && ((int ast.Kind.[dn]) = (int NodeKind.DeclFn) || (int ast.Kind.[dn]) = (int NodeKind.DeclDo))
             if dn >= 0 && isDecl && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && acSeenInsert seen dn then
                 rcElaborateDecl fi dn parTok fnSkip src tok ast ex sym st

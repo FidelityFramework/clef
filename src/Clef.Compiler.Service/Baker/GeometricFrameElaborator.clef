@@ -66,9 +66,10 @@ let gfPackFlags (kind: int) (a: int) (b: int) : int =
 /// Only the three carrier traits belong in the shared record flags column.
 /// @spec-rule: rule.no-copy.no-implicit-copy@0142, rule.accessibility.no-leak@0161, rule.saturation.identity@0239
 let gfStoreKey (sym: SymStore) (ri: int) (key: int) : unit =
-    require (ri >= 0 && ri < SYM_REC_FLAGS_CAP)
+    require (ri >= 0)
+    symEnsureRecCap sym (ri + 1)
     sym.Core.Rec.GeoKey.[ri] <- key
-    sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- (int RecFlag.Struct) ||| (int RecFlag.Mono) ||| (int RecFlag.Geo)
+    sym.Core.Rec.Flags.[ri] <- (int RecFlag.Struct) ||| (int RecFlag.Mono) ||| (int RecFlag.Geo)
 
 /// Packed identity of a geometric record, or zero for every other type.
 let gfRecFlags (sym: SymStore) (ty: int) : int =
@@ -91,11 +92,9 @@ let gfTagB (sym: SymStore) (ty: int) : int = ((gfRecFlags sym ty) >>> 32) &&& GF
 
 /// Component (field 0) type of a geometric record.
 let gfCompTy (sym: SymStore) (ty: int) : int =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
     if gfIsGeoTy sym ty then
         let ri = ty - (int TypeRange.RecBase)
-        if _sRec.FldCnt.[ri] > 0 then _sRecFld.Ty.[_sRec.FldStart.[ri]] else (int PrimType.Float)
+        if sym.Core.Rec.FldCnt.[ri] > 0 then sym.Core.RecFld.Ty.[sym.Core.Rec.FldStart.[ri]] else (int PrimType.Float)
     else (int PrimType.Unknown)
 
 /// Picks three tokens with pairwise distinct spellings to name record fields (preferring `X`, `Y`, `Z`).
@@ -133,40 +132,39 @@ let gfPickFieldToks (src: int array) (tok: TokenSoA) (st: int array) (out: int a
 /// Intern the geometric key with `fCnt` fields of type `compTy`. Reserve
 /// the whole field span before publishing a new record.
 let gfInternGeoRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
     let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let mutable found = -1
     let mutable i = 0
-    while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
-        if gfKeyAt sym i = flags && _sRec.FldCnt.[i] = fCnt && (fCnt = 0 || _sRecFld.Ty.[_sRec.FldStart.[i]] = compTy) then found <- i
+    while found < 0 && i < cnt && i < sym.Core.Rec.FldCnt.Length do
+        if gfKeyAt sym i = flags && sym.Core.Rec.FldCnt.[i] = fCnt && (fCnt = 0 || sym.Core.RecFld.Ty.[sym.Core.Rec.FldStart.[i]] = compTy) then found <- i
         i <- i + 1
     let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
     if found >= 0 then (int TypeRange.RecBase) + found
-    elif cnt < 0 || cnt >= SYM_REC_CAP || cnt >= SYM_REC_FLAGS_CAP || fCnt < 0 ||
-         fldStart < 0 || fldStart > SYM_REC_FLD_CAP - fCnt then (int PrimType.Unknown)
+    elif cnt < 0 || fCnt < 0 || fldStart < 0 then (int PrimType.Unknown)
     else
         let names : int array = Array.zeroCreate 3
         gfPickFieldToks src tok st names
         let ri = cnt
+        symEnsureRecCap sym (ri + 1)
+        symEnsureRecFldCap sym (fldStart + fCnt)
         st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
         st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
-        _sRec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
-        _sRec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
-        _sRec.FldStart.[ri] <- fldStart
-        _sRec.FldCnt.[ri] <- fCnt
-        _sRec.DeclNode.[ri] <- -1
-        _sRec.OwnerMod.[ri] <- 0
+        sym.Core.Rec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
+        sym.Core.Rec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
+        sym.Core.Rec.FldStart.[ri] <- fldStart
+        sym.Core.Rec.FldCnt.[ri] <- fCnt
+        sym.Core.Rec.DeclNode.[ri] <- -1
+        sym.Core.Rec.OwnerMod.[ri] <- 0
         gfStoreKey sym ri flags
-        if ri < SYM_REC_INV_CAP then sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- 0
+        sym.Core.Rec.Inv.[ri] <- 0
         let mutable f = 0
         while f < fCnt do
             let nt = if f < 3 then names.[f] else -1
             let fo = fldStart + f
-            _sRecFld.NameOff.[fo] <- if nt >= 0 then tokStart tok nt else 0
-            _sRecFld.NameLen.[fo] <- if nt >= 0 then tokLen tok nt else 0
-            _sRecFld.Ty.[fo] <- compTy
-            _sRecFld.Flags.[fo] <- ri
+            sym.Core.RecFld.NameOff.[fo] <- if nt >= 0 then tokStart tok nt else 0
+            sym.Core.RecFld.NameLen.[fo] <- if nt >= 0 then tokLen tok nt else 0
+            sym.Core.RecFld.Ty.[fo] <- compTy
+            sym.Core.RecFld.Flags.[fo] <- ri
             f <- f + 1
         (int TypeRange.RecBase) + ri
 
@@ -299,7 +297,7 @@ let gfResolveMeasArg (ma: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
 let gfDimIdOfFloat (g: MeasureGraphStore) (fTy: int) (sym: SymStore) (st: int array) : int =
     require (mgStoreShape g)
     let mId = measuredTypeDimId fTy
-    if mId < 0 || mId >= SYM_DIM_CAP || not (isFloatTy fTy) then -1
+    if mId < 0 || mId * SYM_DIM_STRIDE >= sym.Aux.Dim.Length || not (isFloatTy fTy) then -1
     else
         let u : int array = Array.zeroCreate MS_VEC_STRIDE
         mbLoadMeasVec mId sym u
@@ -847,11 +845,11 @@ let gfFieldRead (recv: int) (slot: int) (fieldTok: int) (compTy: int) (ast: AstS
 /// True iff any geometric synthetic record (`RecFlag.Geo`) was interned during type checking.
 let gfHasGeoRecs (sym: SymStore) (st: int array) : bool =
     let cnt0 = st.[(stSlotIdx StateSlot.RecCnt)]
-    let cnt = if cnt0 > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else cnt0
+    let cnt = if cnt0 > sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.Length else cnt0
     let mutable found = false
     let mutable i = 0
     while not found && i < cnt do
-        if (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + i] &&& (int RecFlag.Geo)) <> 0 then found <- true
+        if (sym.Core.Rec.Flags.[i] &&& (int RecFlag.Geo)) <> 0 then found <- true
         i <- i + 1
     found
 

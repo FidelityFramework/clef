@@ -651,17 +651,16 @@ let linCheckAdjointExactness (fNode: int) (tok: TokenSoA) (ast: AstSoA) (ex: int
                 isLossy <- true
         elif fk = (int NodeKind.Var) && toVarKind ast.F4.[fNode].Idx = VarKind.FnRef then
             let fi = ast.F5.[fNode]
-            let _sFn = sym.Core.Fn
-            if fi >= 0 && fi < _sFn.RetTy.Length then
-                if linIsFloatTy _sFn.RetTy.[fi] then isLossy <- true
-                let pS = _sFn.ParamStart.[fi]
-                let pC = _sFn.ParamCnt.[fi]
+            if fi >= 0 && fi < sym.Core.Fn.RetTy.Length then
+                if linIsFloatTy sym.Core.Fn.RetTy.[fi] then isLossy <- true
+                let pS = sym.Core.Fn.ParamStart.[fi]
+                let pC = sym.Core.Fn.ParamCnt.[fi]
                 let mutable i = 0
                 while i < pC && not isLossy do
                     let pn = ex.[pS + i]
                     if pn >= 0 && linIsFloatTy ast.Ty.[pn].Idx then isLossy <- true
                     i <- i + 1
-                let dn = _sFn.DeclNode.[fi]
+                let dn = sym.Core.Fn.DeclNode.[fi]
                 if not isLossy && dn >= 0 && linExprHasLossyFloat ast.F5.[dn] ast ex 0 then isLossy <- true
         if isLossy then
             let ft = tcAstTok ast fNode 0
@@ -1210,7 +1209,6 @@ prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: 
 /// @spec-rule: rule.access-kind.write-permitted@0145, rule.access-kind.read-permitted@0145, rule.borrow.mutable-for-write@0168, rule.negative-fractional.strict-linearity@0214, rule.negative-fractional.optional-nominal@0214, rule.fractional.split-and-recombine@0175, rule.fractional.full-share-at-exit@0175
 /// @spec-diag: CLEF4029@0180, CLEF4030@0145, CLEF4031@0180, CLEF7012@0222, CLEF7016@0214
 let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnRetAcc: int array) (effects: PhgParamEffects) (recFldWritten: int array) (accEnv: AccEnvSoA) (accCnt: int array) (linTbl: LinTblSoA) (linCnt: int array) (depth: int) : unit =
-    let _sFn = sym.Core.Fn
     if nid < 0 || accCnt.[0] < 0 || accCnt.[0] > accEnv.Hash.Length then ()
     elif depth > ast.Kind.Length then
         if linCnt.[0] > 0 then
@@ -1619,8 +1617,8 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let aCnt = ast.F3.[o].Idx
             let isUserCall = ast.F4.[o].Idx = (int CallKind.User) || ast.F4.[o].Idx = (int CallKind.FnLambda)
             let callFi = if isUserCall then ast.F5.[o] else -1
-            let callPStart = if callFi >= 0 && callFi < _sFn.ParamStart.Length then _sFn.ParamStart.[callFi] else -1
-            let callPCnt = if callFi >= 0 && callFi < _sFn.ParamCnt.Length then _sFn.ParamCnt.[callFi] else 0
+            let callPStart = if callFi >= 0 && callFi < sym.Core.Fn.ParamStart.Length then sym.Core.Fn.ParamStart.[callFi] else -1
+            let callPCnt = if callFi >= 0 && callFi < sym.Core.Fn.ParamCnt.Length then sym.Core.Fn.ParamCnt.[callFi] else 0
             let isNegEpsCall = cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Neg" "eps" && aCnt >= 2
             let isFracDisCall = cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Frac" "discharge" && aCnt >= 1
             let isNegAdjCall = cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Neg" "adjoint" && aCnt >= 1
@@ -1756,8 +1754,8 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             elif ast.F4.[o].Idx = (int CallKind.User) || ast.F4.[o].Idx = (int CallKind.FnLambda) then
                 let fi = ast.F5.[o]
                 let fo = fi
-                let pStart = _sFn.ParamStart.[fo]
-                let pCnt = _sFn.ParamCnt.[fo]
+                let pStart = sym.Core.Fn.ParamStart.[fo]
+                let pCnt = sym.Core.Fn.ParamCnt.[fo]
                 let mutable pi = 0
                 while pi < pCnt && pi < aCnt do
                     let pn = ex.[pStart + pi]
@@ -1835,14 +1833,14 @@ let octEdgeSoaCreate (space: int) : OctEdgeSoA =
 
 let literal OCT_SCOPE_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 3
 
-let octScopeSoaCreate (space: int) : OctScopeSoA =
-    require (space >= 0 && space <= OCT_SCOPE_MAX_ROWS)
+let octScopeSoaCreate (space: int) (capCnt: int) : OctScopeSoA =
+    require (space >= 0 && space <= OCT_SCOPE_MAX_ROWS && capCnt >= 0)
     let a = Arena.create (space * 3 + 32)
     let c0 : View<int> = Arena.alloc a space
     let c1 : View<NodeIndex> = Arena.alloc a space
     let c2 : View<SmallCount> = Arena.alloc a space
     let c3 : View<NodeIndex> = Arena.alloc a space
-    { Hash = c0; Arr = c1; VK = c2; VS = c3; CaptureId = Array.create SYM_CAP_CAP (-1) }
+    { Hash = c0; Arr = c1; VK = c2; VS = c3; CaptureId = Array.create (if capCnt > 0 then capCnt else 1) (-1) }
 
 let octAddEdge (octE: OctEdgeSoA array) (meta: int array) (s: int) (d: int) : unit =
     if s >= 0 && d >= 0 && s <> d then
@@ -1906,9 +1904,8 @@ let octPushSc (octSc: OctScopeSoA) (scTopArr: int array) (meta: int array) (h: i
         meta.[3] <- 1
 
 let octPoisonFnParams (fi: int) (sym: SymStore) (fnParamArr: int array) (fnRetArr: int array) (eligible: int array) : unit =
-    let _sFn = sym.Core.Fn
     if fi >= 0 && fi < fnRetArr.Length then
-        let pCnt = _sFn.ParamCnt.[fi]
+        let pCnt = sym.Core.Fn.ParamCnt.[fi]
         let mutable pi = 0
         while pi < pCnt do
             let pid = fnParamArr.[fnParamArr.[fi] + pi]
@@ -1927,7 +1924,7 @@ let octContainerKind (sym: SymStore) (ty: int) : int =
     elif isViewTy ty && ty <> (int PrimType.OctetView) && contiguousElemTy sym ty = (int PrimType.Int) then 2
     elif isRoViewTy ty && ty <> (int PrimType.OctetRoView) && contiguousElemTy sym ty = (int PrimType.Int) then 3
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        let inner = sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))]
+        let inner = sym.Aux.Opt.[ty - (int TypeRange.OptBase)]
         if isRoViewTy inner && inner <> (int PrimType.OctetRoView) && contiguousElemTy sym inner = (int PrimType.Int) then 4
         elif isViewTy inner && inner <> (int PrimType.OctetView) && contiguousElemTy sym inner = (int PrimType.Int) then 5
         else 0
@@ -1936,7 +1933,7 @@ let octContainerKind (sym: SymStore) (ty: int) : int =
 let octIsAlreadyOctet (sym: SymStore) (t: int) : bool =
     if t = (int PrimType.OctetArr) || isOctetViewTy t then true
     elif t >= (int TypeRange.OptBase) && t < (int TypeRange.ResBase) then
-        isOctetViewTy sym.Raw.[(symSlot SymRegion.OptBase) + (t - (int TypeRange.OptBase))]
+        isOctetViewTy sym.Aux.Opt.[t - (int TypeRange.OptBase)]
     else false
 
 /// Strictly immutable octet view carriers (`ReadOnlyView` / `Option<ReadOnlyView>`).
@@ -1945,7 +1942,7 @@ let octIsAlreadyOctet (sym: SymStore) (t: int) : bool =
 let octIsReadOnlyOctet (sym: SymStore) (t: int) : bool =
     if t = (int PrimType.OctetRoView) then true
     elif t >= (int TypeRange.OptBase) && t < (int TypeRange.ResBase) then
-        sym.Raw.[(symSlot SymRegion.OptBase) + (t - (int TypeRange.OptBase))] = (int PrimType.OctetRoView)
+        sym.Aux.Opt.[t - (int TypeRange.OptBase)] = (int PrimType.OctetRoView)
     else false
 
 let octPromoteType (sym: SymStore) (st: int array) (ty: int) : int =
@@ -2039,7 +2036,6 @@ let rec octResolveContainerId (nid: int) (src: int array) (tok: TokenSoA) (ast: 
     if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then -1
     elif octIsAlreadyOctet sym ast.Ty.[nid].Idx then 0
     else
-        let _sRec = sym.Core.Rec
         match toNodeKind ((int ast.Kind.[nid])) with
         | NodeKind.Var ->
             let vk = toVarKind ast.F4.[nid].Idx
@@ -2066,8 +2062,8 @@ let rec octResolveContainerId (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                     let lhsTy = ast.Ty.[lhsN].Idx
                     if lhsTy >= (int TypeRange.RecBase) && lhsTy < (int TypeRange.DuBase) then
                         let recId = lhsTy - (int TypeRange.RecBase)
-                        if recId >= 0 && recId < _sRec.FldStart.Length then
-                            let fldSlot = _sRec.FldStart.[recId] + fIdx
+                        if recId >= 0 && recId < sym.Core.Rec.FldStart.Length then
+                            let fldSlot = sym.Core.Rec.FldStart.[recId] + fIdx
                             if fldSlot >= 0 && fldSlot < recFldArr.Length then recFldArr.[fldSlot] else -1
                         else -1
                     else -1
@@ -2224,10 +2220,6 @@ let octOperand (ast: AstSoA) (ex: int array) (node: int) (slot: int) : int =
 /// `ctxMode`: -1 = immediate array callback, 0 = unsafe, 1 = read, >= 2 = return ID + 2.
 /// @spec-rule: rule.for.enumerable.is-match@0065, rule.array-comprehension.is-array-expression@0069, rule.width-inference.from-range@0170
 let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnParamArr: int array) (fnRetArr: int array) (recFldArr: int array) (eligible: int array) (octE: OctEdgeSoA array) (octRw: OctRwSoA array) (meta: int array) (octSc: OctScopeSoA) (scTopArr: int array) (depth: int) : unit =
-    let _sFn = sym.Core.Fn
-    let _sRec = sym.Core.Rec
-    let _sCap = sym.Ext.Cap
-    let _sLamMeta = sym.Ext.LamMeta
     if nid >= 0 && depth > ast.Kind.Length then meta.[3] <- 1
     elif nid >= 0 then
         let o = nid
@@ -2305,18 +2297,18 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             let lfi = ast.F5.[o]
             octPoisonFnParams lfi sym fnParamArr fnRetArr eligible
             if lfi >= 0 then
-                let lid = _sFn.Aux.[lfi]
-                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                let lid = sym.Core.Fn.Aux.[lfi]
+                if lid >= 0 && lid < sym.Ext.LamMeta.CapStart.Length then
                     let lmo = lid
-                    let cStart = _sLamMeta.CapStart.[lmo]
-                    let cCnt = _sLamMeta.CapCnt.[lmo]
+                    let cStart = sym.Ext.LamMeta.CapStart.[lmo]
+                    let cCnt = sym.Ext.LamMeta.CapCnt.[lmo]
                     let mutable ci = 0
                     while ci < cCnt do
                         let co = cStart + ci
-                        let scIdx = octFindSc octSc scTopArr.[0] (if _sCap.Off.[co] >= 0 then _sCap.Off.[co] + 1 else 1509949440 ^^^ _sCap.Off.[co])
+                        let scIdx = octFindSc octSc scTopArr.[0] (if sym.Ext.Cap.Off.[co] >= 0 then sym.Ext.Cap.Off.[co] + 1 else 1509949440 ^^^ sym.Ext.Cap.Off.[co])
                         if scIdx >= 0 && octSc.Arr.[scIdx].Idx > 0 then
                             let aid = octSc.Arr.[scIdx].Idx
-                            if ctxMode = -1 && _sCap.Ty.[co] = int PrimType.IntArr && (_sCap.Flags.[co] &&& 1) = 0 &&
+                            if ctxMode = -1 && sym.Ext.Cap.Ty.[co] = int PrimType.IntArr && (sym.Ext.Cap.Flags.[co] &&& 1) = 0 &&
                                co >= 0 && co < octSc.CaptureId.Length && octSc.CaptureId.[co] = -1 then
                                 octSc.CaptureId.[co] <- aid
                             else eligible.[aid] <- 0
@@ -2543,7 +2535,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 let mutable ai = 0
                 while ai < aCnt do
                     let an = ex.[aStart + ai]
-                    let pid = if fi >= 0 && fi < fnRetArr.Length && ai < _sFn.ParamCnt.[fi] then fnParamArr.[fnParamArr.[fi] + ai] else -1
+                    let pid = if fi >= 0 && fi < fnRetArr.Length && ai < sym.Core.Fn.ParamCnt.[fi] then fnParamArr.[fnParamArr.[fi] + ai] else -1
                     if pid >= 0 then
                         let aId = octResolveContainerId an src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
                         if aId >= 0 then
@@ -2669,7 +2661,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             let fStart = ast.F2.[o].Idx
             let fCnt = ast.F3.[o].Idx
             let recId = ast.F4.[o].Idx
-            let rfStart = if recId >= 0 && recId < _sRec.FldStart.Length then _sRec.FldStart.[recId] else -1
+            let rfStart = if recId >= 0 && recId < sym.Core.Rec.FldStart.Length then sym.Core.Rec.FldStart.[recId] else -1
             let mutable fi2 = 0
             while fi2 < fCnt do
                 let fTok = ex.[fStart + fi2 * 2]
@@ -2732,8 +2724,8 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 let fIdx = ast.F4.[o].Idx
                 if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) && fIdx >= 0 then
                     let recId = rTy - (int TypeRange.RecBase)
-                    if recId >= 0 && recId < _sRec.FldStart.Length then
-                        let fldSlot = _sRec.FldStart.[recId] + fIdx
+                    if recId >= 0 && recId < sym.Core.Rec.FldStart.Length then
+                        let fldSlot = sym.Core.Rec.FldStart.[recId] + fIdx
                         if fldSlot >= 0 && fldSlot < recFldArr.Length then fid <- recFldArr.[fldSlot]
             if fid > 0 then
                 octAddRw octRw meta nid 5 fid
@@ -2798,7 +2790,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
 
 let rec octHasViewWidthMismatch (sym: SymStore) (expT: int) (actT: int) (depth: int) : bool =
     if expT = actT || expT = (int PrimType.Unknown) || actT = (int PrimType.Unknown) then false
-    elif depth > int TypeRangeMax.FnPtrMax then true
+    elif depth > 64 then true
     elif isPassingRefTy expT || isPassingRefTy actT then
         let e1 = if isPassingRefTy expT then passingRefElemTy sym expT else expT
         let a1 = if isPassingRefTy actT then passingRefElemTy sym actT else actT
@@ -2808,29 +2800,27 @@ let rec octHasViewWidthMismatch (sym: SymStore) (expT: int) (actT: int) (depth: 
     elif (expT = (int PrimType.OctetArr) && actT = (int PrimType.IntArr)) || (expT = (int PrimType.IntArr) && actT = (int PrimType.OctetArr)) then
         true
     elif expT >= (int TypeRange.OptBase) && expT < (int TypeRange.ResBase) && actT >= (int TypeRange.OptBase) && actT < (int TypeRange.ResBase) then
-        let eIn = sym.Raw.[(symSlot SymRegion.OptBase) + (expT - (int TypeRange.OptBase))]
-        let aIn = sym.Raw.[(symSlot SymRegion.OptBase) + (actT - (int TypeRange.OptBase))]
+        let eIn = sym.Aux.Opt.[expT - (int TypeRange.OptBase)]
+        let aIn = sym.Aux.Opt.[actT - (int TypeRange.OptBase)]
         octHasViewWidthMismatch sym eIn aIn (depth + 1)
     elif expT >= (int TypeRange.ResBase) && expT < (int TypeRange.FnBase) && actT >= (int TypeRange.ResBase) && actT < (int TypeRange.FnBase) then
-        let _sRes = sym.Core.Res
         let eo = expT - (int TypeRange.ResBase)
         let ao = actT - (int TypeRange.ResBase)
-        if eo < _sRes.OkTy.Length && ao < _sRes.OkTy.Length then
-            octHasViewWidthMismatch sym _sRes.OkTy.[eo] _sRes.OkTy.[ao] (depth + 1)
-            || octHasViewWidthMismatch sym _sRes.ErrTy.[eo] _sRes.ErrTy.[ao] (depth + 1)
+        if eo < sym.Core.Res.OkTy.Length && ao < sym.Core.Res.OkTy.Length then
+            octHasViewWidthMismatch sym sym.Core.Res.OkTy.[eo] sym.Core.Res.OkTy.[ao] (depth + 1)
+            || octHasViewWidthMismatch sym sym.Core.Res.ErrTy.[eo] sym.Core.Res.ErrTy.[ao] (depth + 1)
         else false
     elif isBuiltinListTy expT && isBuiltinListTy actT then
         octHasViewWidthMismatch sym (builtinListElemTy sym expT) (builtinListElemTy sym actT) (depth + 1)
     elif isGenericArrTy expT && isGenericArrTy actT then
         octHasViewWidthMismatch sym (arrElemTy expT sym) (arrElemTy actT sym) (depth + 1)
     elif expT >= (int TypeRange.TupBase) && expT < (int TypeRange.OptBase) && actT >= (int TypeRange.TupBase) && actT < (int TypeRange.OptBase) then
-        let _sTup = sym.Core.Tup
         let eo = expT - (int TypeRange.TupBase)
         let ao = actT - (int TypeRange.TupBase)
-        if eo >= _sTup.Arity.Length || ao >= _sTup.Arity.Length then false
+        if eo >= sym.Core.Tup.Arity.Length || ao >= sym.Core.Tup.Arity.Length then false
         else
-            let ea = _sTup.Arity.[eo]
-            if ea <> _sTup.Arity.[ao] then false
+            let ea = sym.Core.Tup.Arity.[eo]
+            if ea <> sym.Core.Tup.Arity.[ao] then false
             else
                 let mutable i = 0
                 let mutable bad = false
@@ -2840,14 +2830,13 @@ let rec octHasViewWidthMismatch (sym: SymStore) (expT: int) (actT: int) (depth: 
                     i <- i + 1
                 bad
     elif expT >= (int TypeRange.FnBase) && expT < (int TypeRange.TvarBase) - 64 && actT >= (int TypeRange.FnBase) && actT < (int TypeRange.TvarBase) - 64 then
-        let _sFnSig = sym.Core.FnSig
         let eo = expT - (int TypeRange.FnBase)
         let ao = actT - (int TypeRange.FnBase)
-        if eo >= _sFnSig.ParamCnt.Length || ao >= _sFnSig.ParamCnt.Length then false
+        if eo >= sym.Core.FnSig.ParamCnt.Length || ao >= sym.Core.FnSig.ParamCnt.Length then false
         else
-            let epc = _sFnSig.ParamCnt.[eo]
-            if epc <> _sFnSig.ParamCnt.[ao] then false
-            elif octHasViewWidthMismatch sym _sFnSig.RetTy.[eo] _sFnSig.RetTy.[ao] (depth + 1) then true
+            let epc = sym.Core.FnSig.ParamCnt.[eo]
+            if epc <> sym.Core.FnSig.ParamCnt.[ao] then false
+            elif octHasViewWidthMismatch sym sym.Core.FnSig.RetTy.[eo] sym.Core.FnSig.RetTy.[ao] (depth + 1) then true
             else
                 let mutable i = 0
                 let mutable bad = false
@@ -2922,12 +2911,6 @@ let rec octVerifyViewCarriers (nid: int) (src: int array) (tok: TokenSoA) (ast: 
         if depth > ast.Kind.Length then
             octReportViewMismatch nid tok ast sym st
         else
-            let _sFn = sym.Core.Fn
-            let _sFnSig = sym.Core.FnSig
-            let _sRec = sym.Core.Rec
-            let _sRecFld = sym.Core.RecFld
-            let _sDuCase = sym.Core.DuCase
-            let _sRes = sym.Core.Res
             let o = nid
             match toNodeKind ((int ast.Kind.[o])) with
             | NodeKind.Call ->
@@ -2936,9 +2919,9 @@ let rec octVerifyViewCarriers (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                 let aCnt = ast.F3.[o].Idx
                 if ck = (int CallKind.User) || ck = (int CallKind.FnLambda) then
                     let fi = ast.F5.[o]
-                    if fi >= 0 && fi < _sFn.ParamStart.Length then
-                        let pStart = _sFn.ParamStart.[fi]
-                        let pCnt = _sFn.ParamCnt.[fi]
+                    if fi >= 0 && fi < sym.Core.Fn.ParamStart.Length then
+                        let pStart = sym.Core.Fn.ParamStart.[fi]
+                        let pCnt = sym.Core.Fn.ParamCnt.[fi]
                         let mutable ai = 0
                         while ai < aCnt && ai < pCnt do
                             let an = ex.[aStart + ai]
@@ -2947,8 +2930,8 @@ let rec octVerifyViewCarriers (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                             ai <- ai + 1
                 elif ck = (int CallKind.FnIndirect) then
                     let sigId = ast.F5.[o]
-                    if sigId >= 0 && sigId < _sFnSig.ParamCnt.Length then
-                        let pCnt = _sFnSig.ParamCnt.[sigId]
+                    if sigId >= 0 && sigId < sym.Core.FnSig.ParamCnt.Length then
+                        let pCnt = sym.Core.FnSig.ParamCnt.[sigId]
                         let mutable ai = 0
                         while ai < aCnt && ai < pCnt do
                             let an = ex.[aStart + ai]
@@ -2960,29 +2943,29 @@ let rec octVerifyViewCarriers (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                     let optN = ex.[aStart + 1]
                     let optT = astEffTy ast optN
                     if optT >= (int TypeRange.OptBase) && optT < (int TypeRange.ResBase) then
-                        let innerT = sym.Raw.[(symSlot SymRegion.OptBase) + (optT - (int TypeRange.OptBase))]
+                        let innerT = sym.Aux.Opt.[optT - (int TypeRange.OptBase)]
                         octCheckViewPair innerT (astEffTy ast defN) defN tok ast sym st
                 elif ck = (int CallKind.CtorSome) && aCnt >= 1 then
                     let resT = astEffTy ast o
                     if resT >= (int TypeRange.OptBase) && resT < (int TypeRange.ResBase) then
-                        let innerT = sym.Raw.[(symSlot SymRegion.OptBase) + (resT - (int TypeRange.OptBase))]
+                        let innerT = sym.Aux.Opt.[resT - (int TypeRange.OptBase)]
                         octCheckViewPair innerT (astEffTy ast ex.[aStart]) ex.[aStart] tok ast sym st
                 elif ck = (int CallKind.CtorOk) && aCnt >= 1 then
                     let resT = astEffTy ast o
                     if resT >= (int TypeRange.ResBase) && resT < (int TypeRange.FnBase) then
                         let ro = resT - (int TypeRange.ResBase)
-                        if ro < _sRes.OkTy.Length then
-                            octCheckViewPair _sRes.OkTy.[ro] (astEffTy ast ex.[aStart]) ex.[aStart] tok ast sym st
+                        if ro < sym.Core.Res.OkTy.Length then
+                            octCheckViewPair sym.Core.Res.OkTy.[ro] (astEffTy ast ex.[aStart]) ex.[aStart] tok ast sym st
                 elif ck = (int CallKind.CtorErr) && aCnt >= 1 then
                     let resT = astEffTy ast o
                     if resT >= (int TypeRange.ResBase) && resT < (int TypeRange.FnBase) then
                         let ro = resT - (int TypeRange.ResBase)
-                        if ro < _sRes.ErrTy.Length then
-                            octCheckViewPair _sRes.ErrTy.[ro] (astEffTy ast ex.[aStart]) ex.[aStart] tok ast sym st
+                        if ro < sym.Core.Res.ErrTy.Length then
+                            octCheckViewPair sym.Core.Res.ErrTy.[ro] (astEffTy ast ex.[aStart]) ex.[aStart] tok ast sym st
                 elif ck = (int CallKind.CtorDu) then
                     let dci = ast.F5.[o]
-                    if dci >= 0 && dci < _sDuCase.PayCnt.Length then
-                        let payCnt = _sDuCase.PayCnt.[dci]
+                    if dci >= 0 && dci < sym.Core.DuCase.PayCnt.Length then
+                        let payCnt = sym.Core.DuCase.PayCnt.[dci]
                         if payCnt > 1 && aCnt = 1 then
                             let tupN = ex.[aStart]
                             let tupT = astEffTy ast tupN
@@ -3157,7 +3140,7 @@ let rec octVerifyViewCarriers (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                 let rTy = astEffTy ast o
                 let isRec = rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase)
                 let recId = if isRec then rTy - (int TypeRange.RecBase) else -1
-                let rfStart = if isRec then _sRec.FldStart.[recId] else 0
+                let rfStart = if isRec then sym.Core.Rec.FldStart.[recId] else 0
                 let fS = ast.F2.[o].Idx
                 let fC = ast.F3.[o].Idx
                 let mutable fi = 0
@@ -3229,26 +3212,23 @@ let octCloseWidths (edges: OctEdgeSoA) (eligible: int array) (meta: int array) (
 /// locals, parameters, return values, and record fields to packed 8-bit carriers (BUG-091 + Tranche 4A.2).
 /// @spec-rule: rule.width-inference.from-range@0170, rule.ntu.width-dimension-boundary-only@0232, rule.ntu.coeffects-preserved@0232
 let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (phgCts: PhgCtsSoA) : unit =
-    let _sFn = sym.Core.Fn
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let fnLimit = max 0 fnCnt
     let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let recFldCnt = st.[(stSlotIdx StateSlot.RecFldCnt)]
-    let recFldLimit = if recFldCnt < 0 then 0 elif recFldCnt > SYM_REC_FLD_CAP then SYM_REC_FLD_CAP else recFldCnt
+    let recFldLimit = if recFldCnt < 0 then 0 elif recFldCnt > sym.Core.RecFld.Ty.Length then sym.Core.RecFld.Ty.Length else recFldCnt
     // Flat offsets give each specialization its own complete parameter vector.
     let mutable paramSpace = fnLimit
     let mutable pf = 0
     while pf < fnLimit do
-        paramSpace <- paramSpace + _sFn.ParamCnt.[pf]
+        paramSpace <- paramSpace + sym.Core.Fn.ParamCnt.[pf]
         pf <- pf + 1
     let fnParamArr : int array = Array.create (max 0 paramSpace) (-1)
     pf <- 0
     let mutable cursor = fnLimit
     while pf < fnLimit do
         fnParamArr.[pf] <- cursor
-        cursor <- cursor + _sFn.ParamCnt.[pf]
+        cursor <- cursor + sym.Core.Fn.ParamCnt.[pf]
         pf <- pf + 1
     let requested = st.[stSlotIdx StateSlot.AstCnt] + st.[stSlotIdx StateSlot.ExCnt] + 1
     let scopeSpace = if requested > OCT_SCOPE_MAX_ROWS then 0 else max 1 requested
@@ -3259,7 +3239,7 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let octRw = Array.create 1 (octRwSoaCreate 256)
     let meta : int array = Array.zeroCreate 4
     if scopeSpace = 0 then meta.[3] <- 1
-    let octSc = octScopeSoaCreate scopeSpace
+    let octSc = octScopeSoaCreate scopeSpace (max 1 sym.Ext.Cap.Off.Length)
     let scTopArr : int array = Array.zeroCreate 1
     // Slot 0 is the unconditionally-eligible octet constant ID (`OCT_ALWAYS_ID = 0`).
     meta.[0] <- 1
@@ -3267,14 +3247,14 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
 
     // Pass 1a: register promotable record fields (`int array`, `View<int>`, `ReadOnlyView<int>`) of non-BitPacked records
     let mutable rci = 0
-    while rci < recCnt && rci < SYM_REC_CAP do
+    while rci < recCnt && rci < sym.Core.Rec.FldStart.Length do
         if not (isBitPackedRec sym rci) then
-            let fStart = _sRec.FldStart.[rci]
-            let fCnt = _sRec.FldCnt.[rci]
+            let fStart = sym.Core.Rec.FldStart.[rci]
+            let fCnt = sym.Core.Rec.FldCnt.[rci]
             let mutable fiR = 0
             while fiR < fCnt do
                 let slot = fStart + fiR
-                if slot >= 0 && slot < recFldLimit && octContainerKind sym _sRecFld.Ty.[slot] <> 0 && meta.[0] < eligible.Length then
+                if slot >= 0 && slot < recFldLimit && octContainerKind sym sym.Core.RecFld.Ty.[slot] <> 0 && meta.[0] < eligible.Length then
                     let fid = meta.[0]
                     meta.[0] <- fid + 1
                     eligible.[fid] <- 1
@@ -3287,9 +3267,9 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let mutable fi = 0
     while fi < fnLimit do
         let fo = fi
-        let flags = _sFn.Flags.[fo]
-        let pStart = _sFn.ParamStart.[fo]
-        let pCnt = _sFn.ParamCnt.[fo]
+        let flags = sym.Core.Fn.Flags.[fo]
+        let pStart = sym.Core.Fn.ParamStart.[fo]
+        let pCnt = sym.Core.Fn.ParamCnt.[fo]
         let isExt = hasFnFlag flags FnFlag.Extern
         let isLambda = hasFnFlag flags FnFlag.Lambda
         let isErased = hasFnFlag flags FnFlag.Erased
@@ -3316,9 +3296,9 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                             octAddRw octRw meta pn 6 pid
                 elif isExt && ptyEff >= (int TypeRange.RecBase) && ptyEff < (int TypeRange.DuBase) then
                     let eRecId = ptyEff - (int TypeRange.RecBase)
-                    if eRecId >= 0 && eRecId < SYM_REC_CAP then
-                        let efStart = _sRec.FldStart.[eRecId]
-                        let efCnt = _sRec.FldCnt.[eRecId]
+                    if eRecId >= 0 && eRecId < sym.Core.Rec.FldStart.Length then
+                        let efStart = sym.Core.Rec.FldStart.[eRecId]
+                        let efCnt = sym.Core.Rec.FldCnt.[eRecId]
                         let mutable efi = 0
                         while efi < efCnt do
                             let es = efStart + efi
@@ -3326,18 +3306,18 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                                 eligible.[recFldArr.[es]] <- 0
                             efi <- efi + 1
                 pi <- pi + 1
-            if not isExt && octContainerKind sym _sFn.RetTy.[fo] <> 0 && meta.[0] < eligible.Length then
+            if not isExt && octContainerKind sym sym.Core.Fn.RetTy.[fo] <> 0 && meta.[0] < eligible.Length then
                 let rid = meta.[0]
                 meta.[0] <- rid + 1
                 eligible.[rid] <- 1
                 fnRetArr.[fi] <- rid
-            elif isExt && octIsAlreadyOctet sym _sFn.RetTy.[fo] then
+            elif isExt && octIsAlreadyOctet sym sym.Core.Fn.RetTy.[fo] then
                 fnRetArr.[fi] <- 0
-            elif isExt && _sFn.RetTy.[fo] >= (int TypeRange.RecBase) && _sFn.RetTy.[fo] < (int TypeRange.DuBase) then
-                let eRecId = _sFn.RetTy.[fo] - (int TypeRange.RecBase)
-                if eRecId >= 0 && eRecId < SYM_REC_CAP then
-                    let efStart = _sRec.FldStart.[eRecId]
-                    let efCnt = _sRec.FldCnt.[eRecId]
+            elif isExt && sym.Core.Fn.RetTy.[fo] >= (int TypeRange.RecBase) && sym.Core.Fn.RetTy.[fo] < (int TypeRange.DuBase) then
+                let eRecId = sym.Core.Fn.RetTy.[fo] - (int TypeRange.RecBase)
+                if eRecId >= 0 && eRecId < sym.Core.Rec.FldStart.Length then
+                    let efStart = sym.Core.Rec.FldStart.[eRecId]
+                    let efCnt = sym.Core.Rec.FldCnt.[eRecId]
                     let mutable efi = 0
                     while efi < efCnt do
                         let es = efStart + efi
@@ -3350,14 +3330,14 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let mutable fi2 = 0
     while fi2 < fnCnt do
         let fo = fi2
-        let flags = _sFn.Flags.[fo]
-        let dn = _sFn.DeclNode.[fo]
+        let flags = sym.Core.Fn.Flags.[fo]
+        let dn = sym.Core.Fn.DeclNode.[fo]
         if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.GenericTmpl) && dn >= 0 then
             scTopArr.[0] <- 0
             // Reuse the enclosing width ID so writes in a callback participate in the same closure.
             if hasFnFlag flags FnFlag.Lambda then
-                let lid = _sFn.Aux.[fo]
-                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                let lid = sym.Core.Fn.Aux.[fo]
+                if lid >= 0 && lid < sym.Ext.LamMeta.CapStart.Length then
                     let start = sym.Ext.LamMeta.CapStart.[lid]
                     let count = sym.Ext.LamMeta.CapCnt.[lid]
                     let mutable ci = 0
@@ -3372,8 +3352,8 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                             else octSc.CaptureId.[co] <- 0
                         else meta.[3] <- 1
                         ci <- ci + 1
-            let pStart = _sFn.ParamStart.[fo]
-            let pCnt = _sFn.ParamCnt.[fo]
+            let pStart = sym.Core.Fn.ParamStart.[fo]
+            let pCnt = sym.Core.Fn.ParamCnt.[fo]
             let mutable pi = 0
             while pi < pCnt do
                 let pn = ex.[pStart + pi]
@@ -3447,10 +3427,10 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
         while fi3 < fnLimit do
             let rid = fnRetArr.[fi3]
             if rid > 0 && eligible.[rid] <> 0 then
-                let newRetTy = octPromoteType sym st _sFn.RetTy.[fi3]
+                let newRetTy = octPromoteType sym st sym.Core.Fn.RetTy.[fi3]
                 if fi3 < sym.Work.FnRetTy.Length then
                     sym.Work.FnRetTy.[fi3] <- newRetTy
-                if _sFn.ParamCnt.[fi3] = 0 then
+                if sym.Core.Fn.ParamCnt.[fi3] = 0 then
                     if newRetTy = (int PrimType.OctetArr) then
                         st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                     elif newRetTy = (int PrimType.OctetView) || newRetTy = (int PrimType.OctetRoView) then
@@ -3460,7 +3440,7 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
         while rfi < recFldLimit do
             let fid = recFldArr.[rfi]
             if fid > 0 && eligible.[fid] <> 0 then
-                let newFTy = octPromoteType sym st _sRecFld.Ty.[rfi]
+                let newFTy = octPromoteType sym st sym.Core.RecFld.Ty.[rfi]
                 if rfi < sym.Work.RecFldTy.Length then
                     sym.Work.RecFldTy.[rfi] <- newFTy
                 if newFTy = (int PrimType.OctetArr) then
@@ -3475,23 +3455,21 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let mutable fi4 = 0
     while fi4 < fnCnt do
         let flags4 = symEffFnFlags sym fi4
-        let dn4 = _sFn.DeclNode.[fi4]
+        let dn4 = sym.Core.Fn.DeclNode.[fi4]
         if not (hasFnFlag flags4 FnFlag.Extern) && not (hasFnFlag flags4 FnFlag.Erased) && dn4 >= 0 then
             vScTop.[0] <- 0
             if hasFnFlag flags4 FnFlag.Lambda then
-                let lid4 = _sFn.Aux.[fi4]
-                if lid4 >= 0 && lid4 < SYM_LAM_META_CAP then
-                    let _sLamMeta4 = sym.Ext.LamMeta
-                    let _sCap4 = sym.Ext.Cap
-                    let cS4 = _sLamMeta4.CapStart.[lid4]
-                    let cC4 = _sLamMeta4.CapCnt.[lid4]
+                let lid4 = sym.Core.Fn.Aux.[fi4]
+                if lid4 >= 0 && lid4 < sym.Ext.LamMeta.CapStart.Length then
+                    let cS4 = sym.Ext.LamMeta.CapStart.[lid4]
+                    let cC4 = sym.Ext.LamMeta.CapCnt.[lid4]
                     let mutable ci4 = 0
                     while ci4 < cC4 do
                         let co4 = cS4 + ci4
-                        octVScPush vScH vScT vScTop (if _sCap4.Off.[co4] >= 0 then _sCap4.Off.[co4] + 1 else 1509949440 ^^^ _sCap4.Off.[co4]) (symEffCapTy sym co4) dn4 tok ast sym st
+                        octVScPush vScH vScT vScTop (if sym.Ext.Cap.Off.[co4] >= 0 then sym.Ext.Cap.Off.[co4] + 1 else 1509949440 ^^^ sym.Ext.Cap.Off.[co4]) (symEffCapTy sym co4) dn4 tok ast sym st
                         ci4 <- ci4 + 1
-            let pS4 = _sFn.ParamStart.[fi4]
-            let pC4 = _sFn.ParamCnt.[fi4]
+            let pS4 = sym.Core.Fn.ParamStart.[fi4]
+            let pC4 = sym.Core.Fn.ParamCnt.[fi4]
             let mutable pi4 = 0
             while pi4 < pC4 do
                 let pn4 = ex.[pS4 + pi4]
@@ -3542,32 +3520,29 @@ prove boundary_grade_flag_bits_preserved =
     ensure (((int FnFlag.GradeZero) &&& (int FnFlag.JsExtern)) = 0 && ((int FnFlag.GradeZero) &&& (int FnFlag.Unreachable)) = 0)
 
 /// @spec-rule: rule.saturation.unbounded@0239, rule.js-boundary.grade-isolation@0180
-let rec typeTouchesForeign (ty: int) (sym: SymStore) (seen: int array) (stamp: int) : bool =
-    let _sTup = sym.Core.Tup
-    let _sRes = sym.Core.Res
-    let _sFnSig = sym.Core.FnSig
-    if ty <= 0 || ty >= seen.Length || seen.[ty] = stamp then false
+let rec typeTouchesForeign (ty: int) (sym: SymStore) (seen: SymIntMap) (stamp: int) : bool =
+    if ty <= 0 || symIntMapGet seen ty = stamp then false
     else
-        seen.[ty] <- stamp
+        symIntMapSet seen ty stamp
         if isRoJsRefTy ty then true
         elif isPassingRefTy ty then typeTouchesForeign (passingRefElemTy sym ty) sym seen stamp
         elif ty = (int PrimType.JsValue) || (ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax)) then true
         elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-            typeTouchesForeign sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] sym seen stamp
+            typeTouchesForeign sym.Aux.Opt.[ty - (int TypeRange.OptBase)] sym seen stamp
         elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
             let ro = ty - (int TypeRange.ResBase)
-            typeTouchesForeign _sRes.OkTy.[ro] sym seen stamp || typeTouchesForeign _sRes.ErrTy.[ro] sym seen stamp
+            typeTouchesForeign sym.Core.Res.OkTy.[ro] sym seen stamp || typeTouchesForeign sym.Core.Res.ErrTy.[ro] sym seen stamp
         elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-            typeTouchesForeign sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] sym seen stamp
+            typeTouchesForeign sym.Aux.Arr.[ty - (int TypeRange.ArrBase)] sym seen stamp
         elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then
-            typeTouchesForeign sym.Raw.[(symSlot SymRegion.ViewBase) + (ty - (int TypeRange.ViewBase))] sym seen stamp
+            typeTouchesForeign sym.Aux.View.[ty - (int TypeRange.ViewBase)] sym seen stamp
         elif ty >= (int TypeRange.RoViewBase) && ty <= (int TypeRangeMax.RoViewMax) then
-            typeTouchesForeign sym.Raw.[(symSlot SymRegion.RoViewBase) + (ty - (int TypeRange.RoViewBase))] sym seen stamp
+            typeTouchesForeign sym.Aux.RoView.[ty - (int TypeRange.RoViewBase)] sym seen stamp
         elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
-            typeTouchesForeign sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))] sym seen stamp
+            typeTouchesForeign sym.Aux.List.[ty - (int TypeRange.ListBase)] sym seen stamp
         elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
             let toff = ty - (int TypeRange.TupBase)
-            let arity = _sTup.Arity.[toff]
+            let arity = sym.Core.Tup.Arity.[toff]
             let lim = arity
             let mutable hit = false
             let mutable i = 0
@@ -3577,9 +3552,9 @@ let rec typeTouchesForeign (ty: int) (sym: SymStore) (seen: int array) (stamp: i
             hit
         elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
             let so = ty - (int TypeRange.FnBase)
-            if typeTouchesForeign _sFnSig.RetTy.[so] sym seen stamp then true
+            if typeTouchesForeign sym.Core.FnSig.RetTy.[so] sym seen stamp then true
             else
-                let pCnt = _sFnSig.ParamCnt.[so]
+                let pCnt = sym.Core.FnSig.ParamCnt.[so]
                 let lim = pCnt
                 let mutable hit = false
                 let mutable i = 0
@@ -3593,23 +3568,22 @@ let rec typeTouchesForeign (ty: int) (sym: SymStore) (seen: int array) (stamp: i
 /// @spec-rule: rule.js-boundary.grade-isolation@0180, rule.saturation.delta@0239
 /// @spec-diag: CLEF7015@0180
 let checkBoundaryGrades (nodes: PhgNodesSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let _sFn = sym.Core.Fn
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     if fnCnt > 0 then
-        let seen : int array = Array.zeroCreate (int TypeRangeMax.FnPtrMax + 1)
+        let seen = symIntMapCreate 64
         let fnGrade : bool array = Array.zeroCreate fnCnt
         nodes.BoundaryGrades.Foreign <- fnGrade
         let work = phgEmptyFrontier sym.Journal 0 fnCnt
         let mutable fi = 0
         while fi < fnCnt do
             let fo = fi
-            let flags = _sFn.Flags.[fo]
+            let flags = sym.Core.Fn.Flags.[fo]
             let mutable touches = (flags &&& (int FnFlag.JsExtern)) <> 0
-            if not touches && typeTouchesForeign _sFn.RetTy.[fo] sym seen (fi + 1) then
+            if not touches && typeTouchesForeign sym.Core.Fn.RetTy.[fo] sym seen (fi + 1) then
                 touches <- true
             if not touches then
-                let pStart = _sFn.ParamStart.[fo]
-                let pCnt = _sFn.ParamCnt.[fo]
+                let pStart = sym.Core.Fn.ParamStart.[fo]
+                let pCnt = sym.Core.Fn.ParamCnt.[fo]
                 let mutable pi = 0
                 while pi < pCnt && not touches do
                     if typeTouchesForeign ast.Ty.[ex.[pStart + pi]].Idx sym seen (fi + 1) then
@@ -3618,19 +3592,19 @@ let checkBoundaryGrades (nodes: PhgNodesSoA) (ast: AstSoA) (ex: int array) (sym:
             if touches then
                 fnGrade.[fi] <- true
                 phgSchedule work fi
-                phgRecord sym.Journal PhgInference.BoundaryGrade fi _sFn.DeclNode.[fi] fi 1
+                phgRecord sym.Journal PhgInference.BoundaryGrade fi sym.Core.Fn.DeclNode.[fi] fi 1
             fi <- fi + 1
         // Monotone two-point join. A newly foreign declaration publishes once
         // to each resolved use, including references passed as callbacks.
         if work.Count.[0] > 0 then
             while work.Count.[0] > 0 do
                 let callee = phgTake work
-                let dn = _sFn.DeclNode.[callee]
+                let dn = sym.Core.Fn.DeclNode.[callee]
                 if dn >= 0 && dn < ast.FirstCaller.Length then
                     let mutable site = ast.FirstCaller.[dn]
                     while site >= 0 do
                         let owner = ast.Owner.[site]
-                        if owner >= 0 && owner < fnCnt && not fnGrade.[owner] && not (hasFnFlag _sFn.Flags.[owner] FnFlag.Erased) then
+                        if owner >= 0 && owner < fnCnt && not fnGrade.[owner] && not (hasFnFlag sym.Core.Fn.Flags.[owner] FnFlag.Erased) then
                             fnGrade.[owner] <- true
                             phgSchedule work owner
                             phgRecord sym.Journal PhgInference.BoundaryGrade owner site callee 1
@@ -3638,9 +3612,9 @@ let checkBoundaryGrades (nodes: PhgNodesSoA) (ast: AstSoA) (ex: int array) (sym:
             let mutable j = 0
             while j < fnCnt do
                 let jfo = j
-                let flags = _sFn.Flags.[jfo]
+                let flags = sym.Core.Fn.Flags.[jfo]
                 if (flags &&& (int FnFlag.GradeZero)) <> 0 && fnGrade.[j] then
-                    reportOblDiagAt "CCS8090 [BoundaryGradeViolation]: `gradeZero` function transitively reaches JS host boundary" _sFn.NameOff.[jfo] _sFn.NameLen.[jfo] (int DiagKind.GradeZero) sym st
+                    reportOblDiagAt "CCS8090 [BoundaryGradeViolation]: `gradeZero` function transitively reaches JS host boundary" sym.Core.Fn.NameOff.[jfo] sym.Core.Fn.NameLen.[jfo] (int DiagKind.GradeZero) sym st
                 j <- j + 1
 
 // =========================================================================
@@ -3661,21 +3635,23 @@ let anClampU8 (v: int) : int =
     elif v > 255 then 255
     else v
 
-/// Contracted fail-closed allocator for a MatchDispatch side-table slot in `sym.Work`.
+/// Contracted demand-grown allocator for a MatchDispatch side-table slot in `sym.Work`.
 let anAllocMatchPlan (sym: SymStore) : int =
-    ensure fun r -> r >= -1 && r < SYM_MATCH_PLAN_CAP
+    ensure fun r -> r >= -1 && r < SELW_PLAN_IDX_MAX
     let cnt = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
-    if cnt >= 0 && cnt < SYM_MATCH_PLAN_CAP then
+    if cnt >= 0 && cnt < SELW_PLAN_IDX_MAX then
+        symEnsureWorkMatchPlanCap sym (cnt + 1)
         sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT] <- cnt + 1
         cnt
     else -1
 
-/// Contracted fail-closed bump allocator for the MatchDispatch LUT / SIMD4 constant pool in `sym.Work`.
+/// Contracted demand-grown bump allocator for the MatchDispatch LUT / SIMD4 constant pool in `sym.Work`.
 let anAllocMatchLut (sym: SymStore) (len: int) : int =
-    require (len >= 0 && len <= SYM_MATCH_LUT_CAP)
-    ensure fun r -> r >= -1 && r + len <= SYM_MATCH_LUT_CAP
+    require (len >= 0)
+    ensure fun r -> r >= -1
     let cur = sym.Work.State.[SYM_WORK_MATCH_LUT_CNT]
-    if cur >= 0 && cur + len <= SYM_MATCH_LUT_CAP then
+    if cur >= 0 && cur <= 1073741824 - len then
+        symEnsureWorkMatchLutCap sym (cur + len)
         sym.Work.State.[SYM_WORK_MATCH_LUT_CNT] <- cur + len
         cur
     else -1
@@ -3888,7 +3864,6 @@ let rec anIsPureSelectExpr (nid: int) (ast: AstSoA) (depth: int) : bool =
 
 /// Classify a root `NK_PAT_OR` node into `DP_BITMASK_O1`, `DP_SIMD4_EQ`, or `DP_DIRECT_CHAIN`.
 let anClassifyPatOr (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (phgHdr: int array) (phgNodes: PhgNodesSoA) (vals: int array) (vcnt: int array) (vdom: int array) : unit =
-    let _sMatchPlan = sym.Work.MatchPlan
     vcnt.[0] <- 0
     vdom.[0] <- 0
     if anFlattenConstPat aid src tok ast vals vcnt vdom 0 && vcnt.[0] > 0 && vals.Length > 0 && vcnt.[0] <= vals.Length && vdom.[0] > 0 then
@@ -3913,10 +3888,10 @@ let anClassifyPatOr (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
                     if off >= 0 && off <= 63 then mask <- mask ||| (1 <<< off)
                     k <- k + 1
                 let po = pSlot
-                _sMatchPlan.Kind.[po] <- (int DispatchPlanKind.BitmaskO1)
-                _sMatchPlan.MinTag.[po] <- minT
-                _sMatchPlan.Mask.[po] <- mask
-                _sMatchPlan.Aux.[po] <- (n <<< 2) ||| dom
+                sym.Work.MatchPlan.Kind.[po] <- (int DispatchPlanKind.BitmaskO1)
+                sym.Work.MatchPlan.MinTag.[po] <- minT
+                sym.Work.MatchPlan.Mask.[po] <- mask
+                sym.Work.MatchPlan.Aux.[po] <- (n <<< 2) ||| dom
                 anStampDispatchPlan phgNodes aid (int DispatchPlanKind.BitmaskO1) (int DispatchFallbackReason.None) meta (pSlot + 1)
                 phgHdr.[(phgHdrSlot PhgHdrSlot.DpBitmask)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpBitmask)] + 1
             else
@@ -3924,7 +3899,7 @@ let anClassifyPatOr (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
         elif n >= 2 then
             let padded = ((n + 3) / 4) * 4
             let pSlot = anAllocMatchPlan sym
-            let lutOff = if pSlot >= 0 && padded >= 0 && padded <= SYM_MATCH_LUT_CAP then anAllocMatchLut sym padded else -1
+            let lutOff = if pSlot >= 0 && padded >= 0 then anAllocMatchLut sym padded else -1
             if pSlot >= 0 && lutOff >= 0 then
                 let mutable k = 0
                 while k < padded do
@@ -3932,10 +3907,10 @@ let anClassifyPatOr (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
                     sym.Work.MatchLut.[lutOff + k] <- v
                     k <- k + 1
                 let po = pSlot
-                _sMatchPlan.Kind.[po] <- (int DispatchPlanKind.Simd4Eq)
-                _sMatchPlan.MinTag.[po] <- 0
-                _sMatchPlan.Mask.[po] <- lutOff
-                _sMatchPlan.Aux.[po] <- (n <<< 2) ||| dom
+                sym.Work.MatchPlan.Kind.[po] <- (int DispatchPlanKind.Simd4Eq)
+                sym.Work.MatchPlan.MinTag.[po] <- 0
+                sym.Work.MatchPlan.Mask.[po] <- lutOff
+                sym.Work.MatchPlan.Aux.[po] <- (n <<< 2) ||| dom
                 anStampDispatchPlan phgNodes aid (int DispatchPlanKind.Simd4Eq) (int DispatchFallbackReason.SpanGt64) meta (pSlot + 1)
                 phgHdr.[(phgHdrSlot PhgHdrSlot.DpSimd4)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpSimd4)] + 1
             else
@@ -3947,8 +3922,6 @@ let anClassifyPatOr (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
 
 /// Classify an `NK_MATCH` node into a settled PHG dispatch plan (zero scalar re-scan in `Alex`!).
 let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (vals: int array) (vcnt: int array) (vdom: int array) : unit =
-    let _sDu = sym.Core.Du
-    let _sMatchPlan = sym.Work.MatchPlan
     let o = aid
     let scrutN = ast.F1.[o].Idx
     let armStart = ast.F2.[o].Idx
@@ -3993,7 +3966,7 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                 if (t0 = 0 && t1 = 1) || (t0 = 1 && t1 = 0) then exhaustive <- true
             elif not exhaustive && isDu then
                 let duIdx = scrutTy - (int TypeRange.DuBase)
-                duTotalCases <- _sDu.CaseCnt.[duIdx]
+                duTotalCases <- sym.Core.Du.CaseCnt.[duIdx]
                 if duTotalCases > 0 && duTotalCases <= 64 then
                     let mutable covMask = 0
                     let mutable di = 0
@@ -4095,7 +4068,7 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     if allConstRes then
                         let spanLen = maxTag - minTag + 1
                         let pSlot = anAllocMatchPlan sym
-                        let lutOff = if pSlot >= 0 && spanLen >= 0 && spanLen + 1 <= SYM_MATCH_LUT_CAP then anAllocMatchLut sym (spanLen + 1) else -1
+                        let lutOff = if pSlot >= 0 && spanLen >= 0 then anAllocMatchLut sym (spanLen + 1) else -1
                         if pSlot >= 0 && lutOff >= 0 then
                             let defVal = armVals.[armCnt - 1]
                             let mutable li = 0
@@ -4118,10 +4091,10 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                                         lj <- lj + 1
                                 ri <- ri - 1
                             let po = pSlot
-                            _sMatchPlan.Kind.[po] <- (int DispatchPlanKind.LutO1)
-                            _sMatchPlan.MinTag.[po] <- minTag
-                            _sMatchPlan.Mask.[po] <- lutOff
-                            _sMatchPlan.Aux.[po] <- (spanLen <<< 2) ||| (if isScalarTag then 0 else 2)
+                            sym.Work.MatchPlan.Kind.[po] <- (int DispatchPlanKind.LutO1)
+                            sym.Work.MatchPlan.MinTag.[po] <- minTag
+                            sym.Work.MatchPlan.Mask.[po] <- lutOff
+                            sym.Work.MatchPlan.Aux.[po] <- (spanLen <<< 2) ||| (if isScalarTag then 0 else 2)
                             anStampDispatchPlan phgNodes aid (int DispatchPlanKind.LutO1) (int DispatchFallbackReason.None) meta (pSlot + 1)
                             phgHdr.[(phgHdrSlot PhgHdrSlot.DpLut)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpLut)] + 1
                             settled <- true
@@ -4136,7 +4109,7 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         // Zero-duplication 2-step arm-index LUT + scf.index_switch!
                         let spanLen = maxTag - minTag + 1
                         let pSlot = anAllocMatchPlan sym
-                        let lutOff = if pSlot >= 0 && spanLen >= 0 && spanLen <= SYM_MATCH_LUT_CAP then anAllocMatchLut sym spanLen else -1
+                        let lutOff = if pSlot >= 0 && spanLen >= 0 then anAllocMatchLut sym spanLen else -1
                         if pSlot >= 0 && lutOff >= 0 then
                             let defArm = armCnt - 1
                             let mutable li = 0
@@ -4157,10 +4130,10 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                                         lj <- lj + 1
                                 ri <- ri - 1
                             let po = pSlot
-                            _sMatchPlan.Kind.[po] <- (int DispatchPlanKind.IndexSwitch)
-                            _sMatchPlan.MinTag.[po] <- minTag
-                            _sMatchPlan.Mask.[po] <- lutOff
-                            _sMatchPlan.Aux.[po] <- (spanLen <<< 2) ||| (if isScalarTag then 0 else 2) ||| (int MatchPlanFlag.ArmLut)
+                            sym.Work.MatchPlan.Kind.[po] <- (int DispatchPlanKind.IndexSwitch)
+                            sym.Work.MatchPlan.MinTag.[po] <- minTag
+                            sym.Work.MatchPlan.Mask.[po] <- lutOff
+                            sym.Work.MatchPlan.Aux.[po] <- (spanLen <<< 2) ||| (if isScalarTag then 0 else 2) ||| (int MatchPlanFlag.ArmLut)
                             anStampDispatchPlan phgNodes aid (int DispatchPlanKind.IndexSwitch) (int DispatchFallbackReason.None) meta (pSlot + 1)
                             phgHdr.[(phgHdrSlot PhgHdrSlot.DpSwitch)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpSwitch)] + 1
                             settled <- true
@@ -4267,7 +4240,6 @@ let rec anCheckScanPred (nid: int) (ltN: int) (idxTok: int) (src: int array) (to
 /// so `MlirEmitter` automatically lowers to 32-wide + 16-wide packed-byte SIMD + scalar tail.
 let anTryClassifyByteScanLoop (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgHdr: int array) (phgNodes: PhgNodesSoA) : bool =
     require (aid >= 0 && ast.Kind.Length >= 0 && ex.Length >= 0 && sym.Raw.Length >= 0)
-    let _sMatchPlan = sym.Work.MatchPlan
     let condN = ast.F1.[aid].Idx
     let bodyN = ast.F2.[aid].Idx
     if condN < 0 || bodyN < 0 then false
@@ -4336,10 +4308,10 @@ let anTryClassifyByteScanLoop (aid: int) (src: int array) (tok: TokenSoA) (ast: 
                                 let pSlot = anAllocMatchPlan sym
                                 if pSlot >= 0 then
                                     let po = pSlot
-                                    _sMatchPlan.Kind.[po] <- (int DispatchPlanKind.LoopSimd4)
-                                    _sMatchPlan.MinTag.[po] <- bufOut.[0]
-                                    _sMatchPlan.Mask.[po] <- ltN
-                                    _sMatchPlan.Aux.[po] <- condN
+                                    sym.Work.MatchPlan.Kind.[po] <- (int DispatchPlanKind.LoopSimd4)
+                                    sym.Work.MatchPlan.MinTag.[po] <- bufOut.[0]
+                                    sym.Work.MatchPlan.Mask.[po] <- ltN
+                                    sym.Work.MatchPlan.Aux.[po] <- condN
                                     anStampDispatchPlan phgNodes aid (int DispatchPlanKind.LoopSimd4) (int DispatchFallbackReason.None) lc (pSlot + 1)
                                     phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopSimd4)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopSimd4)] + 1
                                     true
@@ -4565,7 +4537,6 @@ let runDispatchPlanAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
 /// The same PHG write closure is consumed by call checks and proof invalidation.
 /// @spec-rule: rule.saturation.unbounded@0239, rule.access-kind.transitive-projection@0145
 let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnRetAccIn: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgCts: PhgCtsSoA) : unit =
-    let _sFn = sym.Core.Fn
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let useCallerBufs = fnRetAccIn.Length >= fnCnt && fnCnt > 0
     let isSuffix = startFn > 0 && startFn <= fnCnt && useCallerBufs
@@ -4601,8 +4572,8 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
     while retWork.Count.[0] > 0 do
         let fi0 = phgTake retWork
         let fo0 = fi0
-        let fl0 = _sFn.Flags.[fo0]
-        let dn0 = _sFn.DeclNode.[fo0]
+        let fl0 = sym.Core.Fn.Flags.[fo0]
+        let dn0 = sym.Core.Fn.DeclNode.[fo0]
         if (fl0 &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 && not (hasFnFlag fl0 FnFlag.Lambda) && dn0 >= 0 then
             let newM =
                 if (ast.Aux.[dn0] &&& (int DeclAttrFlag.ReadOnly)) <> 0 then
@@ -4624,8 +4595,8 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
     let recFldWritten : int array = Array.zeroCreate (if recFldCntW > 0 then recFldCntW else 1)
     let mutable fiRF = fn0
     while fiRF < fnCnt do
-        let flRF = _sFn.Flags.[fiRF]
-        let dnRF = _sFn.DeclNode.[fiRF]
+        let flRF = sym.Core.Fn.Flags.[fiRF]
+        let dnRF = sym.Core.Fn.DeclNode.[fiRF]
         if (flRF &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 && dnRF >= 0 then
             let isLamRF = hasFnFlag flRF FnFlag.Lambda
             let bodyRF = if isLamRF then ast.F3.[dnRF].Idx else ast.F5.[dnRF]
@@ -4649,25 +4620,25 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
     let mutable fi = fn0
     while fi < fnCnt do
         let fo = fi
-        let flags = _sFn.Flags.[fo]
-        let dn = _sFn.DeclNode.[fo]
+        let flags = sym.Core.Fn.Flags.[fo]
+        let dn = sym.Core.Fn.DeclNode.[fo]
         // Set 0214 (`CCS8476` / `CLEF7017`): uncancelled Neg<'A>/Frac<'A> residual cannot escape main, EntryPoint, or FFI boundaries.
         let isClosedBoundary =
             not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) &&
-            (bytesEqLit src _sFn.NameOff.[fo] _sFn.NameLen.[fo] "main" || hasAnyForeignFnFlag flags)
+            (bytesEqLit src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] "main" || hasAnyForeignFnFlag flags)
         let mutable boundaryResidual = false
         if isClosedBoundary then
-            if tcTypeContainsNegOrFrac _sFn.RetTy.[fo] src sym 0 then
+            if tcTypeContainsNegOrFrac sym.Core.Fn.RetTy.[fo] src sym 0 then
                 boundaryResidual <- true
-                reportOblDiagAt "CCS8476 [UncancelledNegativeResidual]: uncancelled Neg<'A> or Frac<'A> residual cannot escape main or FFI boundary" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.UncancelledNegativeResidual) sym st
-            let bpS = _sFn.ParamStart.[fo]
-            let bpC = _sFn.ParamCnt.[fo]
+                reportOblDiagAt "CCS8476 [UncancelledNegativeResidual]: uncancelled Neg<'A> or Frac<'A> residual cannot escape main or FFI boundary" sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] (int DiagKind.UncancelledNegativeResidual) sym st
+            let bpS = sym.Core.Fn.ParamStart.[fo]
+            let bpC = sym.Core.Fn.ParamCnt.[fo]
             let mutable bpi = 0
             while bpi < bpC do
                 let bpn = ex.[bpS + bpi]
                 if bpn >= 0 && tcTypeContainsNegOrFrac ast.Ty.[bpn].Idx src sym 0 then
                     boundaryResidual <- true
-                    reportOblDiagAt "CCS8476 [UncancelledNegativeResidual]: uncancelled Neg<'A> or Frac<'A> residual cannot cross main or FFI boundary parameter" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.UncancelledNegativeResidual) sym st
+                    reportOblDiagAt "CCS8476 [UncancelledNegativeResidual]: uncancelled Neg<'A> or Frac<'A> residual cannot cross main or FFI boundary parameter" sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] (int DiagKind.UncancelledNegativeResidual) sym st
                 bpi <- bpi + 1
         if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.GenericTmpl) && dn >= 0 then
             // 1. AccessLattice + Neg/Frac per function
@@ -4679,8 +4650,8 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
                 accEnv.Val.[biA] <- baseAccEnv.Val.[biA]
                 biA <- biA + 1
             linCnt.[0] <- 0
-            let pStart = _sFn.ParamStart.[fo]
-            let pCnt = _sFn.ParamCnt.[fo]
+            let pStart = sym.Core.Fn.ParamStart.[fo]
+            let pCnt = sym.Core.Fn.ParamCnt.[fo]
             let mutable pi = 0
             while pi < pCnt do
                 let pn = ex.[pStart + pi]
@@ -4697,7 +4668,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
             wave4dCheckFn bodyN src tok ast ex sym st
             // Check uncancelled Neg<T> or unbalanced Frac<T> leaks on scope exit
             if not boundaryResidual then
-                linCheckScopeExit linTbl 0 linCnt.[0] _sFn.NameOff.[fo] _sFn.NameLen.[fo] sym st
+                linCheckScopeExit linTbl 0 linCnt.[0] sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] sym st
 
             // 2. NTU Width Inference seeding from leading `require` clauses into `phgNodes`!
             if bodyN >= 0 && (int ast.Kind.[bodyN]) = (int NodeKind.Block) then

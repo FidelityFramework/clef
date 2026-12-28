@@ -430,9 +430,8 @@ let rxCheckedDeclBody (fi: int) (isProveOut: int array) (ast: AstSoA) (sym: SymS
 /// specialization is checked.
 let rxCheckReactorPhaseB (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if acActorSurfacePresent src sym st then
-        let _sFn = sym.Core.Fn
         let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
-        let fnCnt = if fnCntRaw > 0 && fnCntRaw <= _sFn.Flags.Length then fnCntRaw else 0
+        let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
         let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
         let ok : int array = Array.zeroCreate 1
         let bnd : int array = Array.zeroCreate 4

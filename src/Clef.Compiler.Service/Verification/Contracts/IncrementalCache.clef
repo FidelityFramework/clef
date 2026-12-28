@@ -94,10 +94,17 @@ let ccIncValidSlices (words: int array) (fnCnt: int) (obsCnt: int) (ctsCnt: int)
         i <- i + 1
     valid
 
-let literal CC_INC_TYDIG_REC = 0
-let literal CC_INC_TYDIG_DU = 1000
-let literal CC_INC_TYDIG_ENUM = 2000
-let literal CC_INC_TYDIG_LEN = 2256
+type CcIncTyDig =
+    { Rec: SymIntMap
+      Du: SymIntMap
+      Enum: SymIntMap
+      Active: SymIntMap }
+
+let ccIncTyDigCreate () : CcIncTyDig =
+    { Rec = symIntMapCreate 64
+      Du = symIntMapCreate 64
+      Enum = symIntMapCreate 32
+      Active = symIntMapCreate 32 }
 
 /// Package-position-independent type digest (`CUTOFF-SOUNDNESS-D2`):
 /// Maps primitive types to themselves in O(1), and Rec/Du/Enum/Arr/View/List types to structural digests
@@ -105,72 +112,72 @@ let literal CC_INC_TYDIG_LEN = 2256
 /// Structural type IDs on the active path distinguish cycles from deep nesting.
 /// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.revision@0239
 /// @spec-rule: rule.doc-comment.parse-only-invariance@0212, rule.phase.design-time-fact-not-recomputed@0008
-let rec ccIncTypeDigest (ty: int) (tyDig: int array) (sym: SymStore) (depth: int) : int =
-    require (0 <= depth && depth <= tyDig.Length)
-    decreases (tyDig.Length - depth)
-    if ty <= (int PrimType.Unit) || ty > int TypeRangeMax.FnPtrMax || tyDig.Length < CC_INC_TYDIG_LEN || depth >= tyDig.Length then ty
+let rec ccIncTypeDigest (ty: int) (tyDig: CcIncTyDig) (sym: SymStore) (depth: int) : int =
+    require (0 <= depth && depth <= 64)
+    decreases (64 - depth)
+    if ty <= (int PrimType.Unit) || ty > int TypeRangeMax.FnPtrMax || depth >= 64 then ty
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ri = ty - (int TypeRange.RecBase)
-        if ri >= 0 && ri < SYM_REC_FLAGS_CAP then tyDig.[CC_INC_TYDIG_REC + ri] else ty
+        if ri >= 0 then symIntMapGetOr tyDig.Rec ri 0 else ty
     elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
         let di = ty - (int TypeRange.DuBase)
-        if di >= 0 && di < SYM_DU_INV_CAP then tyDig.[CC_INC_TYDIG_DU + di] else ty
+        if di >= 0 then symIntMapGetOr tyDig.Du di 0 else ty
     elif isEnumTy ty then
         let ei = ty - (int TypeRange.EnumBase)
-        if ei >= 0 && ei < SYM_ENUM_CAP then tyDig.[CC_INC_TYDIG_ENUM + ei] else ty
-    elif CC_INC_TYDIG_LEN + ty >= tyDig.Length then ty
-    elif tyDig.[CC_INC_TYDIG_LEN + ty] <> 0 then
-        (0x4359434C ^^^ (depth + 1 - tyDig.[CC_INC_TYDIG_LEN + ty])) * 1099511628211
+        if ei >= 0 then symIntMapGetOr tyDig.Enum ei 0 else ty
     else
-        tyDig.[CC_INC_TYDIG_LEN + ty] <- depth + 1
-        let digest =
-            if ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
-                let ti = ty - (int TypeRange.TupBase)
-                let _sTup = sym.Core.Tup
-                if ti >= 0 && ti < _sTup.Arity.Length then
-                    let ar = _sTup.Arity.[ti]
-                    let mutable h = (0x5455504C ^^^ ar) * 1099511628211
-                    if ar >= 1 then h <- (h ^^^ ccIncTypeDigest _sTup.E0.[ti] tyDig sym (depth + 1)) * 1099511628211
-                    if ar >= 2 then h <- (h ^^^ ccIncTypeDigest _sTup.E1.[ti] tyDig sym (depth + 1)) * 1099511628211
-                    if ar >= 3 then h <- (h ^^^ ccIncTypeDigest _sTup.E2.[ti] tyDig sym (depth + 1)) * 1099511628211
-                    if ar >= 4 then h <- (h ^^^ ccIncTypeDigest _sTup.E3.[ti] tyDig sym (depth + 1)) * 1099511628211
-                    h
+        let activeD = symIntMapGetOr tyDig.Active ty 0
+        if activeD <> 0 then
+            (0x4359434C ^^^ (depth + 1 - activeD)) * 1099511628211
+        else
+            symIntMapSet tyDig.Active ty (depth + 1)
+            let digest =
+                if ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
+                    let ti = ty - (int TypeRange.TupBase)
+                    let _sTup = sym.Core.Tup
+                    if ti >= 0 && ti < _sTup.Arity.Length then
+                        let ar = _sTup.Arity.[ti]
+                        let mutable h = (0x5455504C ^^^ ar) * 1099511628211
+                        if ar >= 1 then h <- (h ^^^ ccIncTypeDigest _sTup.E0.[ti] tyDig sym (depth + 1)) * 1099511628211
+                        if ar >= 2 then h <- (h ^^^ ccIncTypeDigest _sTup.E1.[ti] tyDig sym (depth + 1)) * 1099511628211
+                        if ar >= 3 then h <- (h ^^^ ccIncTypeDigest _sTup.E2.[ti] tyDig sym (depth + 1)) * 1099511628211
+                        if ar >= 4 then h <- (h ^^^ ccIncTypeDigest _sTup.E3.[ti] tyDig sym (depth + 1)) * 1099511628211
+                        h
+                    else ty
+                elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
+                    let oi = ty - (int TypeRange.OptBase)
+                    if oi >= 0 && oi < sym.Aux.Opt.Length then
+                        (0x4F50544E ^^^ ccIncTypeDigest sym.Aux.Opt.[oi] tyDig sym (depth + 1)) * 1099511628211
+                    else ty
+                elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
+                    let ri = ty - (int TypeRange.ResBase)
+                    let _sRes = sym.Core.Res
+                    if ri >= 0 && ri < _sRes.OkTy.Length then
+                        ((0x5245534C ^^^ ccIncTypeDigest _sRes.OkTy.[ri] tyDig sym (depth + 1)) * 1099511628211 ^^^ ccIncTypeDigest _sRes.ErrTy.[ri] tyDig sym (depth + 1)) * 1099511628211
+                    else ty
+                elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
+                    let fi = ty - (int TypeRange.FnBase)
+                    let _sFs = sym.Core.FnSig
+                    if fi >= 0 && fi < _sFs.ParamCnt.Length then
+                        let pc = _sFs.ParamCnt.[fi]
+                        let mutable h = ((0x464E5347 ^^^ pc) * 1099511628211 ^^^ ccIncTypeDigest _sFs.RetTy.[fi] tyDig sym (depth + 1)) * 1099511628211
+                        let mutable pi = 0
+                        while pi < pc do
+                            h <- (h ^^^ ccIncTypeDigest (phgFnParamTy sym fi pi) tyDig sym (depth + 1)) * 1099511628211
+                            pi <- pi + 1
+                        h
+                    else ty
+                elif isContiguousTy ty then
+                    let tag =
+                        if isViewTy ty then 0x56494557
+                        elif isRoViewTy ty then 0x524F5657
+                        else 0x41525259
+                    (tag ^^^ ccIncTypeDigest (contiguousElemTy sym ty) tyDig sym (depth + 1)) * 1099511628211
+                elif isBuiltinListTy ty then
+                    (0x4C495354 ^^^ ccIncTypeDigest (builtinListElemTy sym ty) tyDig sym (depth + 1)) * 1099511628211
                 else ty
-            elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-                let oi = ty - (int TypeRange.OptBase)
-                let slot = (symSlot SymRegion.OptBase) + oi
-                if oi >= 0 && slot < sym.Raw.Length then
-                    (0x4F50544E ^^^ ccIncTypeDigest sym.Raw.[slot] tyDig sym (depth + 1)) * 1099511628211
-                else ty
-            elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
-                let ri = ty - (int TypeRange.ResBase)
-                let _sRes = sym.Core.Res
-                if ri >= 0 && ri < _sRes.OkTy.Length then
-                    ((0x5245534C ^^^ ccIncTypeDigest _sRes.OkTy.[ri] tyDig sym (depth + 1)) * 1099511628211 ^^^ ccIncTypeDigest _sRes.ErrTy.[ri] tyDig sym (depth + 1)) * 1099511628211
-                else ty
-            elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
-                let fi = ty - (int TypeRange.FnBase)
-                let _sFs = sym.Core.FnSig
-                if fi >= 0 && fi < _sFs.ParamCnt.Length then
-                    let pc = _sFs.ParamCnt.[fi]
-                    let mutable h = ((0x464E5347 ^^^ pc) * 1099511628211 ^^^ ccIncTypeDigest _sFs.RetTy.[fi] tyDig sym (depth + 1)) * 1099511628211
-                    let mutable pi = 0
-                    while pi < pc do
-                        h <- (h ^^^ ccIncTypeDigest (phgFnParamTy sym fi pi) tyDig sym (depth + 1)) * 1099511628211
-                        pi <- pi + 1
-                    h
-                else ty
-            elif isContiguousTy ty then
-                let tag =
-                    if isViewTy ty then 0x56494557
-                    elif isRoViewTy ty then 0x524F5657
-                    else 0x41525259
-                (tag ^^^ ccIncTypeDigest (contiguousElemTy sym ty) tyDig sym (depth + 1)) * 1099511628211
-            elif isBuiltinListTy ty then
-                (0x4C495354 ^^^ ccIncTypeDigest (builtinListElemTy sym ty) tyDig sym (depth + 1)) * 1099511628211
-            else ty
-        tyDig.[CC_INC_TYDIG_LEN + ty] <- 0
-        digest
+            symIntMapSet tyDig.Active ty 0
+            digest
 
 let rec ccIncBinderToken (tok: TokenSoA) (off: int) (lo: int) (count: int) : int =
     require (count >= 0)
@@ -279,7 +286,7 @@ let ccIncInputNode (rows: PhgProofInput array) (fi: int) (o: int) (depth: int) (
 
 /// Structural AST digest invariant under line/column/comment shifts (hashes token text bytes, never offsets).
 /// When `useCalleeDigests` is true, mixes callee `CallableInterfaceDigest` (or full body hash for `prove`/T4 targets) on `CK_USER` calls.
-let rec ccIncWalk (rows: PhgProofInput array) (fi: int) (nid: int) (useCalleeDigests: bool) (fnIface: int array) (fnCnt: int) (tyDig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (acc: int array) (depth: int) : unit =
+let rec ccIncWalk (rows: PhgProofInput array) (fi: int) (nid: int) (useCalleeDigests: bool) (fnIface: int array) (fnCnt: int) (tyDig: CcIncTyDig) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (acc: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && acc.Length >= 2 && fnCnt >= 0)
     decreases (ast.Kind.Length - depth)
     let _sFn = sym.Core.Fn
@@ -653,7 +660,7 @@ let rec ccIncWalk (rows: PhgProofInput array) (fi: int) (nid: int) (useCalleeDig
         // An out-of-range edge or a path longer than the graph invalidates reuse.
         acc.[1] <- 1
 
-let ccIncHashAst (nid: int) (useCalleeDigests: bool) (fnIface: int array) (fnCnt: int) (tyDig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (acc: int array) (depth: int) : unit =
+let ccIncHashAst (nid: int) (useCalleeDigests: bool) (fnIface: int array) (fnCnt: int) (tyDig: CcIncTyDig) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (acc: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && acc.Length >= 2 && fnCnt >= 0)
     ccIncWalk (phgProofInputs 0) (-1) nid useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc depth
 
@@ -700,7 +707,7 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let _sRecFld = sym.Core.RecFld
     let _sRecLayout = sym.Ext.RecLayout
     let rawRecCnt = st.[(stSlotIdx StateSlot.RecCnt)]
-    let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else rawRecCnt
+    let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > _sRec.Flags.Length then _sRec.Flags.Length else rawRecCnt
     let colH : int array = Array.zeroCreate 64
     let colLenH : int array = Array.zeroCreate 64
     let mutable ri = 0
@@ -750,15 +757,17 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                         let invNode0 = if (int ast.Kind.[invBlk]) = (int NodeKind.Block) && ast.F2.[invBlk].Idx > 0 then ex.[ast.F1.[invBlk].Idx] else invBlk
                         let selfTok = if invNode0 >= 0 && (int ast.Kind.[invNode0]) = (int NodeKind.Invariant) then ast.F1.[invNode0].Idx else -1
                         let savedAstCnt = astCurAstCnt ast st
-                        if selfTok >= 0 && (savedAstCnt + 1) <= ast.Kind.Length then
+                        if selfTok >= 0 && (savedAstCnt + 1) <= ast.Kind.Length && ri < TYPE_RANGE_STRIDE then
                             let selfN = astAllocWorkRow ast st (int NodeKind.Var) selfTok 0 0 0 0
                             let rTy = makeTypeId TypeRange.RecBase ri
                             if selfN >= 0 then
                                 ast.Ty.[selfN] <- nodeIndex (rTy)
                                 ccAssumeTypeInvForNode selfN rTy src tok ast ex sym st fEnv relEnv fMeta ccPool
                             let selfH = pkTokenKey src tok selfTok
-                            let lenBase = symSlot SymRegion.PhgLenClassBase
-                            if lenBase + 68 <= sym.Raw.Length then
+                            let padLim = ccAlignUp4 fCnt
+                            symEnsurePhgAuxCap sym (padLim + 4)
+                            let lenCls = sym.Aux.PhgLenClass
+                            if padLim + 4 <= lenCls.Length then
                                 let mutable ci = 0
                                 while ci < fCnt do
                                     invariant (0 <= ci && ci <= fCnt)
@@ -768,9 +777,9 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                                     colH.[ci] <- ch
                                     colLenH.[ci] <- pkProjection ast.Values ch ".Length"
                                     ci <- ci + 1
-                                // Populate dense `PhgLenClassBase` equivalence classes (symmetric + transitive via `feCheckRelLe`!)
+                                // Populate dense `PhgLenClass` equivalence classes (symmetric + transitive via `feCheckRelLe`!)
                                 let class0 = 1
-                                sym.Raw.[lenBase] <- class0
+                                lenCls.[0] <- class0
                                 let mutable cj = 1
                                 while cj < fCnt do
                                     invariant (1 <= cj && cj <= fCnt)
@@ -778,22 +787,21 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                                     let eq0 =
                                         (colLenH.[cj] = colLenH.[0]) ||
                                         (feCheckRelLe relEnv fMeta colLenH.[cj] colLenH.[0] 0 && feCheckRelLe relEnv fMeta colLenH.[0] colLenH.[cj] 0)
-                                    sym.Raw.[lenBase + cj] <- if eq0 then class0 else (cj + 1)
+                                    lenCls.[cj] <- if eq0 then class0 else (cj + 1)
                                     cj <- cj + 1
                                 // Pad tail to multiple of 4 with `class0`, then verify Tier 1 4-wide via `Simd.matchEq4`!
-                                let padLim = ccAlignUp4 fCnt
                                 let mutable cp = fCnt
                                 while cp < padLim do
                                     invariant (fCnt <= cp && cp <= padLim)
                                     decreases (padLim - cp)
-                                    sym.Raw.[lenBase + cp] <- class0
+                                    lenCls.[cp] <- class0
                                     cp <- cp + 1
                                 let mutable allEq = true
                                 let mutable sv = 0
                                 while sv + 4 <= padLim && allEq do
                                     invariant (0 <= sv && sv <= padLim)
                                     decreases (padLim - sv)
-                                    if Simd.matchEq4 sym.Raw (lenBase + sv) class0 <> 15 then allEq <- false
+                                    if Simd.matchEq4 lenCls sv class0 <> 15 then allEq <- false
                                     sv <- sv + 4
                                 if allEq then
                                     let mutable allDisj = true
@@ -970,7 +978,7 @@ let ccCanArithUnfoldDeclBody (bN: int) (ast: AstSoA) (ex: int array) : bool =
             ck = (int NodeKind.If) || ck = (int NodeKind.Binop) || ck = (int NodeKind.Unary) || ck = (int NodeKind.Call) || ck = (int NodeKind.Field) || ck = (int NodeKind.ArrLength) || ck = (int NodeKind.Var) || ck = (int NodeKind.Int) || ck = (int NodeKind.Bool)
 
 /// Mix canonical `signature ... end` element contracts and type invariants into `outSigH.[0]` (all) and `outSigH.[1]` (invariants only).
-let ccIncHashSigContracts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnIface: int array) (fnCnt: int) (tyDig: int array) (outSigH: int array) : unit =
+let ccIncHashSigContracts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnIface: int array) (fnCnt: int) (tyDig: CcIncTyDig) (outSigH: int array) : unit =
     require (outSigH.Length >= 2 && fnCnt >= 0)
     outSigH.[0] <- 0
     outSigH.[1] <- 0
@@ -1162,7 +1170,7 @@ let checkContractsIncrementalSharded
             else
                 modNameH.[miNm] <- miNm + 1
             miNm <- miNm + 1
-        let tyDig : int array = Array.zeroCreate (CC_INC_TYDIG_LEN + int TypeRangeMax.FnPtrMax + 1)
+        let tyDig = ccIncTyDigCreate ()
         let mutable modDigest = 1469598103934665603
         let cCntMod = st.[(stSlotIdx StateSlot.ConstCnt)]
         let mutable ciMod = 0
@@ -1174,70 +1182,68 @@ let checkContractsIncrementalSharded
         let eCntMod = sym.Raw.[(symSlot SymRegion.EnumCnt)]
         let eEnvMod : int array = Array.zeroCreate 2
         let mutable eiMod = 0
-        while eiMod < eCntMod && eiMod < SYM_ENUM_CAP do
+        while eiMod < eCntMod && eiMod < _sEnum.NameOff.Length do
             enumCarrierEnvelope sym eiMod eEnvMod
-            let enh = if eiMod < _sEnum.NameOff.Length && _sEnum.NameLen.[eiMod] > 0 then ccHashSlice src _sEnum.NameOff.[eiMod] _sEnum.NameLen.[eiMod] else eiMod + 1
+            let enh = if _sEnum.NameLen.[eiMod] > 0 then ccHashSlice src _sEnum.NameOff.[eiMod] _sEnum.NameLen.[eiMod] else eiMod + 1
             let edh = ((0x454E554D ^^^ enh) * 1099511628211 ^^^ (eEnvMod.[0] * 131 + eEnvMod.[1])) * 1099511628211
-            tyDig.[CC_INC_TYDIG_ENUM + eiMod] <- if edh = 0 then 1 else edh
+            symIntMapSet tyDig.Enum eiMod (if edh = 0 then 1 else edh)
             modDigest <- ((modDigest ^^^ (eEnvMod.[0] * 131 + eEnvMod.[1])) * 1099511628211) ^^^ (eiMod + 7)
             eiMod <- eiMod + 1
         let dCntMod = st.[(stSlotIdx StateSlot.DuCnt)]
         let mutable diMod = 0
-        while diMod < dCntMod do
+        while diMod < dCntMod && diMod < _sDu.NameLen.Length do
             let dfo = diMod
             let dnh = if _sDu.NameLen.[dfo] > 0 then ccHashSlice src _sDu.NameOff.[dfo] _sDu.NameLen.[dfo] else diMod + 1
-            if diMod < SYM_DU_INV_CAP then
-                let dFl = if diMod < SYM_DU_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.DuFlagsBase) + diMod] else 0
-                let ddh = ((0x44555459 ^^^ dnh) * 1099511628211 ^^^ (_sDu.CaseCnt.[dfo] * 17 + dFl * 29)) * 1099511628211
-                tyDig.[CC_INC_TYDIG_DU + diMod] <- if ddh = 0 then 1 else ddh
+            let dFl = if diMod < _sDu.Flags.Length then _sDu.Flags.[diMod] else 0
+            let ddh = ((0x44555459 ^^^ dnh) * 1099511628211 ^^^ (_sDu.CaseCnt.[dfo] * 17 + dFl * 29)) * 1099511628211
+            symIntMapSet tyDig.Du diMod (if ddh = 0 then 1 else ddh)
             modDigest <- ((modDigest ^^^ dnh) * 1099511628211) ^^^ (_sDu.CaseCnt.[dfo] * 17 + _sDu.OwnerMod.[dfo])
             diMod <- diMod + 1
         let rCntMod = st.[(stSlotIdx StateSlot.RecCnt)]
         let mutable riMod = 0
-        while riMod < rCntMod do
+        while riMod < rCntMod && riMod < _sRec.NameLen.Length do
             let rfo = riMod
             let rnh = if _sRec.NameLen.[rfo] > 0 then ccHashSlice src _sRec.NameOff.[rfo] _sRec.NameLen.[rfo] else riMod + 1
-            if riMod < SYM_REC_FLAGS_CAP then
-                let rFl = sym.Raw.[(symSlot SymRegion.RecFlagsBase) + riMod]
-                let fCntR = _sRec.FldCnt.[rfo]
-                let fStartR = _sRec.FldStart.[rfo]
-                let mutable rdh = ((0x52454354 ^^^ rnh) * 1099511628211 ^^^ (fCntR * 23 + rFl * 37)) * 1099511628211
-                let lWordR = _sRecLayout.LayoutKind.[riMod] * 31 + _sRecLayout.AlignAndMeta.[riMod] * 17 + _sRecLayout.TotalBits.[riMod] * 13 + _sRecLayout.CarrierBits.[riMod] * 7
-                rdh <- (rdh ^^^ lWordR) * 1099511628211
-                let mutable fiR = 0
-                while fiR < fCntR && fStartR + fiR < _sRecFld.NameOff.Length do
-                    let gFldR = fStartR + fiR
-                    let fnh = if _sRecFld.NameLen.[gFldR] > 0 then ccHashSlice src _sRecFld.NameOff.[gFldR] _sRecFld.NameLen.[gFldR] else fiR + 1
-                    let fMut = if isRecFldMutable sym gFldR then 1 else 0
-                    rdh <- (rdh ^^^ (fnh + fMut * 13)) * 1099511628211
-                    fiR <- fiR + 1
-                tyDig.[CC_INC_TYDIG_REC + riMod] <- if rdh = 0 then 1 else rdh
+            let rFl = if riMod < _sRec.Flags.Length then _sRec.Flags.[riMod] else 0
+            let fCntR = _sRec.FldCnt.[rfo]
+            let fStartR = _sRec.FldStart.[rfo]
+            let mutable rdh = ((0x52454354 ^^^ rnh) * 1099511628211 ^^^ (fCntR * 23 + rFl * 37)) * 1099511628211
+            let lWordR = if riMod < _sRecLayout.LayoutKind.Length then _sRecLayout.LayoutKind.[riMod] * 31 + _sRecLayout.AlignAndMeta.[riMod] * 17 + _sRecLayout.TotalBits.[riMod] * 13 + _sRecLayout.CarrierBits.[riMod] * 7 else 0
+            rdh <- (rdh ^^^ lWordR) * 1099511628211
+            let mutable fiR = 0
+            while fiR < fCntR && fStartR + fiR < _sRecFld.NameOff.Length do
+                let gFldR = fStartR + fiR
+                let fnh = if _sRecFld.NameLen.[gFldR] > 0 then ccHashSlice src _sRecFld.NameOff.[gFldR] _sRecFld.NameLen.[gFldR] else fiR + 1
+                let fMut = if isRecFldMutable sym gFldR then 1 else 0
+                rdh <- (rdh ^^^ (fnh + fMut * 13)) * 1099511628211
+                fiR <- fiR + 1
+            symIntMapSet tyDig.Rec riMod (if rdh = 0 then 1 else rdh)
             modDigest <- ((modDigest ^^^ rnh) * 1099511628211) ^^^ (_sRec.FldCnt.[rfo] * 23)
             riMod <- riMod + 1
         // Pass 1a-2: fold each record/DU's own invariant AST + field type digests into `tyDig` (position-independent!)
-        let rLimTy = if rCntMod <= 0 then 0 elif rCntMod > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else rCntMod
+        let rLimTy = if rCntMod <= 0 then 0 elif rCntMod > _sRec.FldCnt.Length then _sRec.FldCnt.Length else rCntMod
         let mutable riT2 = 0
         while riT2 < rLimTy do
             invariant (0 <= riT2 && riT2 <= rLimTy)
             decreases (rLimTy - riT2)
             let invR0 = recInvBlk sym riT2
             if invR0 >= 0 then
-                hAcc.[0] <- tyDig.[CC_INC_TYDIG_REC + riT2]
+                hAcc.[0] <- symIntMapGetOr tyDig.Rec riT2 0
                 hAcc.[1] <- 0
                 ccIncHashAst invR0 false emptyP 0 tyDig src tok ast ex sym hAcc 0
-                tyDig.[CC_INC_TYDIG_REC + riT2] <- if hAcc.[0] = 0 then 1 else hAcc.[0]
+                symIntMapSet tyDig.Rec riT2 (if hAcc.[0] = 0 then 1 else hAcc.[0])
             riT2 <- riT2 + 1
-        let dLimTy = if dCntMod <= 0 then 0 elif dCntMod > SYM_DU_INV_CAP then SYM_DU_INV_CAP else dCntMod
+        let dLimTy = if dCntMod <= 0 then 0 elif dCntMod > _sDu.CaseCnt.Length then _sDu.CaseCnt.Length else dCntMod
         let mutable diT2 = 0
         while diT2 < dLimTy do
             invariant (0 <= diT2 && diT2 <= dLimTy)
             decreases (dLimTy - diT2)
             let invD0 = duInvBlk sym diT2
             if invD0 >= 0 then
-                hAcc.[0] <- tyDig.[CC_INC_TYDIG_DU + diT2]
+                hAcc.[0] <- symIntMapGetOr tyDig.Du diT2 0
                 hAcc.[1] <- 0
                 ccIncHashAst invD0 false emptyP 0 tyDig src tok ast ex sym hAcc 0
-                tyDig.[CC_INC_TYDIG_DU + diT2] <- if hAcc.[0] = 0 then 1 else hAcc.[0]
+                symIntMapSet tyDig.Du diT2 (if hAcc.[0] = 0 then 1 else hAcc.[0])
             diT2 <- diT2 + 1
         riT2 <- 0
         while riT2 < rLimTy do
@@ -1245,17 +1251,17 @@ let checkContractsIncrementalSharded
             decreases (rLimTy - riT2)
             let fCntR2 = _sRec.FldCnt.[riT2]
             let fStartR2 = _sRec.FldStart.[riT2]
-            let mutable rdh2 = tyDig.[CC_INC_TYDIG_REC + riT2]
+            let mutable rdh2 = symIntMapGetOr tyDig.Rec riT2 0
             let mutable fiR2 = 0
             while fiR2 < fCntR2 && fStartR2 + fiR2 < _sRecFld.Ty.Length do
                 let fTyH = ccIncTypeDigest _sRecFld.Ty.[fStartR2 + fiR2] tyDig sym 0
                 rdh2 <- (rdh2 ^^^ fTyH) * 1099511628211
                 fiR2 <- fiR2 + 1
-            tyDig.[CC_INC_TYDIG_REC + riT2] <- if rdh2 = 0 then 1 else rdh2
+            symIntMapSet tyDig.Rec riT2 (if rdh2 = 0 then 1 else rdh2)
             riT2 <- riT2 + 1
         // Fold settled RFC 0007 record layout & alignment coeffects into `modDigest` before deriving `allIfaceDigest`/`thmEnvDigest`!
         let recCntD = st.[(stSlotIdx StateSlot.RecCnt)]
-        let recLimD = if recCntD <= 0 then 0 elif recCntD > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else recCntD
+        let recLimD = if recCntD <= 0 then 0 elif recCntD > _sRecLayout.LayoutKind.Length then _sRecLayout.LayoutKind.Length else recCntD
         let mutable rdi = 0
         while rdi < recLimD do
             invariant (0 <= rdi && rdi <= recLimD)
@@ -1432,7 +1438,7 @@ let checkContractsIncrementalSharded
         let hasAnyTypeInvInc = ccHasAnyTypeInvariant sym st
         if hasAnyTypeInvInc then
             let fnCntSafe = if fnCnt > 0 then fnCnt else 0
-            let rLimInv = if rCntMod < 0 then 0 elif rCntMod > SYM_REC_INV_CAP then SYM_REC_INV_CAP else rCntMod
+            let rLimInv = if rCntMod < 0 then 0 else rCntMod
             let mutable riInv = 0
             while riInv < rLimInv do
                 let invR = recInvBlk sym riInv
@@ -1443,13 +1449,12 @@ let checkContractsIncrementalSharded
                     allInvDigest <- hAcc.[0]
                     allIfaceDigest <- (allIfaceDigest ^^^ allInvDigest) * 1099511628211
                     thmEnvDigest <- (thmEnvDigest ^^^ allInvDigest) * 1099511628211
-                    if riInv < SYM_REC_FLAGS_CAP then
-                        hAcc.[0] <- tyDig.[CC_INC_TYDIG_REC + riInv]
-                        hAcc.[1] <- 0
-                        ccIncHashAst invR true fnIface fnCntSafe tyDig src tok ast ex sym hAcc 0
-                        tyDig.[CC_INC_TYDIG_REC + riInv] <- if hAcc.[0] = 0 then 1 else hAcc.[0]
+                    hAcc.[0] <- symIntMapGetOr tyDig.Rec riInv 0
+                    hAcc.[1] <- 0
+                    ccIncHashAst invR true fnIface fnCntSafe tyDig src tok ast ex sym hAcc 0
+                    symIntMapSet tyDig.Rec riInv (if hAcc.[0] = 0 then 1 else hAcc.[0])
                 riInv <- riInv + 1
-            let dLimInv = if dCntMod < 0 then 0 elif dCntMod > SYM_DU_INV_CAP then SYM_DU_INV_CAP else dCntMod
+            let dLimInv = if dCntMod < 0 then 0 else dCntMod
             let mutable diInv = 0
             while diInv < dLimInv do
                 let invD = duInvBlk sym diInv
@@ -1460,10 +1465,10 @@ let checkContractsIncrementalSharded
                     allInvDigest <- hAcc.[0]
                     allIfaceDigest <- (allIfaceDigest ^^^ allInvDigest) * 1099511628211
                     thmEnvDigest <- (thmEnvDigest ^^^ allInvDigest) * 1099511628211
-                    hAcc.[0] <- tyDig.[CC_INC_TYDIG_DU + diInv]
+                    hAcc.[0] <- symIntMapGetOr tyDig.Du diInv 0
                     hAcc.[1] <- 0
                     ccIncHashAst invD true fnIface fnCntSafe tyDig src tok ast ex sym hAcc 0
-                    tyDig.[CC_INC_TYDIG_DU + diInv] <- if hAcc.[0] = 0 then 1 else hAcc.[0]
+                    symIntMapSet tyDig.Du diInv (if hAcc.[0] = 0 then 1 else hAcc.[0])
                 diInv <- diInv + 1
             // Type declaration bodies belong to the coordinator. Every shard
             // hashes their interfaces above. Construction and update checks
@@ -1481,14 +1486,14 @@ let checkContractsIncrementalSharded
             allInvDigest <- (allInvDigest ^^^ sigHashes.[1]) * 1099511628211
         // Mix semantic CE/closed-set metadata into BOTH `allIfaceDigest` and `thmEnvDigest`
         let mutable ceCsHash = 1469598103934665603
-        let ceModLim = if st.[(stSlotIdx StateSlot.ModCnt)] < SYM_CE_MOD_FLAGS_CAP then st.[(stSlotIdx StateSlot.ModCnt)] else SYM_CE_MOD_FLAGS_CAP
+        let ceModLim = if st.[(stSlotIdx StateSlot.ModCnt)] < sym.Core.Mod.CeFlags.Length then st.[(stSlotIdx StateSlot.ModCnt)] else sym.Core.Mod.CeFlags.Length
         let mutable cmI = 0
         while cmI < ceModLim do
-            let mFl = sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + cmI] &&& 255
+            let mFl = sym.Core.Mod.CeFlags.[cmI] &&& 255
             if mFl <> 0 then
                 ceCsHash <- ((ceCsHash ^^^ (cmI + 17)) * 1099511628211 ^^^ mFl) * 1099511628211
             cmI <- cmI + 1
-        let ceOpLim = if sym.Raw.[(symSlot SymRegion.CeOpCnt)] < SYM_CE_OP_CAP then sym.Raw.[(symSlot SymRegion.CeOpCnt)] else SYM_CE_OP_CAP
+        let ceOpLim = if sym.Raw.[(symSlot SymRegion.CeOpCnt)] < _sCeOp.OwnerModId.Length then sym.Raw.[(symSlot SymRegion.CeOpCnt)] else _sCeOp.OwnerModId.Length
         let mutable coI = 0
         while coI < ceOpLim do
             let coo = coI
@@ -1502,14 +1507,14 @@ let checkContractsIncrementalSharded
                     ceCsHash <- (ceCsHash ^^^ src.[cs + cb]) * 1099511628211
                     cb <- cb + 1
             coI <- coI + 1
-        let ceExtLim = if sym.Raw.[(symSlot SymRegion.CeExtCnt)] < SYM_CE_EXT_CAP then sym.Raw.[(symSlot SymRegion.CeExtCnt)] else SYM_CE_EXT_CAP
+        let ceExtLim = if sym.Raw.[(symSlot SymRegion.CeExtCnt)] < _sCeExt.ExtModId.Length then sym.Raw.[(symSlot SymRegion.CeExtCnt)] else _sCeExt.ExtModId.Length
         let mutable ceI = 0
         while ceI < ceExtLim do
             let ceo = ceI
             ceCsHash <- ((ceCsHash ^^^ _sCeExt.ExtModId.[ceo]) * 1099511628211 ^^^ _sCeExt.TargetModId.[ceo]) * 1099511628211
             ceI <- ceI + 1
-        let csConLim = if sym.Raw.[(symSlot SymRegion.CsConstrCnt)] < SYM_CS_CONSTR_CAP then sym.Raw.[(symSlot SymRegion.CsConstrCnt)] else SYM_CS_CONSTR_CAP
-        let abLim = if sym.Raw.[(symSlot SymRegion.AbbrevCnt)] < SYM_ABBREV_CAP then sym.Raw.[(symSlot SymRegion.AbbrevCnt)] else SYM_ABBREV_CAP
+        let csConLim = if sym.Raw.[(symSlot SymRegion.CsConstrCnt)] < _sCsConstr.C0.Length then sym.Raw.[(symSlot SymRegion.CsConstrCnt)] else _sCsConstr.C0.Length
+        let abLim = sym.Raw.[(symSlot SymRegion.AbbrevCnt)]
         ceCsHash <- (ceCsHash ^^^ (csConLim * 131 + abLim * 37)) * 1099511628211
         let mutable csiD = 0
         while csiD < csConLim do
@@ -2038,7 +2043,7 @@ let checkContractsIncrementalSharded
                                 feAddLo fEnv fMeta pLenH 0
                             elif isEnumTy pTy then
                                 let pei = pTy - (int TypeRange.EnumBase)
-                                if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && pei < SYM_ENUM_CAP then
+                                if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] then
                                     enumCarrierEnvelope sym pei pEnvB
                                     feAddLo fEnv fMeta ph pEnvB.[ivSlot IntervalSlot.Lo]
                                     feAddHi fEnv fMeta ph pEnvB.[ivSlot IntervalSlot.Hi]
@@ -2354,6 +2359,10 @@ let checkContractsIncrementalSharded
                             fnCacheMeta.CtsCnt.[dstSlot] <- nodeIndex ctsCntFn
                             fnCacheMeta.T4Flags.[dstSlot] <- smallCount (st.[(stSlotIdx StateSlot.T4Flags)] &&& (~~~t4Before))
                             fnCacheMeta.ExpFlags.[dstSlot] <- smallCount ((if replayable then 1 else 0) ||| expFlags)
+            if (fi &&& 127) = 127 then
+                ccPoolStoreTrim ccPool
+                fEnvStoreTrim fEnv
+                relEnvStoreTrim relEnv
             fi <- fi + 1
         while bpIdx < bpCnt && (shardCnt <= 1 || shardIdx = 0) do
             let mdnP = bareProves.[bpIdx]

@@ -1083,20 +1083,20 @@ let ccMaterializeQFactsForExpr (exprN: int) (src: int array) (tok: TokenSoA) (as
                         qi <- qi + 1
                 xi <- xi + 1
 
-/// Return the exact `SYM_RFN_BASE` entry index (`0 .. SYM_RFN_CAP - 1`) for a refined HOF parameter node `pn`, or `-1`.
+/// Return the exact `sym.Ext.Rfn` entry index (`>= 0`) for a refined HOF parameter node `pn`, or `-1`.
 let ccParamRfnId (pn: int) (ast: AstSoA) : int =
-    ensure fun r -> r >= -1 && r < SYM_RFN_CAP
+    ensure fun r -> r >= -1
     if pn < 0 then -1
     else
         let pTyN = ast.F2.[pn].Idx
         if pTyN < 0 || (int ast.Kind.[pTyN]) <> (int NodeKind.TyRfn) then -1
         else
             let raw = ast.Ty.[pTyN].Idx - 1
-            if raw >= 0 && raw < SYM_RFN_CAP then raw else -1
+            if raw >= 0 then raw else -1
 
 /// Resolve the refined HOF contract entry index for local parameter `varTok` inside enclosing declaration `ownerNid`.
 let ccLookupOwnerParamRfnId (varTok: int) (ownerNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
-    ensure fun r -> r >= -1 && r < SYM_RFN_CAP
+    ensure fun r -> r >= -1
     if varTok < 0 || ownerNid <= 0 then -1
     else
         let dn = ownerNid - 1
@@ -1111,7 +1111,7 @@ let ccLookupOwnerParamRfnId (varTok: int) (ownerNid: int) (src: int array) (tok:
                 let mutable i = 0
                 let mutable found = -1
                 while i < pCnt && found < 0 do
-                    invariant (0 <= i && i <= pCnt && found >= -1 && found < SYM_RFN_CAP)
+                    invariant (0 <= i && i <= pCnt && found >= -1)
                     let pn = ex.[pStart + i]
                     let pnt = ast.F1.[pn].Idx
                     if pnt >= 0 && pkTokenKey src tok pnt = binder then
@@ -1163,7 +1163,7 @@ let ccIsActiveEnclosingOrMutual (dn: int) (fi: int) (ccPool: CcPoolStore) (sym: 
     let rawCnt = ccPool.Raw.[ccPoolSlot CcPoolRegion.OwnerStackCnt]
     let lim = if rawCnt <= 0 then 0 elif rawCnt > ccPool.Owners.Length then ccPool.Owners.Length else rawCnt
     let calleeGrp =
-        if fi >= 0 && fi < SYM_MUTUAL_GRP_CAP then sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi]
+        if fi >= 0 && fi < sym.Core.Fn.MutualGrp.Length then sym.Core.Fn.MutualGrp.[fi]
         else 0
     let mutable hit = false
     let mutable i = 0
@@ -1175,7 +1175,7 @@ let ccIsActiveEnclosingOrMutual (dn: int) (fi: int) (ccPool: CcPoolStore) (sym: 
             hit <- true
         elif calleeGrp > 0 && eDn >= 0 then
             let eFi = ccFindFnByDeclNode eDn sym st
-            if eFi >= 0 && eFi < SYM_MUTUAL_GRP_CAP && sym.Raw.[(symSlot SymRegion.MutualGrpBase) + eFi] = calleeGrp then
+            if eFi >= 0 && eFi < sym.Core.Fn.MutualGrp.Length && sym.Core.Fn.MutualGrp.[eFi] = calleeGrp then
                 hit <- true
         i <- i + 1
     hit
@@ -1220,10 +1220,10 @@ let ccInstantiateCollQFacts (xsH: int) (varNode: int) (vh: int) (src: int array)
 
 /// Verify higher-order refined function-type behavioral subtyping (`P_f => P_g` contravariant require; `P_f && Q_g => Q_f` covariant ensure).
 let ccVerifyRefinedHofArg (rfnId: int) (argN: int) (ownerNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
-    require (rfnId >= 0 && rfnId < SYM_RFN_CAP && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    require (rfnId >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
     let _sRfn = sym.Ext.Rfn
-    if argN >= 0 then
+    if argN >= 0 && rfnId < _sRfn.PNameTok0.Length then
         let ro = rfnId
         let pName0 = _sRfn.PNameTok0.[ro]
         let pName1 = _sRfn.PNameTok1.[ro]

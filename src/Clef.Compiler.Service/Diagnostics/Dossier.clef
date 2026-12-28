@@ -63,11 +63,10 @@ prove dossier_verdict_fail_closed (errCnt: int) (obViol: int) (satCnt: int) (ctR
 
 let dossierEmitFnName (dst: int array) (pos: int array) (fi: int) (src: int array) (sym: SymStore) (st: int array) : unit =
     require (pos.Length >= 1)
-    let _sFn = sym.Core.Fn
     if fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
         let fo = fi
-        let no = _sFn.NameOff.[fo]
-        let nl = _sFn.NameLen.[fo]
+        let no = sym.Core.Fn.NameOff.[fo]
+        let nl = sym.Core.Fn.NameLen.[fo]
         if no >= 0 && nl > 0 && no + nl <= src.Length then
             bufEmitJsonEscSlice dst pos src no nl
         else
@@ -76,12 +75,11 @@ let dossierEmitFnName (dst: int array) (pos: int array) (fi: int) (src: int arra
         fdEmitStr dst pos "<module>"
 
 let dossierFindFnByDecl (dn: int) (sym: SymStore) (st: int array) : int =
-    let _sFn = sym.Core.Fn
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let mutable i = 0
     let mutable found = -1
     while i < fnCnt && found < 0 do
-        if _sFn.DeclNode.[i] = dn then found <- i
+        if sym.Core.Fn.DeclNode.[i] = dn then found <- i
         i <- i + 1
     found
 
@@ -103,10 +101,9 @@ let dossierContractKindStr (k: int) : string =
 
 let dossierEmitParamName (dst: int array) (pos: int array) (fi: int) (pIdx: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
     require (pos.Length >= 1)
-    let _sFn = sym.Core.Fn
     let fo = fi
-    let pStart = _sFn.ParamStart.[fo]
-    let pCnt = _sFn.ParamCnt.[fo]
+    let pStart = sym.Core.Fn.ParamStart.[fo]
+    let pCnt = sym.Core.Fn.ParamCnt.[fo]
     if pIdx >= 0 && pIdx < pCnt && pStart + pIdx < ex.Length then
         let pn = ex.[pStart + pIdx]
         if pn >= 0 && pn < ast.Kind.Length then
@@ -360,11 +357,10 @@ let dossierCommitEntry (buf: int array) (pos: int array) (savedPos: int) (closeS
 /// @spec-rule: rule.ntu.alignment-resolution@0232, rule.ntu.coeffects-preserved@0232
 let dossierEmitLayoutsJsonBounded (src: int array) (sym: SymStore) (st: int array) (outBuf: int array) (pos: int array) (bodyLimit: int) (omitOut: int array) : unit =
     require (pos.Length >= 1 && omitOut.Length >= 1)
-    let _sRec = sym.Core.Rec
     let rawRecCnt = st.[(stSlotIdx StateSlot.RecCnt)]
-    let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else rawRecCnt
+    let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.Length else rawRecCnt
     let mutable lEm = 0
-    let mutable lOmit = if rawRecCnt > SYM_REC_FLAGS_CAP then rawRecCnt - SYM_REC_FLAGS_CAP else 0
+    let mutable lOmit = if rawRecCnt > sym.Core.Rec.Flags.Length then rawRecCnt - sym.Core.Rec.Flags.Length else 0
     let mutable ri = 0
     while ri < recLim do
         invariant (0 <= ri && ri <= recLim)
@@ -378,7 +374,7 @@ let dossierEmitLayoutsJsonBounded (src: int array) (sym: SymStore) (st: int arra
             let ak = recLayoutAlignKind sym ri
             if lEm > 0 then fdEmitByte outBuf pos 44
             fdEmitStr outBuf pos "{\"name\":\""
-            bufEmitJsonEscSlice outBuf pos src _sRec.NameOff.[ro] _sRec.NameLen.[ro]
+            bufEmitJsonEscSlice outBuf pos src sym.Core.Rec.NameOff.[ro] sym.Core.Rec.NameLen.[ro]
             fdEmitStr outBuf pos "\",\"settledLayout\":\""
             if isBp then fdEmitStr outBuf pos "BitPacked"
             elif isSoa then
@@ -418,18 +414,17 @@ let dossierEmitLayoutsJson (src: int array) (sym: SymStore) (st: int array) (out
 /// Recommended JSON output buffer byte capacity for `dossierEmitJson` to avoid truncation.
 let dossierRecommendedBufSize (phgHdr: int array) (st: int array) (srcLen: int) : int =
     require (phgHdr.Length >= 32)
-    ensure fun r -> r >= 262144 && r <= 16777216
+    ensure fun r -> r >= 262144
     let ctRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
     let obRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
     let fnSlot = stSlotIdx StateSlot.FnCnt
     let fnRaw = if fnSlot >= 0 && fnSlot < st.Length then st.[fnSlot] else 0
-    let ctC = if ctRaw <= 0 then 0 elif ctRaw > 65536 then 65536 else ctRaw
-    let obC = if obRaw <= 0 then 0 elif obRaw > 65536 then 65536 else obRaw
-    let fnC = if fnRaw <= 0 then 0 elif fnRaw > 32768 then 32768 else fnRaw
-    let sC = if srcLen <= 0 then 0 elif srcLen > 4194304 then 4194304 else srcLen
+    let ctC = if ctRaw <= 0 then 0 else ctRaw
+    let obC = if obRaw <= 0 then 0 else obRaw
+    let fnC = if fnRaw <= 0 then 0 else fnRaw
+    let sC = if srcLen <= 0 then 0 else srcLen
     let est = 262144 + ctC * 192 + obC * 128 + fnC * 192 + sC * 2
     if est < 262144 then 262144
-    elif est > 16777216 then 16777216
     else est
 
 /// Emit a complete `"clef.dossier.v1"` SubstantiationDossier JSON document into `outBuf`. Returns byte length written.
@@ -440,7 +435,6 @@ let dossierEmitJson
     (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (stats: int array)
     (ifaceDigest: int) (outBuf: int array) : int =
     require (phgHdr.Length >= 32 && stats.Length >= 28 && ccPool.Raw.Length >= CC_POOL_LEN && outBuf.Length >= 4096)
-    let _sFn = sym.Core.Fn
     let pos : int array = Array.zeroCreate 1
     pos.[0] <- 0
     // stats layout (Diagnostics.clef):
@@ -536,9 +530,9 @@ let dossierEmitJson
     let mutable extAllocNeed = 1
     let mutable efi0 = 0
     while efi0 < fnCnt do
-        let fl0 = _sFn.Flags.[efi0]
+        let fl0 = sym.Core.Fn.Flags.[efi0]
         if hasFnFlag fl0 FnFlag.JsExtern || hasFnFlag fl0 FnFlag.Extern then
-            let nl0 = if efi0 < _sFn.NameLen.Length && _sFn.NameLen.[efi0] > 0 then _sFn.NameLen.[efi0] else 16
+            let nl0 = if efi0 < sym.Core.Fn.NameLen.Length && sym.Core.Fn.NameLen.[efi0] > 0 then sym.Core.Fn.NameLen.[efi0] else 16
             extAllocNeed <- extAllocNeed + nl0 * 6 + 128
         efi0 <- efi0 + 1
     let extBufCap =
@@ -551,7 +545,7 @@ let dossierEmitJson
     let mutable oExtOmit = 0
     let mutable efi = 0
     while efi < fnCnt do
-        let flags = _sFn.Flags.[efi]
+        let flags = sym.Core.Fn.Flags.[efi]
         if hasFnFlag flags FnFlag.JsExtern || hasFnFlag flags FnFlag.Extern then
             let savedExtPos = extPos.[0]
             if oExtEm > 0 then fdEmitByte extBuf extPos 44

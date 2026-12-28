@@ -631,36 +631,31 @@ let rec formLowerType (ctx: FormBuildCtx) (tyId: int) (depth: int) : int =
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA (100 + dr) sc 0
             elif tyId >= (int TypeRange.ArrBase) && tyId <= (int TypeRangeMax.ArrMax) then
                 let ai = tyId - (int TypeRange.ArrBase)
-                let slot = symSlot SymRegion.ArrBase + ai
-                let elem = if ai >= 0 && ai < SYM_ARR_CAP && slot < ctx.Sym.Raw.Length then ctx.Sym.Raw.[slot] else int PrimType.Int
+                let elem = if ai >= 0 && ai < ctx.Sym.Aux.Arr.Length then ctx.Sym.Aux.Arr.[ai] else int PrimType.Int
                 let e0 = formLowerType ctx elem (depth - 1)
                 sc.[0] <- e0
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 10 sc 1
             elif tyId >= (int TypeRange.ViewBase) && tyId <= (int TypeRangeMax.ViewMax) then
                 let vi = tyId - (int TypeRange.ViewBase)
-                let slot = symSlot SymRegion.ViewBase + vi
-                let elem = if vi >= 0 && vi < SYM_VIEW_CAP && slot < ctx.Sym.Raw.Length then ctx.Sym.Raw.[slot] else int PrimType.Int
+                let elem = if vi >= 0 && vi < ctx.Sym.Aux.View.Length then ctx.Sym.Aux.View.[vi] else int PrimType.Int
                 let e0 = formLowerType ctx elem (depth - 1)
                 sc.[0] <- e0
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 12 sc 1
             elif tyId >= (int TypeRange.RoViewBase) && tyId <= (int TypeRangeMax.RoViewMax) then
                 let vi = tyId - (int TypeRange.RoViewBase)
-                let slot = symSlot SymRegion.RoViewBase + vi
-                let elem = if vi >= 0 && vi < SYM_ROVIEW_CAP && slot < ctx.Sym.Raw.Length then ctx.Sym.Raw.[slot] else int PrimType.Int
+                let elem = if vi >= 0 && vi < ctx.Sym.Aux.RoView.Length then ctx.Sym.Aux.RoView.[vi] else int PrimType.Int
                 let e0 = formLowerType ctx elem (depth - 1)
                 sc.[0] <- e0
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 77 sc 1
             elif tyId >= (int TypeRange.ListBase) && tyId <= (int TypeRangeMax.ListMax) then
                 let li = tyId - (int TypeRange.ListBase)
-                let slot = symSlot SymRegion.ListBase + li
-                let elem = if li >= 0 && li < SYM_LIST_CAP && slot < ctx.Sym.Raw.Length then ctx.Sym.Raw.[slot] else int PrimType.Int
+                let elem = if li >= 0 && li < ctx.Sym.Aux.List.Length then ctx.Sym.Aux.List.[li] else int PrimType.Int
                 let e0 = formLowerType ctx elem (depth - 1)
                 sc.[0] <- e0
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 0 sc 1
             elif tyId >= (int TypeRange.OptBase) && tyId < (int TypeRange.ResBase) then
                 let oi = tyId - (int TypeRange.OptBase)
-                let slot = symSlot SymRegion.OptBase + oi
-                let elem = if oi >= 0 && oi < SYM_OPT_CAP && slot < ctx.Sym.Raw.Length then ctx.Sym.Raw.[slot] else int PrimType.Int
+                let elem = if oi >= 0 && oi < ctx.Sym.Aux.Opt.Length then ctx.Sym.Aux.Opt.[oi] else int PrimType.Int
                 let e0 = formLowerType ctx elem (depth - 1)
                 sc.[0] <- e0
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 1 sc 1
@@ -2644,25 +2639,25 @@ let rec formMarkCoreUsedType (sym: SymStore) (tyId: int) (coreUsedRec: bool arra
                     if pc >= 3 then formMarkCoreUsedType sym sym.Core.DuCase.P2.[cs + ci] coreUsedRec coreUsedDu (depth - 1)
                     ci <- ci + 1
     elif tyId >= (int TypeRange.ArrBase) && tyId <= (int TypeRangeMax.ArrMax) then
-        let slot = symSlot SymRegion.ArrBase + (tyId - (int TypeRange.ArrBase))
-        if slot >= 0 && slot < sym.Raw.Length then
-            formMarkCoreUsedType sym sym.Raw.[slot] coreUsedRec coreUsedDu (depth - 1)
+        let idx = tyId - (int TypeRange.ArrBase)
+        if idx >= 0 && idx < sym.Aux.Arr.Length then
+            formMarkCoreUsedType sym sym.Aux.Arr.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.ViewBase) && tyId <= (int TypeRangeMax.ViewMax) then
-        let slot = symSlot SymRegion.ViewBase + (tyId - (int TypeRange.ViewBase))
-        if slot >= 0 && slot < sym.Raw.Length then
-            formMarkCoreUsedType sym sym.Raw.[slot] coreUsedRec coreUsedDu (depth - 1)
+        let idx = tyId - (int TypeRange.ViewBase)
+        if idx >= 0 && idx < sym.Aux.View.Length then
+            formMarkCoreUsedType sym sym.Aux.View.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.RoViewBase) && tyId <= (int TypeRangeMax.RoViewMax) then
-        let slot = symSlot SymRegion.RoViewBase + (tyId - (int TypeRange.RoViewBase))
-        if slot >= 0 && slot < sym.Raw.Length then
-            formMarkCoreUsedType sym sym.Raw.[slot] coreUsedRec coreUsedDu (depth - 1)
+        let idx = tyId - (int TypeRange.RoViewBase)
+        if idx >= 0 && idx < sym.Aux.RoView.Length then
+            formMarkCoreUsedType sym sym.Aux.RoView.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.ListBase) && tyId <= (int TypeRangeMax.ListMax) then
-        let slot = symSlot SymRegion.ListBase + (tyId - (int TypeRange.ListBase))
-        if slot >= 0 && slot < sym.Raw.Length then
-            formMarkCoreUsedType sym sym.Raw.[slot] coreUsedRec coreUsedDu (depth - 1)
+        let idx = tyId - (int TypeRange.ListBase)
+        if idx >= 0 && idx < sym.Aux.List.Length then
+            formMarkCoreUsedType sym sym.Aux.List.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.OptBase) && tyId < (int TypeRange.ResBase) then
-        let slot = symSlot SymRegion.OptBase + (tyId - (int TypeRange.OptBase))
-        if slot >= 0 && slot < sym.Raw.Length then
-            formMarkCoreUsedType sym sym.Raw.[slot] coreUsedRec coreUsedDu (depth - 1)
+        let idx = tyId - (int TypeRange.OptBase)
+        if idx >= 0 && idx < sym.Aux.Opt.Length then
+            formMarkCoreUsedType sym sym.Aux.Opt.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.ResBase) && tyId < (int TypeRange.FnBase) then
         let ri = tyId - (int TypeRange.ResBase)
         if ri >= 0 && ri < sym.Core.Res.OkTy.Length && ri < sym.Core.Res.ErrTy.Length then
@@ -2832,8 +2827,7 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int
         if duUnitMatch.[di] then
             let nOff = ctx.Sym.Core.Du.NameOff.[di]
             let nLen = ctx.Sym.Core.Du.NameLen.[di]
-            let duFlSlot = symSlot SymRegion.DuFlagsBase + di
-            let duFl = if di < SYM_DU_FLAGS_CAP && duFlSlot < ctx.Sym.Raw.Length then ctx.Sym.Raw.[duFlSlot] else 0
+            let duFl = if di >= 0 && di < ctx.Sym.Core.Du.Flags.Length then ctx.Sym.Core.Du.Flags.[di] else 0
             let isStruct = (duFl &&& (int DuFlag.Struct)) <> 0
             let isNoCopy = (duFl &&& (int DuFlag.NoCopy)) <> 0
             let isRqa = (duFl &&& (int DuFlag.RequireQualifiedAccess)) <> 0
@@ -2915,9 +2909,7 @@ let formFindFnForDecl (sym: SymStore) (st: int array) (dn: int) : int =
     found
 
 let formMutualGrpOfFn (sym: SymStore) (fi: int) : int =
-    if fi >= 0 && fi < SYM_MUTUAL_GRP_CAP then
-        let slotM = symSlot SymRegion.MutualGrpBase + fi
-        if slotM < sym.Raw.Length then sym.Raw.[slotM] else 0
+    if fi >= 0 && fi < sym.Core.Fn.MutualGrp.Length then sym.Core.Fn.MutualGrp.[fi]
     else 0
 
 let formAttachOneDeclMembers (ctx: FormBuildCtx) (declRow: int) (ownerTy: int) (fnLim: int) : unit =

@@ -1427,7 +1427,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let varTyL = ast.F5.[o]
                 if isEnumTy varTyL then
                     let lei = varTyL - (int TypeRange.EnumBase)
-                    if lei >= 0 && lei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && lei < SYM_ENUM_CAP then
+                    if lei >= 0 && lei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && lei < sym.Ext.Enum.NameOff.Length then
                         let lEnvB : int array = Array.zeroCreate 2
                         enumCarrierEnvelope sym lei lEnvB
                         feAddLo fEnv fMeta vh lEnvB.[ivSlot IntervalSlot.Lo]
@@ -1728,7 +1728,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let isZeroNumArr =
                             arrTyZ = (int PrimType.IntArr)
                             || arrTyZ = (int PrimType.OctetArr)
-                            || (arrTyZ >= (int TypeRange.ArrBase) && arrTyZ <= (int TypeRangeMax.ArrMax) && (sym.Raw.[(symSlot SymRegion.ArrBase) + (arrTyZ - (int TypeRange.ArrBase))] = (int PrimType.Int) || sym.Raw.[(symSlot SymRegion.ArrBase) + (arrTyZ - (int TypeRange.ArrBase))] = (int PrimType.Float)))
+                            || (arrTyZ >= (int TypeRange.ArrBase) && arrTyZ <= (int TypeRangeMax.ArrMax) && (sym.Aux.Arr.[arrTyZ - (int TypeRange.ArrBase)] = (int PrimType.Int) || sym.Aux.Arr.[arrTyZ - (int TypeRange.ArrBase)] = (int PrimType.Float)))
                         if isZeroNumArr then
                             ccSeedZeroReads nid vh lB.[abSlot ArithBoundSlot.Lo] src tok ast fEnv fMeta
                 elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && ast.F4.[rhsN].Idx = (int CallKind.ArrInit) && ast.F3.[rhsN].Idx >= 2 then
@@ -4096,7 +4096,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     let pTy = ast.Ty.[lpn].Idx
                                     if isEnumTy pTy then
                                         let eIdx = pTy - (int TypeRange.EnumBase)
-                                        if eIdx >= 0 && eIdx < SYM_ENUM_CAP then
+                                        if eIdx >= 0 && eIdx < sym.Ext.Enum.CaseCnt.Length then
                                             let _sEnumE = sym.Ext.Enum
                                             if _sEnumE.CaseCnt.[eIdx] > 0 then
                                                 feAddLo fEnv fMeta lh _sEnumE.MinVal.[eIdx]
@@ -4296,7 +4296,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 ccReportDiagAt "CLEF3064 [AbiRangeOverflow]: external argument outside carrier bounds" tok ast argN (int DiagKind.AbiRangeOverflow) sym st
                         pi <- pi + 1
                     // Verify declared `require` preconditions & inline `ensure` bounds on `[<FidelityExtern>] val` (`erasable-contracts.md` §2.2, §5.4)!
-                    let extBlk = if fi >= 0 && fi < SYM_FN_CAP then sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] - 1 else -1
+                    let extBlk = if fi >= 0 && fi < _sFn.ExternCt.Length then _sFn.ExternCt.[fi] - 1 else -1
                     if extBlk >= 0 && pCnt >= 0 && pCnt = aCnt then
                         let eReqs : int array = Array.zeroCreate (ccClauseSpace extBlk ast)
                         let eEnss : int array = Array.zeroCreate (ccClauseSpace extBlk ast)
@@ -4388,10 +4388,10 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let callSrcPos = if ctC >= 0 && ast.F1.[ctC].Idx >= 0 then tokStart tok ast.F1.[ctC].Idx else dSrcPos + 1
                         let ownerFi = ccFindFnByDeclNode ownerDn sym st
                         let isSameMutualGrp =
-                            ownerFi >= 0 && ownerFi < SYM_MUTUAL_GRP_CAP &&
-                            fi >= 0 && fi < SYM_MUTUAL_GRP_CAP &&
-                            sym.Raw.[(symSlot SymRegion.MutualGrpBase) + ownerFi] > 0 &&
-                            sym.Raw.[(symSlot SymRegion.MutualGrpBase) + ownerFi] = sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi]
+                            ownerFi >= 0 && ownerFi < _sFn.MutualGrp.Length &&
+                            fi >= 0 && fi < _sFn.MutualGrp.Length &&
+                            _sFn.MutualGrp.[ownerFi] > 0 &&
+                            _sFn.MutualGrp.[ownerFi] = _sFn.MutualGrp.[fi]
                         let isLocalPrior = hasFnFlag flags FnFlag.LocalErased && dSrcPos < callSrcPos
                         if dSrcPos > oSrcPos && not isSameMutualGrp && not isLocalPrior then
                             callOk <- false
@@ -4814,7 +4814,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             ccHavocCalleeAtCall fi sourceArgs aCnt hasMutArg allMutArrOnly src tok ast ex sym fEnv relEnv fMeta ccPool
                 ccHavocReachableCells sym fi fEnv relEnv fMeta ccPool
                 // Sound mutable-capture havoc: calling a nested fn/closure may mutate any mutable outer var it captures!
-                if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                if lamId >= 0 && lamId < _sLamMeta.CapStart.Length then
                     let mo = lamId
                     let capStart = _sLamMeta.CapStart.[mo]
                     let capCnt = _sLamMeta.CapCnt.[mo]
@@ -4896,7 +4896,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let argN = phgValueOperand ast ex o 0
             ccCheckExpr argN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
             let ei = ast.F4.[o].Idx
-            if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP then
+            if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < sym.Ext.Enum.NameOff.Length then
                 let envB : int array = Array.zeroCreate 2
                 enumCarrierEnvelope sym ei envB
                 let argB : int array = Array.zeroCreate 8
@@ -4928,7 +4928,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     feDropAllMut fEnv relEnv fMeta
                     feDropAllFlds fEnv relEnv fMeta
                     let lamId = _sFn.Aux.[lfo]
-                    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                    if lamId >= 0 && lamId < _sLamMeta.CapStart.Length then
                         let mo = lamId
                         let capStart = _sLamMeta.CapStart.[mo]
                         let capCnt = _sLamMeta.CapCnt.[mo]
@@ -4956,7 +4956,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 feAddLo fEnv fMeta pLenH 0
                             elif isEnumTy lpTy then
                                 let lpei = lpTy - (int TypeRange.EnumBase)
-                                if lpei >= 0 && lpei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && lpei < SYM_ENUM_CAP then
+                                if lpei >= 0 && lpei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && lpei < sym.Ext.Enum.NameOff.Length then
                                     enumCarrierEnvelope sym lpei lpEnvB
                                     feAddLo fEnv fMeta ph lpEnvB.[ivSlot IntervalSlot.Lo]
                                     feAddHi fEnv fMeta ph lpEnvB.[ivSlot IntervalSlot.Hi]
@@ -4974,7 +4974,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     let lamCnts : int array = Array.zeroCreate 2
                     ccCollectFnClauses lBody ast ex lamReqs lamEnss lamCnts
                     // Behavioral subtyping gate: a closure carrying unchecked `require` preconditions cannot escape as an uncontracted function value!
-                    if lamCnts.[ccntSlot ClauseCntSlot.Req] > 0 && lamId >= 0 && lamId < SYM_LAM_META_CAP && (_sLamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) = 0 then
+                    if lamCnts.[ccntSlot ClauseCntSlot.Req] > 0 && lamId >= 0 && lamId < _sLamMeta.Flags.Length && (_sLamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) = 0 then
                         ccReportDiagAt "CCS8483 [ContractUnsettled]: closure with unchecked require precondition cannot escape as an uncontracted function value" tok ast lamReqs.[0] (int DiagKind.ProofUnsettled) sym st
                     // Pass depth = 0 so entry `require`/`ensure`/`decreases` clauses of nested fn/closure are recognized as valid header clauses!
                     ccCheckExpr lBody (nid + 1) (lamCnts.[ccntSlot ClauseCntSlot.Ens] > 0) lamEnss lamCnts.[ccntSlot ClauseCntSlot.Ens] src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts 0

@@ -887,11 +887,11 @@ let rec pkTnumEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                     let rTy = ast.Ty.[ast.F1.[o].Idx].Idx
                     if classifyType rTy = TypeKind.Record then
                         let ri = rTy - (int TypeRange.RecBase)
-                        if ri >= 0 && ri < SYM_REC_FLAGS_CAP && recLayoutKindOf sym ri = LayoutKind.BitPacked then
+                        if ri >= 0 && ri < _sRec.FldStart.Length && recLayoutKindOf sym ri = LayoutKind.BitPacked then
                             let fi = ast.F5.[o]
                             let fStart = _sRec.FldStart.[ri]
                             let gFld = fStart + fi
-                            if fi >= 0 && gFld >= 0 && gFld < SYM_REC_BITFLD_CAP then
+                            if fi >= 0 && gFld >= 0 && gFld < _sRecBitFld.BitWidth.Length then
                                 let bfo = gFld
                                 let bw = _sRecBitFld.BitWidth.[bfo]
                                 let bias = _sRecBitFld.Bias.[bfo]

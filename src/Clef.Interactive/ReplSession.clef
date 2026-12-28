@@ -413,15 +413,13 @@ let replCheckScriptSrc
     let scrDefs : string array = if target <> CompileTarget.Jsir then [ "FIDELITY" ] else Array.create 1 ""
     let scrDefCnt = if target <> CompileTarget.Jsir then 1 else 0
     let scrKnown : string array = [ "FIDELITY"; "COMPILED" ]
-    let scrErrOff : int array = Array.zeroCreate DIR_ERR_CAP
-    let scrErrLen : int array = Array.zeroCreate DIR_ERR_CAP
-    let scrErrCode : int array = Array.zeroCreate DIR_ERR_CAP
-    let scrErrCnt : int array = Array.zeroCreate 1
+    let scrErrs = dirErrBufCreate ()
     let dirS = sym.Dir
     let effFc =
         if fileCnt > 0 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length && fileCnt <= filePaths.Length then fileCnt
         else 0
     if dirS.FileCnt.Length >= 1 then
+        dirEnsureFileCap dirS effFc
         let dfLim = if effFc <= filePaths.Length && effFc <= dirS.FileStart.Length && effFc <= dirS.FileEnd.Length && effFc <= dirS.FilePaths.Length then effFc else 0
         dirS.FileCnt.[0] <- dfLim
         let mutable fi = 0
@@ -439,15 +437,15 @@ let replCheckScriptSrc
         let fS = fileSpans.Start.[dfi].Pos
         let fE = fileSpans.End.[dfi].Pos
         if fS >= 0 && fE >= fS && fE <= src.Length && scrDefCnt <= scrDefs.Length && 2 <= scrKnown.Length then
-            preprocessFileDirectives src dfi fS fE dirS scrDefs scrDefCnt scrKnown 2 scrErrOff scrErrLen scrErrCode scrErrCnt
+            preprocessFileDirectives src dfi fS fE dirS scrDefs scrDefCnt scrKnown 2 scrErrs
         dfi <- dfi + 1
-    if scrErrCnt.[0] > 0 then
-        let ec = if scrErrCnt.[0] <= DIR_ERR_CAP then scrErrCnt.[0] else DIR_ERR_CAP
+    if scrErrs.Cnt > 0 then
+        let ec = if scrErrs.Cnt <= scrErrs.Off.Length && scrErrs.Cnt <= scrErrs.Len.Length && scrErrs.Cnt <= scrErrs.Code.Length then scrErrs.Cnt else 0
         let mutable ei = 0
         while ei < ec do
             invariant (0 <= ei && ei <= ec)
             decreases (ec - ei)
-            recordTypeDiag scrErrCode.[ei] scrErrOff.[ei] scrErrLen.[ei] sym st
+            recordTypeDiag scrErrs.Code.[ei] scrErrs.Off.[ei] scrErrs.Len.[ei] sym st
             st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             ei <- ei + 1
     astUnfreezeForSuffix ast 0

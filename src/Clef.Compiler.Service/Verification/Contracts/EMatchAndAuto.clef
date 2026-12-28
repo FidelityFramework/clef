@@ -2578,10 +2578,13 @@ let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN
             let coreAtomN : int array = Array.zeroCreate ac
             let corePol : int array = Array.zeroCreate ac
             let coreLits : int array = Array.zeroCreate ac
+            let keep : int array = Array.zeroCreate ac
             let mutable res = -2
+            let mutable tIter = 0
             // Gate 2 (`F5`/`I5.4`): Monotonic `ClLogicalId` LRAT archive keeps `pkCdclReduceDb` ENABLED (`CDCL_NO_REDUCE = 0`)!
             cdcl.Hdr.[CDCL_NO_REDUCE] <- 0
-            while res = -2 do
+            while res = -2 && tIter < 256 do
+                tIter <- tIter + 1
                 let mRes = pkCdclStepToModel cdcl 0
                 if mRes = 1 then
                     res <- 1
@@ -2610,28 +2613,33 @@ let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN
                         res <- 0 // Genuine theory-consistent SAT counterexample!
                     else
                         // Certified greedy deletion minimization (Review Focus #4: ONLY drop atom `j` when remaining subset is STILL proved T-UNSAT!)
-                        let keep : int array = Array.zeroCreate ac
+                        // Minimize across all `selCnt` (bounded by 64 checks) so >16-atom conflicts NEVER fall back to 2^N point-blocking!
                         let mutable ki = 0
                         while ki < selCnt do
+                            invariant (0 <= ki && ki <= selCnt && selCnt <= ac)
+                            decreases (selCnt - ki)
                             keep.[ki] <- 1
                             ki <- ki + 1
-                        if selCnt <= 16 then
-                            let mutable dropIdx = selCnt - 1
-                            while dropIdx >= 0 do
-                                keep.[dropIdx] <- 0
-                                let mutable cCnt = 0
-                                let mutable k2 = 0
-                                while k2 < selCnt do
-                                    invariant (0 <= cCnt && cCnt <= k2 && k2 <= selCnt && selCnt <= ac)
-                                    decreases (selCnt - k2)
-                                    if keep.[k2] <> 0 then
-                                        coreAtomN.[cCnt] <- selAtomN.[k2]
-                                        corePol.[cCnt] <- selPol.[k2]
-                                        cCnt <- cCnt + 1
-                                    k2 <- k2 + 1
-                                if cCnt = 0 || not (ccCheckTheoryAtomSetUnsat coreAtomN corePol cCnt src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt) then
-                                    keep.[dropIdx] <- 1
-                                dropIdx <- dropIdx - 1
+                        let mutable dropIdx = selCnt - 1
+                        let mutable dropChecks = 0
+                        while dropIdx >= 0 && dropChecks < 64 do
+                            invariant (-1 <= dropIdx && dropIdx < selCnt && 0 <= dropChecks && dropChecks <= 64)
+                            decreases (dropIdx + 1)
+                            dropChecks <- dropChecks + 1
+                            keep.[dropIdx] <- 0
+                            let mutable cCnt = 0
+                            let mutable k2 = 0
+                            while k2 < selCnt do
+                                invariant (0 <= cCnt && cCnt <= k2 && k2 <= selCnt && selCnt <= ac)
+                                decreases (selCnt - k2)
+                                if keep.[k2] <> 0 then
+                                    coreAtomN.[cCnt] <- selAtomN.[k2]
+                                    corePol.[cCnt] <- selPol.[k2]
+                                    cCnt <- cCnt + 1
+                                k2 <- k2 + 1
+                            if cCnt = 0 || not (ccCheckTheoryAtomSetUnsat coreAtomN corePol cCnt src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt) then
+                                keep.[dropIdx] <- 1
+                            dropIdx <- dropIdx - 1
                         let mutable outCoreCnt = 0
                         let mutable k3 = 0
                         while k3 < selCnt do
@@ -2648,6 +2656,7 @@ let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN
                             if preInjCl < isOrig.Length then isOrig.[preInjCl] <- 1
                         if inj = 1 then res <- 1
                         elif inj = -1 then res <- -1
+            if res = -2 then res <- -1
             if res = 1 then
                 // Gate 2 (`F5`/`I5.4`/`N7`): Stream & verify monotonic `ClLogicalId` LRAT proof (works with `pkCdclReduceDb` active!).
                 let okLrat =
@@ -3313,15 +3322,20 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (budget: int array) (nid: int) (
                 ci <- ci + 1
         res
 
+let ccEmptyAutoMemo : AutoSearchMemo =
+    { Rows = Array.create 1 (ccSearchRows 0 0); Width = 0; Counts = Array.zeroCreate 2 }
+
 let ccEvalPredTactics (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let count = ccClampCnt ccPool.Raw.[ccPoolSlot CcPoolRegion.AutoCnt] ccPool.Auto.[0].FnIdx.Length
-    let width = (count + 63) >>> 6
-    let size = if count > 0 then 8 else 0
-    let memo : AutoSearchMemo =
-        { Rows = Array.create 1 (ccSearchRows size width); Width = width; Counts = Array.zeroCreate 2 }
     let budget : int array = Array.create 1 4096
-    ccEvalPredSearch memo budget nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+    if count = 0 && ccEmptyAutoMemo.Counts.Length >= 2 && ccEmptyAutoMemo.Rows.Length >= 1 then
+        ccEvalPredSearch ccEmptyAutoMemo budget nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+    else
+        let width = (count + 63) >>> 6
+        let memo : AutoSearchMemo =
+            { Rows = Array.create 1 (ccSearchRows (if count > 0 then 8 else 0) width); Width = width; Counts = Array.zeroCreate 2 }
+        ccEvalPredSearch memo budget nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
 
 /// A theorem fingerprint is an index into possible proofs. Replay the
 /// candidate against current operands, substitutions and storage facts.
@@ -3391,7 +3405,7 @@ let ccEvalPred (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
                     if hitV < 0 && tk5 <> 0 && tk5 <> tk1 then
                         hitV <- ccThmLookupProvedCore ccPool tk0 tk5 tk2 hitFlags
                 let page = hitFlags.[0] >>> 12
-                let slot = hitFlags.[0] &&& (THM_CAP - 1)
+                let slot = hitFlags.[0] &&& (THM_PAGE_SIZE - 1)
                 let mutable replay = int ProofOutcome.Unsettled
                 if hitV >= 0 && page >= 0 && page < ccPool.Thm.Pages.Length && slot >= 0 && slot < ccPool.Thm.Pages.[page].Id.Length then
                     replay <- ccEvalPredCore nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt 0
@@ -3468,14 +3482,17 @@ let ccReportDiagAtAux (code: string) (tok: TokenSoA) (ast: AstSoA) (aid: int) (d
     let len = if ti >= 0 then tokLen tok ti else 1
     let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
     let mutable recorded = false
-    if cnt >= 0 && cnt < SYM_DIAG_CAP then
-        let o = cnt
-        _sDiag.Off.[o] <- if off >= 0 then off else 0
-        _sDiag.Len.[o] <- if len > 0 then len else 1
-        _sDiag.CodeId.[o] <- diagId
-        _sDiag.Aux.[o] <- aux
-        st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
-        recorded <- true
+    if cnt >= 0 then
+        symEnsureDiagCap sym (cnt + 1)
+        let _sDiagNow = sym.Ext.Diag
+        if cnt < _sDiagNow.Off.Length then
+            let o = cnt
+            _sDiagNow.Off.[o] <- if off >= 0 then off else 0
+            _sDiagNow.Len.[o] <- if len > 0 then len else 1
+            _sDiagNow.CodeId.[o] <- diagId
+            _sDiagNow.Aux.[o] <- aux
+            st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
+            recorded <- true
     let prevSilent = st.[(stSlotIdx StateSlot.SilentDiags)]
     if recorded && prevSilent = 2 then st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
     reportOblDiag code st

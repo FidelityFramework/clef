@@ -287,9 +287,8 @@ let pmCheckedDeclBody (fi: int) (isProveOut: int array) (ast: AstSoA) (sym: SymS
 /// `require let` body; deduplicated by body node so every monomorphized specialization is checked.
 let pmCheckPatProtocols (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if acActorSurfacePresent src sym st then
-        let _sFn = sym.Core.Fn
         let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
-        let fnCnt = if fnCntRaw > 0 && fnCntRaw <= _sFn.Flags.Length then fnCntRaw else 0
+        let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
         let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
         let acc : int array = Array.zeroCreate 5
         let bounds : int array = Array.zeroCreate 2
@@ -301,7 +300,7 @@ let pmCheckPatProtocols (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int 
             decreases (fnCnt - fi)
             let body = pmCheckedDeclBody fi isProve ast sym
             if body >= 0 && acSeenInsert seen body then
-                let dn = _sFn.DeclNode.[fi]
+                let dn = sym.Core.Fn.DeclNode.[fi]
                 pmCheckSessionParams dn body src tok ast ex sym st
                 pmScanAt body ast.Kind.Length (-1) body (isProve.[0] <> 0) acc bounds ok src tok ast ex sym st
             fi <- fi + 1

@@ -171,7 +171,7 @@ let lspPublishDiagsForRange (targetUri: string) (fileStart: int) (fileEnd: int) 
         if off >= fileStart && off <= fileEnd then
             let len = diags.Len.[di].Pos
             let cid = diags.Id.[di].N
-            let aux = diags.Aux.[di].Idx
+            let aux = diags.Aux.[di]
             let sev = if diagIsWarning cid then 2 else 1
             lspEmitOneDiag resp rpos workBuf fileStart off len sev (diagCodeStr cid aux) (diagFormatRichMessageEx workBuf sym off len cid aux) (diagFormatRichHint workBuf sym st off len cid aux) emitted
         di <- di + 1
@@ -580,7 +580,7 @@ let lspEmitRecLayoutHover (ri: int) (workBuf: int array) (sym: SymStore) (resp: 
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     let _sRecBitFld = sym.Ext.RecBitFld
-    if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
+    if ri >= 0 && ri < _sRec.Flags.Length then
         if isBitPackedRec sym ri then
             let tw = recLayoutTotalBits sym ri
             let cb = recLayoutCarrierBits sym ri
@@ -609,7 +609,7 @@ let lspEmitRecLayoutHover (ri: int) (workBuf: int array) (sym: SymStore) (resp: 
                 decreases (fCnt - fi)
                 let gFld = fStart + fi
                 let ffo = gFld
-                if gFld >= 0 && gFld < SYM_REC_BITFLD_CAP then
+                if gFld >= 0 && gFld < _sRecBitFld.BitOff.Length then
                     let bfo = gFld
                     let boff = _sRecBitFld.BitOff.[bfo]
                     let bw = _sRecBitFld.BitWidth.[bfo]
@@ -699,7 +699,7 @@ let lspBuildUserFnSig (sigBuf: int array) (spos: int array) (dispFi: int) (workB
             let _sTp = sym.Ext.TParam
             bufEmitStr sigBuf spos "<"
             let mutable tpi = 0
-            while tpi < tpCnt && tpStart + tpi < SYM_TPARAM_CAP do
+            while tpi < tpCnt && tpStart + tpi < _sTp.Off.Length do
                 if tpi > 0 then bufEmitStr sigBuf spos ", "
                 fdEmitSlice sigBuf spos workBuf _sTp.Off.[tpStart + tpi] _sTp.Len.[tpStart + tpi]
                 tpi <- tpi + 1
@@ -804,11 +804,11 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                         qualModId <- qmi
                 if qualModId < 0 then
                     let qei = findEnumByName workBuf sym prevS prevL
-                    if qei >= 0 && qei < SYM_ENUM_CAP then
+                    if qei >= 0 && qei < _sEnum.CaseStart.Length then
                         let cStartE = _sEnum.CaseStart.[qei]
                         let cCntE = _sEnum.CaseCnt.[qei]
                         let mutable eci = 0
-                        while eci < cCntE && cStartE + eci < SYM_ENUM_CASE_CAP && qualEnumCaseIdx < 0 do
+                        while eci < cCntE && cStartE + eci < _sEnumCase.NameOff.Length && qualEnumCaseIdx < 0 do
                             if bytesEq workBuf _sEnumCase.NameOff.[cStartE + eci] _sEnumCase.NameLen.[cStartE + eci] workBuf ns nl then
                                 qualEnumId <- qei
                                 qualEnumCaseIdx <- cStartE + eci
@@ -1040,9 +1040,9 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
                 bufEmitJsonEscSlice resp rpos sigBuf 0 spos.[0]
                 bufEmitStr resp rpos "\\n```"
-                if di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.TagOnly)) <> 0 then
+                if di < _sDu.Flags.Length && (_sDu.Flags.[di] &&& (int DuFlag.TagOnly)) <> 0 then
                     bufEmitStr resp rpos "\\n\\n**Representation:** unboxed scalar tag (0 heap alloc)"
-                elif di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.Struct)) <> 0 then
+                elif di < _sDu.Flags.Length && (_sDu.Flags.[di] &&& (int DuFlag.Struct)) <> 0 then
                     bufEmitStr resp rpos "\\n\\n**Representation:** `struct` stack-only value DU"
                 let srcLenH = st.[(stSlotIdx StateSlot.SrcLen)]
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
@@ -1053,7 +1053,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                 if docExtractRawAboveDecl workBuf srcLenH _sDu.NameOff.[doo] rawDocBuf rawDocPos && rawDocPos.[0] > 0 then
                     docEmitStructuredClefDoc resp rpos sigBuf 0 spos.[0] rawDocBuf 0 rawDocPos.[0] 4 di _sDu.NameOff.[doo] workBuf srcLenH tok sym
                 lspEmitHoverRange resp rpos workBuf activeStart ns nl
-            elif ei >= 0 && ei < SYM_ENUM_CAP then
+            elif ei >= 0 && ei < _sEnum.CaseStart.Length then
                 let eo = ei
                 let cStart = _sEnum.CaseStart.[eo]
                 let cCnt = _sEnum.CaseCnt.[eo]
@@ -1261,11 +1261,11 @@ let lspHandleDefinition (coreIdx: LspCoreIndex) (idRaw: string) (uri: string) (r
                         defLen <- _sFn.NameLen.[qfi]
                 if defOff < 0 then
                     let qei = findEnumByName workBuf sym prevS prevL
-                    if qei >= 0 && qei < SYM_ENUM_CAP then
+                    if qei >= 0 && qei < _sEnum.CaseStart.Length then
                         let cStartE = _sEnum.CaseStart.[qei]
                         let cCntE = _sEnum.CaseCnt.[qei]
                         let mutable eci = 0
-                        while eci < cCntE && cStartE + eci < SYM_ENUM_CASE_CAP && defOff < 0 do
+                        while eci < cCntE && cStartE + eci < _sEnumCase.NameOff.Length && defOff < 0 do
                             if bytesEq workBuf _sEnumCase.NameOff.[cStartE + eci] _sEnumCase.NameLen.[cStartE + eci] workBuf ns nl then
                                 defOff <- _sEnumCase.NameOff.[cStartE + eci]
                                 defLen <- _sEnumCase.NameLen.[cStartE + eci]
@@ -1345,7 +1345,7 @@ let lspHandleDefinition (coreIdx: LspCoreIndex) (idRaw: string) (uri: string) (r
             elif di >= 0 then
                 defOff <- _sDu.NameOff.[di]
                 defLen <- _sDu.NameLen.[di]
-            elif ei >= 0 && ei < SYM_ENUM_CAP then
+            elif ei >= 0 && ei < _sEnum.NameOff.Length then
                 defOff <- _sEnum.NameOff.[ei]
                 defLen <- _sEnum.NameLen.[ei]
             elif dci >= 0 && dci < _sDuCase.NameOff.Length then
@@ -1511,7 +1511,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                         let cStart = _sEnum.CaseStart.[enumId]
                         let cCnt = _sEnum.CaseCnt.[enumId]
                         let mutable ciE = 0
-                        while ciE < cCnt && cStart + ciE < SYM_ENUM_CASE_CAP && rpos.[0] < 60000 do
+                        while ciE < cCnt && cStart + ciE < _sEnumCase.NameOff.Length && rpos.[0] < 60000 do
                             if cntRef.[0] > 0 then bufEmitStr resp rpos ","
                             bufEmitStr resp rpos "{\"label\":\""
                             bufEmitJsonEscSlice resp rpos workBuf _sEnumCase.NameOff.[cStart + ciE] _sEnumCase.NameLen.[cStart + ciE]
@@ -1737,7 +1737,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
             di <- di + 1
         let enumCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
         let mutable ei = 0
-        while ei < enumCnt && ei < SYM_ENUM_CAP && rpos.[0] < 64000 do
+        while ei < enumCnt && ei < _sEnum.NameOff.Length && rpos.[0] < 64000 do
             let eo = ei
             let edf = tcGetDocAttrFlags 5 ei sym
             if (edf &&& (int DocFlag.Unlisted)) = 0 then
@@ -2322,7 +2322,7 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
         if k = (int NodeKind.DeclEnum) then
             let nt = ast.F1.[ao].Idx
             let ei = ast.F4.[ao].Idx
-            if nt >= 0 && ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP then
+            if nt >= 0 && ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < _sEnum.MetaWord.Length then
                 let ts = tokStart tok nt
                 if ts >= activeStart && ts < activeEnd then
                     let meta = _sEnum.MetaWord.[ei]
@@ -2351,7 +2351,7 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
                 let nl = tokLen tok nt
                 if ts >= activeStart && ts < activeEnd then
                     let rawRecCnt = st.[(stSlotIdx StateSlot.RecCnt)]
-                    let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else rawRecCnt
+                    let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > _sRec.NameOff.Length then _sRec.NameOff.Length else rawRecCnt
                     let mutable hitRi = -1
                     let mutable rj = 0
                     while rj < recLim && hitRi < 0 do
@@ -2376,7 +2376,7 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
         elif k = (int NodeKind.DeclDu) then
             let nt = ast.F1.[ao].Idx
             let di = ast.F4.[ao].Idx
-            if nt >= 0 && di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.TagOnly)) <> 0 then
+            if nt >= 0 && di >= 0 && di < sym.Core.Du.Flags.Length && (sym.Core.Du.Flags.[di] &&& (int DuFlag.TagOnly)) <> 0 then
                 let ts = tokStart tok nt
                 if ts >= activeStart && ts < activeEnd then
                     let endOff = ts + tokLen tok nt
@@ -2529,7 +2529,7 @@ let lspHandleCodeLens (idRaw: string) (workBuf: int array) (activeStart: int) (a
         fi <- fi + 1
     // RFC 0007 §4.5: O(1) CodeLens for settled Inferred StructOfArrays records (Tier 1 & Tier 2)
     let rawRecCntCL = st.[(stSlotIdx StateSlot.RecCnt)]
-    let recLimCL = if rawRecCntCL <= 0 then 0 elif rawRecCntCL > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else rawRecCntCL
+    let recLimCL = if rawRecCntCL <= 0 then 0 elif rawRecCntCL > _sRec.NameOff.Length then _sRec.NameOff.Length else rawRecCntCL
     let mutable rci = 0
     while rci < recLimCL && rpos.[0] < 60000 do
         if isSoaRec sym rci then

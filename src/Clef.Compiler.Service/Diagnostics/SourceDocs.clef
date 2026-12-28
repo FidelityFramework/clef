@@ -159,14 +159,13 @@ let docEmitMsgSlotHtml (dst: int array) (pos: int array) (src: int array) (tok: 
 
 /// Lookup `SYM_DOC_ATTR_BASE` row index for `(itemKind, itemId)`, or `-1` if none.
 let docFindAttrRow (itemKind: int) (itemId: int) (sym: SymStore) : int =
-    let _sDocAttr = sym.Ext.DocAttr
     let cnt = sym.Raw.[(symSlot SymRegion.DocAttrCnt)]
-    let lim = if cnt < SYM_DOC_ATTR_CAP then cnt else SYM_DOC_ATTR_CAP
+    let lim = if cnt < sym.Ext.DocAttr.ItemKind.Length then cnt else sym.Ext.DocAttr.ItemKind.Length
     let mutable i = 0
     let mutable found = -1
     while i < lim && found < 0 do
         let ao = i
-        if _sDocAttr.ItemKind.[ao] = itemKind && _sDocAttr.ItemId.[ao] = itemId then found <- i
+        if sym.Ext.DocAttr.ItemKind.[ao] = itemKind && sym.Ext.DocAttr.ItemId.[ao] = itemId then found <- i
         i <- i + 1
     found
 
@@ -482,9 +481,6 @@ let docSummarySlice (textBuf: int array) (dOff: int) (dLen: int) : int * int =
 /// Emit formatted type name for `ty` into `dst`/`pos` (using `formatTypeToBuf` from `TypeChecker` / `Lsp` conventions).
 let docEmitTypeName (dst: int array) (pos: int array) (ty: int) (src: int array) (sym: SymStore) : unit =
     require (pos.Length >= 1)
-    let _sRec = sym.Core.Rec
-    let _sDu = sym.Core.Du
-    let _sEnum = sym.Ext.Enum
     if ty = (int PrimType.Int) then fdEmitStr dst pos "int"
     elif ty = (int PrimType.Bool) then fdEmitStr dst pos "bool"
     elif ty = (int PrimType.Unit) then fdEmitStr dst pos "unit"
@@ -504,10 +500,10 @@ let docEmitTypeName (dst: int array) (pos: int array) (ty: int) (src: int array)
     elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then fdEmitStr dst pos "list<'T>"
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ro = ty - (int TypeRange.RecBase)
-        fdEmitSlice dst pos src _sRec.NameOff.[ro] _sRec.NameLen.[ro]
+        fdEmitSlice dst pos src sym.Core.Rec.NameOff.[ro] sym.Core.Rec.NameLen.[ro]
     elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
         let doo = ty - (int TypeRange.DuBase)
-        fdEmitSlice dst pos src _sDu.NameOff.[doo] _sDu.NameLen.[doo]
+        fdEmitSlice dst pos src sym.Core.Du.NameOff.[doo] sym.Core.Du.NameLen.[doo]
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
         fdEmitStr dst pos "Option<"
         fdEmitStr dst pos "'T>"
@@ -515,7 +511,7 @@ let docEmitTypeName (dst: int array) (pos: int array) (ty: int) (src: int array)
         fdEmitStr dst pos "Result<'T, 'E>"
     elif ty >= (int TypeRange.EnumBase) && ty <= (int TypeRangeMax.EnumMax) then
         let eo = ty - (int TypeRange.EnumBase)
-        fdEmitSlice dst pos src _sEnum.NameOff.[eo] _sEnum.NameLen.[eo]
+        fdEmitSlice dst pos src sym.Ext.Enum.NameOff.[eo] sym.Ext.Enum.NameLen.[eo]
     elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then fdEmitStr dst pos "tuple"
     elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then fdEmitStr dst pos "fn"
     else fdEmitStr dst pos "'T"
@@ -523,13 +519,12 @@ let docEmitTypeName (dst: int array) (pos: int array) (ty: int) (src: int array)
 /// Emit function signature `val f (p0: T0) ... : RetTy` into `dst`/`pos`.
 let docEmitFnSignature (dst: int array) (pos: int array) (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
     require (pos.Length >= 1)
-    let _sFn = sym.Core.Fn
     let fo = fi
-    let dn = _sFn.DeclNode.[fo]
-    let pStart = _sFn.ParamStart.[fo]
-    let pCnt = _sFn.ParamCnt.[fo]
-    let retTy = _sFn.RetTy.[fo]
-    let flags = _sFn.Flags.[fo]
+    let dn = sym.Core.Fn.DeclNode.[fo]
+    let pStart = sym.Core.Fn.ParamStart.[fo]
+    let pCnt = sym.Core.Fn.ParamCnt.[fo]
+    let retTy = sym.Core.Fn.RetTy.[fo]
+    let flags = sym.Core.Fn.Flags.[fo]
     if hasFnFlag flags FnFlag.Erased && not (hasFnFlag flags FnFlag.CoreIntrinsic) && not (hasFnFlag flags FnFlag.CoreAttribute) then
         let kwS =
             if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclProve) then "prove "
@@ -539,7 +534,7 @@ let docEmitFnSignature (dst: int array) (pos: int array) (fi: int) (src: int arr
         fdEmitStr dst pos kwS
     else
         fdEmitStr dst pos "val "
-    fdEmitSlice dst pos src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+    fdEmitSlice dst pos src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo]
     let mutable pi = 0
     while pi < pCnt && pi < 16 do
         let pn = ex.[pStart + pi]
@@ -561,11 +556,6 @@ let docEmitFnSignature (dst: int array) (pos: int array) (fi: int) (src: int arr
 /// Returns: `1` = resolved public, `0` = unresolved (`DOC0010`), `-1` = private/hidden (`DOC0012`).
 let docResolveLink (symBuf: int array) (sOff: int) (sLen: int) (src: int array) (sym: SymStore) (st: int array) : int =
     // Strip optional kind prefix (`type:`, `val:`, `module:`, `law:`, `field:`, `case:`)
-    let _sFn = sym.Core.Fn
-    let _sRec = sym.Core.Rec
-    let _sDu = sym.Core.Du
-    let _sMod = sym.Core.Mod
-    let _sEnum = sym.Ext.Enum
     let mutable ns = sOff
     let mutable nl = sLen
     let mutable ci = 0
@@ -592,17 +582,17 @@ let docResolveLink (symBuf: int array) (sOff: int) (sLen: int) (src: int array) 
         let mutable mi = 0
         while mi < mCnt && modFilter < 0 do
             let mo = mi
-            if bytesEq src _sMod.NameOff.[mo] _sMod.NameLen.[mo] symBuf modS modL then modFilter <- mi
+            if bytesEq src sym.Core.Mod.NameOff.[mo] sym.Core.Mod.NameLen.[mo] symBuf modS modL then modFilter <- mi
             mi <- mi + 1
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let mutable res = 0
     let mutable fi = 0
     while fi < fnCnt && res = 0 do
         let fo = fi
-        let flags = _sFn.Flags.[fo]
+        let flags = sym.Core.Fn.Flags.[fo]
         let ownerTag = (flags >>> 16) &&& 4095
         let modOk = modFilter < 0 || ownerTag = modFilter + 1
-        if modOk && (flags &&& ((int FnFlag.Lambda) ||| (int FnFlag.LocalErased))) = 0 && bytesEq src _sFn.NameOff.[fo] _sFn.NameLen.[fo] symBuf memS memL then
+        if modOk && (flags &&& ((int FnFlag.Lambda) ||| (int FnFlag.LocalErased))) = 0 && bytesEq src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] symBuf memS memL then
             res <- if (flags &&& (int FnFlag.Hidden)) <> 0 then -1 else 1
         fi <- fi + 1
     if res = 0 then
@@ -610,28 +600,28 @@ let docResolveLink (symBuf: int array) (sOff: int) (sLen: int) (src: int array) 
         let mutable mi = 0
         while mi < mCnt && res = 0 do
             let mo = mi
-            if bytesEq src _sMod.NameOff.[mo] _sMod.NameLen.[mo] symBuf memS memL then res <- 1
+            if bytesEq src sym.Core.Mod.NameOff.[mo] sym.Core.Mod.NameLen.[mo] symBuf memS memL then res <- 1
             mi <- mi + 1
     if res = 0 then
         let rCnt = st.[(stSlotIdx StateSlot.RecCnt)]
         let mutable ri = 0
         while ri < rCnt && res = 0 do
             let ro = ri
-            if bytesEq src _sRec.NameOff.[ro] _sRec.NameLen.[ro] symBuf memS memL then res <- 1
+            if bytesEq src sym.Core.Rec.NameOff.[ro] sym.Core.Rec.NameLen.[ro] symBuf memS memL then res <- 1
             ri <- ri + 1
     if res = 0 then
         let dCnt = st.[(stSlotIdx StateSlot.DuCnt)]
         let mutable dui = 0
         while dui < dCnt && res = 0 do
             let doo = dui
-            if bytesEq src _sDu.NameOff.[doo] _sDu.NameLen.[doo] symBuf memS memL then res <- 1
+            if bytesEq src sym.Core.Du.NameOff.[doo] sym.Core.Du.NameLen.[doo] symBuf memS memL then res <- 1
             dui <- dui + 1
     if res = 0 then
         let eCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
         let mutable ei = 0
         while ei < eCnt && res = 0 do
             let eo = ei
-            if bytesEq src _sEnum.NameOff.[eo] _sEnum.NameLen.[eo] symBuf memS memL then res <- 1
+            if bytesEq src sym.Ext.Enum.NameOff.[eo] sym.Ext.Enum.NameLen.[eo] symBuf memS memL then res <- 1
             ei <- ei + 1
     res
 
@@ -1357,13 +1347,12 @@ let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int ar
     let (sumOff, sumLen) =
         if tbl.ProseLen > 0 then docSummarySlice tbl.ProseBuf 0 tbl.ProseLen
         else (0, 0)
-    let _sDocAttr = sym.Ext.DocAttr
     let aRow = if itemKind > 0 && itemId >= 0 then docFindAttrRow itemKind itemId sym else -1
     // `DocAttr` (Pass 1a-doc + attributes) is authoritative; parsed `@`-tags fill in items without a row (e.g. `Clef.Core` enums).
-    let df = (if aRow >= 0 then _sDocAttr.DocFlags.[aRow] else 0) ||| docTagTableFlags tbl
-    let grpTok = if aRow >= 0 then _sDocAttr.DocGroupTok.[aRow] else -1
-    let lifeTok = if aRow >= 0 then _sDocAttr.LifeMsgTok.[aRow] else -1
-    let mustTok = if aRow >= 0 then _sDocAttr.MustUseMsgTok.[aRow] else -1
+    let df = (if aRow >= 0 then sym.Ext.DocAttr.DocFlags.[aRow] else 0) ||| docTagTableFlags tbl
+    let grpTok = if aRow >= 0 then sym.Ext.DocAttr.DocGroupTok.[aRow] else -1
+    let lifeTok = if aRow >= 0 then sym.Ext.DocAttr.LifeMsgTok.[aRow] else -1
+    let mustTok = if aRow >= 0 then sym.Ext.DocAttr.MustUseMsgTok.[aRow] else -1
     let grpTi = docFindTagKind tbl DOC_TAG_GROUP
     let lifeTi =
         if (df &&& (int DocFlag.Obsolete)) <> 0 then docFindTagKind tbl DOC_TAG_DEPRECATED
@@ -1528,13 +1517,12 @@ let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int ar
 /// `**Deprecated:**` / `**Experimental:**` (lifecycle message), `**MustUse:**`, `*Group: ...*`, and `*Visibility: ...*`.
 let docEmitAttrBanners (resp: int array) (rpos: int array) (aRow: int) (src: int array) (tok: TokenSoA) (sym: SymStore) : unit =
     require (rpos.Length >= 1)
-    let _sDocAttr = sym.Ext.DocAttr
-    if aRow >= 0 && aRow < SYM_DOC_ATTR_CAP then
+    if aRow >= 0 && aRow < sym.Ext.DocAttr.DocFlags.Length then
         let ao = aRow
-        let df = _sDocAttr.DocFlags.[ao]
-        let grpTok = _sDocAttr.DocGroupTok.[ao]
-        let lifeTok = _sDocAttr.LifeMsgTok.[ao]
-        let mustTok = _sDocAttr.MustUseMsgTok.[ao]
+        let df = sym.Ext.DocAttr.DocFlags.[ao]
+        let grpTok = sym.Ext.DocAttr.DocGroupTok.[ao]
+        let lifeTok = sym.Ext.DocAttr.LifeMsgTok.[ao]
+        let mustTok = sym.Ext.DocAttr.MustUseMsgTok.[ao]
         if (df &&& (int DocFlag.Obsolete)) <> 0 then
             fdEmitStr resp rpos "\\n\\n**Deprecated:** "
             if tcDocMsgPresent lifeTok then docEmitTokStr resp rpos src tok lifeTok true
@@ -1575,10 +1563,6 @@ let docEmitLspHover (resp: int array) (rpos: int array) (itemKind: int) (itemId:
 /// Emit `clef.doc.v1` JSON document (`source-documentation.md §8`) and write lint count into `lintOut.[0]`.
 let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (showPending: bool) (lintOut: int array) (outBuf: int array) : int =
     require (lintOut.Length >= 1)
-    let _sFn = sym.Core.Fn
-    let _sMod = sym.Core.Mod
-    let _sCeOp = sym.Ext.CeOp
-    let _sDocAttr = sym.Ext.DocAttr
     let pos : int array = Array.zeroCreate 1
     let entries = docEntrySoaCreate ()
     let textBuf : int array = Array.zeroCreate 262144
@@ -1634,11 +1618,11 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
     let mutable lfi = 0
     while lfi < fnCnt do
         let lfo = lfi
-        let ldn = _sFn.DeclNode.[lfo]
-        if (_sFn.Flags.[lfo] &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda) ||| (int FnFlag.LocalErased))) = 0 && ldn >= 0 && (int ast.Kind.[ldn]) = (int NodeKind.DeclProve) then
+        let ldn = sym.Core.Fn.DeclNode.[lfo]
+        if (sym.Core.Fn.Flags.[lfo] &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda) ||| (int FnFlag.LocalErased))) = 0 && ldn >= 0 && (int ast.Kind.[ldn]) = (int NodeKind.DeclProve) then
             if lawEm > 0 then fdEmitByte outBuf pos 44
             fdEmitStr outBuf pos "{\"name\":\""
-            bufEmitJsonEscSlice outBuf pos src _sFn.NameOff.[lfo] _sFn.NameLen.[lfo]
+            bufEmitJsonEscSlice outBuf pos src sym.Core.Fn.NameOff.[lfo] sym.Core.Fn.NameLen.[lfo]
             fdEmitStr outBuf pos "\",\"verdict\":\"proved\"}"
             lawEm <- lawEm + 1
         lfi <- lfi + 1
@@ -1646,13 +1630,13 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
     let modCnt = st.[(stSlotIdx StateSlot.ModCnt)]
     let mutable ceBEm = 0
     let mutable bmi = 0
-    while bmi < modCnt && bmi < SYM_CE_MOD_FLAGS_CAP do
-        let mFl = sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + bmi] &&& 255
+    while bmi < modCnt && bmi < sym.Core.Mod.CeFlags.Length do
+        let mFl = sym.Core.Mod.CeFlags.[bmi] &&& 255
         if (mFl &&& ((int ModFlag.CeBuilder) ||| (int ModFlag.CeExtends) ||| (int ModFlag.CeExtension))) <> 0 then
             let mo = bmi
             if ceBEm > 0 then fdEmitByte outBuf pos 44
             fdEmitStr outBuf pos "{\"module\":\""
-            bufEmitJsonEscSlice outBuf pos src _sMod.NameOff.[mo] _sMod.NameLen.[mo]
+            bufEmitJsonEscSlice outBuf pos src sym.Core.Mod.NameOff.[mo] sym.Core.Mod.NameLen.[mo]
             fdEmitStr outBuf pos "\",\"flatYield\":"
             fdEmitStr outBuf pos (if (mFl &&& (int ModFlag.CeFlatYield)) <> 0 then "true" else "false")
             fdEmitStr outBuf pos ",\"async\":"
@@ -1665,18 +1649,18 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             let mutable oi = 0
             while oi < opTot do
                 let oo = oi
-                if _sCeOp.OwnerModId.[oo] = bmi then
-                    let opFi = _sCeOp.FnId.[oo]
+                if sym.Ext.CeOp.OwnerModId.[oo] = bmi then
+                    let opFi = sym.Ext.CeOp.FnId.[oo]
                     let opFo = opFi
                     if opEm > 0 then fdEmitByte outBuf pos 44
                     fdEmitStr outBuf pos "{\"opKind\":"
-                    fdEmitInt outBuf pos (_sCeOp.OpKind.[oo] &&& 255)
+                    fdEmitInt outBuf pos (sym.Ext.CeOp.OpKind.[oo] &&& 255)
                     fdEmitStr outBuf pos ",\"fn\":\""
-                    bufEmitJsonEscSlice outBuf pos src _sFn.NameOff.[opFo] _sFn.NameLen.[opFo]
+                    bufEmitJsonEscSlice outBuf pos src sym.Core.Fn.NameOff.[opFo] sym.Core.Fn.NameLen.[opFo]
                     fdEmitStr outBuf pos "\""
-                    if _sCeOp.CustomNameTok.[oo] >= 0 then
+                    if sym.Ext.CeOp.CustomNameTok.[oo] >= 0 then
                         fdEmitStr outBuf pos ",\"customOp\":\""
-                        docEmitTokStr outBuf pos src tok _sCeOp.CustomNameTok.[oo] true
+                        docEmitTokStr outBuf pos src tok sym.Ext.CeOp.CustomNameTok.[oo] true
                         fdEmitStr outBuf pos "\""
                     fdEmitByte outBuf pos 125
                     opEm <- opEm + 1
@@ -1691,14 +1675,14 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
     let mutable fi = 0
     while fi < fnCnt && pos.[0] < outBuf.Length - 8192 do
         let fo = fi
-        let flags = _sFn.Flags.[fo]
-        let dn = _sFn.DeclNode.[fo]
+        let flags = sym.Core.Fn.Flags.[fo]
+        let dn = sym.Core.Fn.DeclNode.[fo]
         if (flags &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda))) = 0 && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
             let aRow = docFindAttrRow 1 fi sym
-            let df = if aRow >= 0 then _sDocAttr.DocFlags.[aRow] else 0
-            let grpTok = if aRow >= 0 then _sDocAttr.DocGroupTok.[aRow] else -1
-            let lifeTok = if aRow >= 0 then _sDocAttr.LifeMsgTok.[aRow] else -1
-            let mustTok = if aRow >= 0 then _sDocAttr.MustUseMsgTok.[aRow] else -1
+            let df = if aRow >= 0 then sym.Ext.DocAttr.DocFlags.[aRow] else 0
+            let grpTok = if aRow >= 0 then sym.Ext.DocAttr.DocGroupTok.[aRow] else -1
+            let lifeTok = if aRow >= 0 then sym.Ext.DocAttr.LifeMsgTok.[aRow] else -1
+            let mustTok = if aRow >= 0 then sym.Ext.DocAttr.MustUseMsgTok.[aRow] else -1
             let visStr =
                 if (df &&& (int DocFlag.Unlisted)) <> 0 then "unlisted"
                 elif (df &&& (int DocFlag.Advanced)) <> 0 then "advanced"
@@ -1711,9 +1695,9 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             fdEmitStr outBuf pos "{\"address\":\"module:"
             bufEmitJsonEscStr outBuf pos pkgName
             fdEmitStr outBuf pos "/binding:"
-            bufEmitJsonEscSlice outBuf pos src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+            bufEmitJsonEscSlice outBuf pos src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo]
             fdEmitStr outBuf pos "\",\"name\":\""
-            bufEmitJsonEscSlice outBuf pos src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+            bufEmitJsonEscSlice outBuf pos src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo]
             fdEmitStr outBuf pos "\",\"kind\":\"fn\",\"visibility\":\""
             fdEmitStr outBuf pos visStr
             fdEmitStr outBuf pos "\",\"docGroup\":"
@@ -1742,7 +1726,7 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             fdEmitStr outBuf pos ",\"signature\":\""
             bufEmitJsonEscSlice outBuf pos sigBuf 0 spos.[0]
             // Join parse-only `FileDocs` entry
-            let docHit = docFindEntryForDecl src _sFn.NameOff.[fo] entries eCnt
+            let docHit = docFindEntryForDecl src sym.Core.Fn.NameOff.[fo] entries eCnt
             fdEmitStr outBuf pos "\",\"docs\":{"
             if docHit >= 0 && docHit < entries.TextOff.Length then
                 let dOff = entries.TextOff.[docHit].Pos
@@ -1754,8 +1738,8 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                 bufEmitJsonEscSlice outBuf pos textBuf dOff dLen
                 fdEmitStr outBuf pos "\",\"params\":["
                 // Parse `@param <name>:` and `@<tag> [target]:` (including indented block tags) + validate param names (`DOC0004`)
-                let pStart = _sFn.ParamStart.[fo]
-                let pCnt = _sFn.ParamCnt.[fo]
+                let pStart = sym.Core.Fn.ParamStart.[fo]
+                let pCnt = sym.Core.Fn.ParamCnt.[fo]
                 let mutable parEm = 0
                 let extBuf : int array = Array.zeroCreate 16384
                 let epos : int array = Array.zeroCreate 1
@@ -1909,9 +1893,6 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
 
 /// Emit token-minimal `llms.txt` Markdown API summary (`clef doc --llms`) omitting `@unlisted` items.
 let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgCts: PhgCtsSoA) (outBuf: int array) : int =
-    let _sFn = sym.Core.Fn
-    let _sRec = sym.Core.Rec
-    let _sDocAttr = sym.Ext.DocAttr
     let pos : int array = Array.zeroCreate 1
     let entries = docEntrySoaCreate ()
     let textBuf : int array = Array.zeroCreate 262144
@@ -1931,11 +1912,11 @@ let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
         let mutable fi = 0
         while fi < fnCnt && pos.[0] < outBuf.Length - 2048 do
             let fo = fi
-            let flags = _sFn.Flags.[fo]
-            let dn = _sFn.DeclNode.[fo]
+            let flags = sym.Core.Fn.Flags.[fo]
+            let dn = sym.Core.Fn.DeclNode.[fo]
             if (flags &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda))) = 0 && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
                 let aRow = docFindAttrRow 1 fi sym
-                let df = if aRow >= 0 then _sDocAttr.DocFlags.[aRow] else 0
+                let df = if aRow >= 0 then sym.Ext.DocAttr.DocFlags.[aRow] else 0
                 let isUnlisted = (df &&& (int DocFlag.Unlisted)) <> 0
                 let isAdv = (df &&& (int DocFlag.Advanced)) <> 0
                 if not isUnlisted && ((pass = 0 && not isAdv) || (pass = 1 && isAdv)) then
@@ -1948,8 +1929,8 @@ let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                     if (df &&& (int DocFlag.MustUse)) <> 0 then fdEmitStr outBuf pos " `[MustUse]`"
                     if (df &&& (int DocFlag.Experimental)) <> 0 then fdEmitStr outBuf pos " `[Experimental]`"
                     if (df &&& (int DocFlag.Obsolete)) <> 0 then fdEmitStr outBuf pos " `[Deprecated]`"
-                    let grpTokL = if aRow >= 0 then _sDocAttr.DocGroupTok.[aRow] else -1
-                    let lifeTokL = if aRow >= 0 then _sDocAttr.LifeMsgTok.[aRow] else -1
+                    let grpTokL = if aRow >= 0 then sym.Ext.DocAttr.DocGroupTok.[aRow] else -1
+                    let lifeTokL = if aRow >= 0 then sym.Ext.DocAttr.LifeMsgTok.[aRow] else -1
                     if tcDocMsgPresent grpTokL then
                         fdEmitStr outBuf pos " `[Group: "
                         docEmitTokStr outBuf pos src tok grpTokL false
@@ -1958,7 +1939,7 @@ let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                         fdEmitStr outBuf pos (if (df &&& (int DocFlag.Obsolete)) <> 0 then " (deprecated: " else " (experimental: ")
                         docEmitTokStr outBuf pos src tok lifeTokL false
                         fdEmitStr outBuf pos ")"
-                    let docHit = docFindEntryForDecl src _sFn.NameOff.[fo] entries eCnt
+                    let docHit = docFindEntryForDecl src sym.Core.Fn.NameOff.[fo] entries eCnt
                     if docHit >= 0 && docHit < entries.TextOff.Length then
                         let (sumOff, sumLen) = docSummarySlice textBuf entries.TextOff.[docHit].Pos entries.TextLen.[docHit].Pos
                         if sumLen > 0 then
@@ -1969,7 +1950,7 @@ let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
         pass <- pass + 1
     // RFC 0007 §4.5: Emit settled layout projections in `llms.txt`
     let rawRecCntL = st.[(stSlotIdx StateSlot.RecCnt)]
-    let recLimL = if rawRecCntL <= 0 then 0 elif rawRecCntL > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else rawRecCntL
+    let recLimL = if rawRecCntL <= 0 then 0 elif rawRecCntL > sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.Length else rawRecCntL
     let mutable hdrEmitted = false
     let mutable rli = 0
     while rli < recLimL && pos.[0] < outBuf.Length - 256 do
@@ -1984,7 +1965,7 @@ let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                 hdrEmitted <- true
             let ro = rli
             fdEmitStr outBuf pos "- `type "
-            fdEmitSlice outBuf pos src _sRec.NameOff.[ro] _sRec.NameLen.[ro]
+            fdEmitSlice outBuf pos src sym.Core.Rec.NameOff.[ro] sym.Core.Rec.NameLen.[ro]
             fdEmitStr outBuf pos "` — Settled Layout: "
             if isBp then
                 fdEmitStr outBuf pos "BitPacked ("
@@ -2008,8 +1989,6 @@ let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
 
 /// Emit standalone HTML documentation (`clef doc --html`) separating author prose from compiler-projected Contracts & Proofs.
 let docEmitHtml (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgCts: PhgCtsSoA) (outBuf: int array) : int =
-    let _sFn = sym.Core.Fn
-    let _sDocAttr = sym.Ext.DocAttr
     let pos : int array = Array.zeroCreate 1
     let entries = docEntrySoaCreate ()
     let textBuf : int array = Array.zeroCreate 262144
@@ -2034,11 +2013,11 @@ let docEmitHtml (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
         let mutable fi = 0
         while fi < fnCnt && pos.[0] < outBuf.Length - 2048 do
             let fo = fi
-            let flags = _sFn.Flags.[fo]
-            let dn = _sFn.DeclNode.[fo]
+            let flags = sym.Core.Fn.Flags.[fo]
+            let dn = sym.Core.Fn.DeclNode.[fo]
             if (flags &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda))) = 0 && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
                 let aRow = docFindAttrRow 1 fi sym
-                let df = if aRow >= 0 then _sDocAttr.DocFlags.[aRow] else 0
+                let df = if aRow >= 0 then sym.Ext.DocAttr.DocFlags.[aRow] else 0
                 let isAdvH = (df &&& (int DocFlag.Advanced)) <> 0
                 if (df &&& (int DocFlag.Unlisted)) = 0 && ((pass = 0 && not isAdvH) || (pass = 1 && isAdvH)) then
                     spos.[0] <- 0
@@ -2050,8 +2029,8 @@ let docEmitHtml (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                     if (df &&& (int DocFlag.Experimental)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Experimental</span>"
                     if (df &&& (int DocFlag.Obsolete)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Deprecated</span>"
                     if (df &&& (int DocFlag.MustUse)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">MustUse</span>"
-                    let grpTokH = if aRow >= 0 then _sDocAttr.DocGroupTok.[aRow] else -1
-                    let lifeTokH = if aRow >= 0 then _sDocAttr.LifeMsgTok.[aRow] else -1
+                    let grpTokH = if aRow >= 0 then sym.Ext.DocAttr.DocGroupTok.[aRow] else -1
+                    let lifeTokH = if aRow >= 0 then sym.Ext.DocAttr.LifeMsgTok.[aRow] else -1
                     if tcDocMsgPresent grpTokH then
                         fdEmitStr outBuf pos "<span class=\"badge\">"
                         docEmitMsgSlotHtml outBuf pos src tok grpTokH
@@ -2067,7 +2046,7 @@ let docEmitHtml (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                         if tcDocMsgPresent lifeTokH then docEmitMsgSlotHtml outBuf pos src tok lifeTokH
                         else fdEmitStr outBuf pos "Unstable opt-in API."
                         fdEmitStr outBuf pos "</p>"
-                    let docHit = docFindEntryForDecl src _sFn.NameOff.[fo] entries eCnt
+                    let docHit = docFindEntryForDecl src sym.Core.Fn.NameOff.[fo] entries eCnt
                     if docHit >= 0 && docHit < entries.TextOff.Length then
                         let (sumOff, sumLen) = docSummarySlice textBuf entries.TextOff.[docHit].Pos entries.TextLen.[docHit].Pos
                         if sumLen > 0 then

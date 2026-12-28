@@ -172,7 +172,7 @@ let rec acyClosureEscapesAt (nid: int) (rem: int) (b: int) (fnBody: int) (src: i
 /// Settle the wait class of synchronous call `n` as if every target in the program were lexical, remembering the
 /// spawn it targets in `spawnOf` / `bodyOf` (rows of the wait table). `stray` marks a call inside an escaping closure.
 /// `open_.[0]` becomes 1 when the call adds a wait edge whose endpoints are not both known.
-let acySettleSite (n: int) (code: int) (stray: bool) (fnBody: int) (spawnOf: int array) (bodyOf: int array) (open_: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+let acySettleSite (n: int) (code: int) (stray: bool) (fnBody: int) (spawnOf: SymIntMap) (bodyOf: SymIntMap) (open_: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (open_.Length >= 1 && ok.Length >= 1)
     let spawn = if code = AC_IN_RECEIVE then -1 else acySpawnOf (acArg n (acyTargetIdx code) ast ex) fnBody src tok ast ex sym st
     let supervised = code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED
@@ -193,12 +193,12 @@ let acySettleSite (n: int) (code: int) (stray: bool) (fnBody: int) (spawnOf: int
         elif spawn < 0 then (int RpcWaitReason.DynamicHandle)
         else 0
     let row = rpcWaitAdd sym n cls payload (acCallTok n ast)
-    if row >= 0 && row < spawnOf.Length && row < bodyOf.Length then
-        spawnOf.[row] <- spawn
-        bodyOf.[row] <- fnBody
+    if row >= 0 then
+        symIntMapSet spawnOf row spawn
+        symIntMapSet bodyOf row fnBody
 
 /// Settle every synchronous call in `nid`. `stray` holds inside a closure whose caller is unknown.
-let rec acySettleAt (nid: int) (rem: int) (stray: bool) (fnBody: int) (spawnOf: int array) (bodyOf: int array) (open_: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+let rec acySettleAt (nid: int) (rem: int) (stray: bool) (fnBody: int) (spawnOf: SymIntMap) (bodyOf: SymIntMap) (open_: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0 && open_.Length >= 1 && ok.Length >= 1)
     decreases rem
     let lim = ast.Kind.Length
@@ -229,8 +229,8 @@ let acySettleRpcWaits (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int ar
         let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
         let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.DeclNode.Length then fnCntRaw else 0
         let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
-        let spawnOf : int array = Array.create SYM_RPC_WAIT_CAP (-1)
-        let bodyOf : int array = Array.create SYM_RPC_WAIT_CAP (-1)
+        let spawnOf = symIntMapCreate 64
+        let bodyOf = symIntMapCreate 64
         let open_ : int array = Array.zeroCreate 1
         let ok : int array = Array.zeroCreate 1
         let mutable fi = 0
@@ -246,9 +246,9 @@ let acySettleRpcWaits (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int ar
         while r < rows && open_.[0] <> 0 do
             invariant (0 <= r && r <= rows)
             decreases (rows - r)
-            if rpcWaitClassAt sym r = RpcWaitClass.AcyclicStatic && r < spawnOf.Length && r < bodyOf.Length then
-                let sp = spawnOf.[r]
-                let bd = bodyOf.[r]
+            if rpcWaitClassAt sym r = RpcWaitClass.AcyclicStatic then
+                let sp = symIntMapGetOr spawnOf r (-1)
+                let bd = symIntMapGetOr bodyOf r (-1)
                 if sp < 0 || bd < 0 || acyCalleeMayWait sp bd src tok ast ex sym st then
                     rpcWaitDemote sym r RpcWaitReason.UnprovedWaitOrder
             r <- r + 1

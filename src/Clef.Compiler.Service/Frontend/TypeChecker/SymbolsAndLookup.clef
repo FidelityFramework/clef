@@ -21,79 +21,145 @@ open Clef.Compiler.Service.Frontend.TypeChecker.StaticBasisSparsity
 // =========================================================================
 
 let reserveFnSlot (off: int) (len: int) (sym: SymStore) (st: int array) : int =
-    ensure fun r -> r >= -1 && r < SYM_FN_CAP
+    ensure fun r -> r >= -1
     let fi = st.[(stSlotIdx StateSlot.FnCnt)]
-    if fi < 0 || fi >= SYM_FN_CAP || fi >= sym.Core.Fn.NameOff.Length then
+    if fi < 0 then
         csRecordDiag off len (int DiagKind.CsResourceBudget) sym st
         -1
     else
+        symEnsureFnCap sym (fi + 1)
         st.[(stSlotIdx StateSlot.FnCnt)] <- fi + 1
         fi
 
 let clearSymHashTables (sym: SymStore) : unit =
     if sym.Raw.[(symSlot SymRegion.HashDirty)] <> 0 then
-        let mutable i = (symSlot SymRegion.HashConstBase)
-        while i <= (symSlot SymRegion.HashDirty) do
-            sym.Raw.[i] <- 0
-            i <- i + 1
-        let mutable fi = 0
-        while fi <= SYM_HASH_FN_MASK do
-            invariant (0 <= fi && fi <= SYM_HASH_FN_MASK + 1)
-            decreases (SYM_HASH_FN_MASK + 1 - fi)
-            sym.Raw.[(symSlot SymRegion.HashFnBase) + fi] <- 0
-            fi <- fi + 1
-        let mutable ei = 0
-        while ei <= SYM_HASH_ENUM_MASK do
-            invariant (0 <= ei && ei <= SYM_HASH_ENUM_MASK + 1)
-            decreases (SYM_HASH_ENUM_MASK + 1 - ei)
-            sym.Raw.[(symSlot SymRegion.HashEnumBase) + ei] <- 0
-            ei <- ei + 1
-        let mutable mi = 0
-        while mi <= SYM_HASH_MOD_MASK do
-            invariant (0 <= mi && mi <= SYM_HASH_MOD_MASK + 1)
-            decreases (SYM_HASH_MOD_MASK + 1 - mi)
-            sym.Raw.[(symSlot SymRegion.HashModBase) + mi] <- 0
-            mi <- mi + 1
+        let h = sym.Hashes
+        symClearIntCol h.Const
+        symClearIntCol h.Fn
+        symClearIntCol h.Str
+        symClearIntCol h.Rec
+        symClearIntCol h.Du
+        symClearIntCol h.Case
+        symClearIntCol h.Enum
+        symClearIntCol h.Mod
+        sym.Raw.[(symSlot SymRegion.HashDirty)] <- 0
+
+let symHashRehash (buf: int array) (offs: int array) (lens: int array) (oldTbl: int array) (salt: int) : int array =
+    let oldN = oldTbl.Length
+    let newN = if oldN < 64 then 64 elif oldN <= 536870912 then oldN * 2 else oldN
+    let newTbl : int array = Array.zeroCreate newN
+    let mask = newN - 1
+    let mutable i = 0
+    while i < oldN do
+        invariant (0 <= i && i <= oldN)
+        decreases (oldN - i)
+        let ent = oldTbl.[i]
+        if ent > 0 then
+            let idx = ent - 1
+            if idx >= 0 && idx < offs.Length && idx < lens.Length then
+                let mutable slot = (hashSlice buf offs.[idx] lens.[idx] salt) &&& mask
+                let mutable probes = 0
+                let mutable placed = false
+                while probes <= mask && not placed do
+                    invariant (0 <= probes && probes <= mask + 1)
+                    decreases (mask + 1 - probes)
+                    if newTbl.[slot] = 0 then
+                        newTbl.[slot] <- ent
+                        placed <- true
+                    else
+                        slot <- (slot + 1) &&& mask
+                    probes <- probes + 1
+        i <- i + 1
+    newTbl
+
+let symHashRehashFn (src: int array) (sFn: SymFnSoA) (oldTbl: int array) : int array =
+    let oldN = oldTbl.Length
+    let newN = if oldN < 64 then 64 elif oldN <= 536870912 then oldN * 2 else oldN
+    let newTbl : int array = Array.zeroCreate newN
+    let mask = newN - 1
+    let mutable i = 0
+    while i < oldN do
+        invariant (0 <= i && i <= oldN)
+        decreases (oldN - i)
+        let ent = oldTbl.[i]
+        if ent > 0 then
+            let idx = ent - 1
+            if idx >= 0 && idx < sFn.NameOff.Length && idx < sFn.Flags.Length then
+                let ownerTag = (sFn.Flags.[idx] >>> 16) &&& 4095
+                let mutable slot = (hashSlice src sFn.NameOff.[idx] sFn.NameLen.[idx] (ownerTag + 3)) &&& mask
+                let mutable probes = 0
+                let mutable placed = false
+                while probes <= mask && not placed do
+                    invariant (0 <= probes && probes <= mask + 1)
+                    decreases (mask + 1 - probes)
+                    if newTbl.[slot] = 0 then
+                        newTbl.[slot] <- ent
+                        placed <- true
+                    else
+                        slot <- (slot + 1) &&& mask
+                    probes <- probes + 1
+        i <- i + 1
+    newTbl
 
 let internStrBufSlice (sym: SymStore) (strBuf: int array) (st: int array) (rawOff: int) (outLen: int) : int =
-    ensure fun r -> 0 <= r && r < SYM_STR_CAP
+    ensure fun r -> 0 <= r
     if rawOff < 0 || outLen < 0 || rawOff > strBuf.Length || outLen > strBuf.Length - rawOff then
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
         0
     else
-        let _sStr = sym.Core.Str
-        let mutable slot = (hashSlice strBuf rawOff outLen 17) &&& SYM_HASH_STR_MASK
+        let tbl0 = sym.Hashes.Str
         let mutable found = -1
         let mutable emptySlot = -1
-        let mutable probes = 0
-        while probes <= SYM_HASH_STR_MASK && found < 0 && emptySlot < 0 do
-            invariant (0 <= probes && probes <= SYM_HASH_STR_MASK + 1 && 0 <= slot && slot <= SYM_HASH_STR_MASK && -1 <= found && found < SYM_STR_CAP)
-            decreases (SYM_HASH_STR_MASK + 1 - probes)
-            let ent = sym.Raw.[(symSlot SymRegion.HashStrBase) + slot]
-            if ent = 0 then
-                emptySlot <- slot
-            else
-                let j = ent - 1
-                if j >= 0 && j < SYM_STR_CAP && bytesEq strBuf _sStr.Off.[j] _sStr.Len.[j] strBuf rawOff outLen then
-                    found <- j
+        if tbl0.Length >= 1 then
+            let mask0 = tbl0.Length - 1
+            let rawSlot0 = (hashSlice strBuf rawOff outLen 17) &&& mask0
+            let mutable slot = if rawSlot0 >= 0 && rawSlot0 <= mask0 then rawSlot0 else 0
+            let mutable probes = 0
+            while probes <= mask0 && found < 0 && emptySlot < 0 do
+                invariant (0 <= probes && probes <= mask0 + 1 && 0 <= slot && slot <= mask0 && -1 <= found)
+                decreases (mask0 + 1 - probes)
+                let ent = tbl0.[slot]
+                if ent = 0 then
+                    emptySlot <- slot
                 else
-                    slot <- (slot + 1) &&& SYM_HASH_STR_MASK
-            probes <- probes + 1
-        if found >= 0 && found < SYM_STR_CAP then
+                    let j = ent - 1
+                    if j >= 0 && j < sym.Core.Str.Off.Length && bytesEq strBuf sym.Core.Str.Off.[j] sym.Core.Str.Len.[j] strBuf rawOff outLen then
+                        found <- j
+                    else
+                        slot <- if slot < mask0 then slot + 1 else 0
+                probes <- probes + 1
+        if found >= 0 then
             found
         else
             let cnt = st.[(stSlotIdx StateSlot.StrCnt)]
-            if cnt < 0 || cnt >= SYM_STR_CAP then
+            if cnt < 0 then
                 csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
                 0
             else
+                symEnsureStrCap sym (cnt + 1)
                 let o = cnt
-                _sStr.Off.[o] <- rawOff
-                _sStr.Len.[o] <- outLen
+                sym.Core.Str.Off.[o] <- rawOff
+                sym.Core.Str.Len.[o] <- outLen
                 st.[(stSlotIdx StateSlot.StrCnt)] <- cnt + 1
                 st.[(stSlotIdx StateSlot.StrBytes)] <- rawOff + outLen
-                if emptySlot >= 0 && emptySlot <= SYM_HASH_STR_MASK then
-                    sym.Raw.[(symSlot SymRegion.HashStrBase) + emptySlot] <- cnt + 1
+                if (cnt + 1) * 2 >= sym.Hashes.Str.Length || emptySlot < 0 then
+                    sym.Hashes.Str <- symHashRehash strBuf sym.Core.Str.Off sym.Core.Str.Len sym.Hashes.Str 17
+                    let tbl1 = sym.Hashes.Str
+                    let mask1 = tbl1.Length - 1
+                    let mutable s1 = (hashSlice strBuf rawOff outLen 17) &&& mask1
+                    let mutable p1 = 0
+                    let mutable placed = false
+                    while p1 <= mask1 && not placed do
+                        invariant (0 <= p1 && p1 <= mask1 + 1)
+                        decreases (mask1 + 1 - p1)
+                        if tbl1.[s1] = 0 then
+                            tbl1.[s1] <- cnt + 1
+                            placed <- true
+                        else s1 <- (s1 + 1) &&& mask1
+                        p1 <- p1 + 1
+                    sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
+                elif emptySlot >= 0 && emptySlot < tbl0.Length then
+                    tbl0.[emptySlot] <- cnt + 1
                     sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
                 cnt
 
@@ -297,15 +363,15 @@ let reportOblDiag (msg: string) (st: int array) : unit =
 let literal DIAG_AUX_INTERNAL_MODULE = 1
 
 let reportOblDiagAtAux (msg: string) (off: int) (len: int) (diagId: int) (aux: int) (sym: SymStore) (st: int array) : unit =
-    let _sDiag = sym.Ext.Diag
     let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
     let mutable recorded = false
-    if cnt >= 0 && cnt < SYM_DIAG_CAP then
+    if cnt >= 0 then
+        symEnsureDiagCap sym (cnt + 1)
         let o = cnt
-        _sDiag.Off.[o] <- if off >= 0 then off else 0
-        _sDiag.Len.[o] <- if len > 0 then len else 1
-        _sDiag.CodeId.[o] <- diagId
-        _sDiag.Aux.[o] <- aux
+        sym.Ext.Diag.Off.[o] <- if off >= 0 then off else 0
+        sym.Ext.Diag.Len.[o] <- if len > 0 then len else 1
+        sym.Ext.Diag.CodeId.[o] <- diagId
+        sym.Ext.Diag.Aux.[o] <- aux
         st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
         recorded <- true
     // When ST_SILENT_DIAGS = 2 (structured CLI mode), skip raw print for recorded spans;
@@ -525,20 +591,18 @@ let rec tcMissingTag (ty: int) (rowsIn: int array) (ast: AstSoA) (ex: int array)
 let rec tcPatCoversEnumCase (patN: int) (enumId: int) (covered: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     if patN < 0 || depth > 16 then false
     else
-        let _sEnum = sym.Ext.Enum
-        let _sEnumCase = sym.Ext.EnumCase
         match ast.Kind.[patN] with
         | NodeKind.PatWild -> true
         | NodeKind.PatVar ->
             toPatVarKind ast.F4.[patN].Idx = PatVarKind.Bind
         | NodeKind.PatQual ->
-            if ast.F4.[patN].Idx = 1 && ast.Aux.[patN] = enumId && enumId >= 0 && enumId < SYM_ENUM_CAP then
+            if ast.F4.[patN].Idx = 1 && ast.Aux.[patN] = enumId && enumId >= 0 && enumId < sym.Ext.Enum.CaseStart.Length then
                 let cVal = ast.F5.[patN]
-                let cStart = _sEnum.CaseStart.[enumId]
-                let cCnt = _sEnum.CaseCnt.[enumId]
+                let cStart = sym.Ext.Enum.CaseStart.[enumId]
+                let cCnt = sym.Ext.Enum.CaseCnt.[enumId]
                 let mutable k = 0
-                while k < cCnt && k < covered.Length && cStart + k < SYM_ENUM_CASE_CAP do
-                    if _sEnumCase.ConstVal.[cStart + k] = cVal then
+                while k < cCnt && k < covered.Length && cStart + k < sym.Ext.EnumCase.ConstVal.Length do
+                    if sym.Ext.EnumCase.ConstVal.[cStart + k] = cVal then
                         covered.[k] <- 1
                     k <- k + 1
             false
@@ -584,52 +648,61 @@ let noteBoxNeed (sym: SymStore) (ty: int) (st: int array) : unit =
         st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
 
 let insertConstHash (src: int array) (sym: SymStore) (ci: int) (ns: int) (nl: int) : unit =
-    let mutable slot = (hashSlice src ns nl 1) &&& SYM_HASH_CONST_MASK
+    if (ci + 1) * 2 >= sym.Hashes.Const.Length then
+        sym.Hashes.Const <- symHashRehash src sym.Core.Const.NameOff sym.Core.Const.NameLen sym.Hashes.Const 1
+    let tbl = sym.Hashes.Const
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 1) &&& mask
     let mutable probes = 0
     let mutable placed = false
-    while probes <= SYM_HASH_CONST_MASK && not placed do
-        if sym.Raw.[(symSlot SymRegion.HashConstBase) + slot] = 0 then
-            sym.Raw.[(symSlot SymRegion.HashConstBase) + slot] <- ci + 1
+    while probes <= mask && not placed do
+        if tbl.[slot] = 0 then
+            tbl.[slot] <- ci + 1
             sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
             placed <- true
         else
-            slot <- (slot + 1) &&& SYM_HASH_CONST_MASK
+            slot <- (slot + 1) &&& mask
             probes <- probes + 1
 
 let insertModHash (src: int array) (sym: SymStore) (mi: int) (ns: int) (nl: int) : unit =
     require (mi >= 0)
-    let mutable slot = (hashSlice src ns nl 19) &&& SYM_HASH_MOD_MASK
+    if (mi + 1) * 2 >= sym.Hashes.Mod.Length then
+        sym.Hashes.Mod <- symHashRehash src sym.Core.Mod.NameOff sym.Core.Mod.NameLen sym.Hashes.Mod 19
+    let tbl = sym.Hashes.Mod
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 19) &&& mask
     let mutable probes = 0
     let mutable placed = false
-    while probes <= SYM_HASH_MOD_MASK && not placed do
-        invariant (0 <= probes && probes <= SYM_HASH_MOD_MASK + 1)
-        decreases (SYM_HASH_MOD_MASK + 1 - probes)
-        if sym.Raw.[(symSlot SymRegion.HashModBase) + slot] = 0 then
-            sym.Raw.[(symSlot SymRegion.HashModBase) + slot] <- mi + 1
+    while probes <= mask && not placed do
+        invariant (0 <= probes && probes <= mask + 1)
+        decreases (mask + 1 - probes)
+        if tbl.[slot] = 0 then
+            tbl.[slot] <- mi + 1
             sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
             placed <- true
         else
-            slot <- (slot + 1) &&& SYM_HASH_MOD_MASK
+            slot <- (slot + 1) &&& mask
         probes <- probes + 1
 
 let findMod (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
-    let _sMod = sym.Core.Mod
-    let mutable slot = (hashSlice src ns nl 19) &&& SYM_HASH_MOD_MASK
+    let tbl = sym.Hashes.Mod
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 19) &&& mask
     let mutable found = -1
     let mutable probes = 0
     let mutable doneScan = false
-    while probes <= SYM_HASH_MOD_MASK && not doneScan do
-        invariant (0 <= probes && probes <= SYM_HASH_MOD_MASK + 1)
-        decreases (SYM_HASH_MOD_MASK + 1 - probes)
-        let ent = sym.Raw.[(symSlot SymRegion.HashModBase) + slot]
+    while probes <= mask && not doneScan do
+        invariant (0 <= probes && probes <= mask + 1)
+        decreases (mask + 1 - probes)
+        let ent = tbl.[slot]
         if ent = 0 then doneScan <- true
         else
             let i = ent - 1
-            if i >= 0 && i < _sMod.NameOff.Length && bytesEq src _sMod.NameOff.[i] _sMod.NameLen.[i] src ns nl then
+            if i >= 0 && i < sym.Core.Mod.NameOff.Length && bytesEq src sym.Core.Mod.NameOff.[i] sym.Core.Mod.NameLen.[i] src ns nl then
                 found <- i
                 doneScan <- true
             else
-                slot <- (slot + 1) &&& SYM_HASH_MOD_MASK
+                slot <- (slot + 1) &&& mask
         probes <- probes + 1
     found
 
@@ -640,20 +713,11 @@ let openModInitAll (sym: SymStore) : unit =
     sym.Raw.[(symSlot SymRegion.OpenModCnt)] <- 0
     sym.Raw.[(symSlot SymRegion.OpenSnapPoolCnt)] <- 0
     sym.Raw.[(symSlot SymRegion.OpenSnapMetaCnt)] <- 1
-    sym.Raw.[(symSlot SymRegion.OpenSnapMetaBase)] <- 0
-    sym.Raw.[(symSlot SymRegion.OpenSnapMetaBase) + 1] <- 0
-    let mutable mi = 0
-    while mi < SYM_MOD_CAP do
-        invariant (0 <= mi && mi <= SYM_MOD_CAP)
-        decreases (SYM_MOD_CAP - mi)
-        sym.Raw.[(symSlot SymRegion.ModOuterOpenSnapBase) + mi] <- 0
-        mi <- mi + 1
-    let mutable fi = 0
-    while fi < SYM_FN_CAP do
-        invariant (0 <= fi && fi <= SYM_FN_CAP)
-        decreases (SYM_FN_CAP - fi)
-        sym.Raw.[(symSlot SymRegion.FnOpenSnapBase) + fi] <- 0
-        fi <- fi + 1
+    symEnsureOpenSnapMetaCap sym 1
+    sym.Aux.OpenSnapMeta.[0] <- 0
+    sym.Aux.OpenSnapMeta.[1] <- 0
+    symClearIntCol sym.Core.Mod.OuterOpenSnap
+    symClearIntCol sym.Core.Fn.OpenSnap
 
 /// @spec-rule: rule.module.open.imports@0160
 /// @spec-diag: CLEF6012@0162
@@ -661,8 +725,8 @@ let openModPush (sym: SymStore) (modId: int) (tokOff: int) (tokLenV: int) (st: i
     if modId < 0 then false
     else
         let rawCnt = sym.Raw.[(symSlot SymRegion.OpenModCnt)]
-        let cnt = if rawCnt < 0 then 0 elif rawCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawCnt
-        if cnt > 0 && sym.Raw.[(symSlot SymRegion.OpenModBase) + cnt - 1] = modId then
+        let cnt = if rawCnt < 0 then 0 else min rawCnt sym.Aux.OpenMod.Length
+        if cnt > 0 && sym.Aux.OpenMod.[cnt - 1] = modId then
             false
         else
             let mutable hit = -1
@@ -670,58 +734,58 @@ let openModPush (sym: SymStore) (modId: int) (tokOff: int) (tokLenV: int) (st: i
             while i < cnt && hit < 0 do
                 invariant (0 <= i && i <= cnt && hit >= -1 && hit < cnt)
                 decreases (cnt - i)
-                if sym.Raw.[(symSlot SymRegion.OpenModBase) + i] = modId then hit <- i
+                if sym.Aux.OpenMod.[i] = modId then hit <- i
                 i <- i + 1
             if hit >= 0 then
                 let mutable j = hit
                 while j + 1 < cnt do
                     invariant (0 <= j && j + 1 <= cnt)
                     decreases (cnt - j)
-                    sym.Raw.[(symSlot SymRegion.OpenModBase) + j] <- sym.Raw.[(symSlot SymRegion.OpenModBase) + j + 1]
+                    sym.Aux.OpenMod.[j] <- sym.Aux.OpenMod.[j + 1]
                     j <- j + 1
-                sym.Raw.[(symSlot SymRegion.OpenModBase) + cnt - 1] <- modId
-                true
-            elif cnt < OPEN_MOD_CAP then
-                sym.Raw.[(symSlot SymRegion.OpenModBase) + cnt] <- modId
-                sym.Raw.[(symSlot SymRegion.OpenModCnt)] <- cnt + 1
+                sym.Aux.OpenMod.[cnt - 1] <- modId
                 true
             else
-                reportOblDiagAt "CCS8460 [SignatureConformance]: active open module stack capacity exceeded" tokOff tokLenV (int DiagKind.SigConform) sym st
-                false
+                symEnsureOpenModCap sym (cnt + 1)
+                sym.Aux.OpenMod.[cnt] <- modId
+                sym.Raw.[(symSlot SymRegion.OpenModCnt)] <- cnt + 1
+                true
 
 let openModCaptureSnap (sym: SymStore) : int =
     let rawCnt = sym.Raw.[(symSlot SymRegion.OpenModCnt)]
-    let cnt = if rawCnt < 0 then 0 elif rawCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawCnt
+    let cnt = if rawCnt < 0 then 0 else min rawCnt sym.Aux.OpenMod.Length
     if cnt = 0 then 0
     else
         let snapId = sym.Raw.[(symSlot SymRegion.OpenSnapMetaCnt)]
         let mutable reuse = -1
-        if snapId > 1 && snapId <= OPEN_SNAP_CAP then
+        if snapId > 1 && snapId * 2 <= sym.Aux.OpenSnapMeta.Length then
             let prevId = snapId - 1
-            let pS = sym.Raw.[(symSlot SymRegion.OpenSnapMetaBase) + prevId * 2]
-            let pL = sym.Raw.[(symSlot SymRegion.OpenSnapMetaBase) + prevId * 2 + 1]
-            if pL = cnt && pS >= 0 && pS + cnt <= OPEN_SNAP_POOL_CAP then
+            let pS = sym.Aux.OpenSnapMeta.[prevId * 2]
+            let pL = sym.Aux.OpenSnapMeta.[prevId * 2 + 1]
+            if pL = cnt && pS >= 0 && pS + cnt <= sym.Aux.OpenSnapPool.Length then
                 let mutable eq = true
                 let mutable ci = 0
                 while ci < cnt && eq do
                     invariant (0 <= ci && ci <= cnt)
                     decreases (cnt - ci)
-                    if sym.Raw.[(symSlot SymRegion.OpenSnapPoolBase) + pS + ci] <> sym.Raw.[(symSlot SymRegion.OpenModBase) + ci] then
+                    if sym.Aux.OpenSnapPool.[pS + ci] <> sym.Aux.OpenMod.[ci] then
                         eq <- false
                     ci <- ci + 1
                 if eq then reuse <- prevId
         if reuse >= 0 then reuse
         else
             let poolStart = sym.Raw.[(symSlot SymRegion.OpenSnapPoolCnt)]
-            if snapId >= 1 && snapId < OPEN_SNAP_CAP && poolStart >= 0 && poolStart + cnt <= OPEN_SNAP_POOL_CAP then
+            if snapId >= 1 && poolStart >= 0 then
+                symEnsureOpenSnapMetaCap sym (snapId + 1)
+                symEnsureOpenSnapPoolCap sym (poolStart + cnt)
                 let mutable ci = 0
                 while ci < cnt do
                     invariant (0 <= ci && ci <= cnt)
                     decreases (cnt - ci)
-                    sym.Raw.[(symSlot SymRegion.OpenSnapPoolBase) + poolStart + ci] <- sym.Raw.[(symSlot SymRegion.OpenModBase) + ci]
+                    sym.Aux.OpenSnapPool.[poolStart + ci] <- sym.Aux.OpenMod.[ci]
                     ci <- ci + 1
-                sym.Raw.[(symSlot SymRegion.OpenSnapMetaBase) + snapId * 2] <- poolStart
-                sym.Raw.[(symSlot SymRegion.OpenSnapMetaBase) + snapId * 2 + 1] <- cnt
+                sym.Aux.OpenSnapMeta.[snapId * 2] <- poolStart
+                sym.Aux.OpenSnapMeta.[snapId * 2 + 1] <- cnt
                 sym.Raw.[(symSlot SymRegion.OpenSnapPoolCnt)] <- poolStart + cnt
                 sym.Raw.[(symSlot SymRegion.OpenSnapMetaCnt)] <- snapId + 1
                 snapId
@@ -729,18 +793,19 @@ let openModCaptureSnap (sym: SymStore) : int =
 
 let openModLoadSnap (sym: SymStore) (snapId: int) : unit =
     let metaCnt = sym.Raw.[(symSlot SymRegion.OpenSnapMetaCnt)]
-    let limSnap = if metaCnt < OPEN_SNAP_CAP then metaCnt else OPEN_SNAP_CAP
+    let limSnap = min metaCnt (sym.Aux.OpenSnapMeta.Length / 2)
     if snapId <= 0 || snapId >= limSnap then
         sym.Raw.[(symSlot SymRegion.OpenModCnt)] <- 0
     else
-        let pS = sym.Raw.[(symSlot SymRegion.OpenSnapMetaBase) + snapId * 2]
-        let pL = sym.Raw.[(symSlot SymRegion.OpenSnapMetaBase) + snapId * 2 + 1]
-        if pS >= 0 && pL >= 0 && pL <= OPEN_MOD_CAP && pS + pL <= OPEN_SNAP_POOL_CAP then
+        let pS = sym.Aux.OpenSnapMeta.[snapId * 2]
+        let pL = sym.Aux.OpenSnapMeta.[snapId * 2 + 1]
+        if pS >= 0 && pL >= 0 && pS + pL <= sym.Aux.OpenSnapPool.Length then
+            symEnsureOpenModCap sym pL
             let mutable ci = 0
             while ci < pL do
                 invariant (0 <= ci && ci <= pL)
                 decreases (pL - ci)
-                sym.Raw.[(symSlot SymRegion.OpenModBase) + ci] <- sym.Raw.[(symSlot SymRegion.OpenSnapPoolBase) + pS + ci]
+                sym.Aux.OpenMod.[ci] <- sym.Aux.OpenSnapPool.[pS + ci]
                 ci <- ci + 1
             sym.Raw.[(symSlot SymRegion.OpenModCnt)] <- pL
         else
@@ -792,9 +857,8 @@ let rec tcTypeContainsNegOrFrac (ty: int) (src: int array) (sym: SymStore) (dept
         else false
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
         let oi = ty - (int TypeRange.OptBase)
-        let oSlot = (symSlot SymRegion.OptBase) + oi
-        if oi >= 0 && oi < 4096 && oSlot < sym.Raw.Length then
-            tcTypeContainsNegOrFrac sym.Raw.[oSlot] src sym (depth + 1)
+        if oi >= 0 && oi < sym.Aux.Opt.Length then
+            tcTypeContainsNegOrFrac sym.Aux.Opt.[oi] src sym (depth + 1)
         else false
     elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
         let ri = ty - (int TypeRange.ResBase)
@@ -831,7 +895,7 @@ let openModApplyDecl (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
             else
             let mId = findMod src sym st ns nl
             if mId >= 0 then
-                if mId < SYM_CE_MOD_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + mId] &&& (int ModFlag.RequireQualifiedAccess)) <> 0 then
+                if mId < sym.Core.Mod.CeFlags.Length && (sym.Core.Mod.CeFlags.[mId] &&& (int ModFlag.RequireQualifiedAccess)) <> 0 then
                     if ast.Aux.[dn] = 0 then
                         ast.Aux.[dn] <- 1
                         recordTypeDiag ns nl (int DiagKind.OpenRequireQualified) sym st
@@ -846,7 +910,7 @@ let openModApplyDecl (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
 let isRefRecTy (sym: SymStore) (ty: int) : bool =
     if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ri = ty - (int TypeRange.RecBase)
-        ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.RefCell)) <> 0
+        ri >= 0 && ri < sym.Core.Rec.Flags.Length && (sym.Core.Rec.Flags.[ri] &&& (int RecFlag.RefCell)) <> 0
     else false
 
 /// Element type `'T` of a compiler-interned `ref<'T>` cell, or `PrimType.Unknown`.
@@ -860,39 +924,37 @@ let refRecElemTy (sym: SymStore) (ty: int) : int =
 /// Intern built-in `ref<'T>` (`{ mutable contents: 'T }`) as a real 1-field mutable record in `sym.Core.Rec` (Set 0207).
 /// @spec-rule: rule.ref-cell.supplied@0207
 let internRefRecType (elemTy: int) (sym: SymStore) (st: int array) : int =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
     let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let mutable found = -1
     let mutable ri = 0
     while ri < recCnt && found < 0 do
-        if ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.RefCell)) <> 0 then
-            let fs = _sRec.FldStart.[ri]
-            if fs >= 0 && fs < _sRecFld.Ty.Length && _sRecFld.Ty.[fs] = elemTy then
+        if ri < sym.Core.Rec.Flags.Length && (sym.Core.Rec.Flags.[ri] &&& (int RecFlag.RefCell)) <> 0 then
+            let fs = sym.Core.Rec.FldStart.[ri]
+            if fs >= 0 && fs < sym.Core.RecFld.Ty.Length && sym.Core.RecFld.Ty.[fs] = elemTy then
                 found <- ri
         ri <- ri + 1
     if found >= 0 then
         (int TypeRange.RecBase) + found
     else
         let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
-        if recCnt >= 0 && recCnt < SYM_REC_CAP && fldStart >= 0 && fldStart < SYM_REC_FLD_CAP then
+        if recCnt >= 0 && recCnt < TYPE_RANGE_STRIDE && fldStart >= 0 then
             let newRi = recCnt
+            symEnsureRecCap sym (newRi + 1)
+            symEnsureRecFldCap sym (fldStart + 1)
             st.[(stSlotIdx StateSlot.RecCnt)] <- newRi + 1
             st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + 1
-            _sRec.NameOff.[newRi] <- 0
-            _sRec.NameLen.[newRi] <- 0
-            _sRec.FldStart.[newRi] <- fldStart
-            _sRec.FldCnt.[newRi] <- 1
-            _sRec.DeclNode.[newRi] <- -1
-            _sRec.OwnerMod.[newRi] <- 0
-            if newRi < SYM_REC_FLAGS_CAP then
-                sym.Raw.[(symSlot SymRegion.RecFlagsBase) + newRi] <- (int RecFlag.RefCell) ||| (int RecFlag.HasMutFld)
-            if newRi < SYM_REC_INV_CAP then
-                sym.Raw.[(symSlot SymRegion.RecInvBase) + newRi] <- 0
-            _sRecFld.NameOff.[fldStart] <- -2
-            _sRecFld.NameLen.[fldStart] <- 8
-            _sRecFld.Ty.[fldStart] <- elemTy
-            _sRecFld.Flags.[fldStart] <- newRi ||| (int RecFldFlag.Mutable)
+            sym.Core.Rec.NameOff.[newRi] <- 0
+            sym.Core.Rec.NameLen.[newRi] <- 0
+            sym.Core.Rec.FldStart.[newRi] <- fldStart
+            sym.Core.Rec.FldCnt.[newRi] <- 1
+            sym.Core.Rec.DeclNode.[newRi] <- -1
+            sym.Core.Rec.OwnerMod.[newRi] <- 0
+            sym.Core.Rec.Flags.[newRi] <- (int RecFlag.RefCell) ||| (int RecFlag.HasMutFld)
+            sym.Core.Rec.Inv.[newRi] <- 0
+            sym.Core.RecFld.NameOff.[fldStart] <- -2
+            sym.Core.RecFld.NameLen.[fldStart] <- 8
+            sym.Core.RecFld.Ty.[fldStart] <- elemTy
+            sym.Core.RecFld.Flags.[fldStart] <- newRi ||| (int RecFldFlag.Mutable)
             (int TypeRange.RecBase) + newRi
         else
             csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
@@ -904,21 +966,21 @@ let openModContains (sym: SymStore) (modId: int) : bool =
     if modId < 0 then false
     else
         let rawCnt = sym.Raw.[(symSlot SymRegion.OpenModCnt)]
-        let cnt = if rawCnt <= 0 then 0 elif rawCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawCnt
+        let cnt = if rawCnt <= 0 then 0 else min rawCnt sym.Aux.OpenMod.Length
         let mutable i = 0
         let mutable hit = false
         while i < cnt && not hit do
             invariant (0 <= i && i <= cnt)
             decreases (cnt - i)
-            if sym.Raw.[(symSlot SymRegion.OpenModBase) + i] = modId then hit <- true
+            if sym.Aux.OpenMod.[i] = modId then hit <- true
             i <- i + 1
         hit
 
 /// Accessibility level (`0 = public`, `1 = internal`, `2 = private`) of module `modId`.
 let tcModAccessLevel (sym: SymStore) (modId: int) : int =
     ensure fun r -> 0 <= r && r <= 2
-    if modId >= 0 && modId < SYM_CE_MOD_FLAGS_CAP then
-        let mf = sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + modId]
+    if modId >= 0 && modId < sym.Core.Mod.CeFlags.Length then
+        let mf = sym.Core.Mod.CeFlags.[modId]
         if (mf &&& (int ModFlag.Private)) <> 0 then 2
         elif (mf &&& (int ModFlag.Internal)) <> 0 then 1
         else 0
@@ -954,26 +1016,25 @@ let tcFnAccessLevel (flags: int) (ownerMod: int) (sym: SymStore) : int =
 /// @spec-rule: rule.module.strict-file-order@0160, rule.scope.name-used-in-scope@0046
 /// @spec-diag: CLEF4050@0046
 let tcCheckFnAccess (fi: int) (useOff: int) (useLen: int) (sym: SymStore) (st: int array) : unit =
-    if fi >= 0 && fi < SYM_FN_CAP then
-        let _sFn = sym.Core.Fn
-        let flags = _sFn.Flags.[fi]
+    if fi >= 0 && fi < sym.Core.Fn.Flags.Length then
+        let flags = sym.Core.Fn.Flags.[fi]
         let uTag = (flags >>> 16) &&& 4095
         let ownerMod = if uTag > 0 then uTag - 1 else -1
         let acc = tcFnAccessLevel flags ownerMod sym
-        if acc > 0 && not (tcCanAccess acc ownerMod _sFn.NameOff.[fi] useOff sym st) then
+        if acc > 0 && not (tcCanAccess acc ownerMod sym.Core.Fn.NameOff.[fi] useOff sym st) then
             reportOblDiagAt "CLEF6002 [SymbolNotAccessible]: declaration is not accessible from this scope" useOff useLen (int DiagKind.AccessNotAccessible) sym st
-        elif _sFn.ParamCnt.[fi] = 0 && not (hasFnFlag flags FnFlag.Erased) && not (hasAnyForeignFnFlag flags) then
+        elif sym.Core.Fn.ParamCnt.[fi] = 0 && not (hasFnFlag flags FnFlag.Erased) && not (hasAnyForeignFnFlag flags) then
             let current = st.[stSlotIdx StateSlot.CurFn]
-            if current >= 0 && current < _sFn.Flags.Length && _sFn.ParamCnt.[current] = 0 &&
-               not (hasFnFlag _sFn.Flags.[current] FnFlag.Lambda) && not (hasFnFlag _sFn.Flags.[current] FnFlag.Erased) &&
-               _sFn.NameLen.[current] > 0 && (_sFn.NameOff.[fi] > useOff || current = fi) then
+            if current >= 0 && current < sym.Core.Fn.Flags.Length && sym.Core.Fn.ParamCnt.[current] = 0 &&
+               not (hasFnFlag sym.Core.Fn.Flags.[current] FnFlag.Lambda) && not (hasFnFlag sym.Core.Fn.Flags.[current] FnFlag.Erased) &&
+               sym.Core.Fn.NameLen.[current] > 0 && (sym.Core.Fn.NameOff.[fi] > useOff || current = fi) then
                 reportOblDiagAtAux "CLEF4050 [ValueNotInScope]: invalid module value dependency" useOff useLen (int DiagKind.ValueNotInScope) current sym st
 
 /// Effective accessibility level (`0 = public`, `1 = internal`, `2 = private`) of record `ri`.
 let tcRecAccessLevel (ri: int) (sym: SymStore) : int =
     ensure fun r -> 0 <= r && r <= 2
-    if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
-        let rf = sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri]
+    if ri >= 0 && ri < sym.Core.Rec.Flags.Length then
+        let rf = sym.Core.Rec.Flags.[ri]
         let selfAcc =
             if (rf &&& (int RecFlag.Private)) <> 0 then 2
             elif (rf &&& (int RecFlag.Internal)) <> 0 then 1
@@ -985,8 +1046,8 @@ let tcRecAccessLevel (ri: int) (sym: SymStore) : int =
 /// Effective accessibility level (`0 = public`, `1 = internal`, `2 = private`) of discriminated union `di`.
 let tcDuAccessLevel (di: int) (sym: SymStore) : int =
     ensure fun r -> 0 <= r && r <= 2
-    if di >= 0 && di < SYM_DU_FLAGS_CAP then
-        let df = sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di]
+    if di >= 0 && di < sym.Core.Du.Flags.Length then
+        let df = sym.Core.Du.Flags.[di]
         let selfAcc =
             if (df &&& (int DuFlag.Private)) <> 0 then 2
             elif (df &&& (int DuFlag.Internal)) <> 0 then 1
@@ -999,28 +1060,26 @@ let tcDuAccessLevel (di: int) (sym: SymStore) : int =
 /// @spec-rule: rule.accessibility.enforced@0161
 /// @spec-diag: CLEF6002@0161
 let tcCheckRecAccess (ri: int) (useOff: int) (useLen: int) (sym: SymStore) (st: int array) : unit =
-    if ri >= 0 && ri < SYM_REC_CAP then
+    if ri >= 0 && ri < sym.Core.Rec.NameOff.Length then
         let acc = tcRecAccessLevel ri sym
         if acc > 0 then
-            let _sRec = sym.Core.Rec
-            if not (tcCanAccess acc _sRec.DeclNode.[ri] _sRec.NameOff.[ri] useOff sym st) then
+            if not (tcCanAccess acc sym.Core.Rec.DeclNode.[ri] sym.Core.Rec.NameOff.[ri] useOff sym st) then
                 reportOblDiagAt "CLEF6002 [SymbolNotAccessible]: type is not accessible from this scope" useOff useLen (int DiagKind.AccessNotAccessible) sym st
 
 /// Emit `CLEF6002` when discriminated union `di` is not accessible at byte offset `useOff`.
 /// @spec-rule: rule.accessibility.enforced@0161
 /// @spec-diag: CLEF6002@0161
 let tcCheckDuAccess (di: int) (useOff: int) (useLen: int) (sym: SymStore) (st: int array) : unit =
-    if di >= 0 && di < SYM_DU_CAP then
+    if di >= 0 && di < sym.Core.Du.NameOff.Length then
         let acc = tcDuAccessLevel di sym
         if acc > 0 then
-            let _sDu = sym.Core.Du
-            if not (tcCanAccess acc _sDu.OwnerMod.[di] _sDu.NameOff.[di] useOff sym st) then
+            if not (tcCanAccess acc sym.Core.Du.OwnerMod.[di] sym.Core.Du.NameOff.[di] useOff sym st) then
                 reportOblDiagAt "CLEF6002 [SymbolNotAccessible]: type is not accessible from this scope" useOff useLen (int DiagKind.AccessNotAccessible) sym st
 
 /// Effective accessibility level (`0 = public`, `1 = internal`, `2 = private`) of enum `ei`.
 let tcEnumAccessLevel (ei: int) (sym: SymStore) : int =
     ensure fun r -> 0 <= r && r <= 2
-    if ei >= 0 && ei < SYM_ENUM_CAP then
+    if ei >= 0 && ei < sym.Ext.Enum.MetaWord.Length then
         let mw = sym.Ext.Enum.MetaWord.[ei]
         let selfAcc =
             if (mw &&& ENUM_META_PRIV_BIT) <> 0 then 2
@@ -1036,29 +1095,27 @@ let tcEnumAccessLevel (ei: int) (sym: SymStore) : int =
 /// @spec-rule: rule.accessibility.enforced@0161
 /// @spec-diag: CLEF6002@0161
 let tcCheckEnumAccess (ei: int) (useOff: int) (useLen: int) (sym: SymStore) (st: int array) : unit =
-    if ei >= 0 && ei < SYM_ENUM_CAP then
+    if ei >= 0 && ei < sym.Ext.Enum.MetaWord.Length then
         let acc = tcEnumAccessLevel ei sym
         if acc > 0 then
-            let _sEnum = sym.Ext.Enum
-            let omTag = (_sEnum.MetaWord.[ei] >>> 17) &&& 4095
+            let omTag = (sym.Ext.Enum.MetaWord.[ei] >>> 17) &&& 4095
             let ownerMod = if omTag > 0 then omTag - 1 else -1
-            if not (tcCanAccess acc ownerMod _sEnum.NameOff.[ei] useOff sym st) then
+            if not (tcCanAccess acc ownerMod sym.Ext.Enum.NameOff.[ei] useOff sym st) then
                 reportOblDiagAt "CLEF6002 [SymbolNotAccessible]: enum type is not accessible from this scope" useOff useLen (int DiagKind.AccessNotAccessible) sym st
 
 /// Emit `CLEF6002` when compile-time literal `ci` (`let literal [private|internal]`) is not accessible at byte offset `useOff`.
 /// @spec-rule: rule.accessibility.enforced@0161, rule.accessibility.private-file-or-block@0161
 /// @spec-diag: CLEF6002@0161
 let tcCheckConstAccess (ci: int) (useOff: int) (useLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    if ci >= 0 && ci < SYM_CONST_CAP then
+    if ci >= 0 && ci < sym.Core.Const.NameOff.Length then
         let cOff = sym.Core.Const.NameOff.[ci]
         let mutable foundMod = -2
         let mutable foundFlags = 0
         let mTot = st.[(stSlotIdx StateSlot.ModCnt)]
-        let _sMod = sym.Core.Mod
         let mutable mi = 0
         while mi < mTot && foundMod = -2 do
-            let subS = _sMod.C4.[mi]
-            let subC = _sMod.C5.[mi]
+            let subS = sym.Core.Mod.C4.[mi]
+            let subC = sym.Core.Mod.C5.[mi]
             let mutable di = 0
             while di < subC && foundMod = -2 do
                 let dn = ex.[subS + di]
@@ -1107,7 +1164,7 @@ let rec tcTypeAccessLevel (ty: int) (sym: SymStore) (depth: int) : int =
             k <- k + 1
         mx
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] sym (depth + 1)
+        tcTypeAccessLevel sym.Aux.Opt.[ty - (int TypeRange.OptBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
         let rid = ty - (int TypeRange.ResBase)
         let a = tcTypeAccessLevel sym.Core.Res.OkTy.[rid] sym (depth + 1)
@@ -1115,9 +1172,8 @@ let rec tcTypeAccessLevel (ty: int) (sym: SymStore) (depth: int) : int =
         if a > b then a else b
     elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
         let fid = ty - (int TypeRange.FnBase)
-        let _sFnSig = sym.Core.FnSig
-        let mutable mx = tcTypeAccessLevel _sFnSig.RetTy.[fid] sym (depth + 1)
-        let pc = _sFnSig.ParamCnt.[fid]
+        let mutable mx = tcTypeAccessLevel sym.Core.FnSig.RetTy.[fid] sym (depth + 1)
+        let pc = sym.Core.FnSig.ParamCnt.[fid]
         let mutable k = 0
         while k < pc && mx < 2 do
             invariant (0 <= mx && mx <= 2)
@@ -1126,21 +1182,21 @@ let rec tcTypeAccessLevel (ty: int) (sym: SymStore) (depth: int) : int =
             k <- k + 1
         mx
     elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] sym (depth + 1)
+        tcTypeAccessLevel sym.Aux.Arr.[ty - (int TypeRange.ArrBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then
-        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.ViewBase) + (ty - (int TypeRange.ViewBase))] sym (depth + 1)
+        tcTypeAccessLevel sym.Aux.View.[ty - (int TypeRange.ViewBase)] sym (depth + 1)
     elif ty >= (int TypeRange.RoViewBase) && ty <= (int TypeRangeMax.RoViewMax) then
-        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.RoViewBase) + (ty - (int TypeRange.RoViewBase))] sym (depth + 1)
+        tcTypeAccessLevel sym.Aux.RoView.[ty - (int TypeRange.RoViewBase)] sym (depth + 1)
     elif ty >= (int TypeRange.WoViewBase) && ty <= (int TypeRangeMax.WoViewMax) then
-        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.WoViewBase) + (ty - (int TypeRange.WoViewBase))] sym (depth + 1)
+        tcTypeAccessLevel sym.Aux.WoView.[ty - (int TypeRange.WoViewBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
-        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))] sym (depth + 1)
+        tcTypeAccessLevel sym.Aux.List.[ty - (int TypeRange.ListBase)] sym (depth + 1)
     elif ty >= (int TypeRange.InRefBase) && ty <= (int TypeRangeMax.InRefMax) then
-        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.InRefBase) + (ty - (int TypeRange.InRefBase))] sym (depth + 1)
+        tcTypeAccessLevel sym.Aux.InRef.[ty - (int TypeRange.InRefBase)] sym (depth + 1)
     elif ty >= (int TypeRange.OutRefBase) && ty <= (int TypeRangeMax.OutRefMax) then
-        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.OutRefBase) + (ty - (int TypeRange.OutRefBase))] sym (depth + 1)
+        tcTypeAccessLevel sym.Aux.OutRef.[ty - (int TypeRange.OutRefBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ByRefBase) && ty <= (int TypeRangeMax.ByRefMax) then
-        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.ByRefBase) + (ty - (int TypeRange.ByRefBase))] sym (depth + 1)
+        tcTypeAccessLevel sym.Aux.ByRef.[ty - (int TypeRange.ByRefBase)] sym (depth + 1)
     else 0
 
 /// Emit `CLEF6001` when a declaration of accessibility `declAcc` (`0=public`, `1=internal`, `2=private`) exposes a less-accessible type `ty`.
@@ -1160,14 +1216,12 @@ let findMonoOwnerGType (ownerTy: int) (sym: SymStore) : int =
     else
         let targetId = if isRec then ownerTy - (int TypeRange.RecBase) else ownerTy - (int TypeRange.DuBase)
         let wantKind = if isRec then GenericTypeKind.Record else GenericTypeKind.Union
-        let _sMonoType = sym.Ext.MonoType
-        let _sGType = sym.Ext.GType
         let mCnt = sym.Raw.[(symSlot SymRegion.MonoTypeCnt)]
         let mutable mHit = -1
         let mutable mi = 0
         while mi < mCnt && mHit < 0 do
-            let gtId = _sMonoType.KindAndTid.[mi] &&& 65535
-            if _sMonoType.ConcreteId.[mi] = targetId && gtId >= 0 && gtId < SYM_GTYPE_CAP && toGenericTypeKind _sGType.Kind.[gtId] = wantKind then
+            let gtId = sym.Ext.MonoType.KindAndTid.[mi] &&& 65535
+            if sym.Ext.MonoType.ConcreteId.[mi] = targetId && gtId >= 0 && gtId < sym.Ext.GType.Kind.Length && toGenericTypeKind sym.Ext.GType.Kind.[gtId] = wantKind then
                 mHit <- mi
             mi <- mi + 1
         mHit
@@ -1179,7 +1233,6 @@ let findMonoOwnerGType (ownerTy: int) (sym: SymStore) : int =
 let findTypeMemberFn (ownerTy: int) (wantStatic: bool) (src: int array) (ast: AstSoA) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
     if ownerTy <= (int PrimType.Comparison) then -1
     else
-        let _sFn = sym.Core.Fn
         let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
         let wantOwnerEnc = -(ownerTy + 1)
         let mmo = findMonoOwnerGType ownerTy sym
@@ -1188,14 +1241,14 @@ let findTypeMemberFn (ownerTy: int) (wantStatic: bool) (src: int array) (ast: As
         // Pass 1: original & intrinsic members (always beat optional extensions)
         let mutable fi = 0
         while fi < fnCnt && hit < 0 do
-            let flags = _sFn.Flags.[fi]
+            let flags = sym.Core.Fn.Flags.[fi]
             if hasFnFlag flags FnFlag.TypeMember
                && not (hasFnFlag flags FnFlag.OptionalExt)
                && (hasFnFlag flags FnFlag.StaticMember = wantStatic) then
-                let dn = _sFn.DeclNode.[fi]
+                let dn = sym.Core.Fn.DeclNode.[fi]
                 if dn >= 0 && dn < ast.Ty.Length
                    && (ast.Ty.[dn].Idx = wantOwnerEnc || (wantGTypeEnc < 0 && ast.Ty.[dn].Idx = wantGTypeEnc))
-                   && bytesEq src _sFn.NameOff.[fi] _sFn.NameLen.[fi] src ns nl then
+                   && bytesEq src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi] src ns nl then
                     hit <- fi
             fi <- fi + 1
         if hit >= 0 then hit
@@ -1205,13 +1258,13 @@ let findTypeMemberFn (ownerTy: int) (wantStatic: bool) (src: int array) (ast: As
             let mutable optHit = -1
             fi <- 0
             while fi < fnCnt do
-                let flags = _sFn.Flags.[fi]
+                let flags = sym.Core.Fn.Flags.[fi]
                 if hasFnFlag flags FnFlag.TypeMember
                    && hasFnFlag flags FnFlag.OptionalExt
                    && (hasFnFlag flags FnFlag.StaticMember = wantStatic) then
-                    let dn = _sFn.DeclNode.[fi]
+                    let dn = sym.Core.Fn.DeclNode.[fi]
                     if dn >= 0 && dn < ast.Ty.Length && ast.Ty.[dn].Idx = wantOwnerEnc
-                       && bytesEq src _sFn.NameOff.[fi] _sFn.NameLen.[fi] src ns nl then
+                       && bytesEq src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi] src ns nl then
                         let uTag = (flags >>> 16) &&& 4095
                         let extMod = if uTag > 0 then uTag - 1 else -1
                         let inScope =
@@ -1226,7 +1279,6 @@ let findTypeMemberFn (ownerTy: int) (wantStatic: bool) (src: int array) (ast: As
 let findTopModHdrFn (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (mns: int) (mnl: int) (fns: int) (fnl: int) : int =
     let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
     let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
-    let _sFn = sym.Core.Fn
     let mutable hit = -1
     let mutable i = 0
     while i < dCnt && hit < 0 do
@@ -1245,13 +1297,13 @@ let findTopModHdrFn (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arra
                 let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
                 let mutable fi = 0
                 while fi < fnCnt && hit < 0 do
-                    let flags = _sFn.Flags.[fi]
+                    let flags = sym.Core.Fn.Flags.[fi]
                     let isLam = (flags >>> 3) &&& 1
                     let ownerTag = (flags >>> 16) &&& 4095
-                    let noff = _sFn.NameOff.[fi]
+                    let noff = sym.Core.Fn.NameOff.[fi]
                     if isLam = 0 && ownerTag = 0 && not (hasFnFlag flags FnFlag.TypeMember)
                        && noff >= segStart && noff < segEnd
-                       && bytesEq src noff _sFn.NameLen.[fi] src fns fnl then
+                       && bytesEq src noff sym.Core.Fn.NameLen.[fi] src fns fnl then
                         hit <- fi
                     fi <- fi + 1
         i <- i + 1
@@ -1261,16 +1313,15 @@ let findTopModHdrFn (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arra
 let findTypeDisposeFn (ty: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ri = ty - (int TypeRange.RecBase)
-        if ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.HasDispose)) <> 0 then
-            let _sFn = sym.Core.Fn
+        if ri >= 0 && ri < sym.Core.Rec.Flags.Length && (sym.Core.Rec.Flags.[ri] &&& (int RecFlag.HasDispose)) <> 0 then
             let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
             let wantOwnerEnc = -(ty + 1)
             let mutable hit = -1
             let mutable fi = 0
             while fi < fnCnt && hit < 0 do
-                let dn = _sFn.DeclNode.[fi]
-                if dn >= 0 && dn < ast.Ty.Length && ast.Ty.[dn].Idx = wantOwnerEnc && _sFn.ParamCnt.[fi] = 1
-                   && bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] "Dispose" then
+                let dn = sym.Core.Fn.DeclNode.[fi]
+                if dn >= 0 && dn < ast.Ty.Length && ast.Ty.[dn].Idx = wantOwnerEnc && sym.Core.Fn.ParamCnt.[fi] = 1
+                   && bytesEqLit src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi] "Dispose" then
                     hit <- fi
                 fi <- fi + 1
             hit
@@ -1290,89 +1341,94 @@ let openModApplyAndCapture (dn: int) (curSnap: int) (src: int array) (tok: Token
     else curSnap
 
 let openModBindMod (modId: int) (snapId: int) (sym: SymStore) : unit =
-    if modId >= 0 && modId < SYM_MOD_CAP then
-        sym.Raw.[(symSlot SymRegion.ModOuterOpenSnapBase) + modId] <- if snapId >= 0 then snapId else 0
+    if modId >= 0 then
+        symEnsureModCap sym (modId + 1)
+        sym.Core.Mod.OuterOpenSnap.[modId] <- if snapId >= 0 then snapId else 0
 
 let openModLoadMod (modId: int) (sym: SymStore) : unit =
-    if modId >= 0 && modId < SYM_MOD_CAP then
-        openModLoadSnap sym sym.Raw.[(symSlot SymRegion.ModOuterOpenSnapBase) + modId]
+    if modId >= 0 && modId < sym.Core.Mod.OuterOpenSnap.Length then
+        openModLoadSnap sym sym.Core.Mod.OuterOpenSnap.[modId]
     else openModReset sym
 
 let openModBindFn (fi: int) (snapId: int) (sym: SymStore) : unit =
-    if fi >= 0 && fi < SYM_FN_CAP then
-        sym.Raw.[(symSlot SymRegion.FnOpenSnapBase) + fi] <- if snapId >= 0 then snapId else 0
+    if fi >= 0 then
+        symEnsureFnCap sym (fi + 1)
+        sym.Core.Fn.OpenSnap.[fi] <- if snapId >= 0 then snapId else 0
 
 let openModLoadFn (fi: int) (sym: SymStore) : unit =
-    if fi >= 0 && fi < SYM_FN_CAP then
-        openModLoadSnap sym sym.Raw.[(symSlot SymRegion.FnOpenSnapBase) + fi]
+    if fi >= 0 && fi < sym.Core.Fn.OpenSnap.Length then
+        openModLoadSnap sym sym.Core.Fn.OpenSnap.[fi]
     else openModReset sym
 
 let insertFnHash (src: int array) (sym: SymStore) (fi: int) (ownerTag: int) (ns: int) (nl: int) : unit =
-    let mutable slot = (hashSlice src ns nl (ownerTag + 3)) &&& SYM_HASH_FN_MASK
+    if (fi + 1) * 2 >= sym.Hashes.Fn.Length then
+        sym.Hashes.Fn <- symHashRehashFn src sym.Core.Fn sym.Hashes.Fn
+    let tbl = sym.Hashes.Fn
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl (ownerTag + 3)) &&& mask
     let mutable probes = 0
     let mutable placed = false
-    while probes <= SYM_HASH_FN_MASK && not placed do
-        if sym.Raw.[(symSlot SymRegion.HashFnBase) + slot] = 0 then
-            sym.Raw.[(symSlot SymRegion.HashFnBase) + slot] <- fi + 1
+    while probes <= mask && not placed do
+        if tbl.[slot] = 0 then
+            tbl.[slot] <- fi + 1
             sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
             placed <- true
         else
-            slot <- (slot + 1) &&& SYM_HASH_FN_MASK
+            slot <- (slot + 1) &&& mask
             probes <- probes + 1
 
 let findFnInMod (src: int array) (sym: SymStore) (st: int array) (modId: int) (ns: int) (nl: int) : int =
-    let _sFn = sym.Core.Fn
+    let tbl = sym.Hashes.Fn
+    let mask = tbl.Length - 1
     let wantTag = if modId < 0 then 0 else modId + 1
-    let mutable slot = (hashSlice src ns nl (wantTag + 3)) &&& SYM_HASH_FN_MASK
+    let mutable slot = (hashSlice src ns nl (wantTag + 3)) &&& mask
     let mutable found = -1
     let mutable probes = 0
     let mutable doneScan = false
-    while probes <= SYM_HASH_FN_MASK && not doneScan do
-        let ent = sym.Raw.[(symSlot SymRegion.HashFnBase) + slot]
+    while probes <= mask && not doneScan do
+        let ent = tbl.[slot]
         if ent = 0 then
             doneScan <- true
         else
             let i = ent - 1
             let o = i
-            let flags = _sFn.Flags.[o]
+            let flags = sym.Core.Fn.Flags.[o]
             let isLam = (flags >>> 3) &&& 1
             let ownerTag = (flags >>> 16) &&& 4095
-            if isLam = 0 && ownerTag = wantTag && not (hasFnFlag flags FnFlag.TypeMember) && bytesEq src _sFn.NameOff.[o] _sFn.NameLen.[o] src ns nl then
+            if isLam = 0 && ownerTag = wantTag && not (hasFnFlag flags FnFlag.TypeMember) && bytesEq src sym.Core.Fn.NameOff.[o] sym.Core.Fn.NameLen.[o] src ns nl then
                 found <- i
                 doneScan <- true
             else
-                slot <- (slot + 1) &&& SYM_HASH_FN_MASK
+                slot <- (slot + 1) &&& mask
                 probes <- probes + 1
     if found < 0 && modId >= 0 then
-        let _sMod = sym.Core.Mod
         let mCnt = st.[(stSlotIdx StateSlot.ModCnt)]
-        if modId < _sMod.NameOff.Length then
-            let mOff0 = _sMod.NameOff.[modId]
-            let mLen0 = _sMod.NameLen.[modId]
+        if modId < sym.Core.Mod.NameOff.Length then
+            let mOff0 = sym.Core.Mod.NameOff.[modId]
+            let mLen0 = sym.Core.Mod.NameLen.[modId]
             let mutable m2 = 0
             while m2 < mCnt && found < 0 do
-                if m2 <> modId && m2 < _sMod.NameOff.Length && bytesEq src _sMod.NameOff.[m2] _sMod.NameLen.[m2] src mOff0 mLen0 then
+                if m2 <> modId && m2 < sym.Core.Mod.NameOff.Length && bytesEq src sym.Core.Mod.NameOff.[m2] sym.Core.Mod.NameLen.[m2] src mOff0 mLen0 then
                     let want2 = m2 + 1
-                    let mutable s2 = (hashSlice src ns nl (want2 + 3)) &&& SYM_HASH_FN_MASK
+                    let mutable s2 = (hashSlice src ns nl (want2 + 3)) &&& mask
                     let mutable p2 = 0
                     let mutable d2 = false
-                    while p2 <= SYM_HASH_FN_MASK && not d2 do
-                        let e2 = sym.Raw.[(symSlot SymRegion.HashFnBase) + s2]
+                    while p2 <= mask && not d2 do
+                        let e2 = tbl.[s2]
                         if e2 = 0 then d2 <- true
                         else
                             let i2 = e2 - 1
-                            let fl2 = _sFn.Flags.[i2]
-                            if ((fl2 >>> 3) &&& 1) = 0 && ((fl2 >>> 16) &&& 4095) = want2 && not (hasFnFlag fl2 FnFlag.TypeMember) && bytesEq src _sFn.NameOff.[i2] _sFn.NameLen.[i2] src ns nl then
+                            let fl2 = sym.Core.Fn.Flags.[i2]
+                            if ((fl2 >>> 3) &&& 1) = 0 && ((fl2 >>> 16) &&& 4095) = want2 && not (hasFnFlag fl2 FnFlag.TypeMember) && bytesEq src sym.Core.Fn.NameOff.[i2] sym.Core.Fn.NameLen.[i2] src ns nl then
                                 found <- i2
                                 d2 <- true
                             else
-                                s2 <- (s2 + 1) &&& SYM_HASH_FN_MASK
+                                s2 <- (s2 + 1) &&& mask
                                 p2 <- p2 + 1
                 m2 <- m2 + 1
     found
 
 let findFn (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
-    let _sFn = sym.Core.Fn
     let curMod = st.[(stSlotIdx StateSlot.CurMod)]
     let rawOpenCnt = sym.Raw.[(symSlot SymRegion.OpenModCnt)]
     if curMod < 0 && rawOpenCnt <= 0 then
@@ -1383,22 +1439,22 @@ let findFn (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) 
         if curMod >= 0 then
             let mFi = findFnInMod src sym st curMod ns nl
             if mFi >= 0 then
-                if sym.Raw.[(symSlot SymRegion.CsCurScope)] < 0 && hasFnFlag _sFn.Flags.[mFi] FnFlag.Hidden then
+                if sym.Raw.[(symSlot SymRegion.CsCurScope)] < 0 && hasFnFlag sym.Core.Fn.Flags.[mFi] FnFlag.Hidden then
                     foundHid <- mFi
                 else
                     foundVis <- mFi
         if foundVis < 0 && rawOpenCnt > 0 then
-            let openCnt = if rawOpenCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawOpenCnt
+            let openCnt = min rawOpenCnt sym.Aux.OpenMod.Length
             let mutable k = 0
             while k < openCnt && foundVis < 0 do
                 invariant (0 <= k && k <= openCnt)
                 decreases (openCnt - k)
                 let oi = openCnt - 1 - k
-                let om = sym.Raw.[(symSlot SymRegion.OpenModBase) + oi]
+                let om = sym.Aux.OpenMod.[oi]
                 if om >= 0 && om <> curMod then
                     let oFi = findFnInMod src sym st om ns nl
                     if oFi >= 0 then
-                        if hasFnFlag _sFn.Flags.[oFi] FnFlag.Hidden then
+                        if hasFnFlag sym.Core.Fn.Flags.[oFi] FnFlag.Hidden then
                             if foundHid < 0 then foundHid <- oFi
                         else
                             foundVis <- oFi
@@ -1409,58 +1465,64 @@ let findFn (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) 
             if topFi >= 0 then topFi else foundHid
 
 let insertRecHash (src: int array) (sym: SymStore) (ri: int) (ns: int) (nl: int) : unit =
-    let mutable slot = (hashSlice src ns nl 5) &&& SYM_HASH_REC_MASK
+    if (ri + 1) * 2 >= sym.Hashes.Rec.Length then
+        sym.Hashes.Rec <- symHashRehash src sym.Core.Rec.NameOff sym.Core.Rec.NameLen sym.Hashes.Rec 5
+    let tbl = sym.Hashes.Rec
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 5) &&& mask
     let mutable probes = 0
     let mutable placed = false
-    while probes <= SYM_HASH_REC_MASK && not placed do
-        if sym.Raw.[(symSlot SymRegion.HashRecBase) + slot] = 0 then
-            sym.Raw.[(symSlot SymRegion.HashRecBase) + slot] <- ri + 1
+    while probes <= mask && not placed do
+        if tbl.[slot] = 0 then
+            tbl.[slot] <- ri + 1
             sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
             placed <- true
         else
-            slot <- (slot + 1) &&& SYM_HASH_REC_MASK
+            slot <- (slot + 1) &&& mask
             probes <- probes + 1
 
 let findRecByName (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
-    let _sRec = sym.Core.Rec
-    let mutable slot = (hashSlice src ns nl 5) &&& SYM_HASH_REC_MASK
+    let tbl = sym.Hashes.Rec
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 5) &&& mask
     let mutable found = -1
     let mutable probes = 0
     let mutable doneScan = false
-    while probes <= SYM_HASH_REC_MASK && not doneScan do
-        let ent = sym.Raw.[(symSlot SymRegion.HashRecBase) + slot]
+    while probes <= mask && not doneScan do
+        let ent = tbl.[slot]
         if ent = 0 then
             doneScan <- true
         else
             let i = ent - 1
             let o = i
-            if bytesEq src _sRec.NameOff.[o] _sRec.NameLen.[o] src ns nl then
+            if bytesEq src sym.Core.Rec.NameOff.[o] sym.Core.Rec.NameLen.[o] src ns nl then
                 found <- i
                 doneScan <- true
             else
-                slot <- (slot + 1) &&& SYM_HASH_REC_MASK
+                slot <- (slot + 1) &&& mask
                 probes <- probes + 1
     found
 
 let findRecInMod (src: int array) (sym: SymStore) (modId: int) (ns: int) (nl: int) : int =
-    let _sRec = sym.Core.Rec
-    let mutable slot = (hashSlice src ns nl 5) &&& SYM_HASH_REC_MASK
+    let tbl = sym.Hashes.Rec
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 5) &&& mask
     let mutable found = -1
     let mutable probes = 0
     let mutable doneScan = false
-    while probes <= SYM_HASH_REC_MASK && not doneScan do
-        invariant (0 <= probes && probes <= SYM_HASH_REC_MASK + 1)
-        decreases (SYM_HASH_REC_MASK + 1 - probes)
-        let ent = sym.Raw.[(symSlot SymRegion.HashRecBase) + slot]
+    while probes <= mask && not doneScan do
+        invariant (0 <= probes && probes <= mask + 1)
+        decreases (mask + 1 - probes)
+        let ent = tbl.[slot]
         if ent = 0 then doneScan <- true
         else
             let i = ent - 1
             let o = i
-            if _sRec.DeclNode.[o] = modId && bytesEq src _sRec.NameOff.[o] _sRec.NameLen.[o] src ns nl then
+            if sym.Core.Rec.DeclNode.[o] = modId && bytesEq src sym.Core.Rec.NameOff.[o] sym.Core.Rec.NameLen.[o] src ns nl then
                 found <- i
                 doneScan <- true
             else
-                slot <- (slot + 1) &&& SYM_HASH_REC_MASK
+                slot <- (slot + 1) &&& mask
         probes <- probes + 1
     found
 
@@ -1468,15 +1530,14 @@ let findRecInMod (src: int array) (sym: SymStore) (modId: int) (ns: int) (nl: in
 /// and we are viewing it from outside `ownerMod` (or inside signature scope `SYM_CS_CUR_SCOPE < 0`).
 /// @spec-rule: rule.signature.hides-unlisted@0162
 let tcTypeIsHiddenOutside (ownerMod: int) (ns: int) (nl: int) (src: int array) (sym: SymStore) (st: int array) : bool =
-    let _sMod = sym.Core.Mod
     if ownerMod < 0 || ownerMod >= st.[(stSlotIdx StateSlot.ModCnt)] then false
     elif st.[(stSlotIdx StateSlot.CurMod)] = ownerMod && sym.Raw.[(symSlot SymRegion.CsCurScope)] >= 0 then false
     elif sym.Raw.[(symSlot SymRegion.CsCurScope)] = ownerMod + 1 then false
     else
         let mo = ownerMod
-        if _sMod.C2.[mo] = 0 then false
+        if sym.Core.Mod.C2.[mo] = 0 then false
         else
-            let sigIdx = _sMod.C3.[mo]
+            let sigIdx = sym.Core.Mod.C3.[mo]
             let seTot = st.[(stSlotIdx StateSlot.SigElemCnt)]
             let mutable exported = false
             let mutable ei = 0
@@ -1493,7 +1554,6 @@ let tcTypeIsHiddenOutside (ownerMod: int) (ns: int) (nl: int) (src: int array) (
             not exported
 
 let findRecByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefMod: int) (ns: int) (nl: int) : int =
-    let _sRec = sym.Core.Rec
     let r0 = findRecInMod src sym prefMod ns nl
     if r0 >= 0 then r0
     else
@@ -1505,17 +1565,17 @@ let findRecByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefMo
             let mutable foundVis = -1
             let mutable foundHid = -1
             if rawOpenCnt > 0 then
-                let openCnt = if rawOpenCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawOpenCnt
+                let openCnt = min rawOpenCnt sym.Aux.OpenMod.Length
                 let mutable k = 0
                 while k < openCnt && foundVis < 0 do
                     invariant (0 <= k && k <= openCnt)
                     decreases (openCnt - k)
                     let oi = openCnt - 1 - k
-                    let om = sym.Raw.[(symSlot SymRegion.OpenModBase) + oi]
+                    let om = sym.Aux.OpenMod.[oi]
                     if om >= 0 && om <> prefMod then
                         let ro = findRecInMod src sym om ns nl
                         if ro >= 0 then
-                            if tcTypeIsHiddenOutside om _sRec.NameOff.[ro] _sRec.NameLen.[ro] src sym st then
+                            if tcTypeIsHiddenOutside om sym.Core.Rec.NameOff.[ro] sym.Core.Rec.NameLen.[ro] src sym st then
                                 if foundHid < 0 then foundHid <- ro
                             else
                                 foundVis <- ro
@@ -1543,7 +1603,6 @@ let findRecByField (src: int array) (sym: SymStore) (st: int array) (ns: int) (n
 /// Resolve a non-generic record type matching ALL provided literal fields `ex.[fStart + 2*k]`, preferring an exact field-count match.
 /// Skips records carrying `requireQualifiedAccess` (`rule.require-qualified-access.record-not-inferred@0138`) or `RecFlag.Anon` (`rule.type.anonymous-record.same-type@0052`).
 let findRecByAllFields (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) (fStart: int) (fCnt: int) : int =
-    let _sRec = sym.Core.Rec
     let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let mutable exact = -1
     let mutable partial = -1
@@ -1558,7 +1617,7 @@ let findRecByAllFields (src: int array) (tok: TokenSoA) (ex: int array) (sym: Sy
                     allMatch <- false
                 fi <- fi + 1
             if allMatch then
-                if _sRec.FldCnt.[i] = fCnt then exact <- i
+                if sym.Core.Rec.FldCnt.[i] = fCnt then exact <- i
                 elif partial < 0 then partial <- i
         i <- i + 1
     if exact >= 0 then exact
@@ -1589,8 +1648,6 @@ let bytesLexCmp (src: int array) (o1: int) (l1: int) (o2: int) (l2: int) : int =
 /// Two anonymous record types with the same field names and types (in any written order) always share one `TypeRange.RecBase + ri`.
 /// @spec-rule: rule.type.anonymous-record.same-type@0052, rule.anonymous-record-expression.type@0052, rule.equality.anonymous-record@0054, rule.ordering.anonymous-record@0054
 let internAnonRecType (src: int array) (sym: SymStore) (st: int array) (cnt: int) (nameOffs: int array) (nameLens: int array) (fldTys: int array) (isStruct: bool) : int =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
     if cnt <= 0 || cnt > nameOffs.Length || cnt > nameLens.Length || cnt > fldTys.Length then
         (int PrimType.Unknown)
     else
@@ -1628,13 +1685,13 @@ let internAnonRecType (src: int array) (sym: SymStore) (st: int array) (cnt: int
         let mutable found = -1
         let mutable ri = 0
         while ri < recCnt && found < 0 do
-            if hasRecFlag sym ri RecFlag.Anon && hasRecFlag sym ri RecFlag.Struct = isStruct && _sRec.FldCnt.[ri] = cnt then
-                let rfStart = _sRec.FldStart.[ri]
+            if hasRecFlag sym ri RecFlag.Anon && hasRecFlag sym ri RecFlag.Struct = isStruct && sym.Core.Rec.FldCnt.[ri] = cnt then
+                let rfStart = sym.Core.Rec.FldStart.[ri]
                 let mutable eq = true
                 let mutable fi = 0
                 while fi < cnt && eq do
                     let fo = rfStart + fi
-                    if fo < _sRecFld.Ty.Length && _sRecFld.Ty.[fo] = sTy.[fi] && bytesEq src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo] src sOff.[fi] sLen.[fi] then
+                    if fo < sym.Core.RecFld.Ty.Length && sym.Core.RecFld.Ty.[fo] = sTy.[fi] && bytesEq src sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo] src sOff.[fi] sLen.[fi] then
                         fi <- fi + 1
                     else
                         eq <- false
@@ -1645,24 +1702,25 @@ let internAnonRecType (src: int array) (sym: SymStore) (st: int array) (cnt: int
         else
             let newRi = recCnt
             let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
-            if newRi >= 0 && newRi < SYM_REC_CAP && fldStart >= 0 && fldStart + cnt <= SYM_REC_FLD_CAP then
+            if newRi >= 0 && newRi < TYPE_RANGE_STRIDE && fldStart >= 0 then
+                symEnsureRecCap sym (newRi + 1)
+                symEnsureRecFldCap sym (fldStart + cnt)
                 st.[(stSlotIdx StateSlot.RecCnt)] <- newRi + 1
                 st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + cnt
-                _sRec.NameOff.[newRi] <- 0
-                _sRec.NameLen.[newRi] <- 0
-                _sRec.FldStart.[newRi] <- fldStart
-                _sRec.FldCnt.[newRi] <- cnt
-                _sRec.DeclNode.[newRi] <- -1
-                _sRec.OwnerMod.[newRi] <- 0
-                if newRi < SYM_REC_FLAGS_CAP then
-                    sym.Raw.[(symSlot SymRegion.RecFlagsBase) + newRi] <- (int RecFlag.Anon) ||| (if isStruct then (int RecFlag.Struct) else 0)
+                sym.Core.Rec.NameOff.[newRi] <- 0
+                sym.Core.Rec.NameLen.[newRi] <- 0
+                sym.Core.Rec.FldStart.[newRi] <- fldStart
+                sym.Core.Rec.FldCnt.[newRi] <- cnt
+                sym.Core.Rec.DeclNode.[newRi] <- -1
+                sym.Core.Rec.OwnerMod.[newRi] <- 0
+                sym.Core.Rec.Flags.[newRi] <- (int RecFlag.Anon) ||| (if isStruct then (int RecFlag.Struct) else 0)
                 let mutable wi = 0
                 while wi < cnt do
                     let fo = fldStart + wi
-                    _sRecFld.NameOff.[fo] <- sOff.[wi]
-                    _sRecFld.NameLen.[fo] <- sLen.[wi]
-                    _sRecFld.Ty.[fo] <- sTy.[wi]
-                    _sRecFld.Flags.[fo] <- newRi
+                    sym.Core.RecFld.NameOff.[fo] <- sOff.[wi]
+                    sym.Core.RecFld.NameLen.[fo] <- sLen.[wi]
+                    sym.Core.RecFld.Ty.[fo] <- sTy.[wi]
+                    sym.Core.RecFld.Flags.[fo] <- newRi
                     wi <- wi + 1
                 (int TypeRange.RecBase) + newRi
             else
@@ -1670,63 +1728,68 @@ let internAnonRecType (src: int array) (sym: SymStore) (st: int array) (cnt: int
                 (int PrimType.Unknown)
 
 let insertDuHash (src: int array) (sym: SymStore) (di: int) (ns: int) (nl: int) : unit =
-    let mutable slot = (hashSlice src ns nl 7) &&& SYM_HASH_DU_MASK
+    if (di + 1) * 2 >= sym.Hashes.Du.Length then
+        sym.Hashes.Du <- symHashRehash src sym.Core.Du.NameOff sym.Core.Du.NameLen sym.Hashes.Du 7
+    let tbl = sym.Hashes.Du
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 7) &&& mask
     let mutable probes = 0
     let mutable placed = false
-    while probes <= SYM_HASH_DU_MASK && not placed do
-        if sym.Raw.[(symSlot SymRegion.HashDuBase) + slot] = 0 then
-            sym.Raw.[(symSlot SymRegion.HashDuBase) + slot] <- di + 1
+    while probes <= mask && not placed do
+        if tbl.[slot] = 0 then
+            tbl.[slot] <- di + 1
             sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
             placed <- true
         else
-            slot <- (slot + 1) &&& SYM_HASH_DU_MASK
+            slot <- (slot + 1) &&& mask
             probes <- probes + 1
 
 let findDuByName (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
-    let _sDu = sym.Core.Du
-    let mutable slot = (hashSlice src ns nl 7) &&& SYM_HASH_DU_MASK
+    let tbl = sym.Hashes.Du
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 7) &&& mask
     let mutable found = -1
     let mutable probes = 0
     let mutable doneScan = false
-    while probes <= SYM_HASH_DU_MASK && not doneScan do
-        let ent = sym.Raw.[(symSlot SymRegion.HashDuBase) + slot]
+    while probes <= mask && not doneScan do
+        let ent = tbl.[slot]
         if ent = 0 then
             doneScan <- true
         else
             let i = ent - 1
             let o = i
-            if bytesEq src _sDu.NameOff.[o] _sDu.NameLen.[o] src ns nl then
+            if bytesEq src sym.Core.Du.NameOff.[o] sym.Core.Du.NameLen.[o] src ns nl then
                 found <- i
                 doneScan <- true
             else
-                slot <- (slot + 1) &&& SYM_HASH_DU_MASK
+                slot <- (slot + 1) &&& mask
                 probes <- probes + 1
     found
 
 let findDuInMod (src: int array) (sym: SymStore) (modId: int) (ns: int) (nl: int) : int =
-    let _sDu = sym.Core.Du
-    let mutable slot = (hashSlice src ns nl 7) &&& SYM_HASH_DU_MASK
+    let tbl = sym.Hashes.Du
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 7) &&& mask
     let mutable found = -1
     let mutable probes = 0
     let mutable doneScan = false
-    while probes <= SYM_HASH_DU_MASK && not doneScan do
-        invariant (0 <= probes && probes <= SYM_HASH_DU_MASK + 1)
-        decreases (SYM_HASH_DU_MASK + 1 - probes)
-        let ent = sym.Raw.[(symSlot SymRegion.HashDuBase) + slot]
+    while probes <= mask && not doneScan do
+        invariant (0 <= probes && probes <= mask + 1)
+        decreases (mask + 1 - probes)
+        let ent = tbl.[slot]
         if ent = 0 then doneScan <- true
         else
             let i = ent - 1
             let o = i
-            if csDuOwnerMod sym i = modId && bytesEq src _sDu.NameOff.[o] _sDu.NameLen.[o] src ns nl then
+            if csDuOwnerMod sym i = modId && bytesEq src sym.Core.Du.NameOff.[o] sym.Core.Du.NameLen.[o] src ns nl then
                 found <- i
                 doneScan <- true
             else
-                slot <- (slot + 1) &&& SYM_HASH_DU_MASK
+                slot <- (slot + 1) &&& mask
         probes <- probes + 1
     found
 
 let findDuByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefMod: int) (ns: int) (nl: int) : int =
-    let _sDu = sym.Core.Du
     let d0 = findDuInMod src sym prefMod ns nl
     if d0 >= 0 then d0
     else
@@ -1738,17 +1801,17 @@ let findDuByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefMod
             let mutable foundVis = -1
             let mutable foundHid = -1
             if rawOpenCnt > 0 then
-                let openCnt = if rawOpenCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawOpenCnt
+                let openCnt = min rawOpenCnt sym.Aux.OpenMod.Length
                 let mutable k = 0
                 while k < openCnt && foundVis < 0 do
                     invariant (0 <= k && k <= openCnt)
                     decreases (openCnt - k)
                     let oi = openCnt - 1 - k
-                    let om = sym.Raw.[(symSlot SymRegion.OpenModBase) + oi]
+                    let om = sym.Aux.OpenMod.[oi]
                     if om >= 0 && om <> prefMod then
                         let doo = findDuInMod src sym om ns nl
                         if doo >= 0 then
-                            if tcTypeIsHiddenOutside om _sDu.NameOff.[doo] _sDu.NameLen.[doo] src sym st then
+                            if tcTypeIsHiddenOutside om sym.Core.Du.NameOff.[doo] sym.Core.Du.NameLen.[doo] src sym st then
                                 if foundHid < 0 then foundHid <- doo
                             else
                                 foundVis <- doo
@@ -1761,73 +1824,78 @@ let findDuByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefMod
                 else findDuByName src sym st ns nl
 
 let insertEnumHash (src: int array) (sym: SymStore) (ei: int) (ns: int) (nl: int) : unit =
-    require (ei >= 0 && ei < SYM_ENUM_CAP)
-    let mutable slot = (hashSlice src ns nl 23) &&& SYM_HASH_ENUM_MASK
+    require (ei >= 0)
+    if (ei + 1) * 2 >= sym.Hashes.Enum.Length then
+        sym.Hashes.Enum <- symHashRehash src sym.Ext.Enum.NameOff sym.Ext.Enum.NameLen sym.Hashes.Enum 23
+    let tbl = sym.Hashes.Enum
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 23) &&& mask
     let mutable probes = 0
     let mutable placed = false
-    while probes <= SYM_HASH_ENUM_MASK && not placed do
-        invariant (0 <= probes && probes <= SYM_HASH_ENUM_MASK + 1)
-        decreases (SYM_HASH_ENUM_MASK + 1 - probes)
-        if sym.Raw.[(symSlot SymRegion.HashEnumBase) + slot] = 0 then
-            sym.Raw.[(symSlot SymRegion.HashEnumBase) + slot] <- ei + 1
+    while probes <= mask && not placed do
+        invariant (0 <= probes && probes <= mask + 1)
+        decreases (mask + 1 - probes)
+        if tbl.[slot] = 0 then
+            tbl.[slot] <- ei + 1
             sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
             placed <- true
         else
-            slot <- (slot + 1) &&& SYM_HASH_ENUM_MASK
+            slot <- (slot + 1) &&& mask
         probes <- probes + 1
 
 let findEnumByName (src: int array) (sym: SymStore) (ns: int) (nl: int) : int =
-    ensure fun r -> r >= -1 && r < SYM_ENUM_CAP
-    let _sEnum = sym.Ext.Enum
-    let mutable slot = (hashSlice src ns nl 23) &&& SYM_HASH_ENUM_MASK
+    ensure fun r -> r >= -1
+    let tbl = sym.Hashes.Enum
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 23) &&& mask
     let mutable found = -1
     let mutable probes = 0
     let mutable doneScan = false
-    while probes <= SYM_HASH_ENUM_MASK && not doneScan do
-        invariant (0 <= probes && probes <= SYM_HASH_ENUM_MASK + 1 && found >= -1 && found < SYM_ENUM_CAP)
-        decreases (SYM_HASH_ENUM_MASK + 1 - probes)
-        let ent = sym.Raw.[(symSlot SymRegion.HashEnumBase) + slot]
+    while probes <= mask && not doneScan do
+        invariant (0 <= probes && probes <= mask + 1 && found >= -1)
+        decreases (mask + 1 - probes)
+        let ent = tbl.[slot]
         if ent = 0 then doneScan <- true
         else
             let i = ent - 1
-            if i >= 0 && i < SYM_ENUM_CAP && i < _sEnum.NameOff.Length && bytesEq src _sEnum.NameOff.[i] _sEnum.NameLen.[i] src ns nl then
+            if i >= 0 && i < sym.Ext.Enum.NameOff.Length && bytesEq src sym.Ext.Enum.NameOff.[i] sym.Ext.Enum.NameLen.[i] src ns nl then
                 found <- i
                 doneScan <- true
             else
-                slot <- (slot + 1) &&& SYM_HASH_ENUM_MASK
+                slot <- (slot + 1) &&& mask
         probes <- probes + 1
     found
 
 let findEnumInMod (src: int array) (sym: SymStore) (modId: int) (ns: int) (nl: int) : int =
-    ensure fun r -> r >= -1 && r < SYM_ENUM_CAP
-    let _sEnum = sym.Ext.Enum
+    ensure fun r -> r >= -1
+    let tbl = sym.Hashes.Enum
+    let mask = tbl.Length - 1
     let wantTag = modId + 1
-    let mutable slot = (hashSlice src ns nl 23) &&& SYM_HASH_ENUM_MASK
+    let mutable slot = (hashSlice src ns nl 23) &&& mask
     let mutable found = -1
     let mutable probes = 0
     let mutable doneScan = false
-    while probes <= SYM_HASH_ENUM_MASK && not doneScan do
-        invariant (0 <= probes && probes <= SYM_HASH_ENUM_MASK + 1 && found >= -1 && found < SYM_ENUM_CAP)
-        decreases (SYM_HASH_ENUM_MASK + 1 - probes)
-        let ent = sym.Raw.[(symSlot SymRegion.HashEnumBase) + slot]
+    while probes <= mask && not doneScan do
+        invariant (0 <= probes && probes <= mask + 1 && found >= -1)
+        decreases (mask + 1 - probes)
+        let ent = tbl.[slot]
         if ent = 0 then doneScan <- true
         else
             let i = ent - 1
-            if i >= 0 && i < SYM_ENUM_CAP && i < _sEnum.NameOff.Length then
-                let om = (_sEnum.MetaWord.[i] >>> 17) &&& 4095
-                if om = wantTag && bytesEq src _sEnum.NameOff.[i] _sEnum.NameLen.[i] src ns nl then
+            if i >= 0 && i < sym.Ext.Enum.NameOff.Length then
+                let om = (sym.Ext.Enum.MetaWord.[i] >>> 17) &&& 4095
+                if om = wantTag && bytesEq src sym.Ext.Enum.NameOff.[i] sym.Ext.Enum.NameLen.[i] src ns nl then
                     found <- i
                     doneScan <- true
                 else
-                    slot <- (slot + 1) &&& SYM_HASH_ENUM_MASK
+                    slot <- (slot + 1) &&& mask
             else
-                slot <- (slot + 1) &&& SYM_HASH_ENUM_MASK
+                slot <- (slot + 1) &&& mask
         probes <- probes + 1
     found
 
 let findEnumByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefMod: int) (ns: int) (nl: int) : int =
-    ensure fun r -> r >= -1 && r < SYM_ENUM_CAP
-    let _sEnum = sym.Ext.Enum
+    ensure fun r -> r >= -1
     let e0 = findEnumInMod src sym prefMod ns nl
     if e0 >= 0 then e0
     else
@@ -1839,17 +1907,17 @@ let findEnumByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefM
             let mutable foundVis = -1
             let mutable foundHid = -1
             if rawOpenCnt > 0 then
-                let openCnt = if rawOpenCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawOpenCnt
+                let openCnt = min rawOpenCnt sym.Aux.OpenMod.Length
                 let mutable k = 0
                 while k < openCnt && foundVis < 0 do
-                    invariant (0 <= k && k <= openCnt && foundVis >= -1 && foundVis < SYM_ENUM_CAP && foundHid >= -1 && foundHid < SYM_ENUM_CAP)
+                    invariant (0 <= k && k <= openCnt && foundVis >= -1 && foundHid >= -1)
                     decreases (openCnt - k)
                     let oi = openCnt - 1 - k
-                    let om = sym.Raw.[(symSlot SymRegion.OpenModBase) + oi]
+                    let om = sym.Aux.OpenMod.[oi]
                     if om >= 0 && om <> prefMod then
                         let eo = findEnumInMod src sym om ns nl
                         if eo >= 0 then
-                            if tcTypeIsHiddenOutside om _sEnum.NameOff.[eo] _sEnum.NameLen.[eo] src sym st then
+                            if tcTypeIsHiddenOutside om sym.Ext.Enum.NameOff.[eo] sym.Ext.Enum.NameLen.[eo] src sym st then
                                 if foundHid < 0 then foundHid <- eo
                             else
                                 foundVis <- eo
@@ -1862,25 +1930,22 @@ let findEnumByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefM
                 else findEnumByName src sym ns nl
 
 let findEnumCase (src: int array) (sym: SymStore) (enumId: int) (ns: int) (nl: int) : int =
-    require (enumId >= 0 && enumId < SYM_ENUM_CAP)
-    let _sEnum = sym.Ext.Enum
-    let _sEnumCase = sym.Ext.EnumCase
+    require (enumId >= 0)
     let eo = enumId
-    let cStart = _sEnum.CaseStart.[eo]
-    let cCnt = _sEnum.CaseCnt.[eo]
+    let cStart = sym.Ext.Enum.CaseStart.[eo]
+    let cCnt = sym.Ext.Enum.CaseCnt.[eo]
     let mutable i = 0
     let mutable found = -1
     while i < cCnt && found < 0 do
         let co = cStart + i
-        if bytesEq src _sEnumCase.NameOff.[co] _sEnumCase.NameLen.[co] src ns nl then found <- cStart + i
+        if bytesEq src sym.Ext.EnumCase.NameOff.[co] sym.Ext.EnumCase.NameLen.[co] src ns nl then found <- cStart + i
         i <- i + 1
     found
 
 /// Compute exact signed/unsigned carrier envelope `[lo, hi]` for an enum `enumId` into `outB.[0..1]`.
 let enumCarrierEnvelope (sym: SymStore) (enumId: int) (outB: int array) : unit =
-    require (enumId >= 0 && enumId < SYM_ENUM_CAP && outB.Length >= 2)
-    let _sEnum = sym.Ext.Enum
-    let meta = _sEnum.MetaWord.[enumId]
+    require (enumId >= 0 && outB.Length >= 2)
+    let meta = sym.Ext.Enum.MetaWord.[enumId]
     let cb = enumMetaCarrierBits meta
     let isU = enumMetaIsUnsigned meta
     if isU then
@@ -1904,101 +1969,105 @@ let enumCarrierEnvelope (sym: SymStore) (enumId: int) (outB: int array) : unit =
             outB.[1] <- 9223372036854775807
 
 let insertDuCaseHash (src: int array) (sym: SymStore) (ci: int) (ns: int) (nl: int) : unit =
-    let mutable slot = (hashSlice src ns nl 11) &&& SYM_HASH_CASE_MASK
+    if (ci + 1) * 2 >= sym.Hashes.Case.Length then
+        sym.Hashes.Case <- symHashRehash src sym.Core.DuCase.NameOff sym.Core.DuCase.NameLen sym.Hashes.Case 11
+    let tbl = sym.Hashes.Case
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 11) &&& mask
     let mutable probes = 0
     let mutable placed = false
-    while probes <= SYM_HASH_CASE_MASK && not placed do
-        if sym.Raw.[(symSlot SymRegion.HashCaseBase) + slot] = 0 then
-            sym.Raw.[(symSlot SymRegion.HashCaseBase) + slot] <- ci + 1
+    while probes <= mask && not placed do
+        if tbl.[slot] = 0 then
+            tbl.[slot] <- ci + 1
             sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
             placed <- true
         else
-            slot <- (slot + 1) &&& SYM_HASH_CASE_MASK
+            slot <- (slot + 1) &&& mask
             probes <- probes + 1
 
 let findDuCase (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
-    let _sDuCase = sym.Core.DuCase
-    let mutable slot = (hashSlice src ns nl 11) &&& SYM_HASH_CASE_MASK
+    let tbl = sym.Hashes.Case
+    let mask = tbl.Length - 1
+    let mutable slot = (hashSlice src ns nl 11) &&& mask
     let mutable found = -1
     let mutable probes = 0
     let mutable doneScan = false
-    while probes <= SYM_HASH_CASE_MASK && not doneScan do
-        let ent = sym.Raw.[(symSlot SymRegion.HashCaseBase) + slot]
+    while probes <= mask && not doneScan do
+        let ent = tbl.[slot]
         if ent = 0 then
             doneScan <- true
         else
             let i = ent - 1
             let o = i
-            let diC = _sDuCase.DuId.[o]
-            let isRqaC = diC >= 0 && diC < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + diC] &&& (int DuFlag.RequireQualifiedAccess)) <> 0
-            if not isRqaC && bytesEq src _sDuCase.NameOff.[o] _sDuCase.NameLen.[o] src ns nl then
+            let diC = sym.Core.DuCase.DuId.[o]
+            let isRqaC = diC >= 0 && diC < sym.Core.Du.Flags.Length && (sym.Core.Du.Flags.[diC] &&& (int DuFlag.RequireQualifiedAccess)) <> 0
+            if not isRqaC && bytesEq src sym.Core.DuCase.NameOff.[o] sym.Core.DuCase.NameLen.[o] src ns nl then
                 found <- i
                 doneScan <- true
             else
-                slot <- (slot + 1) &&& SYM_HASH_CASE_MASK
+                slot <- (slot + 1) &&& mask
                 probes <- probes + 1
     found
 
 /// Direct case lookup scoped to a specific monomorphized DU `di` (disambiguates `List<int>.Cons` vs `List<string>.Cons`).
 let findDuCaseForDu (src: int array) (sym: SymStore) (di: int) (ns: int) (nl: int) : int =
-    let _sDu = sym.Core.Du
-    let _sDuCase = sym.Core.DuCase
     let doo = di
-    let caseStart = _sDu.CaseStart.[doo]
-    let cCnt = _sDu.CaseCnt.[doo]
+    let caseStart = sym.Core.Du.CaseStart.[doo]
+    let cCnt = sym.Core.Du.CaseCnt.[doo]
     let mutable i = 0
     let mutable found = -1
     while i < cCnt && found < 0 do
         let ci = caseStart + i
         let co = ci
-        if bytesEq src _sDuCase.NameOff.[co] _sDuCase.NameLen.[co] src ns nl then found <- ci
+        if bytesEq src sym.Core.DuCase.NameOff.[co] sym.Core.DuCase.NameLen.[co] src ns nl then found <- ci
         i <- i + 1
     found
 
-/// Pack 64-bit monomorphized type key `[tid:7 | ac:3 | a0:15 | a1:15 | a2:15]` (injective by `phg_mono_key_bitfields_disjoint`).
+/// Hash 64-bit monomorphized type key `(tid, ac, a0, a1, a2)` (full 64-bit mix; lookup verifies exact columns).
 let packMonoTypeKey (tid: int) (ac: int) (a0: int) (a1: int) (a2: int) : int =
-    ((tid &&& 127) <<< 48) ||| ((ac &&& 7) <<< 45) ||| ((a0 &&& 32767) <<< 30) ||| ((a1 &&& 32767) <<< 15) ||| (a2 &&& 32767)
+    let h0 = (2166136261 ^^^ (tid * 31 + ac)) * 16777619
+    let h1 = (h0 ^^^ (a0 + 131)) * 16777619
+    let h2 = (h1 ^^^ (a1 + 263)) * 16777619
+    let h3 = (h2 ^^^ (a2 + 397)) * 16777619
+    if h3 = 0 then 1 else h3
 
-/// 4-wide SIMD lookup of generic record/DU template by name in `SYM_GTYPE_KEY_BASE`.
+/// 4-wide SIMD lookup of generic record/DU template by name in `sym.Ext.GType.Key`.
 let findGenericType (src: int array) (sym: SymStore) (ns: int) (nl: int) : int =
-    let _sGType = sym.Ext.GType
+    let keys = sym.Ext.GType.Key
     let h = hashSlice src ns nl 17
-    let cnt = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+    let cnt = min sym.Raw.[(symSlot SymRegion.GTypeCnt)] sym.Ext.GType.NameOff.Length
     let mutable i = 0
     let mutable found = -1
     while i + 4 <= cnt && found < 0 do
-        let mutable m = Simd.matchEq4 sym.Raw ((symSlot SymRegion.GTypeKeyBase) + i) h
+        let mutable m = Simd.matchEq4 keys i h
         while m <> 0 && found < 0 do
             let lane = Bits.ctz m
             let idx = i + lane
             let go = idx
-            if bytesEq src _sGType.NameOff.[go] _sGType.NameLen.[go] src ns nl then found <- idx
+            if bytesEq src sym.Ext.GType.NameOff.[go] sym.Ext.GType.NameLen.[go] src ns nl then found <- idx
             m <- m &&& (m - 1)
         i <- i + 4
     while i < cnt && found < 0 do
-        if sym.Raw.[(symSlot SymRegion.GTypeKeyBase) + i] = h then
+        if keys.[i] = h then
             let go = i
-            if bytesEq src _sGType.NameOff.[go] _sGType.NameLen.[go] src ns nl then found <- i
+            if bytesEq src sym.Ext.GType.NameOff.[go] sym.Ext.GType.NameLen.[go] src ns nl then found <- i
         i <- i + 1
     found
 
 let findGenericTypeInMod (src: int array) (sym: SymStore) (modId: int) (ns: int) (nl: int) : int =
-    let _sGType = sym.Ext.GType
     let cnt = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
-    let lim = if cnt < 0 then 0 elif cnt > SYM_GTYPE_CAP then SYM_GTYPE_CAP else cnt
+    let lim = if cnt < 0 then 0 else min cnt sym.Ext.GType.OwnerMod.Length
     let mutable i = 0
     let mutable found = -1
     while i < lim && found < 0 do
         invariant (0 <= i && i <= lim)
         decreases (lim - i)
         let go = i
-        if _sGType.OwnerMod.[go] = modId && bytesEq src _sGType.NameOff.[go] _sGType.NameLen.[go] src ns nl then found <- i
+        if sym.Ext.GType.OwnerMod.[go] = modId && bytesEq src sym.Ext.GType.NameOff.[go] sym.Ext.GType.NameLen.[go] src ns nl then found <- i
         i <- i + 1
     found
 
 let findGenericTypeScoped (src: int array) (sym: SymStore) (st: int array) (prefMod: int) (ns: int) (nl: int) : int =
-    let _sGType = sym.Ext.GType
-    let _sMod = sym.Core.Mod
     let g0 = findGenericTypeInMod src sym prefMod ns nl
     if g0 >= 0 then g0
     else
@@ -2010,21 +2079,21 @@ let findGenericTypeScoped (src: int array) (sym: SymStore) (st: int array) (pref
             let mutable foundVis = -1
             let mutable foundHid = -1
             if rawOpenCnt > 0 then
-                let openCnt = if rawOpenCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawOpenCnt
+                let openCnt = min rawOpenCnt sym.Aux.OpenMod.Length
                 let mutable k = 0
                 while k < openCnt && foundVis < 0 do
                     invariant (0 <= k && k <= openCnt)
                     decreases (openCnt - k)
                     let oi = openCnt - 1 - k
-                    let om = sym.Raw.[(symSlot SymRegion.OpenModBase) + oi]
+                    let om = sym.Aux.OpenMod.[oi]
                     if om >= 0 && om <> prefMod then
                         let go = findGenericTypeInMod src sym om ns nl
                         if go >= 0 then
                             let isHid =
                                 if st.Length >= 64 then
-                                    tcTypeIsHiddenOutside om _sGType.NameOff.[go] _sGType.NameLen.[go] src sym st
-                                elif om < SYM_MOD_CAP && _sMod.C2.[om] <> 0 then
-                                    let sigIdxU = _sMod.C3.[om]
+                                    tcTypeIsHiddenOutside om sym.Ext.GType.NameOff.[go] sym.Ext.GType.NameLen.[go] src sym st
+                                elif om < sym.Core.Mod.C2.Length && sym.Core.Mod.C2.[om] <> 0 then
+                                    let sigIdxU = sym.Core.Mod.C3.[om]
                                     let seLimU = symSigElemCount sym
                                     let mutable expU = false
                                     let mutable eiU = 0
@@ -2034,7 +2103,7 @@ let findGenericTypeScoped (src: int array) (sym: SymStore) (st: int array) (pref
                                         if symSigElemSigIdx sym eiU = sigIdxU && symSigNode1 sym eiU > 0 then
                                             let ekU = toSigElemKind (symSigElemC1 sym eiU)
                                             if (ekU = SigElemKind.TypeDef || ekU = SigElemKind.AbstractType) &&
-                                               bytesEq src (symSigElemC2 sym eiU) (symSigElemC3 sym eiU) src _sGType.NameOff.[go] _sGType.NameLen.[go] then
+                                               bytesEq src (symSigElemC2 sym eiU) (symSigElemC3 sym eiU) src sym.Ext.GType.NameOff.[go] sym.Ext.GType.NameLen.[go] then
                                                 expU <- true
                                         eiU <- eiU + 1
                                     not expU
@@ -2054,7 +2123,6 @@ let findGenericTypeScoped (src: int array) (sym: SymStore) (st: int array) (pref
 /// Resolve the preferred owning module ID (`-1` for top-level, `>= 0` for module) for active `SYM_CS_CUR_SCOPE`
 /// (honoring explicit active signature-owner module `SYM_CS_CUR_SCOPE + 1` for multi-module shared named signatures!).
 let tcScopePreferredMod (ast: AstSoA) (sym: SymStore) (st: int array) : int =
-    let _sMod = sym.Core.Mod
     let sc = csAbbrevLexScope sym.Raw.[(symSlot SymRegion.CsCurScope)]
     if sc > 0 then sc - 1
     elif sc < 0 then
@@ -2082,20 +2150,19 @@ let tcScopePreferredMod (ast: AstSoA) (sym: SymStore) (st: int array) : int =
                     invariant (0 <= mi)
                     decreases (mTot - mi)
                     let mo = mi
-                    if _sMod.C2.[mo] <> 0 && _sMod.C3.[mo] = sigIdxF then mHit <- mi
+                    if sym.Core.Mod.C2.[mo] <> 0 && sym.Core.Mod.C3.[mo] = sigIdxF then mHit <- mi
                     mi <- mi + 1
                 mHit
     else -1
 
 /// Return negative signature scope `-(sigNode + 1)` for sealed module `modId` (else `0` if unsealed or not found).
 let tcModSigScope (modId: int) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
-    let _sMod = sym.Core.Mod
     if modId < 0 || modId >= st.[(stSlotIdx StateSlot.ModCnt)] then 0
     else
         let mo = modId
-        if _sMod.C2.[mo] = 0 then 0
+        if sym.Core.Mod.C2.[mo] = 0 then 0
         else
-            let sigIdx = _sMod.C3.[mo]
+            let sigIdx = sym.Core.Mod.C3.[mo]
             let seTotRaw = st.[(stSlotIdx StateSlot.SigElemCnt)]
             let seTot = if seTotRaw > 0 then seTotRaw else 0
             let mutable hitSc = 0
@@ -2112,41 +2179,34 @@ let tcModSigScope (modId: int) (ast: AstSoA) (sym: SymStore) (st: int array) : i
 
 /// Look up an active type-parameter binding `'T -> concreteTy` on the `SYM_TSUB_*` stack (top-down).
 let lookupTypeSub (src: int array) (sym: SymStore) (ns: int) (nl: int) : int =
-    let _sTSub = sym.Ext.TSub
     let mutable i = sym.Raw.[(symSlot SymRegion.TSubCnt)] - 1
     let mutable found = (int PrimType.Unknown)
     while i >= 0 && found = (int PrimType.Unknown) do
         let so = i
-        if bytesEq src _sTSub.Off.[so] _sTSub.Len.[so] src ns nl then found <- _sTSub.ConcreteTy.[so]
+        if bytesEq src sym.Ext.TSub.Off.[so] sym.Ext.TSub.Len.[so] src ns nl then found <- sym.Ext.TSub.ConcreteTy.[so]
         i <- i - 1
     found
 
 /// Check whether a concrete type (or any field/case/element inside a monomorphized container) contains a Foreign `JsValue`/`JsRef<'T>`.
 let rec tyContainsForeign (ty: int) (sym: SymStore) (depth: int) : bool =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
-    let _sDu = sym.Core.Du
-    let _sDuCase = sym.Core.DuCase
-    let _sTup = sym.Core.Tup
-    let _sRes = sym.Core.Res
     if depth > 6 then false
     elif isForeignTy ty then true
     elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-        tyContainsForeign sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] sym (depth + 1)
+        tyContainsForeign sym.Aux.Arr.[ty - (int TypeRange.ArrBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then
-        tyContainsForeign sym.Raw.[(symSlot SymRegion.ViewBase) + (ty - (int TypeRange.ViewBase))] sym (depth + 1)
+        tyContainsForeign sym.Aux.View.[ty - (int TypeRange.ViewBase)] sym (depth + 1)
     elif ty >= (int TypeRange.RoViewBase) && ty <= (int TypeRangeMax.RoViewMax) then
-        tyContainsForeign sym.Raw.[(symSlot SymRegion.RoViewBase) + (ty - (int TypeRange.RoViewBase))] sym (depth + 1)
+        tyContainsForeign sym.Aux.RoView.[ty - (int TypeRange.RoViewBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
-        tyContainsForeign sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))] sym (depth + 1)
+        tyContainsForeign sym.Aux.List.[ty - (int TypeRange.ListBase)] sym (depth + 1)
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        tyContainsForeign sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] sym (depth + 1)
+        tyContainsForeign sym.Aux.Opt.[ty - (int TypeRange.OptBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
         let ro = ty - (int TypeRange.ResBase)
-        tyContainsForeign _sRes.OkTy.[ro] sym (depth + 1) || tyContainsForeign _sRes.ErrTy.[ro] sym (depth + 1)
+        tyContainsForeign sym.Core.Res.OkTy.[ro] sym (depth + 1) || tyContainsForeign sym.Core.Res.ErrTy.[ro] sym (depth + 1)
     elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
         let toff = ty - (int TypeRange.TupBase)
-        let ar = _sTup.Arity.[toff]
+        let ar = sym.Core.Tup.Arity.[toff]
         let mutable i = 0
         let mutable hit = false
         while i < ar && not hit do
@@ -2155,23 +2215,23 @@ let rec tyContainsForeign (ty: int) (sym: SymStore) (depth: int) : bool =
         hit
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ro = ty - (int TypeRange.RecBase)
-        let fStart = _sRec.FldStart.[ro]
-        let fCnt = _sRec.FldCnt.[ro]
+        let fStart = sym.Core.Rec.FldStart.[ro]
+        let fCnt = sym.Core.Rec.FldCnt.[ro]
         let mutable i = 0
         let mutable hit = false
         while i < fCnt && not hit do
-            if tyContainsForeign _sRecFld.Ty.[fStart + i] sym (depth + 1) then hit <- true
+            if tyContainsForeign sym.Core.RecFld.Ty.[fStart + i] sym (depth + 1) then hit <- true
             i <- i + 1
         hit
     elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
         let doo = ty - (int TypeRange.DuBase)
-        let cStart = _sDu.CaseStart.[doo]
-        let cCnt = _sDu.CaseCnt.[doo]
+        let cStart = sym.Core.Du.CaseStart.[doo]
+        let cCnt = sym.Core.Du.CaseCnt.[doo]
         let mutable i = 0
         let mutable hit = false
         while i < cCnt && not hit do
             let co = cStart + i
-            let pc = _sDuCase.PayCnt.[co]
+            let pc = sym.Core.DuCase.PayCnt.[co]
             let pcLim = if pc < 0 then 0 elif pc > 64 then 64 else pc
             let mutable j = 0
             while j < pcLim && not hit do
@@ -2186,16 +2246,17 @@ let rec tyContainsForeign (ty: int) (sym: SymStore) (depth: int) : bool =
 let findOptType (sym: SymStore) (st: int array) (elemTy: int) : int =
     ensure fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.OptBase) && r < (int TypeRange.ResBase))
     let et = if elemTy = (int PrimType.Unknown) then (int PrimType.Int) else elemTy
+    let optArr = sym.Aux.Opt
     let cnt = st.[(stSlotIdx StateSlot.OptCnt)]
-    let lim = if cnt < 0 then 0 elif cnt > SYM_OPT_CAP then SYM_OPT_CAP else cnt
+    let lim = if cnt < 0 then 0 else min cnt (min optArr.Length TYPE_RANGE_STRIDE)
     let mutable i = 0
     let mutable found = -1
     while i < lim && found < 0 do
         invariant (0 <= i && i <= lim && -1 <= found && found < lim)
         decreases (lim - i)
-        if sym.Raw.[(symSlot SymRegion.OptBase) + i] = et then found <- i
+        if optArr.[i] = et then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_OPT_CAP then
+    if found >= 0 && found < TYPE_RANGE_STRIDE then
         (int TypeRange.OptBase) + found
     else
         (int PrimType.Unknown)
@@ -2204,19 +2265,21 @@ let internOptType (sym: SymStore) (st: int array) (elemTy: int) : int =
     ensure fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.OptBase) && r < (int TypeRange.ResBase))
     let et = if elemTy = (int PrimType.Unknown) then (int PrimType.Int) else elemTy
     noteBoxNeed sym et st
+    let optArr0 = sym.Aux.Opt
     let cnt = st.[(stSlotIdx StateSlot.OptCnt)]
-    let lim = if cnt < 0 then 0 elif cnt > SYM_OPT_CAP then SYM_OPT_CAP else cnt
+    let lim = if cnt < 0 then 0 else min cnt (min optArr0.Length TYPE_RANGE_STRIDE)
     let mutable i = 0
     let mutable found = -1
     while i < lim && found < 0 do
         invariant (0 <= i && i <= lim && -1 <= found && found < lim)
         decreases (lim - i)
-        if sym.Raw.[(symSlot SymRegion.OptBase) + i] = et then found <- i
+        if optArr0.[i] = et then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_OPT_CAP then
+    if found >= 0 && found < TYPE_RANGE_STRIDE then
         (int TypeRange.OptBase) + found
-    elif cnt >= 0 && cnt < SYM_OPT_CAP then
-        sym.Raw.[(symSlot SymRegion.OptBase) + cnt] <- et
+    elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
+        symEnsureOptCap sym (cnt + 1)
+        sym.Aux.Opt.[cnt] <- et
         st.[(stSlotIdx StateSlot.OptCnt)] <- cnt + 1
         (int TypeRange.OptBase) + cnt
     else
@@ -2226,19 +2289,21 @@ let internOptType (sym: SymStore) (st: int array) (elemTy: int) : int =
 /// Interns `Option<TY_UNKNOWN>` for a bare `None` without an expected type so enclosing `if`/`match`/array/`Option.defaultValue` can refine it (e.g. to niche `Option<CHandle<'T>>`).
 let internUnresolvedOptType (sym: SymStore) (st: int array) : int =
     ensure fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.OptBase) && r < (int TypeRange.ResBase))
+    let optArr0 = sym.Aux.Opt
     let cnt = st.[(stSlotIdx StateSlot.OptCnt)]
-    let lim = if cnt < 0 then 0 elif cnt > SYM_OPT_CAP then SYM_OPT_CAP else cnt
+    let lim = if cnt < 0 then 0 else min cnt (min optArr0.Length TYPE_RANGE_STRIDE)
     let mutable i = 0
     let mutable found = -1
     while i < lim && found < 0 do
         invariant (0 <= i && i <= lim && -1 <= found && found < lim)
         decreases (lim - i)
-        if sym.Raw.[(symSlot SymRegion.OptBase) + i] = (int PrimType.Unknown) then found <- i
+        if optArr0.[i] = (int PrimType.Unknown) then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_OPT_CAP then
+    if found >= 0 && found < TYPE_RANGE_STRIDE then
         (int TypeRange.OptBase) + found
-    elif cnt >= 0 && cnt < SYM_OPT_CAP then
-        sym.Raw.[(symSlot SymRegion.OptBase) + cnt] <- (int PrimType.Unknown)
+    elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
+        symEnsureOptCap sym (cnt + 1)
+        sym.Aux.Opt.[cnt] <- (int PrimType.Unknown)
         st.[(stSlotIdx StateSlot.OptCnt)] <- cnt + 1
         (int TypeRange.OptBase) + cnt
     else
@@ -2247,26 +2312,26 @@ let internUnresolvedOptType (sym: SymStore) (st: int array) : int =
 
 let internResType (sym: SymStore) (st: int array) (okTy: int) (errTy: int) : int =
     ensure fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.ResBase) && r < (int TypeRange.FnBase))
-    let _sRes = sym.Core.Res
     let ot = if okTy = (int PrimType.Unknown) then (int PrimType.Int) else okTy
     let et = if errTy = (int PrimType.Unknown) then (int PrimType.Int) else errTy
     noteBoxNeed sym ot st
     noteBoxNeed sym et st
     let cnt = st.[(stSlotIdx StateSlot.ResCnt)]
-    let lim = if cnt < 0 then 0 elif cnt > SYM_RES_TY_CAP then SYM_RES_TY_CAP else cnt
+    let lim = if cnt < 0 then 0 else min cnt (min sym.Core.Res.OkTy.Length TYPE_RANGE_STRIDE)
     let mutable i = 0
     let mutable found = -1
     while i < lim && found < 0 do
         invariant (0 <= i && i <= lim && -1 <= found && found < lim)
         decreases (lim - i)
-        if _sRes.OkTy.[i] = ot && _sRes.ErrTy.[i] = et then found <- i
+        if sym.Core.Res.OkTy.[i] = ot && sym.Core.Res.ErrTy.[i] = et then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_RES_TY_CAP then
+    if found >= 0 && found < TYPE_RANGE_STRIDE then
         (int TypeRange.ResBase) + found
-    elif cnt >= 0 && cnt < SYM_RES_TY_CAP then
+    elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
+        symEnsureResCap sym (cnt + 1)
         let o = cnt
-        _sRes.OkTy.[o] <- ot
-        _sRes.ErrTy.[o] <- et
+        sym.Core.Res.OkTy.[o] <- ot
+        sym.Core.Res.ErrTy.[o] <- et
         st.[(stSlotIdx StateSlot.ResCnt)] <- cnt + 1
         (int TypeRange.ResBase) + cnt
     else
@@ -2279,21 +2344,18 @@ let isForeignTy (ty: int) : bool =
 let isAnyArrTy (ty: int) : bool =
     ty = (int PrimType.IntArr) || ty = (int PrimType.StrArr) || ty = (int PrimType.OctetArr) || isGenericArrTy ty
 
-// Proof-first Phase A invariant: 4-wide SIMD probing of SYM_JSREF_BASE & SYM_ARR_BASE never overruns adjacent regions.
-prove tc_simd4_intern_padding_safe =
-    ensure ((int SymRegion.JsRefBase) + SYM_JSREF_CAP + 4 <= (int SymRegion.ArrCnt) && (int SymRegion.ArrBase) + SYM_ARR_CAP + 4 <= (int SymRegion.CapCnt))
-
 let internJsRefType (sym: SymStore) (innerTy: int) : int =
     ensure fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.JsRefBase) && r <= (int TypeRangeMax.JsRefMax))
     let it = if innerTy = (int PrimType.Unknown) then (int PrimType.Unit) else innerTy
+    let arr0 = sym.Aux.JsRef
     let cnt = sym.Raw.[(symSlot SymRegion.JsRefCnt)]
-    let lim = if cnt < 0 then 0 elif cnt > SYM_JSREF_CAP then SYM_JSREF_CAP else cnt
+    let lim = if cnt < 0 then 0 else min cnt (min arr0.Length TYPE_RANGE_STRIDE)
     let mutable i = 0
     let mutable found = -1
     while i + 4 <= lim && found < 0 do
         invariant (0 <= i && i <= lim && -1 <= found && found < lim)
         decreases (lim - i)
-        let m = Simd.matchEq4 sym.Raw ((symSlot SymRegion.JsRefBase) + i) it
+        let m = Simd.matchEq4 arr0 i it
         if m <> 0 then
             let idx = i + Bits.ctz m
             if idx >= 0 && idx < lim then found <- idx
@@ -2301,12 +2363,13 @@ let internJsRefType (sym: SymStore) (innerTy: int) : int =
     while i < lim && found < 0 do
         invariant (0 <= i && i <= lim && -1 <= found && found < lim)
         decreases (lim - i)
-        if sym.Raw.[(symSlot SymRegion.JsRefBase) + i] = it then found <- i
+        if arr0.[i] = it then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_JSREF_CAP then
+    if found >= 0 && found < TYPE_RANGE_STRIDE then
         (int TypeRange.JsRefBase) + found
-    elif cnt >= 0 && cnt < SYM_JSREF_CAP then
-        sym.Raw.[(symSlot SymRegion.JsRefBase) + cnt] <- it
+    elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
+        symEnsureJsRefCap sym (cnt + 1)
+        sym.Aux.JsRef.[cnt] <- it
         sym.Raw.[(symSlot SymRegion.JsRefCnt)] <- cnt + 1
         (int TypeRange.JsRefBase) + cnt
     else
@@ -2314,58 +2377,62 @@ let internJsRefType (sym: SymStore) (innerTy: int) : int =
         sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <- 1
         (int PrimType.Unknown)
 
-/// Intern first-class `CHandle<'T>` (`spec/ffi-boundary.md` §2.1) into `SymRegion.CHandleBase` (`TypeRange.CHandleBase + slot`).
+/// Intern first-class `CHandle<'T>` (`spec/ffi-boundary.md` §2.1) into `sym.Aux.CHandle` (`TypeRange.CHandleBase + slot`).
 let internCHandleType (sym: SymStore) (st: int array) (innerTy: int) : int =
     let it = if innerTy = (int PrimType.Unknown) then (int PrimType.Unit) else innerTy
+    let arr0 = sym.Aux.CHandle
     let rawCnt = sym.Raw.[(symSlot SymRegion.CHandleCnt)]
-    let cnt = if rawCnt < 0 then 0 elif rawCnt > SYM_CHANDLE_CAP then SYM_CHANDLE_CAP else rawCnt
+    let cnt = if rawCnt < 0 then 0 else min rawCnt (min arr0.Length TYPE_RANGE_STRIDE)
     let mutable found = -1
     let mutable i = 0
     while i + 4 <= cnt && found < 0 do
         invariant (0 <= i && i <= cnt)
         decreases (cnt - i)
-        let m = Simd.matchEq4 sym.Raw ((symSlot SymRegion.CHandleBase) + i) it
+        let m = Simd.matchEq4 arr0 i it
         if m <> 0 then found <- i + Bits.ctz m
         i <- i + 4
     while i < cnt && found < 0 do
         invariant (0 <= i && i <= cnt)
         decreases (cnt - i)
-        if sym.Raw.[(symSlot SymRegion.CHandleBase) + i] = it then found <- i
+        if arr0.[i] = it then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_CHANDLE_CAP then
+    if found >= 0 && found < TYPE_RANGE_STRIDE then
         (int TypeRange.CHandleBase) + found
-    elif cnt < SYM_CHANDLE_CAP then
-        sym.Raw.[(symSlot SymRegion.CHandleBase) + cnt] <- it
-        sym.Raw.[(symSlot SymRegion.CHandleCnt)] <- cnt + 1
-        (int TypeRange.CHandleBase) + cnt
+    elif rawCnt >= 0 && rawCnt < TYPE_RANGE_STRIDE then
+        symEnsureCHandleCap sym (rawCnt + 1)
+        sym.Aux.CHandle.[rawCnt] <- it
+        sym.Raw.[(symSlot SymRegion.CHandleCnt)] <- rawCnt + 1
+        (int TypeRange.CHandleBase) + rawCnt
     else
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
         (int PrimType.Unknown)
 
-/// Intern first-class `FnPtr<'F>` (`spec/ffi-boundary.md` §3.1) into `SymRegion.FnPtrBase` (`TypeRange.FnPtrBase + slot`).
+/// Intern first-class `FnPtr<'F>` (`spec/ffi-boundary.md` §3.1) into `sym.Aux.FnPtr` (`TypeRange.FnPtrBase + slot`).
 let internFnPtrType (sym: SymStore) (st: int array) (sigTy: int) : int =
     let st0 = if sigTy = (int PrimType.Unknown) then (int PrimType.Unit) else sigTy
+    let arr0 = sym.Aux.FnPtr
     let rawCnt = sym.Raw.[(symSlot SymRegion.FnPtrCnt)]
-    let cnt = if rawCnt < 0 then 0 elif rawCnt > SYM_FNPTR_CAP then SYM_FNPTR_CAP else rawCnt
+    let cnt = if rawCnt < 0 then 0 else min rawCnt (min arr0.Length TYPE_RANGE_STRIDE)
     let mutable found = -1
     let mutable i = 0
     while i + 4 <= cnt && found < 0 do
         invariant (0 <= i && i <= cnt)
         decreases (cnt - i)
-        let m = Simd.matchEq4 sym.Raw ((symSlot SymRegion.FnPtrBase) + i) st0
+        let m = Simd.matchEq4 arr0 i st0
         if m <> 0 then found <- i + Bits.ctz m
         i <- i + 4
     while i < cnt && found < 0 do
         invariant (0 <= i && i <= cnt)
         decreases (cnt - i)
-        if sym.Raw.[(symSlot SymRegion.FnPtrBase) + i] = st0 then found <- i
+        if arr0.[i] = st0 then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_FNPTR_CAP then
+    if found >= 0 && found < TYPE_RANGE_STRIDE then
         (int TypeRange.FnPtrBase) + found
-    elif cnt < SYM_FNPTR_CAP then
-        sym.Raw.[(symSlot SymRegion.FnPtrBase) + cnt] <- st0
-        sym.Raw.[(symSlot SymRegion.FnPtrCnt)] <- cnt + 1
-        (int TypeRange.FnPtrBase) + cnt
+    elif rawCnt >= 0 && rawCnt < TYPE_RANGE_STRIDE then
+        symEnsureFnPtrCap sym (rawCnt + 1)
+        sym.Aux.FnPtr.[rawCnt] <- st0
+        sym.Raw.[(symSlot SymRegion.FnPtrCnt)] <- rawCnt + 1
+        (int TypeRange.FnPtrBase) + rawCnt
     else
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
         (int PrimType.Unknown)
@@ -2419,10 +2486,10 @@ let isNoCopyTy (ty: int) (sym: SymStore) : bool =
     if isPassingRefTy ty then false
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ri = ty - (int TypeRange.RecBase)
-        ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.NoCopy)) <> 0
+        ri >= 0 && ri < sym.Core.Rec.Flags.Length && (sym.Core.Rec.Flags.[ri] &&& (int RecFlag.NoCopy)) <> 0
     elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
         let di = ty - (int TypeRange.DuBase)
-        di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.NoCopy)) <> 0
+        di >= 0 && di < sym.Core.Du.Flags.Length && (sym.Core.Du.Flags.[di] &&& (int DuFlag.NoCopy)) <> 0
     else false
 
 /// True iff `ty` explicitly forbids equality (when `needOrd = false`) or ordering (when `needOrd = true`) via
@@ -2432,51 +2499,46 @@ let isNoCopyTy (ty: int) (sym: SymStore) : bool =
 let rec tcTypeExplicitlyUncomparable (ty: int) (needOrd: bool) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 16)
     decreases (16 - depth)
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
-    let _sDu = sym.Core.Du
-    let _sDuCase = sym.Core.DuCase
-    let _sRes = sym.Core.Res
     if depth >= 16 then false
     elif ty <= (int PrimType.Unknown) then false
     elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then true
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ri = ty - (int TypeRange.RecBase)
-        let fl = if ri >= 0 && ri < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] else 0
+        let fl = if ri >= 0 && ri < sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.[ri] else 0
         if (fl &&& (int RecFlag.NoEquality)) <> 0 then true
         elif needOrd && (fl &&& (int RecFlag.NoComparison)) <> 0 then true
         elif (fl &&& (int RecFlag.CustomComparison)) <> 0 then false
         elif not needOrd && (fl &&& (int RecFlag.CustomEquality)) <> 0 then false
-        elif ri >= 0 && ri < _sRec.FldStart.Length then
-            let fs = _sRec.FldStart.[ri]
-            let fc = _sRec.FldCnt.[ri]
+        elif ri >= 0 && ri < sym.Core.Rec.FldStart.Length then
+            let fs = sym.Core.Rec.FldStart.[ri]
+            let fc = sym.Core.Rec.FldCnt.[ri]
             let mutable k = 0
             let mutable hit = false
             while k < fc && not hit do
-                if fs + k >= 0 && fs + k < _sRecFld.Ty.Length then
-                    if tcTypeExplicitlyUncomparable _sRecFld.Ty.[fs + k] needOrd sym (depth + 1) then hit <- true
+                if fs + k >= 0 && fs + k < sym.Core.RecFld.Ty.Length then
+                    if tcTypeExplicitlyUncomparable sym.Core.RecFld.Ty.[fs + k] needOrd sym (depth + 1) then hit <- true
                 k <- k + 1
             hit
         else false
     elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
         let di = ty - (int TypeRange.DuBase)
-        let fl = if di >= 0 && di < SYM_DU_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] else 0
+        let fl = if di >= 0 && di < sym.Core.Du.Flags.Length then sym.Core.Du.Flags.[di] else 0
         if (fl &&& (int DuFlag.NoEquality)) <> 0 then true
         elif needOrd && (fl &&& (int DuFlag.NoComparison)) <> 0 then true
         elif (fl &&& (int DuFlag.CustomComparison)) <> 0 then false
         elif not needOrd && (fl &&& (int DuFlag.CustomEquality)) <> 0 then false
-        elif di >= 0 && di < _sDu.CaseStart.Length then
-            let cs = _sDu.CaseStart.[di]
-            let cc = _sDu.CaseCnt.[di]
+        elif di >= 0 && di < sym.Core.Du.CaseStart.Length then
+            let cs = sym.Core.Du.CaseStart.[di]
+            let cc = sym.Core.Du.CaseCnt.[di]
             let mutable k = 0
             let mutable hit = false
             while k < cc && not hit do
                 let co = cs + k
-                if co >= 0 && co < _sDuCase.PayCnt.Length then
-                    let pc = _sDuCase.PayCnt.[co]
-                    if pc >= 1 && tcTypeExplicitlyUncomparable _sDuCase.P0.[co] needOrd sym (depth + 1) then hit <- true
-                    if not hit && pc >= 2 && tcTypeExplicitlyUncomparable _sDuCase.P1.[co] needOrd sym (depth + 1) then hit <- true
-                    if not hit && pc = 3 && tcTypeExplicitlyUncomparable _sDuCase.P2.[co] needOrd sym (depth + 1) then hit <- true
+                if co >= 0 && co < sym.Core.DuCase.PayCnt.Length then
+                    let pc = sym.Core.DuCase.PayCnt.[co]
+                    if pc >= 1 && tcTypeExplicitlyUncomparable sym.Core.DuCase.P0.[co] needOrd sym (depth + 1) then hit <- true
+                    if not hit && pc >= 2 && tcTypeExplicitlyUncomparable sym.Core.DuCase.P1.[co] needOrd sym (depth + 1) then hit <- true
+                    if not hit && pc = 3 && tcTypeExplicitlyUncomparable sym.Core.DuCase.P2.[co] needOrd sym (depth + 1) then hit <- true
                 k <- k + 1
             hit
         else false
@@ -2490,13 +2552,13 @@ let rec tcTypeExplicitlyUncomparable (ty: int) (needOrd: bool) (sym: SymStore) (
             k <- k + 1
         hit
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        tcTypeExplicitlyUncomparable sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] needOrd sym (depth + 1)
+        tcTypeExplicitlyUncomparable sym.Aux.Opt.[ty - (int TypeRange.OptBase)] needOrd sym (depth + 1)
     elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
         let ro = ty - (int TypeRange.ResBase)
-        tcTypeExplicitlyUncomparable _sRes.OkTy.[ro] needOrd sym (depth + 1)
-        || tcTypeExplicitlyUncomparable _sRes.ErrTy.[ro] needOrd sym (depth + 1)
+        tcTypeExplicitlyUncomparable sym.Core.Res.OkTy.[ro] needOrd sym (depth + 1)
+        || tcTypeExplicitlyUncomparable sym.Core.Res.ErrTy.[ro] needOrd sym (depth + 1)
     elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-        tcTypeExplicitlyUncomparable sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] needOrd sym (depth + 1)
+        tcTypeExplicitlyUncomparable sym.Aux.Arr.[ty - (int TypeRange.ArrBase)] needOrd sym (depth + 1)
     elif isViewTy ty || isRoViewTy ty then
         tcTypeExplicitlyUncomparable (contiguousElemTy sym ty) needOrd sym (depth + 1)
     elif isWoViewTy ty then true
@@ -2550,12 +2612,12 @@ let rec tcTypeContainsStr (ty: int) (sym: SymStore) (depth: int) : bool =
             k <- k + 1
         hit
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        tcTypeContainsStr sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] sym (depth + 1)
+        tcTypeContainsStr sym.Aux.Opt.[ty - (int TypeRange.OptBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
         let ro = ty - (int TypeRange.ResBase)
         tcTypeContainsStr sym.Core.Res.OkTy.[ro] sym (depth + 1) || tcTypeContainsStr sym.Core.Res.ErrTy.[ro] sym (depth + 1)
     elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-        tcTypeContainsStr sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] sym (depth + 1)
+        tcTypeContainsStr sym.Aux.Arr.[ty - (int TypeRange.ArrBase)] sym (depth + 1)
     elif isViewTy ty || isRoViewTy ty then
         tcTypeContainsStr (contiguousElemTy sym ty) sym (depth + 1)
     elif isBuiltinListTy ty then
@@ -2563,10 +2625,9 @@ let rec tcTypeContainsStr (ty: int) (sym: SymStore) (depth: int) : bool =
     else false
 
 let tcIsAbsAbbrevTy (ty: int) (sym: SymStore) : bool =
-    let _sRec = sym.Core.Rec
     if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ro = ty - (int TypeRange.RecBase)
-        ro < _sRec.NameOff.Length && _sRec.OwnerMod.[ro] >= 2
+        ro < sym.Core.Rec.NameOff.Length && sym.Core.Rec.OwnerMod.[ro] >= 2
     else false
 
 /// True iff `ty` supports runtime structural equality (`=`, `<>`) in MLIR/JSIR lowering (`Sets 0054, 0066`).
@@ -2620,28 +2681,25 @@ let tcAnyArrElemTy (ty: int) (sym: SymStore) : int =
     if ty = (int PrimType.IntArr) then (int PrimType.Int)
     elif ty = (int PrimType.StrArr) then (int PrimType.Str)
     elif ty = (int PrimType.OctetArr) then (int PrimType.Char)
-    elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))]
+    elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then sym.Aux.Arr.[ty - (int TypeRange.ArrBase)]
     else (int PrimType.Unknown)
 
 let tcEnumIsAbstract (sym: SymStore) (ei: int) : bool =
-    let _sEnum = sym.Ext.Enum
-    ei >= 0 && ei < SYM_ENUM_CAP && enumMetaIsAbstract _sEnum.MetaWord.[ei]
+    ei >= 0 && ei < sym.Ext.Enum.MetaWord.Length && enumMetaIsAbstract sym.Ext.Enum.MetaWord.[ei]
 
 let tcEnumOwnerMod (sym: SymStore) (ei: int) : int =
-    let _sEnum = sym.Ext.Enum
-    if ei >= 0 && ei < SYM_ENUM_CAP then
-        let omTag = (_sEnum.MetaWord.[ei] >>> 17) &&& 4095
+    if ei >= 0 && ei < sym.Ext.Enum.MetaWord.Length then
+        let omTag = (sym.Ext.Enum.MetaWord.[ei] >>> 17) &&& 4095
         if omTag > 0 then omTag - 1 else -1
     else -1
 
 /// True iff `ty` is an abstract record, abstract DU, abstract enum, or opaque abstract abbreviation viewed outside its defining sealed module.
 /// @spec-rule: rule.signature.abstract-type.opaque@0162
 let tcIsOpaqueNominalOutside (ty: int) (sym: SymStore) (st: int array) : bool =
-    let _sRec = sym.Core.Rec
     if tcIsAbsAbbrevTy ty sym then true
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ro = ty - (int TypeRange.RecBase)
-        _sRec.OwnerMod.[ro] <> 0 && _sRec.DeclNode.[ro] <> st.[(stSlotIdx StateSlot.CurMod)]
+        sym.Core.Rec.OwnerMod.[ro] <> 0 && sym.Core.Rec.DeclNode.[ro] <> st.[(stSlotIdx StateSlot.CurMod)]
     elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
         let di = ty - (int TypeRange.DuBase)
         csDuIsAbstract sym di && csDuOwnerMod sym di <> st.[(stSlotIdx StateSlot.CurMod)]
@@ -2662,14 +2720,6 @@ let tcFnParamTy (sym: SymStore) (fso: int) (idx: int) : int = phgFnParamTy sym f
 let rec tcTyContainsOpaqueOutsideRec (ty: int) (sym: SymStore) (st: int array) (visited: int array) (depth: int) : bool =
     require (0 <= depth && depth <= 32 && visited.Length >= 32)
     decreases (32 - depth)
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
-    let _sDu = sym.Core.Du
-    let _sDuCase = sym.Core.DuCase
-    let _sTup = sym.Core.Tup
-    let _sRes = sym.Core.Res
-    let _sFnSig = sym.Core.FnSig
-    let _sMonoType = sym.Ext.MonoType
     if depth >= 32 then true
     elif tcIsOpaqueNominalOutside ty sym st then true
     else
@@ -2694,41 +2744,41 @@ let rec tcTyContainsOpaqueOutsideRec (ty: int) (sym: SymStore) (st: int array) (
                     invariant (0 <= mi)
                     decreases (mCnt - mi)
                     let mmo = mi
-                    if (_sMonoType.KindAndTid.[mmo] >>> 16) = wantKind && _sMonoType.ConcreteId.[mmo] = cid then
-                        let mac = _sMonoType.ArgCnt.[mmo]
-                        let extraOff = if mac > 3 then _sMonoType.A2.[mmo] else -1
+                    if (sym.Ext.MonoType.KindAndTid.[mmo] >>> 16) = wantKind && sym.Ext.MonoType.ConcreteId.[mmo] = cid then
+                        let mac = sym.Ext.MonoType.ArgCnt.[mmo]
+                        let extraOff = if mac > 3 then sym.Ext.MonoType.A2.[mmo] else -1
                         let mutable ai = 0
                         while ai < mac && ai < CS_MAX_TP && not hit do
                             invariant (0 <= ai && ai <= CS_MAX_TP)
                             decreases (CS_MAX_TP - ai)
                             let aTy =
                                 if mac <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mmo ai
-                                elif extraOff >= 0 && extraOff + ai < SYM_CS_MONO_ARG_CAP then sym.Raw.[(symSlot SymRegion.CsMonoArgBase) + extraOff + ai]
+                                elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Length then sym.Aux.CsMonoArg.[extraOff + ai]
                                 else (int PrimType.Unknown)
                             if tcTyContainsOpaqueOutsideRec aTy sym st visited (depth + 1) then hit <- true
                             ai <- ai + 1
                     mi <- mi + 1
                 if not hit && isRec then
                     let ro = cid
-                    let fStart = _sRec.FldStart.[ro]
-                    let fCnt = _sRec.FldCnt.[ro]
+                    let fStart = sym.Core.Rec.FldStart.[ro]
+                    let fCnt = sym.Core.Rec.FldCnt.[ro]
                     let mutable fi = 0
                     while fi < fCnt && not hit do
                         invariant (0 <= fi)
                         decreases (fCnt - fi)
-                        let ft = _sRecFld.Ty.[fStart + fi]
+                        let ft = sym.Core.RecFld.Ty.[fStart + fi]
                         if ft <> ty && tcTyContainsOpaqueOutsideRec ft sym st visited (depth + 1) then hit <- true
                         fi <- fi + 1
                 elif not hit && not isRec then
                     let doo = cid
-                    let cStart = _sDu.CaseStart.[doo]
-                    let cCnt = _sDu.CaseCnt.[doo]
+                    let cStart = sym.Core.Du.CaseStart.[doo]
+                    let cCnt = sym.Core.Du.CaseCnt.[doo]
                     let mutable ci = 0
                     while ci < cCnt && not hit do
                         invariant (0 <= ci)
                         decreases (cCnt - ci)
                         let co = cStart + ci
-                        let pc = _sDuCase.PayCnt.[co]
+                        let pc = sym.Core.DuCase.PayCnt.[co]
                         let pcLim = if pc < 0 then 0 elif pc > 64 then 64 else pc
                         let mutable j = 0
                         while j < pcLim && not hit do
@@ -2740,27 +2790,27 @@ let rec tcTyContainsOpaqueOutsideRec (ty: int) (sym: SymStore) (st: int array) (
                         ci <- ci + 1
                 hit
             elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-                tcTyContainsOpaqueOutsideRec sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] sym st visited (depth + 1)
+                tcTyContainsOpaqueOutsideRec sym.Aux.Opt.[ty - (int TypeRange.OptBase)] sym st visited (depth + 1)
             elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
                 let ro = ty - (int TypeRange.ResBase)
-                tcTyContainsOpaqueOutsideRec _sRes.OkTy.[ro] sym st visited (depth + 1) || tcTyContainsOpaqueOutsideRec _sRes.ErrTy.[ro] sym st visited (depth + 1)
+                tcTyContainsOpaqueOutsideRec sym.Core.Res.OkTy.[ro] sym st visited (depth + 1) || tcTyContainsOpaqueOutsideRec sym.Core.Res.ErrTy.[ro] sym st visited (depth + 1)
             elif ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax) then
-                tcTyContainsOpaqueOutsideRec sym.Raw.[(symSlot SymRegion.JsRefBase) + (ty - (int TypeRange.JsRefBase))] sym st visited (depth + 1)
+                tcTyContainsOpaqueOutsideRec sym.Aux.JsRef.[ty - (int TypeRange.JsRefBase)] sym st visited (depth + 1)
             elif isCHandleTy ty then
                 tcTyContainsOpaqueOutsideRec (chandleInnerTy sym ty) sym st visited (depth + 1)
             elif isFnPtrTy ty then
                 tcTyContainsOpaqueOutsideRec (fnptrInnerTy sym ty) sym st visited (depth + 1)
             elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-                tcTyContainsOpaqueOutsideRec sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] sym st visited (depth + 1)
+                tcTyContainsOpaqueOutsideRec sym.Aux.Arr.[ty - (int TypeRange.ArrBase)] sym st visited (depth + 1)
             elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then
-                tcTyContainsOpaqueOutsideRec sym.Raw.[(symSlot SymRegion.ViewBase) + (ty - (int TypeRange.ViewBase))] sym st visited (depth + 1)
+                tcTyContainsOpaqueOutsideRec sym.Aux.View.[ty - (int TypeRange.ViewBase)] sym st visited (depth + 1)
             elif ty >= (int TypeRange.RoViewBase) && ty <= (int TypeRangeMax.RoViewMax) then
-                tcTyContainsOpaqueOutsideRec sym.Raw.[(symSlot SymRegion.RoViewBase) + (ty - (int TypeRange.RoViewBase))] sym st visited (depth + 1)
+                tcTyContainsOpaqueOutsideRec sym.Aux.RoView.[ty - (int TypeRange.RoViewBase)] sym st visited (depth + 1)
             elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
-                tcTyContainsOpaqueOutsideRec sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))] sym st visited (depth + 1)
+                tcTyContainsOpaqueOutsideRec sym.Aux.List.[ty - (int TypeRange.ListBase)] sym st visited (depth + 1)
             elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
                 let toff = ty - (int TypeRange.TupBase)
-                let ar = _sTup.Arity.[toff]
+                let ar = sym.Core.Tup.Arity.[toff]
                 let lim = if ar < 0 then 0 elif ar > 64 then 64 else ar
                 let mutable hit = false
                 let mutable i = 0
@@ -2772,9 +2822,9 @@ let rec tcTyContainsOpaqueOutsideRec (ty: int) (sym: SymStore) (st: int array) (
                 hit
             elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
                 let s = ty - (int TypeRange.FnBase)
-                let pc = _sFnSig.ParamCnt.[s]
+                let pc = sym.Core.FnSig.ParamCnt.[s]
                 let lim = if pc < 0 then 0 elif pc > 64 then 64 else pc
-                if tcTyContainsOpaqueOutsideRec _sFnSig.RetTy.[s] sym st visited (depth + 1) then true
+                if tcTyContainsOpaqueOutsideRec sym.Core.FnSig.RetTy.[s] sym st visited (depth + 1) then true
                 else
                     let mutable hit = false
                     let mutable i = 0
@@ -2798,10 +2848,6 @@ let tcTyContainsOpaqueOutside (ty: int) (sym: SymStore) (st: int array) (depth: 
 let rec tcTyContainsAbsAbbrev (ty: int) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)
-    let _sTup = sym.Core.Tup
-    let _sRes = sym.Core.Res
-    let _sFnSig = sym.Core.FnSig
-    let _sMonoType = sym.Ext.MonoType
     if depth >= 32 then true
     elif tcIsAbsAbbrevTy ty sym then true
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.TupBase) then
@@ -2815,37 +2861,37 @@ let rec tcTyContainsAbsAbbrev (ty: int) (sym: SymStore) (depth: int) : bool =
             invariant (0 <= mi)
             decreases (mCnt - mi)
             let mmo = mi
-            if (_sMonoType.KindAndTid.[mmo] >>> 16) = wantKind && _sMonoType.ConcreteId.[mmo] = cid then
-                let mac = _sMonoType.ArgCnt.[mmo]
-                let extraOff = if mac > 3 then _sMonoType.A2.[mmo] else -1
+            if (sym.Ext.MonoType.KindAndTid.[mmo] >>> 16) = wantKind && sym.Ext.MonoType.ConcreteId.[mmo] = cid then
+                let mac = sym.Ext.MonoType.ArgCnt.[mmo]
+                let extraOff = if mac > 3 then sym.Ext.MonoType.A2.[mmo] else -1
                 let mutable ai = 0
                 while ai < mac && ai < CS_MAX_TP && not hit do
                     invariant (0 <= ai && ai <= CS_MAX_TP)
                     decreases (CS_MAX_TP - ai)
                     let aTy =
                         if mac <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mmo ai
-                        elif extraOff >= 0 && extraOff + ai < SYM_CS_MONO_ARG_CAP then sym.Raw.[(symSlot SymRegion.CsMonoArgBase) + extraOff + ai]
+                        elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Length then sym.Aux.CsMonoArg.[extraOff + ai]
                         else (int PrimType.Unknown)
                     if tcTyContainsAbsAbbrev aTy sym (depth + 1) then hit <- true
                     ai <- ai + 1
             mi <- mi + 1
         hit
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        tcTyContainsAbsAbbrev sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] sym (depth + 1)
+        tcTyContainsAbsAbbrev sym.Aux.Opt.[ty - (int TypeRange.OptBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
         let ro = ty - (int TypeRange.ResBase)
-        tcTyContainsAbsAbbrev _sRes.OkTy.[ro] sym (depth + 1) || tcTyContainsAbsAbbrev _sRes.ErrTy.[ro] sym (depth + 1)
+        tcTyContainsAbsAbbrev sym.Core.Res.OkTy.[ro] sym (depth + 1) || tcTyContainsAbsAbbrev sym.Core.Res.ErrTy.[ro] sym (depth + 1)
     elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-        tcTyContainsAbsAbbrev sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] sym (depth + 1)
+        tcTyContainsAbsAbbrev sym.Aux.Arr.[ty - (int TypeRange.ArrBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then
-        tcTyContainsAbsAbbrev sym.Raw.[(symSlot SymRegion.ViewBase) + (ty - (int TypeRange.ViewBase))] sym (depth + 1)
+        tcTyContainsAbsAbbrev sym.Aux.View.[ty - (int TypeRange.ViewBase)] sym (depth + 1)
     elif ty >= (int TypeRange.RoViewBase) && ty <= (int TypeRangeMax.RoViewMax) then
-        tcTyContainsAbsAbbrev sym.Raw.[(symSlot SymRegion.RoViewBase) + (ty - (int TypeRange.RoViewBase))] sym (depth + 1)
+        tcTyContainsAbsAbbrev sym.Aux.RoView.[ty - (int TypeRange.RoViewBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
-        tcTyContainsAbsAbbrev sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))] sym (depth + 1)
+        tcTyContainsAbsAbbrev sym.Aux.List.[ty - (int TypeRange.ListBase)] sym (depth + 1)
     elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
         let toff = ty - (int TypeRange.TupBase)
-        let ar = _sTup.Arity.[toff]
+        let ar = sym.Core.Tup.Arity.[toff]
         let lim = if ar < 0 then 0 elif ar > 64 then 64 else ar
         let mutable hit = false
         let mutable i = 0
@@ -2857,9 +2903,9 @@ let rec tcTyContainsAbsAbbrev (ty: int) (sym: SymStore) (depth: int) : bool =
         hit
     elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
         let s = ty - (int TypeRange.FnBase)
-        let pc = _sFnSig.ParamCnt.[s]
+        let pc = sym.Core.FnSig.ParamCnt.[s]
         let lim = if pc < 0 then 0 elif pc > 64 then 64 else pc
-        if tcTyContainsAbsAbbrev _sFnSig.RetTy.[s] sym (depth + 1) then true
+        if tcTyContainsAbsAbbrev sym.Core.FnSig.RetTy.[s] sym (depth + 1) then true
         else
             let mutable hit = false
             let mutable i = 0
@@ -2879,9 +2925,6 @@ let rec tcTyContainsAbsAbbrev (ty: int) (sym: SymStore) (depth: int) : bool =
 let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)
-    let _sTup = sym.Core.Tup
-    let _sRes = sym.Core.Res
-    let _sFnSig = sym.Core.FnSig
     if t1 = t2 || t1 = (int PrimType.Unknown) || t2 = (int PrimType.Unknown) then true
     elif depth >= 32 then false
     elif (t1 >= (int TypeRange.TvarBase) && t1 < (int TypeRange.FloatDimBase)) || (t2 >= (int TypeRange.TvarBase) && t2 < (int TypeRange.FloatDimBase)) then true
@@ -2894,10 +2937,10 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
             else
                 let o1 = t1 - (int TypeRange.TupBase)
                 let o2 = t2 - (int TypeRange.TupBase)
-                let a1 = _sTup.Arity.[o1]
-                let a2 = _sTup.Arity.[o2]
-                let f1 = if _sTup.Kind.[o1] = 1 then 1 else 0
-                let f2 = if _sTup.Kind.[o2] = 1 then 1 else 0
+                let a1 = sym.Core.Tup.Arity.[o1]
+                let a2 = sym.Core.Tup.Arity.[o2]
+                let f1 = if sym.Core.Tup.Kind.[o1] = 1 then 1 else 0
+                let f2 = if sym.Core.Tup.Kind.[o2] = 1 then 1 else 0
                 if a1 <> a2 || f1 <> f2 then false
                 else
                     let lim = if a1 < 0 then 0 elif a1 > 64 then 64 else a1
@@ -2911,7 +2954,7 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
                     ok
         elif (t1 >= (int TypeRange.OptBase) && t1 < (int TypeRange.ResBase)) || (t2 >= (int TypeRange.OptBase) && t2 < (int TypeRange.ResBase)) then
             if not (t1 >= (int TypeRange.OptBase) && t1 < (int TypeRange.ResBase) && t2 >= (int TypeRange.OptBase) && t2 < (int TypeRange.ResBase)) then false
-            else tcTypesTupleCompat sym.Raw.[(symSlot SymRegion.OptBase) + (t1 - (int TypeRange.OptBase))] sym.Raw.[(symSlot SymRegion.OptBase) + (t2 - (int TypeRange.OptBase))] true sym (depth + 1)
+            else tcTypesTupleCompat sym.Aux.Opt.[t1 - (int TypeRange.OptBase)] sym.Aux.Opt.[t2 - (int TypeRange.OptBase)] true sym (depth + 1)
         elif isCHandleTy t1 || isCHandleTy t2 then
             if not (isCHandleTy t1 && isCHandleTy t2) then false
             else tcTypesTupleCompat (chandleInnerTy sym t1) (chandleInnerTy sym t2) true sym (depth + 1)
@@ -2923,7 +2966,7 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
             else
                 let r1 = t1 - (int TypeRange.ResBase)
                 let r2 = t2 - (int TypeRange.ResBase)
-                tcTypesTupleCompat _sRes.OkTy.[r1] _sRes.OkTy.[r2] true sym (depth + 1) && tcTypesTupleCompat _sRes.ErrTy.[r1] _sRes.ErrTy.[r2] true sym (depth + 1)
+                tcTypesTupleCompat sym.Core.Res.OkTy.[r1] sym.Core.Res.OkTy.[r2] true sym (depth + 1) && tcTypesTupleCompat sym.Core.Res.ErrTy.[r1] sym.Core.Res.ErrTy.[r2] true sym (depth + 1)
         elif tcIsAnyArrTy t1 || tcIsAnyArrTy t2 then
             if not (tcIsAnyArrTy t1 && tcIsAnyArrTy t2) then false
             elif (t1 = (int PrimType.OctetArr) && t2 = (int PrimType.IntArr)) || (t1 = (int PrimType.IntArr) && t2 = (int PrimType.OctetArr)) then true
@@ -2948,10 +2991,10 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
             else
                 let s1 = t1 - (int TypeRange.FnBase)
                 let s2 = t2 - (int TypeRange.FnBase)
-                let p1 = _sFnSig.ParamCnt.[s1]
-                let p2 = _sFnSig.ParamCnt.[s2]
+                let p1 = sym.Core.FnSig.ParamCnt.[s1]
+                let p2 = sym.Core.FnSig.ParamCnt.[s2]
                 if p1 <> p2 then false
-                elif not (tcTypesTupleCompat _sFnSig.RetTy.[s1] _sFnSig.RetTy.[s2] true sym (depth + 1)) then false
+                elif not (tcTypesTupleCompat sym.Core.FnSig.RetTy.[s1] sym.Core.FnSig.RetTy.[s2] true sym (depth + 1)) then false
                 else
                     let lim = if p1 < 0 then 0 elif p1 > 64 then 64 else p1
                     let mutable ok = true
@@ -2992,7 +3035,7 @@ let checkForeignCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: Sym
                 reportOblDiagAt "CCS8022 [AccessWiden]: cannot pass ReadOnlyView where writable View is expected" off len (int DiagKind.AccessWiden) sym st
             elif isRoViewTy expTy && isViewTy actTy then
                 if not (tcTypesTupleCompat (contiguousElemTy sym expTy) (contiguousElemTy sym actTy) true sym 0) then
-                    let tmAux = ((expTy &&& 65535) <<< 16) ||| (actTy &&& 65535)
+                    let tmAux = ((expTy &&& 2147483647) <<< 31) ||| (actTy &&& 2147483647)
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible view element type" off len (int DiagKind.TypeMismatch) tmAux sym st
             elif expTy >= (int TypeRange.RecBase) && expTy < (int TypeRange.TupBase) && actTy >= (int TypeRange.RecBase) && actTy < (int TypeRange.TupBase) then
                 // RFC 0013 §3.4: packed static-basis tensors settle on the symmetry lattice instead of nominal identity.
@@ -3009,10 +3052,10 @@ let checkForeignCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: Sym
                     // Expression sites are widened (and advised CCS8552) by the checker; a tighter carrier reaching here was not repacked.
                     reportOblDiagAt "CCS8550 [SymmetryRequirementNotEstablished]: a tighter packed tensor cannot be widened implicitly at this site" off len (int DiagKind.SymmetryNotEstablished) sym st
                 elif sc <> SB_OK then
-                    let tmAux = ((expTy &&& 65535) <<< 16) ||| (actTy &&& 65535)
+                    let tmAux = ((expTy &&& 2147483647) <<< 31) ||| (actTy &&& 2147483647)
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible record or discriminated union type (generic types are invariant)" off len (int DiagKind.TypeMismatch) tmAux sym st
             elif not (tcTypesTupleCompat expTy actTy false sym 0) then
-                let tmAux = ((expTy &&& 65535) <<< 16) ||| (actTy &&& 65535)
+                let tmAux = ((expTy &&& 2147483647) <<< 31) ||| (actTy &&& 2147483647)
                 reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible types" off len (int DiagKind.TypeMismatch) tmAux sym st
 
 // Live Clef proof guard: Foreign pair tags are strictly disjoint from native scalar/array/aggregate ranges (`Phase4Substrates.v §2`).
@@ -3026,36 +3069,36 @@ prove tc_foreign_types_disjoint_from_native =
 /// @spec-rule: rule.type.tuple.same-type@0026
 let internTupTypeEx (sym: SymStore) (st: int array) (arity: int) (t0: int) (t1: int) (t2: int) (t3: int) (tupKind: TupleKind) : int =
     ensure fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.TupBase) && r < (int TypeRange.OptBase))
-    let _sTup = sym.Core.Tup
     let stFlag = if tupKind = TupleKind.Struct then 1 else 0
     noteBoxNeed sym t0 st
     if arity >= 2 then noteBoxNeed sym t1 st
     if arity >= 3 then noteBoxNeed sym t2 st
     if arity >= 4 then noteBoxNeed sym t3 st
     let cnt = st.[(stSlotIdx StateSlot.TupCnt)]
-    let lim = if cnt < 0 then 0 elif cnt > SYM_TUP_CAP then SYM_TUP_CAP else cnt
+    let lim = if cnt < 0 then 0 else min cnt (min sym.Core.Tup.Arity.Length TYPE_RANGE_STRIDE)
     let mutable i = 0
     let mutable found = -1
     while i < lim && found < 0 do
         invariant (0 <= i && i <= lim && -1 <= found && found < lim)
         decreases (lim - i)
         let o = i
-        let oFlag = if _sTup.Kind.[o] = 1 then 1 else 0
-        if _sTup.Arity.[o] = arity && oFlag = stFlag && _sTup.E0.[o] = t0 && (arity < 2 || _sTup.E1.[o] = t1) && (arity < 3 || _sTup.E2.[o] = t2) && (arity < 4 || _sTup.E3.[o] = t3) then
+        let oFlag = if sym.Core.Tup.Kind.[o] = 1 then 1 else 0
+        if sym.Core.Tup.Arity.[o] = arity && oFlag = stFlag && sym.Core.Tup.E0.[o] = t0 && (arity < 2 || sym.Core.Tup.E1.[o] = t1) && (arity < 3 || sym.Core.Tup.E2.[o] = t2) && (arity < 4 || sym.Core.Tup.E3.[o] = t3) then
             found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_TUP_CAP then
+    if found >= 0 && found < TYPE_RANGE_STRIDE then
         (int TypeRange.TupBase) + found
-    elif cnt >= 0 && cnt < SYM_TUP_CAP then
+    elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
+        symEnsureTupCap sym (cnt + 1)
         let o = cnt
-        _sTup.Arity.[o] <- arity
-        _sTup.E0.[o] <- t0
-        _sTup.E1.[o] <- t1
-        _sTup.E2.[o] <- t2
-        _sTup.E3.[o] <- t3
-        _sTup.ExOff.[o] <- -1
-        _sTup.Aux0.[o] <- (int PrimType.Unknown)
-        _sTup.Kind.[o] <- stFlag
+        sym.Core.Tup.Arity.[o] <- arity
+        sym.Core.Tup.E0.[o] <- t0
+        sym.Core.Tup.E1.[o] <- t1
+        sym.Core.Tup.E2.[o] <- t2
+        sym.Core.Tup.E3.[o] <- t3
+        sym.Core.Tup.ExOff.[o] <- -1
+        sym.Core.Tup.Aux0.[o] <- (int PrimType.Unknown)
+        sym.Core.Tup.Kind.[o] <- stFlag
         st.[(stSlotIdx StateSlot.TupCnt)] <- cnt + 1
         (int TypeRange.TupBase) + cnt
     else
@@ -3068,7 +3111,6 @@ let internTupType (sym: SymStore) (st: int array) (arity: int) (t0: int) (t1: in
 let internTupTypeArr (sym: SymStore) (st: int array) (arity: int) (ts: int array) (tupKind: TupleKind) : int =
     require (arity >= 0)
     ensure fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.TupBase) && r < (int TypeRange.OptBase))
-    let _sTup = sym.Core.Tup
     let lim = if arity <= ts.Length then arity else ts.Length
     let t0 = if lim >= 1 then ts.[0] else (int PrimType.Int)
     let t1 = if lim >= 2 then ts.[1] else (int PrimType.Int)
@@ -3082,96 +3124,100 @@ let internTupTypeArr (sym: SymStore) (st: int array) (arity: int) (ts: int array
         noteBoxNeed sym ts.[bi] st
         bi <- bi + 1
     let cnt = st.[(stSlotIdx StateSlot.TupCnt)]
-    let tupLim = if cnt < 0 then 0 elif cnt > SYM_TUP_CAP then SYM_TUP_CAP else cnt
+    let tupLim = if cnt < 0 then 0 else min cnt (min sym.Core.Tup.Arity.Length TYPE_RANGE_STRIDE)
+    let _cma = sym.Aux.CsMonoArg
     let mutable i = 0
     let mutable found = -1
     while i < tupLim && found < 0 do
         invariant (0 <= i && i <= tupLim && -1 <= found && found < tupLim)
         decreases (tupLim - i)
         let o = i
-        let oFlag = if _sTup.Kind.[o] = 1 then 1 else 0
-        if _sTup.Arity.[o] = arity && oFlag = stFlag && _sTup.E0.[o] = t0 && (arity < 2 || _sTup.E1.[o] = t1) && (arity < 3 || _sTup.E2.[o] = t2) && (arity < 4 || _sTup.E3.[o] = t3) then
+        let oFlag = if sym.Core.Tup.Kind.[o] = 1 then 1 else 0
+        if sym.Core.Tup.Arity.[o] = arity && oFlag = stFlag && sym.Core.Tup.E0.[o] = t0 && (arity < 2 || sym.Core.Tup.E1.[o] = t1) && (arity < 3 || sym.Core.Tup.E2.[o] = t2) && (arity < 4 || sym.Core.Tup.E3.[o] = t3) then
             if arity <= 4 then
                 found <- i
             else
-                let exOff = _sTup.ExOff.[o]
-                if exOff >= 0 && lim >= 4 && exOff + (lim - 4) <= SYM_CS_MONO_ARG_CAP then
+                let exOff = sym.Core.Tup.ExOff.[o]
+                if exOff >= 0 && lim >= 4 && exOff + (lim - 4) <= _cma.Length then
                     let mutable eq = true
                     let mutable j = 4
                     while j < lim && eq do
                         invariant (4 <= j && j <= lim)
                         decreases (lim - j)
-                        if sym.Raw.[(symSlot SymRegion.CsMonoArgBase) + exOff + (j - 4)] <> ts.[j] then eq <- false
+                        if _cma.[exOff + (j - 4)] <> ts.[j] then eq <- false
                         j <- j + 1
                     if eq then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_TUP_CAP then (int TypeRange.TupBase) + found
-    elif cnt < 0 || cnt >= SYM_TUP_CAP then
+    if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.TupBase) + found
+    elif cnt < 0 || cnt >= TYPE_RANGE_STRIDE then
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
         (int PrimType.Unknown)
     else
         let exNeed = if lim > 4 then lim - 4 else 0
         let exBase = sym.Raw.[(symSlot SymRegion.CsMonoArgCnt)]
-        if exNeed > 0 && (exBase < 0 || exNeed > SYM_CS_MONO_ARG_CAP - exBase) then
+        if exNeed > 0 && exBase < 0 then
             csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
             (int PrimType.Unknown)
         else
             let exOff =
                 if exNeed > 0 then
+                    symEnsureCsMonoArgCap sym (exBase + exNeed)
+                    let cmaW = sym.Aux.CsMonoArg
                     let mutable k = 0
                     while k < exNeed do
                         invariant (0 <= k && k <= exNeed)
                         decreases (exNeed - k)
-                        sym.Raw.[(symSlot SymRegion.CsMonoArgBase) + exBase + k] <- ts.[4 + k]
+                        cmaW.[exBase + k] <- ts.[4 + k]
                         k <- k + 1
                     sym.Raw.[(symSlot SymRegion.CsMonoArgCnt)] <- exBase + exNeed
                     exBase
                 else -1
+            symEnsureTupCap sym (cnt + 1)
             let o = cnt
-            _sTup.Arity.[o] <- arity
-            _sTup.E0.[o] <- t0
-            _sTup.E1.[o] <- t1
-            _sTup.E2.[o] <- t2
-            _sTup.E3.[o] <- t3
-            _sTup.ExOff.[o] <- exOff
-            _sTup.Aux0.[o] <- (int PrimType.Unknown)
-            _sTup.Kind.[o] <- stFlag
+            sym.Core.Tup.Arity.[o] <- arity
+            sym.Core.Tup.E0.[o] <- t0
+            sym.Core.Tup.E1.[o] <- t1
+            sym.Core.Tup.E2.[o] <- t2
+            sym.Core.Tup.E3.[o] <- t3
+            sym.Core.Tup.ExOff.[o] <- exOff
+            sym.Core.Tup.Aux0.[o] <- (int PrimType.Unknown)
+            sym.Core.Tup.Kind.[o] <- stFlag
             st.[(stSlotIdx StateSlot.TupCnt)] <- cnt + 1
             (int TypeRange.TupBase) + cnt
 
 /// @spec-rule: rule.type.function.same-type@0026
 let internFnSig (sym: SymStore) (st: int array) (pCnt: int) (retTy: int) (p0: int) (p1: int) (p2: int) (p3: int) : int =
-    let _sFnSig = sym.Core.FnSig
     let rt = if retTy = (int PrimType.Unknown) then (int PrimType.Int) else retTy
     let cnt = st.[(stSlotIdx StateSlot.FnSigCnt)]
+    let lim = if cnt < 0 then 0 else min cnt (min sym.Core.FnSig.ParamCnt.Length (TYPE_RANGE_STRIDE - 64))
     let mutable i = 0
     let mutable found = -1
-    while i < cnt && i < 990 && found < 0 do
+    while i < lim && found < 0 do
         let o = i
-        if _sFnSig.ParamCnt.[o] = pCnt && _sFnSig.RetTy.[o] = rt && (pCnt < 1 || _sFnSig.P0.[o] = p0) && (pCnt < 2 || _sFnSig.P1.[o] = p1) && (pCnt < 3 || _sFnSig.P2.[o] = p2) && (pCnt < 4 || _sFnSig.P3.[o] = p3) && _sFnSig.Aux.[o] < 0 then
+        if sym.Core.FnSig.ParamCnt.[o] = pCnt && sym.Core.FnSig.RetTy.[o] = rt && (pCnt < 1 || sym.Core.FnSig.P0.[o] = p0) && (pCnt < 2 || sym.Core.FnSig.P1.[o] = p1) && (pCnt < 3 || sym.Core.FnSig.P2.[o] = p2) && (pCnt < 4 || sym.Core.FnSig.P3.[o] = p3) && sym.Core.FnSig.Aux.[o] < 0 then
             found <- i
         i <- i + 1
     if found >= 0 then
         (int TypeRange.FnBase) + found
-    elif cnt < 0 || cnt >= 990 then
+    elif cnt < 0 || cnt >= TYPE_RANGE_STRIDE - 64 then
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
         (int PrimType.Unknown)
     else
+        symEnsureFnSigCap sym (cnt + 1)
         let o = cnt
-        _sFnSig.ParamCnt.[o] <- pCnt
-        _sFnSig.RetTy.[o] <- rt
-        _sFnSig.Flags.[o] <- 0
-        _sFnSig.P0.[o] <- p0
-        _sFnSig.P1.[o] <- p1
-        _sFnSig.P2.[o] <- p2
-        _sFnSig.P3.[o] <- p3
-        _sFnSig.Aux.[o] <- -1
+        sym.Core.FnSig.ParamCnt.[o] <- pCnt
+        sym.Core.FnSig.RetTy.[o] <- rt
+        sym.Core.FnSig.Flags.[o] <- 0
+        sym.Core.FnSig.P0.[o] <- p0
+        sym.Core.FnSig.P1.[o] <- p1
+        sym.Core.FnSig.P2.[o] <- p2
+        sym.Core.FnSig.P3.[o] <- p3
+        sym.Core.FnSig.Aux.[o] <- -1
         st.[(stSlotIdx StateSlot.FnSigCnt)] <- cnt + 1
         (int TypeRange.FnBase) + cnt
 
 let internFnSigArr (sym: SymStore) (st: int array) (pCnt: int) (retTy: int) (ps: int array) : int =
     require (pCnt >= 0)
-    let _sFnSig = sym.Core.FnSig
     let lim = if pCnt <= ps.Length then pCnt else ps.Length
     let p0 = if lim >= 1 then ps.[0] else (int PrimType.Int)
     let p1 = if lim >= 2 then ps.[1] else (int PrimType.Int)
@@ -3181,55 +3227,60 @@ let internFnSigArr (sym: SymStore) (st: int array) (pCnt: int) (retTy: int) (ps:
     else
         let rt = if retTy = (int PrimType.Unknown) then (int PrimType.Int) else retTy
         let cnt = st.[(stSlotIdx StateSlot.FnSigCnt)]
+        let sigLim = if cnt < 0 then 0 else min cnt (min sym.Core.FnSig.ParamCnt.Length (TYPE_RANGE_STRIDE - 64))
+        let _cma = sym.Aux.CsMonoArg
         let mutable i = 0
         let mutable found = -1
-        while i < cnt && i < 990 && found < 0 do
-            invariant (0 <= i && i <= 990 && found >= -1)
-            decreases (990 - i)
+        while i < sigLim && found < 0 do
+            invariant (0 <= i && i <= sigLim && found >= -1)
+            decreases (sigLim - i)
             let o = i
-            if _sFnSig.ParamCnt.[o] = pCnt && _sFnSig.RetTy.[o] = rt && _sFnSig.P0.[o] = p0 && _sFnSig.P1.[o] = p1 && _sFnSig.P2.[o] = p2 && _sFnSig.P3.[o] = p3 then
-                let exOff = _sFnSig.Aux.[o]
-                if exOff >= 0 && lim >= 4 && exOff + (lim - 4) <= SYM_CS_MONO_ARG_CAP then
+            if sym.Core.FnSig.ParamCnt.[o] = pCnt && sym.Core.FnSig.RetTy.[o] = rt && sym.Core.FnSig.P0.[o] = p0 && sym.Core.FnSig.P1.[o] = p1 && sym.Core.FnSig.P2.[o] = p2 && sym.Core.FnSig.P3.[o] = p3 then
+                let exOff = sym.Core.FnSig.Aux.[o]
+                if exOff >= 0 && lim >= 4 && exOff + (lim - 4) <= _cma.Length then
                     let mutable eq = true
                     let mutable j = 4
                     while j < lim && eq do
                         invariant (4 <= j && j <= lim)
                         decreases (lim - j)
-                        if sym.Raw.[(symSlot SymRegion.CsMonoArgBase) + exOff + (j - 4)] <> ps.[j] then eq <- false
+                        if _cma.[exOff + (j - 4)] <> ps.[j] then eq <- false
                         j <- j + 1
                     if eq then found <- i
             i <- i + 1
         if found >= 0 then (int TypeRange.FnBase) + found
-        elif cnt < 0 || cnt >= 990 then
+        elif cnt < 0 || cnt >= TYPE_RANGE_STRIDE - 64 then
             csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
             (int PrimType.Unknown)
         else
             let exNeed = if lim > 4 then lim - 4 else 0
             let exBase = sym.Raw.[(symSlot SymRegion.CsMonoArgCnt)]
-            if exNeed > 0 && (exBase < 0 || exNeed > SYM_CS_MONO_ARG_CAP - exBase) then
+            if exNeed > 0 && exBase < 0 then
                 csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
                 (int PrimType.Unknown)
             else
                 let exOff =
                     if exNeed > 0 then
+                        symEnsureCsMonoArgCap sym (exBase + exNeed)
+                        let cmaW = sym.Aux.CsMonoArg
                         let mutable k = 0
                         while k < exNeed do
                             invariant (0 <= k && k <= exNeed)
                             decreases (exNeed - k)
-                            sym.Raw.[(symSlot SymRegion.CsMonoArgBase) + exBase + k] <- ps.[4 + k]
+                            cmaW.[exBase + k] <- ps.[4 + k]
                             k <- k + 1
                         sym.Raw.[(symSlot SymRegion.CsMonoArgCnt)] <- exBase + exNeed
                         exBase
                     else -1
+                symEnsureFnSigCap sym (cnt + 1)
                 let o = cnt
-                _sFnSig.ParamCnt.[o] <- pCnt
-                _sFnSig.RetTy.[o] <- rt
-                _sFnSig.Flags.[o] <- 0
-                _sFnSig.P0.[o] <- p0
-                _sFnSig.P1.[o] <- p1
-                _sFnSig.P2.[o] <- p2
-                _sFnSig.P3.[o] <- p3
-                _sFnSig.Aux.[o] <- exOff
+                sym.Core.FnSig.ParamCnt.[o] <- pCnt
+                sym.Core.FnSig.RetTy.[o] <- rt
+                sym.Core.FnSig.Flags.[o] <- 0
+                sym.Core.FnSig.P0.[o] <- p0
+                sym.Core.FnSig.P1.[o] <- p1
+                sym.Core.FnSig.P2.[o] <- p2
+                sym.Core.FnSig.P3.[o] <- p3
+                sym.Core.FnSig.Aux.[o] <- exOff
                 st.[(stSlotIdx StateSlot.FnSigCnt)] <- cnt + 1
                 (int TypeRange.FnBase) + cnt
 
@@ -3238,10 +3289,10 @@ let internFnSigArr (sym: SymStore) (st: int array) (pCnt: int) (retTy: int) (ps:
 let tcHasCustomEquality (ty: int) (sym: SymStore) : bool =
     if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ri = ty - (int TypeRange.RecBase)
-        ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.CustomEquality)) <> 0
+        ri >= 0 && ri < sym.Core.Rec.Flags.Length && (sym.Core.Rec.Flags.[ri] &&& (int RecFlag.CustomEquality)) <> 0
     elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
         let di = ty - (int TypeRange.DuBase)
-        di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.CustomEquality)) <> 0
+        di >= 0 && di < sym.Core.Du.Flags.Length && (sym.Core.Du.Flags.[di] &&& (int DuFlag.CustomEquality)) <> 0
     else false
 
 /// True iff nominal record or union `ty` carries the `customComparison` trait (`Set 0152`).
@@ -3249,10 +3300,10 @@ let tcHasCustomEquality (ty: int) (sym: SymStore) : bool =
 let tcHasCustomComparison (ty: int) (sym: SymStore) : bool =
     if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ri = ty - (int TypeRange.RecBase)
-        ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.CustomComparison)) <> 0
+        ri >= 0 && ri < sym.Core.Rec.Flags.Length && (sym.Core.Rec.Flags.[ri] &&& (int RecFlag.CustomComparison)) <> 0
     elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
         let di = ty - (int TypeRange.DuBase)
-        di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.CustomComparison)) <> 0
+        di >= 0 && di < sym.Core.Du.Flags.Length && (sym.Core.Du.Flags.[di] &&& (int DuFlag.CustomComparison)) <> 0
     else false
 
 /// Look up a static member (operator or named) matching string literal `lit` on nominal type `ownerTy`.
@@ -3260,7 +3311,6 @@ let tcHasCustomComparison (ty: int) (sym: SymStore) : bool =
 let findTypeStaticMemberLit (ownerTy: int) (lit: string) (src: int array) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     if ownerTy <= (int PrimType.Comparison) then -1
     else
-        let _sFn = sym.Core.Fn
         let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
         let wantOwnerEnc = -(ownerTy + 1)
         let mmo = findMonoOwnerGType ownerTy sym
@@ -3268,66 +3318,75 @@ let findTypeStaticMemberLit (ownerTy: int) (lit: string) (src: int array) (ast: 
         let mutable hit = -1
         let mutable fi = 0
         while fi < fnCnt && hit < 0 do
-            let flags = _sFn.Flags.[fi]
+            let flags = sym.Core.Fn.Flags.[fi]
             if hasFnFlag flags FnFlag.TypeMember && hasFnFlag flags FnFlag.StaticMember then
-                let dn = _sFn.DeclNode.[fi]
+                let dn = sym.Core.Fn.DeclNode.[fi]
                 if dn >= 0 && dn < ast.Ty.Length
                    && (ast.Ty.[dn].Idx = wantOwnerEnc || (wantGTypeEnc < 0 && ast.Ty.[dn].Idx = wantGTypeEnc))
-                   && bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] lit then
+                   && bytesEqLit src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi] lit then
                     hit <- fi
             fi <- fi + 1
         hit
 
-/// Register an active pattern entry in `SymRegion.ActivePatBase` (stride 8: fnIdx, caseStart, caseCnt, isPartial, duId, ownerModId, 0, 0).
+/// Register an active pattern entry in `sym.Aux.ActivePat` (stride 8: fnIdx, caseStart, caseCnt, isPartial, duId, ownerModId, 0, 0).
 /// @spec-rule: rule.active-pattern.single-case@0141, rule.active-pattern.partial@0141, rule.active-pattern.multi-case@0141
 let registerActivePat (fnIdx: int) (caseStart: int) (caseCnt: int) (isPartial: int) (duId: int) (ownerModId: int) (sym: SymStore) : int =
     let cntSlot = symSlot SymRegion.ActivePatCnt
     let idx = sym.Raw.[cntSlot]
-    if idx < 0 || idx >= 256 then -1
+    if idx < 0 then -1
     else
-        let b = (symSlot SymRegion.ActivePatBase) + idx * 8
-        sym.Raw.[b + 0] <- fnIdx
-        sym.Raw.[b + 1] <- caseStart
-        sym.Raw.[b + 2] <- caseCnt
-        sym.Raw.[b + 3] <- isPartial
-        sym.Raw.[b + 4] <- duId
-        sym.Raw.[b + 5] <- ownerModId
-        sym.Raw.[b + 6] <- 0
-        sym.Raw.[b + 7] <- 0
+        symEnsureActivePatCap sym (idx + 1)
+        let ap = sym.Aux.ActivePat
+        let b = idx * 8
+        ap.[b + 0] <- fnIdx
+        ap.[b + 1] <- caseStart
+        ap.[b + 2] <- caseCnt
+        ap.[b + 3] <- isPartial
+        ap.[b + 4] <- duId
+        ap.[b + 5] <- ownerModId
+        ap.[b + 6] <- 0
+        ap.[b + 7] <- 0
         sym.Raw.[cntSlot] <- idx + 1
         idx
 
 let apEntryFn (apIdx: int) (sym: SymStore) : int =
-    if apIdx >= 0 && apIdx < 256 then sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 0] else -1
+    let ap = sym.Aux.ActivePat
+    if apIdx >= 0 && apIdx * 8 + 7 < ap.Length then ap.[apIdx * 8 + 0] else -1
 
 let apEntryCaseStart (apIdx: int) (sym: SymStore) : int =
-    if apIdx >= 0 && apIdx < 256 then sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 1] else 0
+    let ap = sym.Aux.ActivePat
+    if apIdx >= 0 && apIdx * 8 + 7 < ap.Length then ap.[apIdx * 8 + 1] else 0
 
 let apEntryCaseCnt (apIdx: int) (sym: SymStore) : int =
-    if apIdx >= 0 && apIdx < 256 then sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 2] else 0
+    let ap = sym.Aux.ActivePat
+    if apIdx >= 0 && apIdx * 8 + 7 < ap.Length then ap.[apIdx * 8 + 2] else 0
 
 let apEntryIsPartial (apIdx: int) (sym: SymStore) : bool =
-    apIdx >= 0 && apIdx < 256 && sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 3] <> 0
+    let ap = sym.Aux.ActivePat
+    apIdx >= 0 && apIdx * 8 + 7 < ap.Length && ap.[apIdx * 8 + 3] <> 0
 
 let apEntryDuId (apIdx: int) (sym: SymStore) : int =
-    if apIdx >= 0 && apIdx < 256 then sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 4] else -1
+    let ap = sym.Aux.ActivePat
+    if apIdx >= 0 && apIdx * 8 + 7 < ap.Length then ap.[apIdx * 8 + 4] else -1
 
 let apEntrySetDuId (apIdx: int) (duId: int) (sym: SymStore) : unit =
-    if apIdx >= 0 && apIdx < 256 then sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 4] <- duId
+    let ap = sym.Aux.ActivePat
+    if apIdx >= 0 && apIdx * 8 + 7 < ap.Length then ap.[apIdx * 8 + 4] <- duId
 
 /// Find active pattern index matching case name `(ns, nl)` in scope, or `-1`.
 let findActivePatByCase (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
-    let cnt = sym.Raw.[symSlot SymRegion.ActivePatCnt]
+    let ap = sym.Aux.ActivePat
+    let cnt = min sym.Raw.[symSlot SymRegion.ActivePatCnt] (ap.Length / 8)
     let curMod = st.[(stSlotIdx StateSlot.CurMod)]
     let mutable hit = -1
     let mutable i = cnt - 1
     while i >= 0 && hit < 0 do
-        let b = (symSlot SymRegion.ActivePatBase) + i * 8
-        let ownerM = sym.Raw.[b + 5]
+        let b = i * 8
+        let ownerM = ap.[b + 5]
         let inScope = ownerM < 0 || ownerM = curMod || openModContains sym ownerM
         if inScope then
-            let cStart = sym.Raw.[b + 1]
-            let cCnt = sym.Raw.[b + 2]
+            let cStart = ap.[b + 1]
+            let cCnt = ap.[b + 2]
             let mutable j = 0
             while j < cCnt && hit < 0 do
                 let ct = ex.[cStart + j]
@@ -3339,11 +3398,12 @@ let findActivePatByCase (src: int array) (tok: TokenSoA) (ex: int array) (sym: S
 
 /// Find active pattern index registered for function `fnIdx`, or `-1`.
 let findActivePatByFn (fnIdx: int) (sym: SymStore) : int =
-    let cnt = sym.Raw.[symSlot SymRegion.ActivePatCnt]
+    let ap = sym.Aux.ActivePat
+    let cnt = min sym.Raw.[symSlot SymRegion.ActivePatCnt] (ap.Length / 8)
     let mutable hit = -1
     let mutable i = 0
     while i < cnt && hit < 0 do
-        if sym.Raw.[(symSlot SymRegion.ActivePatBase) + i * 8] = fnIdx then hit <- i
+        if ap.[i * 8] = fnIdx then hit <- i
         i <- i + 1
     hit
 

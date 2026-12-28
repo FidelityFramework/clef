@@ -713,6 +713,7 @@ let fkLowerFormRangeToEmitted
     (formWidthCert: NodeIndex array) (formCheckCert: NodeIndex array)
     (startRow: int) (endRow: int) (realOut: int array) (boundOut: int array) (errOut: int array) : EmittedSoA =
     require (f.Counts.Length = FC_COUNTS_LEN && startRow >= 1 && endRow >= startRow && realOut.Length >= 1 && boundOut.Length >= 2 && errOut.Length >= 1)
+    ensure fun r -> r.Counts.Length = EC_LEN
     let cr = f.Core
     let kd = f.Kid
     let co = f.ConstTbl

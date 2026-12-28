@@ -232,16 +232,15 @@ let dsmFindLits (c: DsmCtx) (src: int array) (tok: TokenSoA) (st: int array) : u
 
 /// Module id of the prelude runtime module `DContRuntime`, or `-1`.
 let dsmRuntimeMod (src: int array) (sym: SymStore) (st: int array) : int =
-    let _sMod = sym.Core.Mod
     let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
-    let mc = if mcRaw > 0 && mcRaw <= _sMod.NameOff.Length then mcRaw else 0
+    let mc = if mcRaw > 0 && mcRaw <= sym.Core.Mod.NameOff.Length then mcRaw else 0
     let mutable found = -1
     let mutable mi = 0
     while mi < mc && found < 0 do
         invariant (0 <= mi && mi <= mc)
         decreases (mc - mi)
-        let off = _sMod.NameOff.[mi]
-        let len = _sMod.NameLen.[mi]
+        let off = sym.Core.Mod.NameOff.[mi]
+        let len = sym.Core.Mod.NameLen.[mi]
         if len = 12 && bytesEqLit src off 12 "DContRuntime" then found <- mi
         elif len > 12 && off + len - 13 >= 0 && off + len - 13 < src.Length && src.[off + len - 13] = 46 && bytesEqLit src (off + len - 12) 12 "DContRuntime" then found <- mi
         mi <- mi + 1
@@ -249,17 +248,16 @@ let dsmRuntimeMod (src: int array) (sym: SymStore) (st: int array) : int =
 
 /// Non-lambda function named `name` owned by module `modId`, or `-1`.
 let dsmModFn (modId: int) (name: string) (src: int array) (sym: SymStore) (st: int array) : int =
-    let _sFn = sym.Core.Fn
     let fcRaw = st.[(stSlotIdx StateSlot.FnCnt)]
-    let fc = if fcRaw > 0 && fcRaw <= _sFn.Flags.Length then fcRaw else 0
+    let fc = if fcRaw > 0 && fcRaw <= sym.Core.Fn.Flags.Length then fcRaw else 0
     let want = modId + 1
     let mutable found = -1
     let mutable fi = 0
     while fi < fc && found < 0 do
         invariant (0 <= fi && fi <= fc)
         decreases (fc - fi)
-        let flags = _sFn.Flags.[fi]
-        if ((flags >>> 3) &&& 1) = 0 && ((flags >>> 16) &&& 4095) = want && bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] name then found <- fi
+        let flags = sym.Core.Fn.Flags.[fi]
+        if ((flags >>> 3) &&& 1) = 0 && ((flags >>> 16) &&& 4095) = want && bytesEqLit src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi] name then found <- fi
         fi <- fi + 1
     found
 
@@ -523,10 +521,8 @@ let dsmFindTokBytes (off: int) (len: int) (src: int array) (tok: TokenSoA) (st: 
 
 /// True iff field `fi` of record `ro` is named `name`.
 let dsmFieldIs (ro: int) (fi: int) (name: string) (src: int array) (sym: SymStore) : bool =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
-    let fo = _sRec.FldStart.[ro] + fi
-    fo >= 0 && fo < _sRecFld.NameOff.Length && _sRecFld.NameLen.[fo] = name.Length && bytesEqLit src _sRecFld.NameOff.[fo] name.Length name
+    let fo = sym.Core.Rec.FldStart.[ro] + fi
+    fo >= 0 && fo < sym.Core.RecFld.NameOff.Length && sym.Core.RecFld.NameLen.[fo] = name.Length && bytesEqLit src sym.Core.RecFld.NameOff.[fo] name.Length name
 
 /// Prelude invariant-bearing record tag (`1` = `ActorRef`, `2` = `IncarnationToken`, `3` = `ReplyToken`, `0` = other).
 let dsmPreludeRecKind (ty: int) (src: int array) (sym: SymStore) (st: int array) : int =
@@ -1292,14 +1288,13 @@ let rec dsmCollectLexical (c: DsmCtx) (n: int) (chkN: int) (sc: int array) (scTo
                     else
                         let li = findLocal src sym st (tokStart tok t) (tokLen tok t)
                         if li >= 0 then
-                            let _sLoc = sym.Core.Loc
                             let existing = dsmFindCapName c t tok src
                             let ci = if existing >= 0 then existing else dsmAllocName c t DSM_NF_CAP tok
                             if ci >= c.NmFlag.Length then dsmFail c
                             elif ci >= 0 then
-                                dsmRecordTy c ci _sLoc.Ty.[li]
-                                let slotInfo = _sLoc.SlotInfo.[li]
-                                let lk = toLocKind _sLoc.Kind.[li]
+                                dsmRecordTy c ci sym.Core.Loc.Ty.[li]
+                                let slotInfo = sym.Core.Loc.SlotInfo.[li]
+                                let lk = toLocKind sym.Core.Loc.Kind.[li]
                                 if (slotInfo &&& 1) <> 0 || k = (int NodeKind.AssignVar) || lk = LocKind.LocalFn || lk = LocKind.MutLocal || isErasedLocSlot slotInfo then
                                     c.NmFlag.[ci] <- c.NmFlag.[ci] ||| DSM_NF_MUTCAP
                                 dsmSetBind c n ci

@@ -273,7 +273,7 @@ type LspPrefixSnap =
       Pfx: int array         // 10 ints: [dSkip, mSkip, fnSkip, rfnSkip, seSkip, gtSkip, recSkip, duSkip, abLawSkip, abSkip]
       St: int array          // 64 ints
       PhgHdr: int array      // 24 ints
-      SymRaw: int array      // SYM_CAP ints
+      mutable SymSnap: SymStore
       Decls: int array       // 16384 ints
       FnRetAcc: int array    // CC_INC_FN_CAP ints
       RtTrust: int array }   // 512 ints: per-file runtime extern trust level
@@ -284,7 +284,7 @@ let lspPrefixSnapCreate () : LspPrefixSnap =
       Pfx = Array.zeroCreate 10
       St = Array.zeroCreate 64
       PhgHdr = Array.zeroCreate 24
-      SymRaw = Array.zeroCreate SYM_CAP
+      SymSnap = symStoreCreate 0
       Decls = Array.zeroCreate 16384
       FnRetAcc = Array.zeroCreate CC_INC_FN_CAP
       RtTrust = Array.zeroCreate 512 }
@@ -485,8 +485,8 @@ let lspAnalyzeWorkBuf
                 splitFi <- si
             si <- si + 1
     let mutable didCheckpointPath = false
-    if splitFi > 0 && splitFi < fileCnt && sym.Raw.Length >= SYM_CAP &&
-       prefixSnap.Meta.Length >= 10 && prefixSnap.Pfx.Length >= 10 && prefixSnap.St.Length >= 64 && prefixSnap.PhgHdr.Length >= 24 && prefixSnap.SymRaw.Length >= SYM_CAP then
+    if splitFi > 0 && splitFi < fileCnt && sym.Raw.Length >= SYM_SCALAR_LEN &&
+       prefixSnap.Meta.Length >= 10 && prefixSnap.Pfx.Length >= 10 && prefixSnap.St.Length >= 64 && prefixSnap.PhgHdr.Length >= 24 then
         let splitOff = fileSpans.Start.[splitFi].Pos
         if splitOff > 0 && splitOff <= workLen && workLen <= workBuf.Length then
             let mutable pHash = -3750763034362895579
@@ -547,7 +547,7 @@ let lspAnalyzeWorkBuf
                                     dci <- dci + 1
                                 lspCopyIntArr4 prefixSnap.St st 64
                                 lspCopyIntArr4 prefixSnap.PhgHdr phgHdr 24
-                                lspCopyIntArr4 prefixSnap.SymRaw sym.Raw SYM_CAP
+                                prefixSnap.SymSnap <- symStoreClone sym
                                 prefixSnap.Pfx.[0] <- pDeclCnt
                                 prefixSnap.Pfx.[1] <- st.[(stSlotIdx StateSlot.ModCnt)]
                                 prefixSnap.Pfx.[2] <- st.[(stSlotIdx StateSlot.FnCnt)]
@@ -581,7 +581,7 @@ let lspAnalyzeWorkBuf
                     if snapHit then
                         lspCopyIntArr4 st prefixSnap.St 64
                         lspCopyIntArr4 phgHdr prefixSnap.PhgHdr 24
-                        lspCopyIntArr4 sym.Raw prefixSnap.SymRaw SYM_CAP
+                        symStoreCopyInto sym prefixSnap.SymSnap
                     astUnfreezeForSuffix ast prefixSnap.Meta.[6]
                     symWorkResetForSuffix sym prefixSnap.Pfx.[2] st.[(stSlotIdx StateSlot.RecFldCnt)] sym.Raw.[(symSlot SymRegion.CapCnt)]
                     symSigElemResetTo sym prefixSnap.Pfx.[4]
@@ -884,7 +884,7 @@ let lspRecomputeDownstreamProject
             let astCap = if pos > 16384 then pos else 16384
             let exCap = if pos * 2 > 32768 then pos * 2 else 32768
             let stkCap = if pos / 4 > 16384 then pos / 4 else 16384
-            let symCap = if pos > SYM_CAP then pos else SYM_CAP
+            let symCap = 0
             let strCap = if pos > 65536 then pos else 65536
             let pTok = tokenSoaCreate tokCap
             let pAst = astSoaCreate astCap
@@ -1310,7 +1310,7 @@ let cmdLsp () : int =
     let mutable ast = astSoaCreate 131072
     let mutable ex : int array = Array.zeroCreate 524288
     let mutable stk : int array = Array.zeroCreate 65536
-    let sym = symStoreCreate SYM_CAP
+    let sym = symStoreCreate 0
     let mutable strBuf : int array = Array.zeroCreate 524288
     let st : int array = Array.zeroCreate 64
     let phgHdr : int array = Array.zeroCreate 32
@@ -1523,7 +1523,7 @@ let cmdLsp () : int =
                   let rpos : int array = Array.zeroCreate 1
                   bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
                   bufEmitStr resp rpos idRaw
-                  bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\" \",\"(\"],\"retriggerCharacters\":[\" \",\",\",\")\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"interface\",\"module\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"mutable\",\"defaultLibrary\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp\",\"version\":\"0.5.1\"}}}"
+                  bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\" \",\"(\"],\"retriggerCharacters\":[\" \",\",\",\")\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"interface\",\"module\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"mutable\",\"defaultLibrary\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp\",\"version\":\"0.6.0\"}}}"
                   lspSendMessage resp rpos.[0]
               elif meth = "initialized" then
                   if wsRootCnt.[0] > 0 && not wsLoaded then

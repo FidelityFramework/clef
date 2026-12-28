@@ -424,17 +424,16 @@ let laIsObserverField (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : 
 let laEnqByTok (t: int) (src: int array) (tok: TokenSoA) (fnMask: int array) (work: int array) (workTail: int array) (fnSkip: int) (fnCnt: int) (sym: SymStore) : unit =
     require (workTail.Length >= 1 && 0 <= fnSkip && fnSkip <= fnCnt && fnCnt <= fnMask.Length && fnCnt <= work.Length)
     if t >= 0 then
-        let _sFn = sym.Core.Fn
         let ts = tokStart tok t
         let tl = tokLen tok t
         let mutable fi = fnSkip
         while fi < fnCnt do
             invariant (fnSkip <= fi && fi <= fnCnt)
             decreases (fnCnt - fi)
-            if fnMask.[fi] = 0 && fi < _sFn.Flags.Length && fi < _sFn.NameOff.Length && fi < _sFn.NameLen.Length then
-                let flags = _sFn.Flags.[fi]
+            if fnMask.[fi] = 0 && fi < sym.Core.Fn.Flags.Length && fi < sym.Core.Fn.NameOff.Length && fi < sym.Core.Fn.NameLen.Length then
+                let flags = sym.Core.Fn.Flags.[fi]
                 if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.Lambda)
-                    && _sFn.NameLen.[fi] = tl && bytesEq src _sFn.NameOff.[fi] tl src ts tl then
+                    && sym.Core.Fn.NameLen.[fi] = tl && bytesEq src sym.Core.Fn.NameOff.[fi] tl src ts tl then
                     let wt = workTail.[0]
                     if wt >= 0 && wt < fnCnt then
                         fnMask.[fi] <- 1
@@ -535,13 +534,12 @@ let literal LA_LIVE_DYN_DEMAND = 4
 /// `[<EntryPoint>]` / `main` / top-level `do` and 0-arg init bindings (ignoring dead uncalled functions and erased
 /// contracts) and caches it in `SymRegion.LiveFlag`.
 let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let _sFn = sym.Core.Fn
     let fnLim0 = if fnCntRaw < 0 then 0 else fnCntRaw
-    let fnLim1 = if fnLim0 > _sFn.Flags.Length then _sFn.Flags.Length else fnLim0
-    let fnLim2 = if fnLim1 > _sFn.DeclNode.Length then _sFn.DeclNode.Length else fnLim1
-    let fnLim3 = if fnLim2 > _sFn.NameOff.Length then _sFn.NameOff.Length else fnLim2
-    let fnLim4 = if fnLim3 > _sFn.NameLen.Length then _sFn.NameLen.Length else fnLim3
-    let fnCnt = if fnLim4 > _sFn.ParamCnt.Length then _sFn.ParamCnt.Length else fnLim4
+    let fnLim1 = if fnLim0 > sym.Core.Fn.Flags.Length then sym.Core.Fn.Flags.Length else fnLim0
+    let fnLim2 = if fnLim1 > sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.Length else fnLim1
+    let fnLim3 = if fnLim2 > sym.Core.Fn.NameOff.Length then sym.Core.Fn.NameOff.Length else fnLim2
+    let fnLim4 = if fnLim3 > sym.Core.Fn.NameLen.Length then sym.Core.Fn.NameLen.Length else fnLim3
+    let fnCnt = if fnLim4 > sym.Core.Fn.ParamCnt.Length then sym.Core.Fn.ParamCnt.Length else fnLim4
     let fnSkip0 = if fnSkip < 0 then 0 elif fnSkip > fnCnt then fnCnt else fnSkip
     let arrLen = if fnCnt > 0 then fnCnt else 1
     let fnMask : int array = Array.zeroCreate arrLen
@@ -556,16 +554,16 @@ let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: Token
     while sfi < fnCnt do
         invariant (fnSkip0 <= sfi && sfi <= fnCnt)
         decreases (fnCnt - sfi)
-        let flags = _sFn.Flags.[sfi]
+        let flags = sym.Core.Fn.Flags.[sfi]
         if fnMask.[sfi] = 0 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased)
             && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) then
-            let dn = _sFn.DeclNode.[sfi]
+            let dn = sym.Core.Fn.DeclNode.[sfi]
             if dn >= 0 && dn < ast.Kind.Length then
                 let dk = (int ast.Kind.[dn])
                 let dBody = acPeel ast.F5.[dn] ast
-                let isMain = entryFi < 0 && _sFn.NameLen.[sfi] = 4 && bytesEqLit src _sFn.NameOff.[sfi] 4 "main"
+                let isMain = entryFi < 0 && sym.Core.Fn.NameLen.[sfi] = 4 && bytesEqLit src sym.Core.Fn.NameOff.[sfi] 4 "main"
                 let isDo = dk = (int NodeKind.DeclDo)
-                let isZeroInit = dk = (int NodeKind.DeclFn) && _sFn.ParamCnt.[sfi] = 0
+                let isZeroInit = dk = (int NodeKind.DeclFn) && sym.Core.Fn.ParamCnt.[sfi] = 0
                     && not (dBody >= 0 && dBody < ast.Kind.Length && (int ast.Kind.[dBody]) = (int NodeKind.Lambda))
                 if isMain || isDo || isZeroInit then
                     let wt = workTail.[0]
@@ -579,7 +577,7 @@ let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: Token
         while afi < fnCnt do
             invariant (fnSkip0 <= afi && afi <= fnCnt)
             decreases (fnCnt - afi)
-            let flags = _sFn.Flags.[afi]
+            let flags = sym.Core.Fn.Flags.[afi]
             if fnMask.[afi] = 0 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased)
                 && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) then
                 let wt = workTail.[0]
@@ -596,7 +594,7 @@ let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: Token
         let fi = work.[head]
         head <- head + 1
         if fi >= 0 && fi < fnCnt then
-            let dn = _sFn.DeclNode.[fi]
+            let dn = sym.Core.Fn.DeclNode.[fi]
             if dn >= 0 && dn < ast.Kind.Length then
                 let body = ast.F5.[dn]
                 if body >= 0 then
@@ -630,37 +628,35 @@ let laStaticRoot (t: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: 
         let ceTok = (liveWord >>> 3) - 1
         let mutable inIncPrelude = false
         if ceTok >= 0 && ceTok < n && t >= 0 && t < n && t < ceTok then
-            let _sMod = sym.Core.Mod
             let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
-            let mc = if mcRaw > 0 && mcRaw <= _sMod.NameOff.Length && mcRaw <= _sMod.NameLen.Length then mcRaw else 0
+            let mc = if mcRaw > 0 && mcRaw <= sym.Core.Mod.NameOff.Length && mcRaw <= sym.Core.Mod.NameLen.Length then mcRaw else 0
             let mutable incMod = -1
             let mutable mi = 0
             while mi < mc && incMod < 0 do
                 invariant (0 <= mi && mi <= mc)
                 decreases (mc - mi)
-                let off = _sMod.NameOff.[mi]
-                let len = _sMod.NameLen.[mi]
+                let off = sym.Core.Mod.NameOff.[mi]
+                let len = sym.Core.Mod.NameLen.[mi]
                 if len = 11 && bytesEqLit src off 11 "incremental" then incMod <- mi
                 elif len > 11 && off + len - 12 >= 0 && off + len - 12 < src.Length && src.[off + len - 12] = 46 && bytesEqLit src (off + len - 11) 11 "incremental" then incMod <- mi
                 mi <- mi + 1
             if incMod >= 0 then
-                let incStartOff = _sMod.NameOff.[incMod]
+                let incStartOff = sym.Core.Mod.NameOff.[incMod]
                 let mutable incEndOff =
-                    if incMod + 1 < mc then _sMod.NameOff.[incMod + 1]
+                    if incMod + 1 < mc then sym.Core.Mod.NameOff.[incMod + 1]
                     else tokStart tok ceTok
                 if incMod + 1 >= mc then
-                    let _sFn = sym.Core.Fn
                     let fcRaw = st.[(stSlotIdx StateSlot.FnCnt)]
-                    let fc0 = if fcRaw < 0 then 0 elif fcRaw > _sFn.Flags.Length then _sFn.Flags.Length else fcRaw
-                    let fc = if fc0 > _sFn.NameOff.Length then _sFn.NameOff.Length else fc0
+                    let fc0 = if fcRaw < 0 then 0 elif fcRaw > sym.Core.Fn.Flags.Length then sym.Core.Fn.Flags.Length else fcRaw
+                    let fc = if fc0 > sym.Core.Fn.NameOff.Length then sym.Core.Fn.NameOff.Length else fc0
                     let wantOwner = incMod + 1
                     let mutable fi = 0
                     while fi < fc do
                         invariant (0 <= fi && fi <= fc)
                         decreases (fc - fi)
-                        let fl = _sFn.Flags.[fi]
+                        let fl = sym.Core.Fn.Flags.[fi]
                         if not (hasFnFlag fl FnFlag.Lambda) && ((fl >>> 16) &&& 4095) <> wantOwner then
-                            let fOff = _sFn.NameOff.[fi]
+                            let fOff = sym.Core.Fn.NameOff.[fi]
                             if fOff > incStartOff && fOff < incEndOff then incEndOff <- fOff
                         fi <- fi + 1
                 let tOff = tokStart tok t
@@ -771,21 +767,21 @@ let laRecordPristine (nameTok: int) (declNode: int) (body: int) (src: int array)
     if nameTok >= 0 && declNode >= 0 && body >= 0 && laHasPost body LA_DEPTH src tok ast ex && laLiveProgram src tok sym st then
         let ci = symSlot SymRegion.LiveBodyCnt
         let cnt = sym.Raw.[ci]
-        if cnt >= 0 && cnt < SYM_LIVE_CAP then
+        if cnt >= 0 then
+            symEnsureLiveBodyCap sym (cnt + 1)
             let copy = tcCloneAstSubtree (if (int ast.Kind.[declNode]) = (int NodeKind.Lambda) then declNode else body) ast ex st 0
-            let b = (symSlot SymRegion.LiveBodyBase) + cnt * 3
-            sym.Raw.[b] <- nameTok
-            sym.Raw.[b + 1] <- declNode
-            sym.Raw.[b + 2] <- copy
+            let b = cnt * 3
+            sym.Aux.LiveBody.[b] <- nameTok
+            sym.Aux.LiveBody.[b + 1] <- declNode
+            sym.Aux.LiveBody.[b + 2] <- copy
             sym.Raw.[ci] <- cnt + 1
 
 /// Resolved declaration AST node (`DeclFn` or `Lambda`) referenced by checked expression `checkedNode`, or `-1`.
 let laResolvedDeclNode (checkedNode: int) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     if checkedNode < 0 || checkedNode >= ast.Kind.Length then -1
     else
-        let _sFn = sym.Core.Fn
         let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
-        let fnCnt = if fnCntRaw < 0 then 0 elif fnCntRaw > _sFn.DeclNode.Length then _sFn.DeclNode.Length else fnCntRaw
+        let fnCnt = if fnCntRaw < 0 then 0 elif fnCntRaw > sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.Length else fnCntRaw
         let k = (int ast.Kind.[checkedNode])
         let fi =
             if k = (int NodeKind.Var) then
@@ -810,21 +806,21 @@ let laResolvedDeclNode (checkedNode: int) (ast: AstSoA) (sym: SymStore) (st: int
                     else -1
                 else -1
             else -1
-        if fi >= 0 && fi < fnCnt then _sFn.DeclNode.[fi] else -1
+        if fi >= 0 && fi < fnCnt then sym.Core.Fn.DeclNode.[fi] else -1
 
 /// Registry entry whose recorded `declNode` equals `declNode`, or `-1`.
 let laFindPristineByDecl (declNode: int) (sym: SymStore) : int =
     if declNode < 0 then -1
     else
         let cntRaw = sym.Raw.[symSlot SymRegion.LiveBodyCnt]
-        let cnt = if cntRaw < 0 then 0 elif cntRaw > SYM_LIVE_CAP then SYM_LIVE_CAP else cntRaw
-        let base = symSlot SymRegion.LiveBodyBase
+        let maxCnt = sym.Aux.LiveBody.Length / 3
+        let cnt = if cntRaw < 0 then 0 elif cntRaw > maxCnt then maxCnt else cntRaw
         let mutable found = -1
         let mutable i = cnt - 1
         while i >= 0 && found < 0 do
             invariant (-1 <= i && i < cnt)
             decreases (i + 1)
-            if sym.Raw.[base + i * 3 + 1] = declNode then found <- i
+            if sym.Aux.LiveBody.[i * 3 + 1] = declNode then found <- i
             i <- i - 1
         found
 
@@ -838,17 +834,16 @@ let laFailed (c: LaCtx) : bool =
 
 /// Module id of prelude module `name`, or `-1`.
 let laModOf (name: string) (src: int array) (sym: SymStore) (st: int array) : int =
-    let _sMod = sym.Core.Mod
     let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
-    let mc = if mcRaw > 0 && mcRaw <= _sMod.NameOff.Length then mcRaw else 0
+    let mc = if mcRaw > 0 && mcRaw <= sym.Core.Mod.NameOff.Length then mcRaw else 0
     let nl = name.Length
     let mutable found = -1
     let mutable mi = 0
     while mi < mc && found < 0 do
         invariant (0 <= mi && mi <= mc)
         decreases (mc - mi)
-        let off = _sMod.NameOff.[mi]
-        let len = _sMod.NameLen.[mi]
+        let off = sym.Core.Mod.NameOff.[mi]
+        let len = sym.Core.Mod.NameLen.[mi]
         if len = nl && bytesEqLit src off nl name then found <- mi
         elif len > nl && off + len - nl - 1 >= 0 && off + len - nl - 1 < src.Length && src.[off + len - nl - 1] = 46 && bytesEqLit src (off + len - nl) nl name then found <- mi
         mi <- mi + 1
@@ -1072,10 +1067,8 @@ let laIsTagDu (ty: int) (sym: SymStore) (st: int array) : bool =
 
 /// True iff field `fi` of record `ro` is named `name`.
 let laFieldIs (ro: int) (fi: int) (name: string) (src: int array) (sym: SymStore) : bool =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
-    let fo = _sRec.FldStart.[ro] + fi
-    fo >= 0 && fo < _sRecFld.NameOff.Length && _sRecFld.NameLen.[fo] = name.Length && bytesEqLit src _sRecFld.NameOff.[fo] name.Length name
+    let fo = sym.Core.Rec.FldStart.[ro] + fi
+    fo >= 0 && fo < sym.Core.RecFld.NameOff.Length && sym.Core.RecFld.NameLen.[fo] = name.Length && bytesEqLit src sym.Core.RecFld.NameOff.[fo] name.Length name
 
 /// Prelude record shape of record type `ty`.
 let laRecShape (ty: int) (src: int array) (sym: SymStore) (st: int array) : int =
@@ -1873,9 +1866,8 @@ let laNamed (t: int) (names: int array) (cntRaw: int) (src: int array) (tok: Tok
 
 /// Checked type of the innermost local (of any enclosing scope) spelled like token `t`, or `Unknown`.
 let laLocalTy (t: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
-    let _sLoc = sym.Core.Loc
     let nRaw = st.[(stSlotIdx StateSlot.LocCnt)]
-    let n = if nRaw > _sLoc.NameOff.Length then _sLoc.NameOff.Length elif nRaw < 0 then 0 else nRaw
+    let n = if nRaw > sym.Core.Loc.NameOff.Length then sym.Core.Loc.NameOff.Length elif nRaw < 0 then 0 else nRaw
     let ts = if t >= 0 then tokStart tok t else 0
     let tl = if t >= 0 then tokLen tok t else 0
     let mutable found = (int PrimType.Unknown)
@@ -1883,8 +1875,8 @@ let laLocalTy (t: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int
     while i >= 0 && found = (int PrimType.Unknown) do
         invariant (-1 <= i && i < n)
         decreases (i + 1)
-        if t >= 0 && _sLoc.NameLen.[i] = tl && bytesEq src _sLoc.NameOff.[i] tl src ts tl then
-            found <- if _sLoc.Ty.[i] = (int PrimType.Unknown) then -2 else _sLoc.Ty.[i]
+        if t >= 0 && sym.Core.Loc.NameLen.[i] = tl && bytesEq src sym.Core.Loc.NameOff.[i] tl src ts tl then
+            found <- if sym.Core.Loc.Ty.[i] = (int PrimType.Unknown) then -2 else sym.Core.Loc.Ty.[i]
         i <- i - 1
     if found = -2 then (int PrimType.Unknown) else found
 
@@ -2721,8 +2713,8 @@ let laWrapBehavior (o: int) (beh: int) (checkedBeh: int) (msgTy: int) (src: int 
                 turn <- ast.F3.[beh].Idx
         else
             let ri = laFindPristineByDecl (laResolvedDeclNode checkedBeh ast sym st) sym
-            let d = if ri >= 0 then sym.Raw.[(symSlot SymRegion.LiveBodyBase) + ri * 3 + 1] else -1
-            let pr = if ri >= 0 then sym.Raw.[(symSlot SymRegion.LiveBodyBase) + ri * 3 + 2] else -1
+            let d = if ri >= 0 && ri * 3 + 2 < sym.Aux.LiveBody.Length then sym.Aux.LiveBody.[ri * 3 + 1] else -1
+            let pr = if ri >= 0 && ri * 3 + 2 < sym.Aux.LiveBody.Length then sym.Aux.LiveBody.[ri * 3 + 2] else -1
             let prPeeled = if pr >= 0 && pr < ast.Kind.Length then acPeel pr ast else -1
             if ri >= 0 && laParamCnt d ast = 1 then
                 let cp = tcCloneAstSubtree pr ast ex st 0
@@ -2799,10 +2791,10 @@ let laSpawn (c: LaCtx) (behP: int) (initP: int) (checkedBeh: int) (behTy: int) (
         if bk = (int NodeKind.Var) || bk = (int NodeKind.Field) then
             let targetDecl = laResolvedDeclNode checkedBeh ast sym st
             let ri = laFindPristineByDecl targetDecl sym
-            if ri >= 0 then
-                let b = (symSlot SymRegion.LiveBodyBase) + ri * 3
-                let d = sym.Raw.[b + 1]
-                let pr = sym.Raw.[b + 2]
+            if ri >= 0 && ri * 3 + 2 < sym.Aux.LiveBody.Length then
+                let b = ri * 3
+                let d = sym.Aux.LiveBody.[b + 1]
+                let pr = sym.Aux.LiveBody.[b + 2]
                 let cp = tcCloneAstSubtree pr ast ex st 0
                 if (int ast.Kind.[d]) = (int NodeKind.Lambda) then
                     decl <- cp
@@ -2833,10 +2825,10 @@ let laSpawn (c: LaCtx) (behP: int) (initP: int) (checkedBeh: int) (behTy: int) (
                         checkedCall <- if cbs + bc - 1 >= 0 && cbs + bc - 1 < ex.Length then ex.[cbs + bc - 1] else -1
             let targetDecl = laResolvedDeclNode checkedCall ast sym st
             let ri = laFindPristineByDecl targetDecl sym
-            if candCall >= 0 && ri >= 0 && laParamCnt sym.Raw.[(symSlot SymRegion.LiveBodyBase) + ri * 3 + 1] ast = ast.F3.[candCall].Idx then
-                let b = (symSlot SymRegion.LiveBodyBase) + ri * 3
-                let d = sym.Raw.[b + 1]
-                let cp = tcCloneAstSubtree sym.Raw.[b + 2] ast ex st 0
+            if candCall >= 0 && ri >= 0 && ri * 3 + 2 < sym.Aux.LiveBody.Length && laParamCnt sym.Aux.LiveBody.[ri * 3 + 1] ast = ast.F3.[candCall].Idx then
+                let b = ri * 3
+                let d = sym.Aux.LiveBody.[b + 1]
+                let cp = tcCloneAstSubtree sym.Aux.LiveBody.[b + 2] ast ex st 0
                 wrap <- behP
                 wrapCall <- candCall
                 wrapPreStart <- preS
@@ -3133,11 +3125,9 @@ let rec laMarkEscapes (n: int) (rem: int) (ast: AstSoA) (ex: int array) (sym: Sy
                 tcMarkEscapeExpr n ast ex sym st 0
             elif k = (int NodeKind.Call) && ast.F4.[n].Idx = (int CallKind.FnLambda) && ast.F5.[n] >= 0 then
                 let fi = ast.F5.[n]
-                let _sFn = sym.Core.Fn
-                let _sLamMeta = sym.Ext.LamMeta
-                if fi < st.[(stSlotIdx StateSlot.FnCnt)] && fi < _sFn.Flags.Length && fi < _sFn.Aux.Length && (_sFn.Flags.[fi] &&& (int FnFlag.Lambda)) <> 0 then
-                    let lamId = _sFn.Aux.[fi]
-                    if lamId >= 0 && lamId < SYM_LAM_META_CAP && (_sLamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) <> 0 && _sLamMeta.CapCnt.[lamId] > 0 then
+                if fi < st.[(stSlotIdx StateSlot.FnCnt)] && fi < sym.Core.Fn.Flags.Length && fi < sym.Core.Fn.Aux.Length && (sym.Core.Fn.Flags.[fi] &&& (int FnFlag.Lambda)) <> 0 then
+                    let lamId = sym.Core.Fn.Aux.[fi]
+                    if lamId >= 0 && lamId < sym.Ext.LamMeta.Flags.Length && (sym.Ext.LamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) <> 0 && sym.Ext.LamMeta.CapCnt.[lamId] > 0 then
                         tcStampCapCells lamId true ast sym st
                     else
                         tcDemoteLocalFn fi true ast sym st
@@ -3286,14 +3276,13 @@ let rec laScanUnloweredPosts (n: int) (rem: int) (live: bool) (visited: int arra
 let laRejectUnloweredPosts (hasReceive: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let live = laLiveProgram src tok sym st
     if (live || hasReceive) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-        let _sFn = sym.Core.Fn
         let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
         let fnLim0 = if fnCntRaw < 0 then 0 else fnCntRaw
-        let fnLim1 = if fnLim0 > _sFn.Flags.Length then _sFn.Flags.Length else fnLim0
-        let fnLim2 = if fnLim1 > _sFn.DeclNode.Length then _sFn.DeclNode.Length else fnLim1
-        let fnLim3 = if fnLim2 > _sFn.NameOff.Length then _sFn.NameOff.Length else fnLim2
-        let fnLim4 = if fnLim3 > _sFn.NameLen.Length then _sFn.NameLen.Length else fnLim3
-        let fnCnt = if fnLim4 > _sFn.ParamCnt.Length then _sFn.ParamCnt.Length else fnLim4
+        let fnLim1 = if fnLim0 > sym.Core.Fn.Flags.Length then sym.Core.Fn.Flags.Length else fnLim0
+        let fnLim2 = if fnLim1 > sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.Length else fnLim1
+        let fnLim3 = if fnLim2 > sym.Core.Fn.NameOff.Length then sym.Core.Fn.NameOff.Length else fnLim2
+        let fnLim4 = if fnLim3 > sym.Core.Fn.NameLen.Length then sym.Core.Fn.NameLen.Length else fnLim3
+        let fnCnt = if fnLim4 > sym.Core.Fn.ParamCnt.Length then sym.Core.Fn.ParamCnt.Length else fnLim4
         let arrLen = if fnCnt > 0 then fnCnt else 1
         let visited : int array = Array.zeroCreate arrLen
         let work : int array = Array.zeroCreate arrLen
@@ -3305,15 +3294,15 @@ let laRejectUnloweredPosts (hasReceive: bool) (src: int array) (tok: TokenSoA) (
         while sfi < fnCnt do
             invariant (0 <= sfi && sfi <= fnCnt)
             decreases (fnCnt - sfi)
-            let flags = _sFn.Flags.[sfi]
+            let flags = sym.Core.Fn.Flags.[sfi]
             if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased)
                 && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) then
-                let dn = _sFn.DeclNode.[sfi]
+                let dn = sym.Core.Fn.DeclNode.[sfi]
                 if dn >= 0 && dn < ast.Kind.Length then
                     let dk = (int ast.Kind.[dn])
                     let dBody = acPeel ast.F5.[dn] ast
-                    let isMain = entryFi < 0 && _sFn.NameLen.[sfi] = 4 && bytesEqLit src _sFn.NameOff.[sfi] 4 "main"
-                    let isZeroInit = dk = (int NodeKind.DeclFn) && _sFn.ParamCnt.[sfi] = 0
+                    let isMain = entryFi < 0 && sym.Core.Fn.NameLen.[sfi] = 4 && bytesEqLit src sym.Core.Fn.NameOff.[sfi] 4 "main"
+                    let isZeroInit = dk = (int NodeKind.DeclFn) && sym.Core.Fn.ParamCnt.[sfi] = 0
                         && not (dBody >= 0 && dBody < ast.Kind.Length && (int ast.Kind.[dBody]) = (int NodeKind.Lambda))
                     if isMain || dk = (int NodeKind.DeclDo) || isZeroInit then
                         laEnqFn sfi visited work workTail fnCnt
@@ -3325,7 +3314,7 @@ let laRejectUnloweredPosts (hasReceive: bool) (src: int array) (tok: TokenSoA) (
             let fi = work.[head]
             head <- head + 1
             if fi >= 0 && fi < fnCnt then
-                let dn = _sFn.DeclNode.[fi]
+                let dn = sym.Core.Fn.DeclNode.[fi]
                 if dn >= 0 && dn < ast.Kind.Length then
                     let body = if (int ast.Kind.[dn]) = (int NodeKind.Lambda) then ast.F3.[dn].Idx else ast.F5.[dn]
                     if body >= 0 then

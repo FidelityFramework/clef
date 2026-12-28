@@ -669,9 +669,6 @@ let rec phgMarkModuleValueDuCtors (nid: int) (ast: AstSoA) (ex: int array) (sym:
 let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
-    let _sFn = sym.Core.Fn
-    let _sCap = sym.Ext.Cap
-    let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 then false
     elif depth >= ast.Kind.Length then true
     else
@@ -789,15 +786,15 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
             let mutable capEsc = false
             let lfi = ast.F5.[o]
             if lfi >= 0 then
-                let lid = _sFn.Aux.[lfi]
-                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                let lid = sym.Core.Fn.Aux.[lfi]
+                if lid >= 0 && lid < sym.Ext.LamMeta.CapStart.Length then
                     let lmo = lid
-                    let cStart = _sLamMeta.CapStart.[lmo]
-                    let cCnt = _sLamMeta.CapCnt.[lmo]
+                    let cStart = sym.Ext.LamMeta.CapStart.[lmo]
+                    let cCnt = sym.Ext.LamMeta.CapCnt.[lmo]
                     let mutable ci = 0
                     while ci < cCnt && not capEsc do
                         let co = cStart + ci
-                        if hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7 = varHash then capEsc <- true
+                        if hashSlice src sym.Ext.Cap.Off.[co] sym.Ext.Cap.Len.[co] 7 = varHash then capEsc <- true
                         ci <- ci + 1
                 else
                     capEsc <- true
@@ -898,9 +895,6 @@ let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: TokenS
 let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (safeProjLeft: int) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length && fnCnt >= 0)
     decreases (ast.Kind.Length - depth)
-    let _sFn = sym.Core.Fn
-    let _sCap = sym.Ext.Cap
-    let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 then false
     elif depth >= ast.Kind.Length then true
     else
@@ -929,7 +923,7 @@ let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (safeProjLef
             else
                 let isDirectCall = ck = (int CallKind.User) || ck = (int CallKind.FnLambda)
                 let cfi = if isDirectCall then ast.F5.[o] else -1
-                let cPCnt = if cfi >= 0 && cfi < fnCnt then _sFn.ParamCnt.[cfi] else 0
+                let cPCnt = if cfi >= 0 && cfi < fnCnt then sym.Core.Fn.ParamCnt.[cfi] else 0
                 let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
                 let mutable esc = false
                 let mutable i = 0
@@ -1051,17 +1045,17 @@ let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (safeProjLef
             if checkLamP 0 then capEsc <- true
             let lfi = ast.F5.[o]
             if not capEsc && lfi >= 0 then
-                if ((ast.Aux.[o] >>> 1) &&& 1) <> 0 && hashSlice src _sFn.NameOff.[lfi] _sFn.NameLen.[lfi] 7 = varHash then
+                if ((ast.Aux.[o] >>> 1) &&& 1) <> 0 && hashSlice src sym.Core.Fn.NameOff.[lfi] sym.Core.Fn.NameLen.[lfi] 7 = varHash then
                     capEsc <- true
-                let lid = _sFn.Aux.[lfi]
-                if not capEsc && lid >= 0 && lid < SYM_LAM_META_CAP then
+                let lid = sym.Core.Fn.Aux.[lfi]
+                if not capEsc && lid >= 0 && lid < sym.Ext.LamMeta.CapStart.Length then
                     let lmo = lid
-                    let cStart = _sLamMeta.CapStart.[lmo]
-                    let cCnt = _sLamMeta.CapCnt.[lmo]
+                    let cStart = sym.Ext.LamMeta.CapStart.[lmo]
+                    let cCnt = sym.Ext.LamMeta.CapCnt.[lmo]
                     let mutable ci = 0
                     while ci < cCnt && not capEsc do
                         let co = cStart + ci
-                        if hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7 = varHash then capEsc <- true
+                        if hashSlice src sym.Ext.Cap.Off.[co] sym.Ext.Cap.Len.[co] 7 = varHash then capEsc <- true
                         ci <- ci + 1
                 elif not capEsc then
                     capEsc <- true
@@ -1246,9 +1240,6 @@ let phgMarkParamHashEscaping (pHashes: int array) (totCnt: int) (vh: int) (outMa
 let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pBorrowLets: int array) (pCnt: int) (totCnt: int) (safeProjLeft: int) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outMask: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && fnCnt >= 0 && pCnt >= 0 && pCnt <= totCnt && totCnt <= 60 && pHashes.Length >= 60 && pBorrowLets.Length >= 60 && outMask.Length >= 1)
     decreases (ast.Kind.Length - depth)
-    let _sFn = sym.Core.Fn
-    let _sCap = sym.Ext.Cap
-    let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 || (outMask.[0] = -1) then ()
     elif depth >= ast.Kind.Length then
         outMask.[0] <- -1
@@ -1276,7 +1267,7 @@ let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pBorrowLets: int
             phgCollectParamEscMask ast.F1.[o].Idx pHashes pBorrowLets pCnt totCnt 0 fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
             let isDirectCall = ck = (int CallKind.User) || ck = (int CallKind.FnLambda)
             let cfi = if isDirectCall then ast.F5.[o] else -1
-            let cPCnt = if cfi >= 0 && cfi < fnCnt then _sFn.ParamCnt.[cfi] else 0
+            let cPCnt = if cfi >= 0 && cfi < fnCnt then sym.Core.Fn.ParamCnt.[cfi] else 0
             let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
             let mutable i = 0
             while i < aCnt && (outMask.[0] <> -1) do
@@ -1416,18 +1407,18 @@ let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pBorrowLets: int
             let lfi = ast.F5.[o]
             if lfi >= 0 then
                 if totCnt > 0 && ((ast.Aux.[o] >>> 1) &&& 1) <> 0 then
-                    let nh = hashSlice src _sFn.NameOff.[lfi] _sFn.NameLen.[lfi] 7
+                    let nh = hashSlice src sym.Core.Fn.NameOff.[lfi] sym.Core.Fn.NameLen.[lfi] 7
                     phgMarkParamHashEscaping pHashes totCnt nh outMask
-                let lid = _sFn.Aux.[lfi]
-                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                let lid = sym.Core.Fn.Aux.[lfi]
+                if lid >= 0 && lid < sym.Ext.LamMeta.CapStart.Length then
                     if totCnt > 0 then
                         let lmo = lid
-                        let cStart = _sLamMeta.CapStart.[lmo]
-                        let cCnt = _sLamMeta.CapCnt.[lmo]
+                        let cStart = sym.Ext.LamMeta.CapStart.[lmo]
+                        let cCnt = sym.Ext.LamMeta.CapCnt.[lmo]
                         let mutable ci = 0
                         while ci < cCnt do
                             let co = cStart + ci
-                            let ch = hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7
+                            let ch = hashSlice src sym.Ext.Cap.Off.[co] sym.Ext.Cap.Len.[co] 7
                             phgMarkParamHashEscaping pHashes totCnt ch outMask
                             ci <- ci + 1
                 else
@@ -1765,9 +1756,6 @@ let rec phgTagNodeOwnerFn (nid: int) (ownerFi: int) (ast: AstSoA) (ex: int array
 let rec phgCollectLocalArrEscMask (nid: int) (cHashes: int array) (cLets: int array) (cK: int array) (cCnt: int) (safeProjLeft: int) (fnEscMask: int array) (fnCnt: int) (hoInfo: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outEsc: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && fnCnt >= 0 && cCnt >= 0 && cCnt <= 240 && outEsc.Length >= 5 && cHashes.Length >= cCnt && cLets.Length >= cCnt && cK.Length >= cCnt)
     decreases (ast.Kind.Length - depth)
-    let _sFn = sym.Core.Fn
-    let _sCap = sym.Ext.Cap
-    let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 || outEsc.[4] <> 0 then ()
     elif depth >= ast.Kind.Length then
         outEsc.[4] <- 1
@@ -1795,7 +1783,7 @@ let rec phgCollectLocalArrEscMask (nid: int) (cHashes: int array) (cLets: int ar
             phgCollectLocalArrEscMask ast.F1.[o].Idx cHashes cLets cK cCnt 0 fnEscMask fnCnt hoInfo src tok ast ex sym outEsc (depth + 1)
             let isDirectCall = ck = (int CallKind.User) || ck = (int CallKind.FnLambda)
             let cfi = if isDirectCall then ast.F5.[o] else -1
-            let cPCnt = if cfi >= 0 && cfi < fnCnt then _sFn.ParamCnt.[cfi] else 0
+            let cPCnt = if cfi >= 0 && cfi < fnCnt then sym.Core.Fn.ParamCnt.[cfi] else 0
             let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
             let isHoCall = ck = (int CallKind.FnIndirect) && hoInfo.Length >= 17 && hoInfo.[0] > 0
             let hoMask = if isHoCall then phgLookupHoCalleeMask ast.F1.[o].Idx hoInfo src tok ast else -1
@@ -1940,18 +1928,18 @@ let rec phgCollectLocalArrEscMask (nid: int) (cHashes: int array) (cLets: int ar
             let lfi = ast.F5.[o]
             if lfi >= 0 then
                 if cCnt > 0 && ((ast.Aux.[o] >>> 1) &&& 1) <> 0 then
-                    let nh = hashSlice src _sFn.NameOff.[lfi] _sFn.NameLen.[lfi] 7
+                    let nh = hashSlice src sym.Core.Fn.NameOff.[lfi] sym.Core.Fn.NameLen.[lfi] 7
                     phgMarkHashEscaping cHashes cCnt nh outEsc
-                let lid = _sFn.Aux.[lfi]
-                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                let lid = sym.Core.Fn.Aux.[lfi]
+                if lid >= 0 && lid < sym.Ext.LamMeta.CapStart.Length then
                     if cCnt > 0 then
                         let lmo = lid
-                        let cStart = _sLamMeta.CapStart.[lmo]
-                        let cCntL = _sLamMeta.CapCnt.[lmo]
+                        let cStart = sym.Ext.LamMeta.CapStart.[lmo]
+                        let cCntL = sym.Ext.LamMeta.CapCnt.[lmo]
                         let mutable ci = 0
                         while ci < cCntL do
                             let co = cStart + ci
-                            let ch = hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7
+                            let ch = hashSlice src sym.Ext.Cap.Off.[co] sym.Ext.Cap.Len.[co] 7
                             phgMarkHashEscaping cHashes cCnt ch outEsc
                             ci <- ci + 1
                 else
@@ -2217,7 +2205,6 @@ let rec phgCollectStackArrCands (nid: int) (stackScope: int) (src: int array) (t
 let rec phgMarkNonEscapingCallArgs (nid: int) (stackScope: int) (fnEscMask: int array) (fnCnt: int) (hoInfo: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && fnCnt >= 0)
     decreases (ast.Kind.Length - depth)
-    let _sFn = sym.Core.Fn
     if nid >= 0 && depth < ast.Kind.Length then
         let o = nid
         let allowStack = stackScope <> -2
@@ -2230,7 +2217,7 @@ let rec phgMarkNonEscapingCallArgs (nid: int) (stackScope: int) (fnEscMask: int 
             let aCnt = ast.F3.[o].Idx
             let isDirectCall = ck = (int CallKind.User) || ck = (int CallKind.FnLambda)
             let cfi = if isDirectCall then ast.F5.[o] else -1
-            let cPCnt = if cfi >= 0 && cfi < fnCnt then _sFn.ParamCnt.[cfi] else 0
+            let cPCnt = if cfi >= 0 && cfi < fnCnt then sym.Core.Fn.ParamCnt.[cfi] else 0
             let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
             let isHoCall = ck = (int CallKind.FnIndirect) && hoInfo.Length >= 17 && hoInfo.[0] > 0
             let hoMask = if isHoCall then phgLookupHoCalleeMask ast.F1.[o].Idx hoInfo src tok ast else -1
@@ -2836,8 +2823,8 @@ let phgIndexUses (graph: PhgOperandGraph) (startAst: int) (startFn: int) (astCnt
     while root < fnCnt do
         let dn = fns.DeclNode.[root]
         let flags = fns.Flags.[root]
-        if hasFnFlag flags FnFlag.Extern && root >= 0 && root < SYM_FN_CAP then
-            let block = sym.Raw.[(symSlot SymRegion.ExternCtBase) + root] - 1
+        if hasFnFlag flags FnFlag.Extern && root >= 0 && root < fns.ExternCt.Length then
+            let block = fns.ExternCt.[root] - 1
             if block >= startAst && block < astCnt then
                 phgAttach graph (-1) block (-1) (block + 1) root true ast nodes work tail
                 let mutable pi = 0
@@ -3468,7 +3455,6 @@ let reachMarkFn (fi: int) (fnCnt: int) (reachBits: int array) (qBuf: int array) 
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.projection@0239
 /// @spec-rule: rule.startup.eager-frontiers-ordered@0206, rule.entry-point.implicit-or-explicit@0206
 let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: PhgNodesSoA) (nodeBits: int array) : unit =
-    let _sFn = sym.Core.Fn
     let entryFi = st.[(stSlotIdx StateSlot.EntryFn)]
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let mutable hasCExportRoot = false
@@ -3489,7 +3475,7 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
         let qBuf : int array = Array.zeroCreate (fnCnt + 1)
         let qTail : int array = Array.zeroCreate 1
         if entryFi >= 0 then
-            reachMarkFn entryFi fnCnt reachBits qBuf qTail sym.Journal (-1) _sFn.DeclNode.[entryFi]
+            reachMarkFn entryFi fnCnt reachBits qBuf qTail sym.Journal (-1) sym.Core.Fn.DeclNode.[entryFi]
         let fileCount = if hasStartup then max 1 sym.Dir.FileCnt.[0] else 0
         let pending = Array.create (max 0 fileCount) (-1)
         let next = Array.create (if hasStartup then fnCnt else 0) (-1)
@@ -3497,15 +3483,15 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
         while eiRoot < fnCnt do
             let efo = eiRoot
             let efl = symEffFnFlags sym efo
-            let isEagerRoot = (efl &&& (int FnFlag.Eager)) <> 0 && _sFn.ParamCnt.[efo] = 0
+            let isEagerRoot = (efl &&& (int FnFlag.Eager)) <> 0 && sym.Core.Fn.ParamCnt.[efo] = 0
             let isCExportRoot = (efl &&& (int FnFlag.CExport)) <> 0
             if (isEagerRoot || isCExportRoot) && (efl &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 then
                 if isCExportRoot then
-                    reachMarkFn eiRoot fnCnt reachBits qBuf qTail sym.Journal (-1) _sFn.DeclNode.[eiRoot]
+                    reachMarkFn eiRoot fnCnt reachBits qBuf qTail sym.Journal (-1) sym.Core.Fn.DeclNode.[eiRoot]
                 elif hasStartup then
-                    let file = dirFindFileIdx sym.Dir _sFn.NameOff.[efo]
+                    let file = dirFindFileIdx sym.Dir sym.Core.Fn.NameOff.[efo]
                     if file = fileCount - 1 then
-                        reachMarkFn eiRoot fnCnt reachBits qBuf qTail sym.Journal (-1) _sFn.DeclNode.[eiRoot]
+                        reachMarkFn eiRoot fnCnt reachBits qBuf qTail sym.Journal (-1) sym.Core.Fn.DeclNode.[eiRoot]
                     elif file >= 0 && file < pending.Length && eiRoot < next.Length then
                         next.[eiRoot] <- pending.[file]
                         pending.[file] <- eiRoot
@@ -3517,10 +3503,10 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
             qHead <- qHead + 1
             let fo = fi
             let flags = symEffFnFlags sym fo
-            let dn = _sFn.DeclNode.[fo]
+            let dn = sym.Core.Fn.DeclNode.[fo]
             if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && dn >= 0 then
                 if hasStartup then
-                    let file = dirFindFileIdx sym.Dir _sFn.NameOff.[fo]
+                    let file = dirFindFileIdx sym.Dir sym.Core.Fn.NameOff.[fo]
                     if file >= 0 && file < pending.Length then
                         let mutable action = pending.[file]
                         pending.[file] <- -1
@@ -3541,7 +3527,7 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
             if (reachBits.[wi] &&& bit) = 0 then
                 if fi2 < sym.Work.FnFlags.Length then
                     sym.Work.FnFlags.[fi2] <- sym.Work.FnFlags.[fi2] ||| (int FnFlag.Unreachable)
-                let dn = _sFn.DeclNode.[fi2]
+                let dn = sym.Core.Fn.DeclNode.[fi2]
                 if dn >= 0 && dn + 1 < nodes.Ana.Reach.Length then
                     nodes.Ana.Reach.[dn + 1] <- false
                     phgBitsetClear nodeBits (dn + 1)
@@ -3877,14 +3863,12 @@ let preparePhgAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
 /// capture through `emitPackToI64` (`@__phg_box_*` / `memref.alloc`).
 /// @spec-rule: rule.memory.no-dynamic-on-heap-free@0222, rule.region.target-reachability@0167
 let phgLambdaHasHeapOrBoxedCap (sym: SymStore) (lamId: int) : bool =
-    let _sLamMeta = sym.Ext.LamMeta
-    let _sCap = sym.Ext.Cap
-    if lamId < 0 || lamId >= SYM_LAM_META_CAP || lamId >= _sLamMeta.Flags.Length || lamId >= _sLamMeta.CapStart.Length || lamId >= _sLamMeta.CapCnt.Length then false
-    elif (_sLamMeta.Flags.[lamId] &&& (int LamFlag.Escapes)) <> 0 then true
+    if lamId < 0 || lamId >= sym.Ext.LamMeta.Flags.Length || lamId >= sym.Ext.LamMeta.CapStart.Length || lamId >= sym.Ext.LamMeta.CapCnt.Length then false
+    elif (sym.Ext.LamMeta.Flags.[lamId] &&& (int LamFlag.Escapes)) <> 0 then true
     else
-        let cStart = _sLamMeta.CapStart.[lamId]
-        let cCnt = _sLamMeta.CapCnt.[lamId]
-        if cStart < 0 || cCnt <= 0 || cStart + cCnt > _sCap.Flags.Length then false
+        let cStart = sym.Ext.LamMeta.CapStart.[lamId]
+        let cCnt = sym.Ext.LamMeta.CapCnt.[lamId]
+        if cStart < 0 || cCnt <= 0 || cStart + cCnt > sym.Ext.Cap.Flags.Length then false
         else
             let mutable hit = false
             let mutable ci = 0
@@ -3892,7 +3876,7 @@ let phgLambdaHasHeapOrBoxedCap (sym: SymStore) (lamId: int) : bool =
                 invariant (0 <= ci && ci <= cCnt)
                 decreases (cCnt - ci)
                 let co = cStart + ci
-                if (_sCap.Flags.[co] &&& 1) <> 0 || phgIsBoxedElemRepTy sym (symEffCapTy sym co) then
+                if (sym.Ext.Cap.Flags.[co] &&& 1) <> 0 || phgIsBoxedElemRepTy sym (symEffCapTy sym co) then
                     hit <- true
                 ci <- ci + 1
             hit
@@ -3961,9 +3945,6 @@ let phgNodeRequiresHeapBox (niF: int) (astCnt: int) (fnCnt: int) (ast: AstSoA) (
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.borrow.no-escape@0168, rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225, rule.element-assignment.partial@0062, rule.range.step-required@0183
 /// @spec-diag: CLEF7003@0235, CLEF7027@0223
 let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
-    let _sFn = sym.Core.Fn
-    let _sDu = sym.Core.Du
-    let _sEnum = sym.Ext.Enum
     let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
     let n = astCnt + 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] <- n
@@ -3983,7 +3964,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     let previousOperands = phgCts.Operands
     phgHdr.[(phgHdrSlot PhgHdrSlot.RevId)] <- phgBeginJudgments phgCts n
     phgStartOperands phgCts previousOperands (if isSuffix then startAst else 0) ex
-    phgCts.ProofFns <- sym.Raw
+    phgCts.ProofSym <- Array.create 1 sym
     phgCts.ProofTokens <- tok
     phgCts.ProofSource <- src
     phgHdr.[(phgHdrSlot PhgHdrSlot.StrBytes)] <- st.[(stSlotIdx StateSlot.StrBytes)]
@@ -3991,8 +3972,8 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     let mutable tagDuCnt = 0
     let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
     let mutable tdi = 0
-    while tdi < duCnt && tdi < SYM_DU_FLAGS_CAP do
-        if (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + tdi] &&& (int DuFlag.TagOnly)) <> 0 then
+    while tdi < duCnt && tdi < sym.Core.Du.Flags.Length do
+        if (sym.Core.Du.Flags.[tdi] &&& (int DuFlag.TagOnly)) <> 0 then
             tagDuCnt <- tagDuCnt + 1
         tdi <- tdi + 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.TagDuCnt)] <- tagDuCnt
@@ -4098,24 +4079,24 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                 phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 1 false
             elif k = (int NodeKind.DeclEnum) then
                 let ei = ast.F4.[ao].Idx
-                if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP then
+                if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < sym.Ext.Enum.MetaWord.Length then
                     let eo = ei
-                    let meta = _sEnum.MetaWord.[eo]
+                    let meta = sym.Ext.Enum.MetaWord.[eo]
                     let cb = enumMetaCarrierBits meta
                     let isU = enumMetaIsUnsigned meta
                     let eb = enumMetaExactBits meta
                     phgNodes.Core.Type.[nid] <- nodeIndex ((int TypeRange.EnumBase) + ei)
                     phgNodes.Ana.RValid.[nid] <- true
-                    phgNodes.Ana.RMin.[nid] <- _sEnum.MinVal.[eo]
-                    phgNodes.Ana.RMax.[nid] <- _sEnum.MaxVal.[eo]
+                    phgNodes.Ana.RMin.[nid] <- sym.Ext.Enum.MinVal.[eo]
+                    phgNodes.Ana.RMax.[nid] <- sym.Ext.Enum.MaxVal.[eo]
                     let ebSafe = if eb >= 0 && eb <= 64 then eb else 0
                     phgNodes.Core.Selw.[nid] <- { phgSelwOfWidth cb isU with ExactBits = ebSafe }
                     phgNodes.Ana.Esc.[nid] <- EscapeKind.Local
                     phgNodes.Ana.Plc.[nid] <- PlacementKind.Stack
             elif k = (int NodeKind.DeclDu) then
                 let di = ast.F4.[ao].Idx
-                if di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.TagOnly)) <> 0 then
-                    let cCnt = _sDu.CaseCnt.[di]
+                if di >= 0 && di < sym.Core.Du.Flags.Length && (sym.Core.Du.Flags.[di] &&& (int DuFlag.TagOnly)) <> 0 then
+                    let cCnt = sym.Core.Du.CaseCnt.[di]
                     let hiV = if cCnt > 0 then cCnt - 1 else 0
                     let eb = phgExactBitsRange 0 hiV
                     let cb = phgNativeCarrierBits eb
@@ -4128,9 +4109,9 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                     phgNodes.Ana.Plc.[nid] <- PlacementKind.Stack
             elif isEnumTy ty then
                 let ei = ty - (int TypeRange.EnumBase)
-                if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP then
+                if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < sym.Ext.Enum.MetaWord.Length then
                     let eo = ei
-                    let meta = _sEnum.MetaWord.[eo]
+                    let meta = sym.Ext.Enum.MetaWord.[eo]
                     let cb = enumMetaCarrierBits meta
                     let isU = enumMetaIsUnsigned meta
                     let eb = enumMetaExactBits meta
@@ -4148,7 +4129,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                     phgNodes.Ana.Plc.[nid] <- PlacementKind.Stack
             elif isTagOnlyDuTy sym ty then
                 let di = ty - (int TypeRange.DuBase)
-                let cCnt = _sDu.CaseCnt.[di]
+                let cCnt = sym.Core.Du.CaseCnt.[di]
                 let hiV = if cCnt > 0 then cCnt - 1 else 0
                 let eb = phgExactBitsRange 0 hiV
                 let cb = phgNativeCarrierBits eb
@@ -4345,7 +4326,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             else
                 hasAnyArrZero <- true
                 let owner = ast.Aux.[ao] - 1
-                let decl = if owner >= 0 && owner < _sFn.Flags.Length && hasFnFlag _sFn.Flags.[owner] FnFlag.ModuleMutable then _sFn.DeclNode.[owner] else -1
+                let decl = if owner >= 0 && owner < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[owner] FnFlag.ModuleMutable then sym.Core.Fn.DeclNode.[owner] else -1
                 let globalCell = decl >= 0 && decl < astCnt && ast.F5.[decl] = ao
                 let placement = if globalCell then PlacementKind.Static else PlacementKind.Arena
                 if nid < phgNodes.Ana.Plc.Length then
@@ -4505,16 +4486,16 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                     ast.F4.[parent - 1].Idx = site && ast.F1.[parent - 1].Idx >= 0
         if kind = NodeKind.Var && ast.F4.[site].Idx = int VarKind.Local && ast.Aux.[site] > 0 && ast.Aux.[site] <= fnCnt then
             let local = ast.Aux.[site] - 1
-            let decl = _sFn.DeclNode.[local]
+            let decl = sym.Core.Fn.DeclNode.[local]
             if not alias && decl >= 0 && decl < astCnt && ast.Kind.[decl] = NodeKind.Lambda then ast.DirectCalls.[decl] <- -1
         if direct || (valueRef && not alias) || address then
             // Uninstantiated syntax also has zero-filled call slots.
             // Only the resolved use index can identify a live target.
             let fi = ast.Target.[site]
             if fi >= 0 && fi < fnCnt then
-                let dn = _sFn.DeclNode.[fi]
+                let dn = sym.Core.Fn.DeclNode.[fi]
                 if dn >= 0 && dn < astCnt && ast.DirectCalls.[dn] >= 0 then
-                    if direct && ast.Ty.[site].Idx <> int PrimType.Unknown && ast.F3.[site].Idx = _sFn.ParamCnt.[fi] then
+                    if direct && ast.Ty.[site].Idx <> int PrimType.Unknown && ast.F3.[site].Idx = sym.Core.Fn.ParamCnt.[fi] then
                         ast.DirectCalls.[dn] <- ast.DirectCalls.[dn] + 1
                     elif not (valueRef && parent > 0 && ast.Kind.[parent - 1] = NodeKind.Call &&
                               ast.F1.[parent - 1].Idx = site && ast.F4.[parent - 1].Idx = int CallKind.User &&
@@ -4739,8 +4720,8 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         let mutable fni = if isSuffix && startFn > 0 then startFn else 0
         while fni < fnCntAll do
             let fo = fni
-            let flags = _sFn.Flags.[fo]
-            let dn = _sFn.DeclNode.[fo]
+            let flags = sym.Core.Fn.Flags.[fo]
+            let dn = sym.Core.Fn.DeclNode.[fo]
             if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.GenericTmpl) && dn >= 0 && dn < astCnt then
                 let isLam = (flags >>> 3) &&& 1
                 let bN = if isLam <> 0 then ast.F3.[dn].Idx else ast.F5.[dn]
@@ -4752,9 +4733,9 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         let modValMarks : int array = Array.zeroCreate (phgBitsetWords (astCnt + 1) + 1)
         let mutable mvi = if isSuffix && startFn > 0 then startFn else 0
         while mvi < fnCntAll do
-            let mflags = _sFn.Flags.[mvi]
-            let mdn = _sFn.DeclNode.[mvi]
-            if _sFn.ParamCnt.[mvi] = 0 && not (hasFnFlag mflags FnFlag.Extern) && not (hasFnFlag mflags FnFlag.GenericTmpl) && not (hasFnFlag mflags FnFlag.Lambda) && mdn >= 0 && mdn < astCnt then
+            let mflags = sym.Core.Fn.Flags.[mvi]
+            let mdn = sym.Core.Fn.DeclNode.[mvi]
+            if sym.Core.Fn.ParamCnt.[mvi] = 0 && not (hasFnFlag mflags FnFlag.Extern) && not (hasFnFlag mflags FnFlag.GenericTmpl) && not (hasFnFlag mflags FnFlag.Lambda) && mdn >= 0 && mdn < astCnt then
                 let _ = phgMarkModuleValueDuCtors ast.F5.[mdn] ast ex sym modValMarks 0
                 ()
             mvi <- mvi + 1
@@ -4777,10 +4758,10 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         let mutable fniS = if isSuffix && startFn > 0 then startFn else 0
         while fniS < fnCntAll do
             let flagsS = symEffFnFlags sym fniS
-            let dnS = _sFn.DeclNode.[fniS]
-            if _sFn.ParamCnt.[fniS] = 0 && fniS <> entryFn && (flagsS &&& nonStaticBits) = 0 && dnS >= 0 && dnS < astCnt && (int ast.Kind.[dnS]) <> (int NodeKind.DeclDo) then
+            let dnS = sym.Core.Fn.DeclNode.[fniS]
+            if sym.Core.Fn.ParamCnt.[fniS] = 0 && fniS <> entryFn && (flagsS &&& nonStaticBits) = 0 && dnS >= 0 && dnS < astCnt && (int ast.Kind.[dnS]) <> (int NodeKind.DeclDo) then
                 let bodyS = ast.F5.[dnS]
-                let retTyS = _sFn.RetTy.[fniS]
+                let retTyS = sym.Core.Fn.RetTy.[fniS]
                 if bodyS >= 0 && bodyS < astCnt && isAnyArrTyPhg retTyS && ast.Ty.[bodyS].Idx = retTyS &&
                    (int ast.Kind.[bodyS]) = (int NodeKind.Call) && ast.F4.[bodyS].Idx = (int CallKind.ArrZero) && ast.F3.[bodyS].Idx = 1 then
                     let kValS = phgAllocConstCount bodyS src tok ast ex
@@ -4803,22 +4784,22 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         let mutable fni0 = 0
         while fni0 < fnCntAll do
             let fo = fni0
-            let flags = _sFn.Flags.[fo]
-            let dn = _sFn.DeclNode.[fo]
-            let pStart = _sFn.ParamStart.[fo]
-            let pCnt = _sFn.ParamCnt.[fo]
+            let flags = sym.Core.Fn.Flags.[fo]
+            let dn = sym.Core.Fn.DeclNode.[fo]
+            let pStart = sym.Core.Fn.ParamStart.[fo]
+            let pCnt = sym.Core.Fn.ParamCnt.[fo]
             if hasFnFlag flags FnFlag.Extern then
                 if pCnt > 60 then
                     fnEscMask.[fni0] <- -1
                 else
                     let isJsF = if hasFnFlag flags FnFlag.JsExtern || hasFnFlag flags FnFlag.JsBridge then 1 else 0
-                    let retTyE = _sFn.RetTy.[fo]
+                    let retTyE = sym.Core.Fn.RetTy.[fo]
                     let retRepE = phgRepTy sym retTyE
                     let retOptB =
                         if retRepE >= (int TypeRange.OptBase) && retRepE < (int TypeRange.ResBase) then
                             let oi = retRepE - (int TypeRange.OptBase)
-                            if oi >= 0 && (symSlot SymRegion.OptBase) + oi < sym.Raw.Length then
-                                let inner = sym.Raw.[(symSlot SymRegion.OptBase) + oi]
+                            if oi >= 0 && oi < sym.Aux.Opt.Length then
+                                let inner = sym.Aux.Opt.[oi]
                                 isAnyViewTy inner || isPassingRefTy inner
                             else false
                         else false
@@ -4854,10 +4835,10 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         while escapeWork.Count.[0] > 0 do
             let fni1 = phgTake escapeWork
             let fo = fni1
-            let flags = _sFn.Flags.[fo]
-            let dn = _sFn.DeclNode.[fo]
-            let pStart = _sFn.ParamStart.[fo]
-            let pCnt = _sFn.ParamCnt.[fo]
+            let flags = sym.Core.Fn.Flags.[fo]
+            let dn = sym.Core.Fn.DeclNode.[fo]
+            let pStart = sym.Core.Fn.ParamStart.[fo]
+            let pCnt = sym.Core.Fn.ParamCnt.[fo]
             let isLamP = hasFnFlag flags FnFlag.Lambda
             if fnEscMask.[fni1] <> -1 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 && dn < astCnt && pCnt > 0 && pCnt <= 60 then
                 let bN = if isLamP then ast.F3.[dn].Idx else ast.F5.[dn]
@@ -4905,18 +4886,16 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                     if anyArrParam && totCnt >= pCnt && totCnt <= 60 then
                         if isLamP then
                             if ((ast.Aux.[dn] >>> 1) &&& 1) <> 0 then
-                                let nh = hashSlice src _sFn.NameOff.[fo] _sFn.NameLen.[fo] 7
+                                let nh = hashSlice src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] 7
                                 phgMarkParamHashEscaping pHashes totCnt nh outMask
-                            let lid = _sFn.Aux.[fo]
-                            if lid >= 0 && lid < SYM_LAM_META_CAP then
-                                let _sLamMeta = sym.Ext.LamMeta
-                                let _sCap = sym.Ext.Cap
-                                let cStart = _sLamMeta.CapStart.[lid]
-                                let cCntL = _sLamMeta.CapCnt.[lid]
+                            let lid = sym.Core.Fn.Aux.[fo]
+                            if lid >= 0 && lid < sym.Ext.LamMeta.CapStart.Length then
+                                let cStart = sym.Ext.LamMeta.CapStart.[lid]
+                                let cCntL = sym.Ext.LamMeta.CapCnt.[lid]
                                 let mutable ciL = 0
                                 while ciL < cCntL do
                                     let co = cStart + ciL
-                                    let ch = hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7
+                                    let ch = hashSlice src sym.Ext.Cap.Off.[co] sym.Ext.Cap.Len.[co] 7
                                     phgMarkParamHashEscaping pHashes totCnt ch outMask
                                     ciL <- ciL + 1
                             else
@@ -4958,10 +4937,10 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         while freshWork.Count.[0] > 0 do
             let fiR = phgTake freshWork
             if fnRetFresh.[fiR] = 0 then
-                let flagsR = _sFn.Flags.[fiR]
-                let dnR = _sFn.DeclNode.[fiR]
-                let pCntR = _sFn.ParamCnt.[fiR]
-                let retTyR = _sFn.RetTy.[fiR]
+                let flagsR = sym.Core.Fn.Flags.[fiR]
+                let dnR = sym.Core.Fn.DeclNode.[fiR]
+                let pCntR = sym.Core.Fn.ParamCnt.[fiR]
+                let retTyR = sym.Core.Fn.RetTy.[fiR]
                 if pCntR >= 1 && fiR <> entryFn && (flagsR &&& nonFreshBits) = 0 && dnR >= 0 && dnR < astCnt && phgIsOwnedHeapCarrierTy sym retTyR then
                     let isLamR = hasFnFlag flagsR FnFlag.Lambda
                     let bNR = if isLamR then ast.F3.[dnR].Idx else ast.F5.[dnR]
@@ -4985,15 +4964,15 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         let mutable fiH = 0
         while fiH < fnCntAll do
             let flH = symEffFnFlags sym fiH
-            let dnH = _sFn.DeclNode.[fiH]
+            let dnH = sym.Core.Fn.DeclNode.[fiH]
             if (flH &&& hoNonEligible) <> 0 || fiH = entryFn || dnH < 0 || dnH >= astCnt then
                 hoAddrTaken.[fiH] <- 1
             else
                 let bNH = ast.F5.[dnH]
                 if bNH >= 0 then
                     phgTagNodeOwnerFn bNH fiH ast ex nodeOwnerFn 0
-                    let pStartH = _sFn.ParamStart.[fiH]
-                    let pCntH = _sFn.ParamCnt.[fiH]
+                    let pStartH = sym.Core.Fn.ParamStart.[fiH]
+                    let pCntH = sym.Core.Fn.ParamCnt.[fiH]
                     let limP = if pCntH < 8 then pCntH else 8
                     let mutable piH = 0
                     while piH < limP do
@@ -5053,7 +5032,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                 if cfi >= 0 && cfi < fnCntAll && hoAddrTaken.[cfi] = 0 then
                     hoSeenCalls.[cfi] <- hoSeenCalls.[cfi] + 1
                     let aCnt = ast.F3.[nidH].Idx
-                    let pCntC = _sFn.ParamCnt.[cfi]
+                    let pCntC = sym.Core.Fn.ParamCnt.[cfi]
                     if aCnt <> pCntC then
                         hoAddrTaken.[cfi] <- 1
                     else
@@ -5146,8 +5125,8 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         let mutable fni2 = 0
         while fni2 < fnCntAll do
             let fo = fni2
-            let flags = _sFn.Flags.[fo]
-            let dn = _sFn.DeclNode.[fo]
+            let flags = sym.Core.Fn.Flags.[fo]
+            let dn = sym.Core.Fn.DeclNode.[fo]
             let isLamF = hasFnFlag flags FnFlag.Lambda
             if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 && dn < astCnt then
                 let bN = if isLamF then ast.F3.[dn].Idx else ast.F5.[dn]
@@ -5188,18 +5167,16 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                                         phgMarkHashEscaping candHashes cc lph localEsc
                                 lpi <- lpi + 1
                             if ((ast.Aux.[dn] >>> 1) &&& 1) <> 0 then
-                                let nh = hashSlice src _sFn.NameOff.[fo] _sFn.NameLen.[fo] 7
+                                let nh = hashSlice src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] 7
                                 phgMarkHashEscaping candHashes cc nh localEsc
-                            let lid = _sFn.Aux.[fo]
-                            if lid >= 0 && lid < SYM_LAM_META_CAP then
-                                let _sLamMeta = sym.Ext.LamMeta
-                                let _sCap = sym.Ext.Cap
-                                let cStart = _sLamMeta.CapStart.[lid]
-                                let cCntL = _sLamMeta.CapCnt.[lid]
+                            let lid = sym.Core.Fn.Aux.[fo]
+                            if lid >= 0 && lid < sym.Ext.LamMeta.CapStart.Length then
+                                let cStart = sym.Ext.LamMeta.CapStart.[lid]
+                                let cCntL = sym.Ext.LamMeta.CapCnt.[lid]
                                 let mutable ciL = 0
                                 while ciL < cCntL do
                                     let co = cStart + ciL
-                                    let ch = hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7
+                                    let ch = hashSlice src sym.Ext.Cap.Off.[co] sym.Ext.Cap.Len.[co] 7
                                     phgMarkHashEscaping candHashes cc ch localEsc
                                     ciL <- ciL + 1
                             else
@@ -5279,7 +5256,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             phgNodes.Ana.FreshHeap.[nn] <- phgIsFreshHeapNode niF ast ex sym phgNodes 0
             let owner = ast.Owner.[niF]
             if owner >= 0 && owner < fnCnt && not ast.Erased.[niF] && phgHdr.[phgHdrSlot PhgHdrSlot.HeapSite] = 0 then
-                let dn = _sFn.DeclNode.[owner]
+                let dn = sym.Core.Fn.DeclNode.[owner]
                 if dn >= 0 && dn < astCnt && phgNodes.Ana.Reach.[dn + 1] then
                     let k = ast.Kind.[niF]
                     let ck = ast.F4.[niF].Idx

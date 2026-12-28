@@ -136,14 +136,12 @@ let sbPickFieldToks (src: int array) (tok: TokenSoA) (st: int array) (out: int a
 
 /// Token spelled like field `f` of record type `ty` (`hint` first, then a scan), or `-1`.
 let sbFieldTok (ty: int) (f: int) (hint: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
     let ri = ty - (int TypeRange.RecBase)
-    if ri < 0 || ty >= (int TypeRange.DuBase) || f < 0 || f >= _sRec.FldCnt.[ri] then -1
+    if ri < 0 || ty >= (int TypeRange.DuBase) || f < 0 || f >= sym.Core.Rec.FldCnt.[ri] then -1
     else
-        let fo = _sRec.FldStart.[ri] + f
-        let nOff = _sRecFld.NameOff.[fo]
-        let nLen = _sRecFld.NameLen.[fo]
+        let fo = sym.Core.Rec.FldStart.[ri] + f
+        let nOff = sym.Core.RecFld.NameOff.[fo]
+        let nLen = sym.Core.RecFld.NameLen.[fo]
         if hint >= 0 && tokLen tok hint = nLen && bytesEq src (tokStart tok hint) nLen src nOff nLen then hint
         else
             let tokCnt0 = st.[(stSlotIdx StateSlot.TokCnt)]
@@ -159,41 +157,41 @@ let sbFieldTok (ty: int) (f: int) (hint: int) (src: int array) (tok: TokenSoA) (
 
 /// Finds or creates the synthetic record with flag word `flags` and `fCnt` fields of type `compTy`; `Unknown` on exhaustion.
 let sbInternRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
     let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let mutable found = -1
     let mutable i = 0
-    while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
-        if gfKeyAt sym i = flags && _sRec.FldCnt.[i] = fCnt && fCnt > 0 && _sRecFld.Ty.[_sRec.FldStart.[i]] = compTy then found <- i
+    while found < 0 && i < cnt && i < sym.Core.Rec.FldCnt.Length do
+        if gfKeyAt sym i = flags && sym.Core.Rec.FldCnt.[i] = fCnt && fCnt > 0 && sym.Core.RecFld.Ty.[sym.Core.Rec.FldStart.[i]] = compTy then found <- i
         i <- i + 1
     if found >= 0 then (int TypeRange.RecBase) + found
     else
         let names : int array = Array.create SB_MAX_ENTRIES (-1)
         let picked = sbPickFieldToks src tok st names
         let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
-        if cnt < 0 || cnt >= SYM_REC_CAP || cnt >= SYM_REC_FLAGS_CAP || fCnt < 1 || fCnt > SB_MAX_ENTRIES || fldStart < 0 || fldStart + fCnt > SYM_REC_FLD_CAP then (int PrimType.Unknown)
+        if cnt < 0 || fCnt < 1 || fCnt > SB_MAX_ENTRIES || fldStart < 0 then (int PrimType.Unknown)
         else
             let ri = cnt
+            symEnsureRecCap sym (ri + 1)
+            symEnsureRecFldCap sym (fldStart + fCnt)
             st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
             st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
-            _sRec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
-            _sRec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
-            _sRec.FldStart.[ri] <- fldStart
-            _sRec.FldCnt.[ri] <- fCnt
-            _sRec.DeclNode.[ri] <- -1
-            _sRec.OwnerMod.[ri] <- 0
+            sym.Core.Rec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
+            sym.Core.Rec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
+            sym.Core.Rec.FldStart.[ri] <- fldStart
+            sym.Core.Rec.FldCnt.[ri] <- fCnt
+            sym.Core.Rec.DeclNode.[ri] <- -1
+            sym.Core.Rec.OwnerMod.[ri] <- 0
             gfStoreKey sym ri flags
-            if ri < SYM_REC_INV_CAP then sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- 0
+            sym.Core.Rec.Inv.[ri] <- 0
             let mutable f = 0
             while f < fCnt do
                 // Distinct token spellings while they last, then empty names (slots are only ever addressed by index).
                 let nt = if f < picked then names.[f] else -1
                 let fo = fldStart + f
-                _sRecFld.NameOff.[fo] <- if nt >= 0 then tokStart tok nt else 0
-                _sRecFld.NameLen.[fo] <- if nt >= 0 then tokLen tok nt else 0
-                _sRecFld.Ty.[fo] <- compTy
-                _sRecFld.Flags.[fo] <- ri
+                sym.Core.RecFld.NameOff.[fo] <- if nt >= 0 then tokStart tok nt else 0
+                sym.Core.RecFld.NameLen.[fo] <- if nt >= 0 then tokLen tok nt else 0
+                sym.Core.RecFld.Ty.[fo] <- compTy
+                sym.Core.RecFld.Flags.[fo] <- ri
                 f <- f + 1
             (int TypeRange.RecBase) + ri
 
@@ -202,7 +200,7 @@ let sbFindByFlags (flags: int) (sym: SymStore) (st: int array) : int =
     let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let mutable found = -1
     let mutable i = 0
-    while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
+    while found < 0 && i < cnt && i < sym.Core.Rec.Flags.Length do
         if gfKeyAt sym i = flags then found <- i
         i <- i + 1
     found
@@ -512,11 +510,10 @@ let sbCheckIndexRead (at: int) (idxN: int) (src: int array) (tok: TokenSoA) (ast
 
 /// True iff node `n` is an elaborated packed literal: a positional `Tuple` typed with its carrier (slot `s` at `ex.[F1 + s]`).
 let sbIsElabLit (n: int) (ast: AstSoA) (sym: SymStore) : bool =
-    let _sRec = sym.Core.Rec
     if n < 0 || (int ast.Kind.[n]) <> (int NodeKind.Tuple) then false
     else
         let ty = ast.Ty.[n].Idx
-        sbIsPackedTy sym ty && ast.F2.[n].Idx = _sRec.FldCnt.[ty - (int TypeRange.RecBase)]
+        sbIsPackedTy sym ty && ast.F2.[n].Idx = sym.Core.Rec.FldCnt.[ty - (int TypeRange.RecBase)]
 
 /// Field-name token for slot `s` of carrier `ty` (any valid token when the slot has an empty name).
 let sbSlotTok (ty: int) (s: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
@@ -526,9 +523,8 @@ let sbSlotTok (ty: int) (s: int) (src: int array) (tok: TokenSoA) (sym: SymStore
 /// Scalar expression of slot `s` of packed node `n` (type `ty`): the fused slot value of an elaborated literal,
 /// else a field read by index. `-1` when `s` is outside the carrier.
 let sbReadSlot (n: int) (s: int) (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    let _sRec = sym.Core.Rec
     let ri = ty - (int TypeRange.RecBase)
-    if s < 0 || ri < 0 || s >= _sRec.FldCnt.[ri] then -1
+    if s < 0 || ri < 0 || s >= sym.Core.Rec.FldCnt.[ri] then -1
     elif sbIsElabLit n ast sym then ex.[ast.F1.[n].Idx + s]
     else gfFieldRead n s (sbSlotTok ty s src tok sym st) (int PrimType.Float) ast st
 
@@ -569,9 +565,8 @@ let sbAccum (acc: int) (term: int) (s: int) (ty: int) (ast: AstSoA) (st: int arr
 /// Rewrites node `o` in place as the positional packed literal of carrier `ty` with slot values `vals.[0 .. n)`
 /// (`-1` = exact `0.0`). `false` when the arenas are exhausted or `n` does not match the carrier.
 let sbSetPackedLit (o: int) (ty: int) (vals: int array) (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    let _sRec = sym.Core.Rec
     let ri = ty - (int TypeRange.RecBase)
-    let fCnt = if ri >= 0 && ty < (int TypeRange.DuBase) then _sRec.FldCnt.[ri] else 0
+    let fCnt = if ri >= 0 && ty < (int TypeRange.DuBase) then sym.Core.Rec.FldCnt.[ri] else 0
     if fCnt <= 0 || fCnt > SB_MAX_ENTRIES || fCnt <> n then false
     else
         let at = gfReserveEx fCnt ex st

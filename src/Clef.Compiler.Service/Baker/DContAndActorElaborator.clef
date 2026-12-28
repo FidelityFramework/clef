@@ -399,29 +399,27 @@ let dkSetLambdaCall (o: int) (lam: int) (ast: AstSoA) (sym: SymStore) (st: int a
 
 /// Finds `DContRuntime.dcrtSite` function index in `sym`, or `-1`.
 let dkFindDcrtSiteFn (src: int array) (sym: SymStore) (st: int array) : int =
-    let _sMod = sym.Core.Mod
     let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
-    let mc = if mcRaw > 0 && mcRaw <= _sMod.NameOff.Length then mcRaw else 0
+    let mc = if mcRaw > 0 && mcRaw <= sym.Core.Mod.NameOff.Length then mcRaw else 0
     let mutable rtMod = -1
     let mutable m = 0
     while m < mc && rtMod < 0 do
         invariant (0 <= m && m <= mc)
         decreases (mc - m)
-        if bytesEqLit src _sMod.NameOff.[m] _sMod.NameLen.[m] "DContRuntime" then rtMod <- m
+        if bytesEqLit src sym.Core.Mod.NameOff.[m] sym.Core.Mod.NameLen.[m] "DContRuntime" then rtMod <- m
         m <- m + 1
     if rtMod < 0 then -1
     else
-        let _sFn = sym.Core.Fn
         let fcRaw = st.[(stSlotIdx StateSlot.FnCnt)]
-        let fc = if fcRaw > 0 && fcRaw <= _sFn.Flags.Length then fcRaw else 0
+        let fc = if fcRaw > 0 && fcRaw <= sym.Core.Fn.Flags.Length then fcRaw else 0
         let want = rtMod + 1
         let mutable found = -1
         let mutable fi = 0
         while fi < fc && found < 0 do
             invariant (0 <= fi && fi <= fc)
             decreases (fc - fi)
-            let flags = _sFn.Flags.[fi]
-            if ((flags >>> 3) &&& 1) = 0 && ((flags >>> 16) &&& 4095) = want && bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] "dcrtSite" then
+            let flags = sym.Core.Fn.Flags.[fi]
+            if ((flags >>> 3) &&& 1) = 0 && ((flags >>> 16) &&& 4095) = want && bytesEqLit src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi] "dcrtSite" then
                 found <- fi
             fi <- fi + 1
         found
@@ -599,7 +597,6 @@ let dkLowerStepSite (o: int) (a: int) (helper: int) (siteCnt: int) (siteNode: in
 /// A frame operation without a saturated helper (or exceeding `DK_SITE_CAP`) is reported (`CCS0001`, `aux = -6`)
 /// when the program is otherwise error-free.
 let bakeDContFrames (limRaw: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let _sFn = sym.Core.Fn
     let lim = if limRaw > ast.Kind.Length then ast.Kind.Length elif limRaw < 0 then 0 else limRaw
     let siteNode : int array = Array.create DK_SITE_CAP (-1)
     let siteTy : int array = Array.zeroCreate DK_SITE_CAP
@@ -654,7 +651,7 @@ let bakeDContFrames (limRaw: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         if creation >= 0 && creation < ast.Kind.Length && dkIsCaptureFreeLam step ast sym st then
                             if body >= 0 && body < ast.Kind.Length && (int ast.Kind.[body]) = (int NodeKind.Lambda) then
                                 let bfi = ast.F5.[body]
-                                if bfi >= 0 && bfi < _sFn.Flags.Length then _sFn.Flags.[bfi] <- _sFn.Flags.[bfi] ||| (int FnFlag.Erased)
+                                if bfi >= 0 && bfi < sym.Core.Fn.Flags.Length then sym.Core.Fn.Flags.[bfi] <- sym.Core.Fn.Flags.[bfi] ||| (int FnFlag.Erased)
                             let ty = ast.Ty.[o2]
                             ast.Kind.[o2] <- ast.Kind.[creation]
                             ast.F1.[o2] <- ast.F1.[creation]

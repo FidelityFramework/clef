@@ -110,7 +110,7 @@ let pkCheckDistancePath (env: RelEnvStore) (row: int array) (source: int) (targe
     if source < 0 || source >= n || target < 0 || target >= n || n > feTblCap env.RgNodeTbl ||
        m < 0 || m > feTblCap env.RgEdgeTbl || lhs = 0 || rhs = 0 ||
        nodes.NodeHash.[source] <> lhs || nodes.NodeHash.[target] <> rhs ||
-       paths.Graph <= 0 || paths.Rows.Length <> n || row.Length < PHG_PATH_HEADER ||
+       paths.Graph <= 0 || paths.Vertices <> n || paths.Rows.Length < n || row.Length < PHG_PATH_HEADER ||
        row.[0] <> paths.Graph || row.[1] <> source || row.[2] <> lhs || row.[3] <> m ||
        row.[4] <> paths.Limit || paths.Limit <= 0 || paths.Limit > PK_SAFE_SUM ||
        row.[5] <> env.Raw.[relSlot RelRegion.RelMutSeq] then -1

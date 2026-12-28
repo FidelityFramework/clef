@@ -100,11 +100,9 @@ let naFloatArrTy (sym: SymStore) : int = internArrType sym (int PrimType.Float)
 
 /// Field `f` type of record type `ty` (`Unknown` outside the record).
 let naFieldTy (sym: SymStore) (ty: int) (f: int) : int =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
     let ri = ty - (int TypeRange.RecBase)
-    if ty < (int TypeRange.RecBase) || ty >= (int TypeRange.DuBase) || f < 0 || f >= _sRec.FldCnt.[ri] then (int PrimType.Unknown)
-    else _sRecFld.Ty.[_sRec.FldStart.[ri] + f]
+    if ty < (int TypeRange.RecBase) || ty >= (int TypeRange.DuBase) || f < 0 || f >= sym.Core.Rec.FldCnt.[ri] then (int PrimType.Unknown)
+    else sym.Core.RecFld.Ty.[sym.Core.Rec.FldStart.[ri] + f]
 
 /// Axis tag (`axis` declaration node + 1) of a signal type.
 let naSigAxis (sym: SymStore) (ty: int) : int = if naIsSignalTy sym ty then gfTagA sym ty else 0
@@ -162,8 +160,6 @@ let naLoadSlots (sym: SymStore) (ty: int) (ex: int array) (roles: int array) (ax
 
 /// Finds or creates the synthetic record with flag word `flags` and field types `fTys.[0 .. n)`; `Unknown` on exhaustion.
 let naInternRec (flags: int) (fTys: int array) (n: int) (headTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
     // Array-carrying carriers store their buffers as boxed handles: request Alex's box / unbox helpers.
     let mutable bf = 0
     while bf < n && bf < fTys.Length do
@@ -172,41 +168,43 @@ let naInternRec (flags: int) (fTys: int array) (n: int) (headTok: int) (src: int
     let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let mutable found = -1
     let mutable i = 0
-    while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
-        if gfKeyAt sym i = flags && _sRec.FldCnt.[i] = n then
+    while found < 0 && i < cnt && i < sym.Core.Rec.FldCnt.Length do
+        if gfKeyAt sym i = flags && sym.Core.Rec.FldCnt.[i] = n then
             let mutable same = true
             let mutable f = 0
             while same && f < n do
-                if _sRecFld.Ty.[_sRec.FldStart.[i] + f] <> fTys.[f] then same <- false
+                if sym.Core.RecFld.Ty.[sym.Core.Rec.FldStart.[i] + f] <> fTys.[f] then same <- false
                 f <- f + 1
             if same then found <- i
         i <- i + 1
     if found >= 0 then (int TypeRange.RecBase) + found
     else
         let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
-        if cnt < 0 || cnt >= SYM_REC_CAP || cnt >= SYM_REC_FLAGS_CAP || n < 1 || n > fTys.Length || fldStart < 0 || fldStart + n > SYM_REC_FLD_CAP then (int PrimType.Unknown)
+        if cnt < 0 || n < 1 || n > fTys.Length || fldStart < 0 then (int PrimType.Unknown)
         else
             let names : int array = Array.create n (-1)
             let picked = sbPickFieldToks src tok st names
             let ri = cnt
+            symEnsureRecCap sym (ri + 1)
+            symEnsureRecFldCap sym (fldStart + n)
             st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
             st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + n
-            _sRec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
-            _sRec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
-            _sRec.FldStart.[ri] <- fldStart
-            _sRec.FldCnt.[ri] <- n
-            _sRec.DeclNode.[ri] <- -1
-            _sRec.OwnerMod.[ri] <- 0
+            sym.Core.Rec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
+            sym.Core.Rec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
+            sym.Core.Rec.FldStart.[ri] <- fldStart
+            sym.Core.Rec.FldCnt.[ri] <- n
+            sym.Core.Rec.DeclNode.[ri] <- -1
+            sym.Core.Rec.OwnerMod.[ri] <- 0
             gfStoreKey sym ri flags
-            if ri < SYM_REC_INV_CAP then sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- 0
+            sym.Core.Rec.Inv.[ri] <- 0
             let mutable f = 0
             while f < n do
                 let nt = if f < picked then names.[f] else -1
                 let fo = fldStart + f
-                _sRecFld.NameOff.[fo] <- if nt >= 0 then tokStart tok nt else 0
-                _sRecFld.NameLen.[fo] <- if nt >= 0 then tokLen tok nt else 0
-                _sRecFld.Ty.[fo] <- fTys.[f]
-                _sRecFld.Flags.[fo] <- ri
+                sym.Core.RecFld.NameOff.[fo] <- if nt >= 0 then tokStart tok nt else 0
+                sym.Core.RecFld.NameLen.[fo] <- if nt >= 0 then tokLen tok nt else 0
+                sym.Core.RecFld.Ty.[fo] <- fTys.[f]
+                sym.Core.RecFld.Flags.[fo] <- ri
                 f <- f + 1
             (int TypeRange.RecBase) + ri
 
@@ -230,7 +228,7 @@ let naTensorTy (rank: int) (roles: int array) (axes: int array) (tail: int) (ele
         let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
         let mutable found = -1
         let mutable i = 0
-        while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
+        while found < 0 && i < cnt && i < sym.Core.Rec.Flags.Length do
             let ty = (int TypeRange.RecBase) + i
             if naIsTensorTy sym ty && gfTagB sym ty = ek then
                 let at = naMetaAt sym ty ex
@@ -672,13 +670,12 @@ let naPlanIdentity (aTy: int) (plan: int array) (outRoles: int array) (outAxes: 
 
 /// The value node behind a chain of let-bound locals starting at `n`.
 let rec naValNode (n: int) (ast: AstSoA) (sym: SymStore) (st: int array) (bound: int) (depth: int) : int =
-    let _sLoc = sym.Core.Loc
     if n < 0 || depth >= bound then n
     elif (int ast.Kind.[n]) = (int NodeKind.Var) && toVarKind ast.F4.[n].Idx = VarKind.Local then
         let li = ast.F5.[n]
-        if li >= 0 && li < st.[(stSlotIdx StateSlot.LocCnt)] && _sLoc.Kind.[li] = 0 then
-            let r = _sLoc.AuxVal.[li]
-            if r > 0 && r < bound && r <> n && ast.Ty.[r].Idx = _sLoc.Ty.[li] && naIsNamedTy sym ast.Ty.[r].Idx then naValNode r ast sym st bound (depth + 1)
+        if li >= 0 && li < st.[(stSlotIdx StateSlot.LocCnt)] && sym.Core.Loc.Kind.[li] = 0 then
+            let r = sym.Core.Loc.AuxVal.[li]
+            if r > 0 && r < bound && r <> n && ast.Ty.[r].Idx = sym.Core.Loc.Ty.[li] && naIsNamedTy sym ast.Ty.[r].Idx then naValNode r ast sym st bound (depth + 1)
             else n
         else n
     else n
@@ -839,10 +836,10 @@ let naAxisDimId (g: MeasureGraphStore) (ad: int) (report: bool) (src: int array)
 /// Interned id of the reciprocal of D-vector `did`.
 let naRecipDimId (did: int) (sym: SymStore) (st: int array) : int =
     let v : int array = Array.zeroCreate SYM_DIM_STRIDE
-    let off = (symSlot SymRegion.DimBase) + did * SYM_DIM_STRIDE
+    let off = did * SYM_DIM_STRIDE
     let mutable j = 0
     while j < SYM_DIM_STRIDE do
-        v.[j] <- if did > 0 then ratExpNeg sym.Raw.[off + j] else 0
+        v.[j] <- if did > 0 && off + j < sym.Aux.Dim.Length then ratExpNeg sym.Aux.Dim.[off + j] else 0
         j <- j + 1
     internDimVec v sym st
 
@@ -2218,14 +2215,13 @@ let rec naCloneSpec (n: int) (tb: int array) (headTok: int) (ok: int array) (src
 
 /// Function id of a direct user call `o` whose callee has a row-tail tensor parameter, else `-1`.
 let naTailCallee (o: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    let _sFn = sym.Core.Fn
     if o < 0 || (int ast.Kind.[o]) <> (int NodeKind.Call) || ast.F4.[o].Idx <> (int CallKind.User) then -1
     else
         let fi = ast.F5.[o]
-        if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] || hasAnyForeignFnFlag _sFn.Flags.[fi] || hasFnFlag _sFn.Flags.[fi] FnFlag.Erased then -1
+        if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] || hasAnyForeignFnFlag sym.Core.Fn.Flags.[fi] || hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.Erased then -1
         else
-            let pStart = _sFn.ParamStart.[fi]
-            let pCnt = _sFn.ParamCnt.[fi]
+            let pStart = sym.Core.Fn.ParamStart.[fi]
+            let pCnt = sym.Core.Fn.ParamCnt.[fi]
             let mutable hit = false
             let mutable i = 0
             while not hit && i < pCnt do
@@ -2237,16 +2233,15 @@ let naTailCallee (o: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int
 /// Specializes the tail-polymorphic call `o` to function `fi` in place (see the section comment); `false` when the
 /// callee is recursive, partially applied, its body holds an unsupported form, or the arenas are exhausted.
 let naSpecializeTailCall (o: int) (fi: int) (tmp: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    let _sFn = sym.Core.Fn
-    let dn = _sFn.DeclNode.[fi]
-    let pStart = _sFn.ParamStart.[fi]
-    let pCnt = _sFn.ParamCnt.[fi]
+    let dn = sym.Core.Fn.DeclNode.[fi]
+    let pStart = sym.Core.Fn.ParamStart.[fi]
+    let pCnt = sym.Core.Fn.ParamCnt.[fi]
     let argStart = ast.F2.[o].Idx
     let argCnt = ast.F3.[o].Idx
     let body = if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then ast.F5.[dn] else -1
     let tb : int array = Array.zeroCreate NA_TB_LEN
     let headTok = tcAstTok ast o 0
-    if body < 0 || hasFnFlag _sFn.Flags.[fi] FnFlag.Rec || argCnt <> pCnt || pCnt < 1 || pCnt > tmp.Length || not (naHasTmps tmp pCnt) then false
+    if body < 0 || hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.Rec || argCnt <> pCnt || pCnt < 1 || pCnt > tmp.Length || not (naHasTmps tmp pCnt) then false
     elif naTbFromCall pStart pCnt argStart argCnt tb ast ex sym <> 0 || tb.[0] = 0 then false
     else
         let ty = ast.Ty.[o].Idx

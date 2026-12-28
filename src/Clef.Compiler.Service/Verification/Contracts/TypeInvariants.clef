@@ -35,7 +35,7 @@ open Clef.Compiler.Service.Verification.Contracts.EMatchAndAuto
 /// Return `true` iff any concrete record or DU in the current compilation unit carries a type `invariant`.
 let ccHasAnyTypeInvariant (sym: SymStore) (st: int array) : bool =
     let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
-    let recLim = if recCnt < 0 then 0 elif recCnt > SYM_REC_INV_CAP then SYM_REC_INV_CAP else recCnt
+    let recLim = if recCnt < 0 then 0 elif recCnt > sym.Core.Rec.Inv.Length then sym.Core.Rec.Inv.Length else recCnt
     let mutable found = false
     let mutable ri = 0
     while ri < recLim && not found do
@@ -44,7 +44,7 @@ let ccHasAnyTypeInvariant (sym: SymStore) (st: int array) : bool =
         if recInvBlk sym ri >= 0 then found <- true
         ri <- ri + 1
     let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
-    let duLim = if duCnt < 0 then 0 elif duCnt > SYM_DU_INV_CAP then SYM_DU_INV_CAP else duCnt
+    let duLim = if duCnt < 0 then 0 elif duCnt > sym.Core.Du.Inv.Length then sym.Core.Du.Inv.Length else duCnt
     let mutable di = 0
     while di < duLim && not found do
         invariant (0 <= di && di <= duLim)
@@ -57,79 +57,81 @@ let ccHasAnyTypeInvariant (sym: SymStore) (st: int array) : bool =
 /// Follow only the fields constructed by zero-initialization. A value layout
 /// cycle cannot justify itself. Reuse each completed child at this site.
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.unbounded@0239
-let rec ccTyIsZeroable (ty: int) (sym: SymStore) (state: int array) (work: PhgVisit) : bool =
+let rec ccTyIsZeroable (ty: int) (sym: SymStore) (state: SymIntMap) (work: SymTypeVisit) : bool =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     let _sDu = sym.Core.Du
     let _sDuCase = sym.Core.DuCase
     let _sTup = sym.Core.Tup
-    if ty < 0 || ty >= state.Length then false
-    elif state.[ty] <> 0 then state.[ty] = 2
+    if ty < 0 then false
     else
-        state.[ty] <- 1
-        let valid =
-            match classifyType ty with
-            | TypeKind.Prim ->
-                let pt = toPrimType ty
-                pt = PrimType.Int || pt = PrimType.Bool || pt = PrimType.Unit || pt = PrimType.Char || pt = PrimType.Float
-            | TypeKind.Float | TypeKind.Enum -> true
-            | TypeKind.Record ->
-                let ri = ty - (int TypeRange.RecBase)
-                let ro = ri
-                if ri >= 0 && ro < _sRec.NameOff.Length && hasRecFlag sym ri RecFlag.Struct then
-                    let fStart = _sRec.FldStart.[ro]
-                    let fCntRaw = _sRec.FldCnt.[ro]
-                    let fCnt = if fCntRaw > 0 then fCntRaw else 0
-                    let mutable ok = true
-                    let mutable i = 0
-                    while i < fCnt && ok do
-                        invariant (0 <= i && i <= fCnt)
-                        decreases (fCnt - i)
-                        let fo = fStart + i
-                        if fo >= _sRecFld.NameOff.Length || not (ccTyIsZeroable _sRecFld.Ty.[fo] sym state work) then ok <- false
-                        i <- i + 1
-                    ok
-                else false
-            | TypeKind.Tuple ->
-                let ti = ty - (int TypeRange.TupBase)
-                let toff = ti
-                if ti >= 0 && toff < _sTup.Arity.Length && toTupleKind _sTup.Kind.[toff] = TupleKind.Struct then
-                    let cnt = _sTup.Arity.[toff]
-                    let lim = if cnt < 0 then 0 else cnt
-                    let mutable ok = true
-                    let mutable i = 0
-                    while i < lim && ok do
-                        invariant (0 <= i && i <= lim)
-                        decreases (lim - i)
-                        if not (ccTyIsZeroable (phgTupElemTy sym toff i) sym state work) then ok <- false
-                        i <- i + 1
-                    ok
-                else false
-            | TypeKind.Union ->
-                let di = ty - (int TypeRange.DuBase)
-                let doo = di
-                if di >= 0 && doo < _sDu.NameOff.Length && (isTagOnlyDuTy sym ty || isStructDuTy sym ty) && _sDu.CaseCnt.[doo] > 0 then
-                    let cStart = _sDu.CaseStart.[doo]
-                    let co = cStart
-                    if co < _sDuCase.NameOff.Length then
-                        let pCnt = _sDuCase.PayCnt.[co]
-                        let pLim = if pCnt < 0 then 0 else pCnt
+        let prevS = symIntMapGet state ty
+        if prevS <> 0 then prevS = 2
+        else
+            symIntMapSet state ty 1
+            let valid =
+                match classifyType ty with
+                | TypeKind.Prim ->
+                    let pt = toPrimType ty
+                    pt = PrimType.Int || pt = PrimType.Bool || pt = PrimType.Unit || pt = PrimType.Char || pt = PrimType.Float
+                | TypeKind.Float | TypeKind.Enum -> true
+                | TypeKind.Record ->
+                    let ri = ty - (int TypeRange.RecBase)
+                    let ro = ri
+                    if ri >= 0 && ro < _sRec.NameOff.Length && hasRecFlag sym ri RecFlag.Struct then
+                        let fStart = _sRec.FldStart.[ro]
+                        let fCntRaw = _sRec.FldCnt.[ro]
+                        let fCnt = if fCntRaw > 0 then fCntRaw else 0
                         let mutable ok = true
-                        let mutable pi = 0
-                        while pi < pLim && ok do
-                            invariant (0 <= pi && pi <= pLim)
-                            decreases (pLim - pi)
-                            let pTy = phgDuCasePayloadTy sym co pi
-                            if pTy = ty || not (ccTyIsZeroable pTy sym state work) then ok <- false
-                            pi <- pi + 1
+                        let mutable i = 0
+                        while i < fCnt && ok do
+                            invariant (0 <= i && i <= fCnt)
+                            decreases (fCnt - i)
+                            let fo = fStart + i
+                            if fo >= _sRecFld.NameOff.Length || not (ccTyIsZeroable _sRecFld.Ty.[fo] sym state work) then ok <- false
+                            i <- i + 1
                         ok
                     else false
-                else false
-            | _ -> false
-        if valid then
-            state.[ty] <- 2
-            phgVisitAdd work ty
-        valid
+                | TypeKind.Tuple ->
+                    let ti = ty - (int TypeRange.TupBase)
+                    let toff = ti
+                    if ti >= 0 && toff < _sTup.Arity.Length && toTupleKind _sTup.Kind.[toff] = TupleKind.Struct then
+                        let cnt = _sTup.Arity.[toff]
+                        let lim = if cnt < 0 then 0 else cnt
+                        let mutable ok = true
+                        let mutable i = 0
+                        while i < lim && ok do
+                            invariant (0 <= i && i <= lim)
+                            decreases (lim - i)
+                            if not (ccTyIsZeroable (phgTupElemTy sym toff i) sym state work) then ok <- false
+                            i <- i + 1
+                        ok
+                    else false
+                | TypeKind.Union ->
+                    let di = ty - (int TypeRange.DuBase)
+                    let doo = di
+                    if di >= 0 && doo < _sDu.NameOff.Length && (isTagOnlyDuTy sym ty || isStructDuTy sym ty) && _sDu.CaseCnt.[doo] > 0 then
+                        let cStart = _sDu.CaseStart.[doo]
+                        let co = cStart
+                        if co < _sDuCase.NameOff.Length then
+                            let pCnt = _sDuCase.PayCnt.[co]
+                            let pLim = if pCnt < 0 then 0 else pCnt
+                            let mutable ok = true
+                            let mutable pi = 0
+                            while pi < pLim && ok do
+                                invariant (0 <= pi && pi <= pLim)
+                                decreases (pLim - pi)
+                                let pTy = phgDuCasePayloadTy sym co pi
+                                if pTy = ty || not (ccTyIsZeroable pTy sym state work) then ok <- false
+                                pi <- pi + 1
+                            ok
+                        else false
+                    else false
+                | _ -> false
+            if valid then
+                symIntMapSet state ty 2
+                symTypeVisitAdd work ty
+            valid
 
 /// Assume `inv_T` for a variable/expression AST node `targetN` of type `ty` (unless suppressed).
 /// @spec-rule: rule.invariant.type.premise-eliminate@0159
@@ -215,7 +217,7 @@ let ccAssumeFieldElimFacts (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                 feAddLo fEnv fMeta fLenH 0
             elif isEnumTy resTy then
                 let fei = resTy - (int TypeRange.EnumBase)
-                if fei >= 0 && fei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && fei < SYM_ENUM_CAP then
+                if fei >= 0 && fei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && fei < sym.Ext.Enum.NameOff.Length then
                     let fEnvB : int array = Array.zeroCreate 2
                     enumCarrierEnvelope sym fei fEnvB
                     feAddLo fEnv fMeta fKh fEnvB.[ivSlot IntervalSlot.Lo]
@@ -231,11 +233,11 @@ let ccAssumeFieldElimFacts (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                 let rTy = ast.Ty.[recvN].Idx
                 let rIdx = rTy - (int TypeRange.RecBase)
                 let fIdx = ast.F5.[o]
-                if rIdx >= 0 && rIdx < SYM_REC_FLAGS_CAP && recLayoutKindOf sym rIdx = LayoutKind.BitPacked then
+                if rIdx >= 0 && rIdx < _sRec.FldStart.Length && recLayoutKindOf sym rIdx = LayoutKind.BitPacked then
                     let ro = rIdx
                     let fStart = _sRec.FldStart.[ro]
                     let gFldIdx = fStart + fIdx
-                    if fIdx >= 0 && gFldIdx >= 0 && gFldIdx < SYM_REC_BITFLD_CAP then
+                    if fIdx >= 0 && gFldIdx >= 0 && gFldIdx < _sRecBitFld.BitWidth.Length then
                         let bfo = gFldIdx
                         let bw = _sRecBitFld.BitWidth.[bfo]
                         let bias = _sRecBitFld.Bias.[bfo]
@@ -559,14 +561,14 @@ let ccDischargeZeroInitInv (root: int) (siteN: int) (ownerNid: int) (src: int ar
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     if tcTyContainsInvariant root sym then
-        let work = phgVisitCreate sym.InvariantReach.Length
-        let state : int array = Array.zeroCreate (max 0 work.Size)
+        let work = symTypeVisitCreate 32
+        let state = symIntMapCreate 32
         if not (ccTyIsZeroable root sym state work) then
             ccReportDiagAt "CCS8483 [ContractUnsettled]: zero-initialization is not permitted for non-zeroable invariant-bearing type" tok ast siteN (int DiagKind.ProofUnsettled) sym st
         else
             let mutable next = 0
-            while next < work.Tail.[0] do
-                let ty = work.Block.[0].Words.[next]
+            while next < work.Len && next < work.Queue.Length do
+                let ty = work.Queue.[next]
                 next <- next + 1
                 let invBlk = tyDirectInvBlk sym ty
                 if invBlk >= 0 then

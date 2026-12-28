@@ -93,7 +93,7 @@ let lspCoreEmptyIndex () : LspCoreIndex =
       Src = Array.zeroCreate 1
       SrcLen = 0
       Tok = tokenSoaCreate 1
-      Sym = symStoreCreate SYM_CAP
+      Sym = symStoreCreate 0
       FilePaths = Array.zeroCreate 1
       FileUris = Array.zeroCreate 1
       FileSpans = fileSpanSoaCreate 1
@@ -178,7 +178,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                 let ast = astSoaCreate (if cLen > 16384 then cLen else 16384)
                 let ex : int array = Array.zeroCreate (max 0 (if cLen * 2 > 32768 then cLen * 2 else 32768))
                 let stk : int array = Array.zeroCreate 16384
-                let sym = symStoreCreate SYM_CAP
+                let sym = symStoreCreate 0
                 let strBuf : int array = Array.zeroCreate (if cLen > 32768 then cLen else 32768)
                 lexAll src tok st
                 parseFileEx true src tok ast ex stk st
@@ -259,7 +259,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                 let _sEnumCase = sym.Ext.EnumCase
                 let enumCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
                 let mutable iEnum = 0
-                while iEnum < enumCnt && iEnum < SYM_ENUM_CAP do
+                while iEnum < enumCnt && iEnum < _sEnum.NameOff.Length do
                     let eno = _sEnum.NameOff.[iEnum]
                     let enl = _sEnum.NameLen.[iEnum]
                     if enl > 0 then
@@ -267,7 +267,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                         let cs = _sEnum.CaseStart.[iEnum]
                         let cc = _sEnum.CaseCnt.[iEnum]
                         let mutable ci = 0
-                        while ci < cc && cs + ci < SYM_ENUM_CASE_CAP do
+                        while ci < cc && cs + ci < _sEnumCase.NameOff.Length do
                             addEntry CoreSymKind.EnumCase (-1) eno enl _sEnumCase.NameOff.[cs + ci] _sEnumCase.NameLen.[cs + ci]
                             ci <- ci + 1
                     iEnum <- iEnum + 1
@@ -430,7 +430,7 @@ let lspCoreDocAttrRow (coreIdx: LspCoreIndex) (idx: int) : int =
 /// merged with the parsed `@unlisted` / `@advanced` / `@deprecated:` / `@experimental:` tags of its doc block.
 let lspCoreDocFlags (coreIdx: LspCoreIndex) (idx: int) (tbl: DocTagTable) : int =
     let aRow = lspCoreDocAttrRow coreIdx idx
-    let attrFlags = if aRow >= 0 && aRow < SYM_DOC_ATTR_CAP then coreIdx.Sym.Ext.DocAttr.DocFlags.[aRow] else 0
+    let attrFlags = if aRow >= 0 && aRow < coreIdx.Sym.Ext.DocAttr.DocFlags.Length then coreIdx.Sym.Ext.DocAttr.DocFlags.[aRow] else 0
     attrFlags ||| docTagTableFlags tbl
 
 /// Emit completion-item discovery metadata for flags `df`: `@advanced` ranks below normal items via `sortText`,

@@ -26,20 +26,21 @@ let literal CS_MAX_TP = 8
 let literal CS_MAX_ARMS = 64
 
 prove cs_engine_budget_bounds =
-    ensure (CS_MAX_ROWS = CS_UNIV_CAP && CS_MAX_ROWS = CS_UNIV_WORDS * 64 && CS_MAX_TP = 8)
+    ensure (CS_MAX_ROWS = CS_UNIV_ROWS && CS_MAX_ROWS = CS_UNIV_WORDS * 64 && CS_MAX_TP = 8)
 
-/// Report a closed-set diagnostic into `SYM_DIAG_*` (mirroring `TypeChecker.recordTypeDiag`).
+/// Report a closed-set diagnostic into `sym.Ext.Diag` (mirroring `TypeChecker.recordTypeDiag`).
 let csRecordDiag (off: int) (len: int) (diagId: int) (sym: SymStore) (st: int array) : unit =
-    let _sDiag = sym.Ext.Diag
     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
     let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
     st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
-    if cnt >= 0 && cnt < SYM_DIAG_CAP then
-        let o = cnt
-        _sDiag.Off.[o] <- off
-        _sDiag.Len.[o] <- len
-        _sDiag.CodeId.[o] <- diagId
-        _sDiag.Aux.[o] <- 0
+    if cnt >= 0 then
+        symEnsureDiagCap sym (cnt + 1)
+        if cnt < sym.Ext.Diag.Off.Length then
+            let o = cnt
+            sym.Ext.Diag.Off.[o] <- off
+            sym.Ext.Diag.Len.[o] <- len
+            sym.Ext.Diag.CodeId.[o] <- diagId
+            sym.Ext.Diag.Aux.[o] <- 0
 
 // =========================================================================
 // Shared Container Interners & RFC 0005 Pure Helpers
@@ -54,13 +55,15 @@ let internArrType (sym: SymStore) (elemTy: int) : int =
     elif elemTy = (int PrimType.Str) then (int PrimType.StrArr)
     else
         let cnt = sym.Raw.[(symSlot SymRegion.ArrCnt)]
-        let lim = if cnt < 0 then 0 elif cnt > SYM_ARR_CAP then SYM_ARR_CAP else cnt
+        let arr = sym.Aux.Arr
+        let lim0 = if cnt < 0 then 0 elif cnt > arr.Length then arr.Length else cnt
+        let lim = if lim0 > TYPE_RANGE_STRIDE then TYPE_RANGE_STRIDE else lim0
         let mutable i = 0
         let mutable found = -1
-        while i + 4 <= lim && found < 0 do
+        while i + 4 <= lim && i + 4 <= arr.Length && found < 0 do
             invariant (0 <= i && i <= lim && -1 <= found && found < lim)
             decreases (lim - i)
-            let m = Simd.matchEq4 sym.Raw ((symSlot SymRegion.ArrBase) + i) elemTy
+            let m = Simd.matchEq4 arr i elemTy
             if m <> 0 then
                 let idx = i + Bits.ctz m
                 if idx >= 0 && idx < lim then found <- idx
@@ -68,13 +71,17 @@ let internArrType (sym: SymStore) (elemTy: int) : int =
         while i < lim && found < 0 do
             invariant (0 <= i && i <= lim && -1 <= found && found < lim)
             decreases (lim - i)
-            if sym.Raw.[(symSlot SymRegion.ArrBase) + i] = elemTy then found <- i
+            if arr.[i] = elemTy then found <- i
             i <- i + 1
-        if found >= 0 && found < SYM_ARR_CAP then (int TypeRange.ArrBase) + found
-        elif cnt >= 0 && cnt < SYM_ARR_CAP then
-            sym.Raw.[(symSlot SymRegion.ArrBase) + cnt] <- elemTy
-            sym.Raw.[(symSlot SymRegion.ArrCnt)] <- cnt + 1
-            (int TypeRange.ArrBase) + cnt
+        if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.ArrBase) + found
+        elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
+            symEnsureArrCap sym (cnt + 1)
+            let a2 = sym.Aux.Arr
+            if cnt < a2.Length then
+                a2.[cnt] <- elemTy
+                sym.Raw.[(symSlot SymRegion.ArrCnt)] <- cnt + 1
+                (int TypeRange.ArrBase) + cnt
+            else (int PrimType.Unknown)
         else
             sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <- 1
             sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <- 1
@@ -85,19 +92,25 @@ let internViewType (sym: SymStore) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.ViewBase) && r <= (int TypeRangeMax.ViewMax)))
     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
     let cnt = sym.Raw.[(symSlot SymRegion.ViewCnt)]
-    let lim = if cnt < 0 then 0 elif cnt > SYM_VIEW_CAP then SYM_VIEW_CAP else cnt
+    let arr = sym.Aux.View
+    let lim0 = if cnt < 0 then 0 elif cnt > arr.Length then arr.Length else cnt
+    let lim = if lim0 > TYPE_RANGE_STRIDE then TYPE_RANGE_STRIDE else lim0
     let mutable i = 0
     let mutable found = -1
     while i < lim && found < 0 do
         invariant (0 <= i && i <= lim && -1 <= found && found < lim)
         decreases (lim - i)
-        if sym.Raw.[(symSlot SymRegion.ViewBase) + i] = elemTy then found <- i
+        if arr.[i] = elemTy then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_VIEW_CAP then (int TypeRange.ViewBase) + found
-    elif cnt >= 0 && cnt < SYM_VIEW_CAP then
-        sym.Raw.[(symSlot SymRegion.ViewBase) + cnt] <- elemTy
-        sym.Raw.[(symSlot SymRegion.ViewCnt)] <- cnt + 1
-        (int TypeRange.ViewBase) + cnt
+    if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.ViewBase) + found
+    elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
+        symEnsureViewCap sym (cnt + 1)
+        let a2 = sym.Aux.View
+        if cnt < a2.Length then
+            a2.[cnt] <- elemTy
+            sym.Raw.[(symSlot SymRegion.ViewCnt)] <- cnt + 1
+            (int TypeRange.ViewBase) + cnt
+        else (int PrimType.Unknown)
     else
         sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <- 1
         sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <- 1
@@ -108,19 +121,25 @@ let internRoViewType (sym: SymStore) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.RoViewBase) && r <= (int TypeRangeMax.RoViewMax)))
     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
     let cnt = sym.Raw.[(symSlot SymRegion.RoViewCnt)]
-    let lim = if cnt < 0 then 0 elif cnt > SYM_ROVIEW_CAP then SYM_ROVIEW_CAP else cnt
+    let arr = sym.Aux.RoView
+    let lim0 = if cnt < 0 then 0 elif cnt > arr.Length then arr.Length else cnt
+    let lim = if lim0 > TYPE_RANGE_STRIDE then TYPE_RANGE_STRIDE else lim0
     let mutable i = 0
     let mutable found = -1
     while i < lim && found < 0 do
         invariant (0 <= i && i <= lim && -1 <= found && found < lim)
         decreases (lim - i)
-        if sym.Raw.[(symSlot SymRegion.RoViewBase) + i] = elemTy then found <- i
+        if arr.[i] = elemTy then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_ROVIEW_CAP then (int TypeRange.RoViewBase) + found
-    elif cnt >= 0 && cnt < SYM_ROVIEW_CAP then
-        sym.Raw.[(symSlot SymRegion.RoViewBase) + cnt] <- elemTy
-        sym.Raw.[(symSlot SymRegion.RoViewCnt)] <- cnt + 1
-        (int TypeRange.RoViewBase) + cnt
+    if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.RoViewBase) + found
+    elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
+        symEnsureRoViewCap sym (cnt + 1)
+        let a2 = sym.Aux.RoView
+        if cnt < a2.Length then
+            a2.[cnt] <- elemTy
+            sym.Raw.[(symSlot SymRegion.RoViewCnt)] <- cnt + 1
+            (int TypeRange.RoViewBase) + cnt
+        else (int PrimType.Unknown)
     else
         sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <- 1
         sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <- 1
@@ -131,19 +150,25 @@ let internListType (sym: SymStore) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.ListBase) && r <= (int TypeRangeMax.ListMax)))
     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 1
     let cnt = sym.Raw.[(symSlot SymRegion.ListCnt)]
-    let lim = if cnt < 0 then 0 elif cnt > SYM_LIST_CAP then SYM_LIST_CAP else cnt
+    let arr = sym.Aux.List
+    let lim0 = if cnt < 0 then 0 elif cnt > arr.Length then arr.Length else cnt
+    let lim = if lim0 > TYPE_RANGE_STRIDE then TYPE_RANGE_STRIDE else lim0
     let mutable i = 0
     let mutable found = -1
     while i < lim && found < 0 do
         invariant (0 <= i && i <= lim && -1 <= found && found < lim)
         decreases (lim - i)
-        if sym.Raw.[(symSlot SymRegion.ListBase) + i] = elemTy then found <- i
+        if arr.[i] = elemTy then found <- i
         i <- i + 1
-    if found >= 0 && found < SYM_LIST_CAP then (int TypeRange.ListBase) + found
-    elif cnt >= 0 && cnt < SYM_LIST_CAP then
-        sym.Raw.[(symSlot SymRegion.ListBase) + cnt] <- elemTy
-        sym.Raw.[(symSlot SymRegion.ListCnt)] <- cnt + 1
-        (int TypeRange.ListBase) + cnt
+    if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.ListBase) + found
+    elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
+        symEnsureListCap sym (cnt + 1)
+        let a2 = sym.Aux.List
+        if cnt < a2.Length then
+            a2.[cnt] <- elemTy
+            sym.Raw.[(symSlot SymRegion.ListCnt)] <- cnt + 1
+            (int TypeRange.ListBase) + cnt
+        else (int PrimType.Unknown)
     else
         sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <- 1
         sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <- 1
@@ -152,11 +177,14 @@ let internListType (sym: SymStore) (elemTy: int) : int =
 /// True iff `ty` is an unresolved empty array `array<TY_UNKNOWN>` or empty list `list<TY_UNKNOWN>`.
 let isUnresolvedEmptyContainer (ty: int) (sym: SymStore) : bool =
     if ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-        sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] = (int PrimType.Unknown)
+        let idx = ty - (int TypeRange.ArrBase)
+        idx >= 0 && idx < sym.Aux.Arr.Length && sym.Aux.Arr.[idx] = (int PrimType.Unknown)
     elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
-        sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))] = (int PrimType.Unknown)
+        let idx = ty - (int TypeRange.ListBase)
+        idx >= 0 && idx < sym.Aux.List.Length && sym.Aux.List.[idx] = (int PrimType.Unknown)
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] = (int PrimType.Unknown)
+        let idx = ty - (int TypeRange.OptBase)
+        idx >= 0 && idx < sym.Aux.Opt.Length && sym.Aux.Opt.[idx] = (int PrimType.Unknown)
     else false
 
 /// Normalize octet containers to their canonical `int` container equivalents strictly for closed-set equality checks.

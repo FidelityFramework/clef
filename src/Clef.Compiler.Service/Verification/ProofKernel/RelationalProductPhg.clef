@@ -360,9 +360,9 @@ let pkTyIsMutContainer (sym: SymStore) (ty: int) : bool =
 let pkArrHasScalarElem (sym: SymStore) (ty: int) : bool =
     if ty = (int PrimType.IntArr) || ty = (int PrimType.OctetArr) || ty = (int PrimType.StrArr) then true
     elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-        let idx = (symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))
-        if idx >= 0 && idx < sym.Raw.Length then
-            not (pkTyIsMutContainer sym sym.Raw.[idx])
+        let idx = ty - (int TypeRange.ArrBase)
+        if idx >= 0 && idx < sym.Aux.Arr.Length then
+            not (pkTyIsMutContainer sym sym.Aux.Arr.[idx])
         else false
     else false
 
@@ -506,7 +506,7 @@ let rec pkAddAliasRoots (targetH: int) (exprN: int) (src: int array) (tok: Token
                             gi <- gi + 1
                     if ck = (int CallKind.FnLambda) then
                         let lamId = sym.Core.Fn.Aux.[cfi]
-                        if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                        if lamId >= 0 && lamId < sym.Ext.LamMeta.CapStart.Length then
                             let capStart = sym.Ext.LamMeta.CapStart.[lamId]
                             let capCnt = sym.Ext.LamMeta.CapCnt.[lamId]
                             let mutable ci = 0
@@ -666,7 +666,7 @@ let rec pkCollectRoots (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                             pkCollectExprGlobals cBody src tok ast ex sym outRoots outCnt tCnt (pkCtRoots ()) (Array.zeroCreate 1) 0
                         if ck = (int CallKind.FnLambda) then
                             let lamId = sym.Core.Fn.Aux.[cfi]
-                            if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                            if lamId >= 0 && lamId < sym.Ext.LamMeta.CapStart.Length then
                                 let capStart = sym.Ext.LamMeta.CapStart.[lamId]
                                 let capCnt = sym.Ext.LamMeta.CapCnt.[lamId]
                                 let mutable ci = 0
@@ -754,7 +754,7 @@ let pkTransferCallAliases (aStart: int) (pStart: int) (pCnt: int) (src: int arra
 ///   2. capture <-> capture (when two captured outer variables alias in caller), and
 ///   3. capture <-> global (when a captured outer variable aliases any module global).
 let pkTransferCaptureAliases (lamId: int) (aStart: int) (pStart: int) (pCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: PkStorage array) (tCnt: int array) (cTArr: PkStorage array) (cTCnt: int array) : unit =
-    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+    if lamId >= 0 && lamId < sym.Ext.LamMeta.CapStart.Length then
         let _sLamMeta = sym.Ext.LamMeta
         let _sCap = sym.Ext.Cap
         let capStart = _sLamMeta.CapStart.[lamId]
@@ -998,7 +998,7 @@ let pkApplyCalleeAliasEffects (cfi: int) (lamId: int) (aStart: int) (aCnt: int) 
                 if argN >= 0 && pkTyIsMutContainer sym ast.Ty.[argN].Idx then
                     pkCollectRoots argN src tok ast ex sym mRoots mCnt tCnt 0
                 ai <- ai + 1
-            if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+            if lamId >= 0 && lamId < sym.Ext.LamMeta.CapStart.Length then
                 let capStart = sym.Ext.LamMeta.CapStart.[lamId]
                 let capCnt = sym.Ext.LamMeta.CapCnt.[lamId]
                 let mutable ci = 0
@@ -1431,7 +1431,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                     pkTransferCallAliases aStart cpStart cpCnt src tok ast ex sym tArr tCnt cTArr cTCnt
                     // For nested functions / closures (`CK_FN_LAMBDA`), also forward tainted captured outer variables!
                     let lamId = if ast.F4.[o].Idx = (int CallKind.FnLambda) then _sFn.Aux.[cfo] else -1
-                    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                    if lamId >= 0 && lamId < sym.Ext.LamMeta.CapStart.Length then
                         let mo = lamId
                         let capStart = _sLamMeta.CapStart.[mo]
                         let capCnt = _sLamMeta.CapCnt.[mo]
@@ -1465,7 +1465,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                         if not (pkTaintMutatedDst argN src tok ast ex tArr tCnt 0) then
                                             v <- (int ProofOutcome.Unsettled)
                                 bi <- bi + 1
-                            if v = (int ProofOutcome.Proved) && lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                            if v = (int ProofOutcome.Proved) && lamId >= 0 && lamId < sym.Ext.LamMeta.CapStart.Length then
                                 let mo = lamId
                                 let capStart = _sLamMeta.CapStart.[mo]
                                 let capCnt = _sLamMeta.CapCnt.[mo]
@@ -1582,7 +1582,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                 giInR <- giInR + 1
                             pkTransferCallAliases aStart rpStart rpCnt src tok ast ex sym tArr tCnt rTArr rTCnt
                             let lamIdR = _sFn.Aux.[rfo]
-                            if (_sFn.Flags.[rfo] &&& (int FnFlag.Lambda)) <> 0 && lamIdR >= 0 && lamIdR < SYM_LAM_META_CAP then
+                            if (_sFn.Flags.[rfo] &&& (int FnFlag.Lambda)) <> 0 && lamIdR >= 0 && lamIdR < sym.Ext.LamMeta.CapStart.Length then
                                 let moR = lamIdR
                                 let cStartR = _sLamMeta.CapStart.[moR]
                                 let cCntR = _sLamMeta.CapCnt.[moR]
@@ -1613,7 +1613,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                                     if not (pkTaintMutatedDst argN src tok ast ex tArr tCnt 0) then
                                                         v <- (int ProofOutcome.Unsettled)
                                             rbi <- rbi + 1
-                                        if v = (int ProofOutcome.Proved) && (_sFn.Flags.[rfo] &&& (int FnFlag.Lambda)) <> 0 && lamIdR >= 0 && lamIdR < SYM_LAM_META_CAP then
+                                        if v = (int ProofOutcome.Proved) && (_sFn.Flags.[rfo] &&& (int FnFlag.Lambda)) <> 0 && lamIdR >= 0 && lamIdR < sym.Ext.LamMeta.CapStart.Length then
                                             let moR = lamIdR
                                             let cStartR = _sLamMeta.CapStart.[moR]
                                             let cCntR = _sLamMeta.CapCnt.[moR]
@@ -1669,7 +1669,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             let lTCnt : int array = Array.zeroCreate 4
             lTCnt.[0] <- 0
             lTCnt.[1] <- 0
-            if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+            if lamId >= 0 && lamId < sym.Ext.LamMeta.CapStart.Length then
                 let mo = lamId
                 let capStart = _sLamMeta.CapStart.[mo]
                 let capCnt = _sLamMeta.CapCnt.[mo]

@@ -1026,23 +1026,23 @@ type DiagTableSoA : struct(alignment = CacheLine) = {
     Off : View<SourceOffset>
     Len : View<SourceOffset>
     Id  : View<SmallCount>
-    Aux : View<NodeIndex>
+    Aux : View<int>
 } invariant (
     Len.Length = Off.Length && Id.Length = Off.Length && Aux.Length = Off.Length &&
     View.disjoint Off Len && View.disjoint Off Id && View.disjoint Off Aux &&
     View.disjoint Len Id && View.disjoint Len Aux && View.disjoint Id Aux
 )
 
-let literal DIAG_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 2 - 8
+let literal DIAG_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 3 - 8
 
 let diagTableSoaCreate (cap: int) : DiagTableSoA =
     require (cap <= DIAG_MAX_ROWS)
     let n = if cap > 0 then cap else 1
-    let ar = Arena.create ((n + 8) * 2 + 32)
+    let ar = Arena.create ((n + 8) * 3 + 32)
     let c0 : View<SourceOffset> = Arena.alloc ar n
     let c1 : View<SourceOffset> = Arena.alloc ar n
     let c2 : View<SmallCount> = Arena.alloc ar n
-    let c3 : View<NodeIndex> = Arena.alloc ar n
+    let c3 : View<int> = Arena.alloc ar n
     { Off = c0; Len = c1; Id = c2; Aux = c3 }
 
 /// Frontend diagnostics may precede their PHG row. Claim an unkeyed
@@ -1066,7 +1066,7 @@ let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (key: int) (key
             diags.Off.[c] <- sourceOffset safeOff
             diags.Len.[c] <- sourceOffset safeLen
             diags.Id.[c] <- smallCount diagId
-            diags.Aux.[c] <- nodeIndex aux
+            diags.Aux.[c] <- aux
             keys.[c] <- key
             cntRef.[0] <- c + 1
 
@@ -1074,7 +1074,6 @@ let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (key: int) (key
 /// vectorized PHG obligations (`phgObs`), and PHG contracts (`phgCts`) into `DiagTableSoA`.
 /// @spec-rule: rule.disposition.rejected-is-diagnosed@0010, rule.party.violation-is-diagnosed@0002, rule.severity.requirement-is-error@0004, rule.behavior.undefined.diagnosed@0005, rule.enforcement.static.falsifiable.rejected@0013
 let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (diags: DiagTableSoA) (cap: int) : int =
-    let _sDiag = sym.Ext.Diag
     let cntRef : int array = Array.zeroCreate 1
     let keys : int array = Array.zeroCreate (max 0 (min cap diags.Off.Length))
     // 1. Lex / parse error (upper bits of ST_PARSE_ERR_CODE carry expected TK_* when DIAG_SYNTAX_EXPECT)
@@ -1098,12 +1097,12 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
     // 2. Recorded type / obligation / access / foreign / boundary diagnostics (filtered by file-scoped `#nowarn` for warnings only)
     let dCnt = st.[(stSlotIdx StateSlot.DiagCnt)]
     let mutable di = 0
-    while di < dCnt && di < SYM_DIAG_CAP do
+    while di < dCnt && di < sym.Ext.Diag.Off.Length do
         let o = di
-        let offD = _sDiag.Off.[o]
-        let cidD = _sDiag.CodeId.[o]
+        let offD = sym.Ext.Diag.Off.[o]
+        let cidD = sym.Ext.Diag.CodeId.[o]
         if not (diagIsWarning cidD && dirIsWarningSuppressed sym.Dir offD cidD) then
-            diagPushDedup offD _sDiag.Len.[o] cidD _sDiag.Aux.[o] 0 keys diags cntRef cap
+            diagPushDedup offD sym.Ext.Diag.Len.[o] cidD sym.Ext.Diag.Aux.[o] 0 keys diags cntRef cap
         di <- di + 1
     // 3. Vectorized PHG violated obligations (`OB_ST_VIOLATED`)
     let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
@@ -1199,7 +1198,6 @@ let diagJudgmentGroup (ast: AstSoA) (cts: PhgCtsSoA) (row: int) : int =
 /// @spec-rule: rule.saturation.evidence@0239, rule.saturation.projection@0239
 /// @spec-rule: rule.standing.exactly-one@0009, rule.proof-view.single-authority-six-states@0209
 let diagComputeAnalysisStats (ast: AstSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (sym: SymStore) (st: int array) (outStats: int array) : unit =
-    let _sFn = sym.Core.Fn
     let mutable k = 0
     while k < 16 do
         outStats.[k] <- 0
@@ -1327,7 +1325,7 @@ let diagComputeAnalysisStats (ast: AstSoA) (phgHdr: int array) (phgObs: PhgObsSo
     outStats.[8] <- fnCnt
     let mutable fi = 0
     while fi < fnCnt do
-        let flags = _sFn.Flags.[fi]
+        let flags = sym.Core.Fn.Flags.[fi]
         if (flags &&& (int FnFlag.GradeZero)) <> 0 then outStats.[9] <- outStats.[9] + 1
         if (flags &&& (int FnFlag.JsExtern)) <> 0 then outStats.[10] <- outStats.[10] + 1
         elif (flags &&& (int FnFlag.Extern)) <> 0 then outStats.[11] <- outStats.[11] + 1
@@ -1408,11 +1406,6 @@ let diagEditDist2 (src: int array) (aOff: int) (aLen: int) (bOff: int) (bLen: in
 
 /// Scan flat symbol tables for closest typo match (distance 1..2). Writes `[bestOff, bestLen]` to `outSpan`.
 let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int) (len: int) (diagId: int) (outSpan: int array) : bool =
-    let _sConst = sym.Core.Const
-    let _sFn = sym.Core.Fn
-    let _sRec = sym.Core.Rec
-    let _sRecFld = sym.Core.RecFld
-    let _sDu = sym.Core.Du
     outSpan.[0] <- -1
     outSpan.[1] <- 0
     if not (diagIsCleanIdent src off len) || len < 2 then false
@@ -1427,10 +1420,10 @@ let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int
             let mutable fi = 0
             while fi < fnCnt do
                 let fo = fi
-                let flags = _sFn.Flags.[fo]
+                let flags = sym.Core.Fn.Flags.[fo]
                 if (flags &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda) ||| (int FnFlag.LocalErased))) = 0 then
-                    let cOff = _sFn.NameOff.[fo]
-                    let cLen = _sFn.NameLen.[fo]
+                    let cOff = sym.Core.Fn.NameOff.[fo]
+                    let cLen = sym.Core.Fn.NameLen.[fo]
                     if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
                         let d = diagEditDist2 src off len cOff cLen prevRow curRow
                         if d > 0 && d < bestDist then
@@ -1442,8 +1435,8 @@ let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int
             let mutable ci = 0
             while ci < cCnt do
                 let co = ci
-                let cOff = _sConst.NameOff.[co]
-                let cLen = _sConst.NameLen.[co]
+                let cOff = sym.Core.Const.NameOff.[co]
+                let cLen = sym.Core.Const.NameLen.[co]
                 if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
                     let d = diagEditDist2 src off len cOff cLen prevRow curRow
                     if d > 0 && d < bestDist then
@@ -1456,8 +1449,8 @@ let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int
             let mutable ri = 0
             while ri < recCnt do
                 let ro = ri
-                let cOff = _sRec.NameOff.[ro]
-                let cLen = _sRec.NameLen.[ro]
+                let cOff = sym.Core.Rec.NameOff.[ro]
+                let cLen = sym.Core.Rec.NameLen.[ro]
                 if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
                     let d = diagEditDist2 src off len cOff cLen prevRow curRow
                     if d > 0 && d < bestDist then
@@ -1469,8 +1462,8 @@ let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int
             let mutable di = 0
             while di < duCnt do
                 let duO = di
-                let cOff = _sDu.NameOff.[duO]
-                let cLen = _sDu.NameLen.[duO]
+                let cOff = sym.Core.Du.NameOff.[duO]
+                let cLen = sym.Core.Du.NameLen.[duO]
                 if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
                     let d = diagEditDist2 src off len cOff cLen prevRow curRow
                     if d > 0 && d < bestDist then
@@ -1483,8 +1476,8 @@ let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int
             let mutable fi = 0
             while fi < fldCnt do
                 let fo = fi
-                let cOff = _sRecFld.NameOff.[fo]
-                let cLen = _sRecFld.NameLen.[fo]
+                let cOff = sym.Core.RecFld.NameOff.[fo]
+                let cLen = sym.Core.RecFld.NameLen.[fo]
                 if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
                     let d = diagEditDist2 src off len cOff cLen prevRow curRow
                     if d > 0 && d < bestDist then
@@ -1572,8 +1565,8 @@ let diagFormatRichMessageEx (src: int array) (sym: SymStore) (off: int) (len: in
             diagMissingCase src types.NameOff.[owner] types.NameLen.[owner] cases.NameOff.[aux] cases.NameLen.[aux]
         else diagMessageStr diagId aux
     elif diagId = (int DiagKind.TypeMismatch) && aux > 0 then
-        let expTy = aux >>> 16
-        let actTy = aux &&& 65535
+        let expTy = aux >>> 31
+        let actTy = aux &&& 2147483647
         if expTy > 0 && actTy > 0 then
             let mbuf : int array = Array.zeroCreate 512
             let mpos : int array = Array.zeroCreate 1
@@ -1728,7 +1721,7 @@ let diagRenderCli (src: int array) (sym: SymStore) (st: int array) (filePaths: s
         let off = diags.Off.[i].Pos
         let len = diags.Len.[i].Pos
         let cid = diags.Id.[i].N
-        let aux = diags.Aux.[i].Idx
+        let aux = diags.Aux.[i]
         let fIdx = if fileCnt > 0 then diagFindFileIdx off fileSpans fileCnt else 0
         let fStart = if fileCnt > 0 then fileSpans.Start.[fIdx].Pos else 0
         let fEnd = if fileCnt > 0 then fileSpans.End.[fIdx].Pos else src.Length
@@ -1945,7 +1938,7 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
         let off = diags.Off.[i].Pos
         let len = diags.Len.[i].Pos
         let cid = diags.Id.[i].N
-        let aux = diags.Aux.[i].Idx
+        let aux = diags.Aux.[i]
         let fIdx = if fileCnt > 0 then diagFindFileIdx off fileSpans fileCnt else 0
         let fStart = if fileCnt > 0 then fileSpans.Start.[fIdx].Pos else 0
         let fEnd = if fileCnt > 0 then fileSpans.End.[fIdx].Pos else src.Length

@@ -28,7 +28,7 @@ prove uom_dim_cancel_inverse =
     ensure (for a in -4 .. 4 -> (for b in -4 .. 4 -> ((a + b) - b) = a))
 
 prove uom_float_tag_range_valid =
-    ensure ((int PrimType.Float) = (int TypeRange.FloatDimBase) && (int TypeRange.FloatDimBase) + SYM_DIM_CAP <= (int TypeRangeMax.FloatDimMax))
+    ensure ((int PrimType.Float) = (int TypeRange.FloatDimBase) && (int TypeRange.FloatDimBase) + TYPE_RANGE_STRIDE - 1 = (int TypeRangeMax.FloatDimMax))
 
 /// @spec-rule: rule.numeric.no-width-named-type@0024, rule.numeric.width-not-in-type@0024
 let isWidthNamedType (src: int array) (tok: TokenSoA) (nt: int) : bool =
@@ -42,7 +42,7 @@ let isWidthNamedType (src: int array) (tok: TokenSoA) (nt: int) : bool =
 
 let internDimVec (vec: int array) (sym: SymStore) (st: int array) : int =
     require (vec.Length >= SYM_DIM_STRIDE)
-    ensure fun r -> 0 <= r && r < SYM_DIM_CAP
+    ensure fun r -> 0 <= r
     let mutable allZero = true
     let mutable z = 0
     while z < SYM_DIM_STRIDE do
@@ -53,39 +53,47 @@ let internDimVec (vec: int array) (sym: SymStore) (st: int array) : int =
     if allZero then 0
     else
         let cnt = st.[(stSlotIdx StateSlot.DimCnt)]
-        let lim = if cnt < 0 then 0 elif cnt >= SYM_DIM_CAP then SYM_DIM_CAP - 1 else cnt
+        let dimArr0 = sym.Aux.Dim
+        let maxStored = if dimArr0.Length >= SYM_DIM_STRIDE then dimArr0.Length / SYM_DIM_STRIDE - 1 else 0
+        let lim =
+            if cnt <= 0 then 0
+            elif maxStored <= 0 then 0
+            elif cnt > maxStored then maxStored
+            else cnt
         let mutable found = -1
         let mutable di = 1
-        while di <= lim && found < 0 do
-            invariant (1 <= di && di <= lim + 1 && -1 <= found && found <= lim)
-            decreases (lim + 1 - di)
-            let baseOff = (symSlot SymRegion.DimBase) + di * SYM_DIM_STRIDE
-            let mutable eq = true
-            let mutable j = 0
-            while j < SYM_DIM_STRIDE && eq do
-                invariant (0 <= j && j <= SYM_DIM_STRIDE)
-                decreases (SYM_DIM_STRIDE - j)
-                if sym.Raw.[baseOff + j] <> vec.[j] then eq <- false
-                j <- j + 1
-            if eq then found <- di
-            di <- di + 1
-        if found >= 0 && found < SYM_DIM_CAP then found
-        elif cnt >= 0 && cnt + 1 < SYM_DIM_CAP then
+        if lim >= 0 && lim < dimArr0.Length then
+            let lim1 = lim + 1
+            while di < lim1 && found < 0 do
+                invariant (1 <= di && di <= lim1 && -1 <= found && found < lim1)
+                decreases (lim1 - di)
+                let baseOff = di * SYM_DIM_STRIDE
+                let mutable eq = true
+                let mutable j = 0
+                while j < SYM_DIM_STRIDE && eq do
+                    invariant (0 <= j && j <= SYM_DIM_STRIDE)
+                    decreases (SYM_DIM_STRIDE - j)
+                    if dimArr0.[baseOff + j] <> vec.[j] then eq <- false
+                    j <- j + 1
+                if eq then found <- di
+                di <- di + 1
+        if found >= 0 then found
+        elif cnt >= 0 && cnt + 1 < TYPE_RANGE_STRIDE then
             let nid = cnt + 1
+            symEnsureDimCap sym (nid + 1)
+            let dimArr = sym.Aux.Dim
             st.[(stSlotIdx StateSlot.DimCnt)] <- nid
-            let baseOff = (symSlot SymRegion.DimBase) + nid * SYM_DIM_STRIDE
+            let baseOff = nid * SYM_DIM_STRIDE
             let mutable j = 0
             while j < SYM_DIM_STRIDE do
                 invariant (0 <= j && j <= SYM_DIM_STRIDE)
                 decreases (SYM_DIM_STRIDE - j)
-                sym.Raw.[baseOff + j] <- vec.[j]
+                dimArr.[baseOff + j] <- vec.[j]
                 j <- j + 1
             nid
-        else
-            csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
-            0
+        else 0
 
-// ---- RFC 0011 measure registry (`SymRegion.MeasBase`, 4 ints per entry) ----------------
+// ---- RFC 0011 measure registry (`sym.Aux.Meas`, 4 ints per entry) ----------------
 // [nameOff; nameLen; interned M-vector id; kind]. Generator `j` owns M-vector slot `j`, which is
 // also generator `j` of the per-file `MeasureGraphStore` replayed in the same declaration order.
 prove registry_matches_graph_measure_width =
@@ -183,12 +191,13 @@ let ratExpMulPacked (a: int) (b: int) : int =
 
 let findRegistryEntry (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) (wantDim: bool) : int =
     let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
+    let measArr = sym.Aux.Meas
     let mutable i = 0
     let mutable found = -1
     while i < cnt && found < 0 do
-        let mo = (symSlot SymRegion.MeasBase) + i * 4
-        let isDim = sym.Raw.[mo + 3] = MEAS_KIND_DIM
-        if isDim = wantDim && bytesEq src sym.Raw.[mo] sym.Raw.[mo + 1] src ns nl then found <- i
+        let mo = i * 4
+        let isDim = measArr.[mo + 3] = MEAS_KIND_DIM
+        if isDim = wantDim && bytesEq src measArr.[mo] measArr.[mo + 1] src ns nl then found <- i
         i <- i + 1
     found
 
@@ -201,22 +210,25 @@ let findDimensionName (src: int array) (sym: SymStore) (st: int array) (ns: int)
 /// Number of measure generators registered so far (the next free M-vector slot).
 let measureGenCount (sym: SymStore) (st: int array) : int =
     let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
+    let measArr = sym.Aux.Meas
     let mutable n = 0
     let mutable i = 0
     while i < cnt do
-        if sym.Raw.[(symSlot SymRegion.MeasBase) + i * 4 + 3] = MEAS_KIND_GEN then n <- n + 1
+        if measArr.[i * 4 + 3] = MEAS_KIND_GEN then n <- n + 1
         i <- i + 1
     n
 
 let addRegistryEntry (sym: SymStore) (st: int array) (ns: int) (nl: int) (dimId: int) (kind: int) : bool =
     let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
-    if cnt < 0 || cnt >= SYM_MEAS_CAP then false
+    if cnt < 0 then false
     else
-        let mo = (symSlot SymRegion.MeasBase) + cnt * 4
-        sym.Raw.[mo] <- ns
-        sym.Raw.[mo + 1] <- nl
-        sym.Raw.[mo + 2] <- dimId
-        sym.Raw.[mo + 3] <- kind
+        symEnsureMeasCap sym (cnt + 1)
+        let measArr = sym.Aux.Meas
+        let mo = cnt * 4
+        measArr.[mo] <- ns
+        measArr.[mo + 1] <- nl
+        measArr.[mo + 2] <- dimId
+        measArr.[mo + 3] <- kind
         st.[(stSlotIdx StateSlot.MeasCnt)] <- cnt + 1
         true
 
@@ -387,12 +399,13 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
             sign <- 1
             let binding = lookupTypeSub src sym (tokStart tok ti) (tokLen tok ti)
             let dim = if isFloatTy binding then binding - (int TypeRange.FloatDimBase) elif isIntDimType binding then binding - (int TypeRange.IntDimBase) else -1
-            if dim < 0 || dim >= SYM_DIM_CAP then info.[MSP_FLAGS] <- info.[MSP_FLAGS] ||| MSP_FLAG_VAR
+            let dimArr = sym.Aux.Dim
+            if dim < 0 || dim * SYM_DIM_STRIDE + SYM_DIM_STRIDE > dimArr.Length then info.[MSP_FLAGS] <- info.[MSP_FLAGS] ||| MSP_FLAG_VAR
             elif dim > 0 then
-                let off = (symSlot SymRegion.DimBase) + dim * SYM_DIM_STRIDE
+                let off = dim * SYM_DIM_STRIDE
                 let mutable j = 0
                 while j < SYM_DIM_STRIDE do
-                    vec.[j] <- ratExpAdd vec.[j] (ratExpMulPacked sym.Raw.[off + j] powers.[i]) 1
+                    vec.[j] <- ratExpAdd vec.[j] (ratExpMulPacked dimArr.[off + j] powers.[i]) 1
                     j <- j + 1
             readSpanExponentRat mStart mCnt i src tok rExp
             if rExp.[1] = 0 then markBad MSP_FLAG_ZERO_DEN ti
@@ -417,13 +430,14 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
                 let nl = tokLen tok ti
                 let mi = findMeasure src sym st ns nl
                 if mi >= 0 then
-                    let mDim = sym.Raw.[(symSlot SymRegion.MeasBase) + mi * 4 + 2]
+                    let mDim = sym.Aux.Meas.[mi * 4 + 2]
                     if mDim < 0 then markBad MSP_FLAG_DEFERRED ti
                     elif mDim > 0 then
-                        let dOff = (symSlot SymRegion.DimBase) + mDim * SYM_DIM_STRIDE
+                        let dimArr2 = sym.Aux.Dim
+                        let dOff = mDim * SYM_DIM_STRIDE
                         let mutable j = 0
                         while j < SYM_DIM_STRIDE do
-                            vec.[j] <- ratExpAdd vec.[j] (ratExpMulPacked sym.Raw.[dOff + j] e) 1
+                            vec.[j] <- ratExpAdd vec.[j] (ratExpMulPacked dimArr2.[dOff + j] e) 1
                             j <- j + 1
                 elif findDimensionName src sym st ns nl >= 0 then markBad MSP_FLAG_DIMNAME ti
                 else markBad MSP_FLAG_UNKNOWN ti
@@ -459,12 +473,13 @@ let combineNumericDim (t1: int) (t2: int) (sign: int) (sym: SymStore) (st: int a
     let d1 = if t1 = int PrimType.Int then 0 else t1 - baseTag
     let d2 = if t2 = int PrimType.Int then 0 else t2 - baseTag
     let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
-    let o1 = (symSlot SymRegion.DimBase) + d1 * SYM_DIM_STRIDE
-    let o2 = (symSlot SymRegion.DimBase) + d2 * SYM_DIM_STRIDE
+    let dimArr = sym.Aux.Dim
+    let o1 = d1 * SYM_DIM_STRIDE
+    let o2 = d2 * SYM_DIM_STRIDE
     let mutable j = 0
     while j < SYM_DIM_STRIDE do
-        let v1 = if d1 > 0 then sym.Raw.[o1 + j] else 0
-        let v2 = if d2 > 0 then sym.Raw.[o2 + j] else 0
+        let v1 = if d1 > 0 && o1 + j < dimArr.Length then dimArr.[o1 + j] else 0
+        let v2 = if d2 > 0 && o2 + j < dimArr.Length then dimArr.[o2 + j] else 0
         vec.[j] <- ratExpAdd v1 v2 sign
         j <- j + 1
     let dimId = internDimVec vec sym st
@@ -479,10 +494,12 @@ let scaleNumericDimRat (t1: int) (num: int) (den: int) (sym: SymStore) (st: int 
     if d1 = 0 || (num = 1 && den = 1) then t1
     else
         let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
-        let o1 = (symSlot SymRegion.DimBase) + d1 * SYM_DIM_STRIDE
+        let dimArr = sym.Aux.Dim
+        let o1 = d1 * SYM_DIM_STRIDE
         let mutable j = 0
         while j < SYM_DIM_STRIDE do
-            vec.[j] <- ratExpMul sym.Raw.[o1 + j] num den
+            let v1 = if o1 + j < dimArr.Length then dimArr.[o1 + j] else 0
+            vec.[j] <- ratExpMul v1 num den
             j <- j + 1
         let dimId = internDimVec vec sym st
         if dimId = 0 && baseTag = int TypeRange.IntDimBase then int PrimType.Int else baseTag + dimId
@@ -640,11 +657,12 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
     elif phase = MC_PH_REG_ABBREV then
         let mi = findMeasure src sym st ns nl
         if not isDim && mi >= 0 then
-            let mo = (symSlot SymRegion.MeasBase) + mi * 4
-            if sym.Raw.[mo + 2] < 0 && sym.Raw.[mo] = ns then
+            let measArr = sym.Aux.Meas
+            let mo = mi * 4
+            if measArr.[mo + 2] < 0 && measArr.[mo] = ns then
                 mcParseMeasureSpan rStart rCnt src tok sym st vec info
                 if (info.[MSP_FLAGS] &&& (MSP_FLAG_DEFERRED ||| MSP_FLAG_UNKNOWN)) = 0 then
-                    sym.Raw.[mo + 2] <- internDimVec vec sym st
+                    measArr.[mo + 2] <- internDimVec vec sym st
                     g.Meta.[MG_META_ABBREV_PENDING] <- g.Meta.[MG_META_ABBREV_PENDING] - 1
     elif not (0 <= ns && 0 <= nl && ns + nl <= src.Length) then ()
     elif phase = MC_PH_G_DIM then
@@ -1437,10 +1455,9 @@ let encodeFoldedFloatMeta (o: int) (sid: int) (sym: SymStore) (strBuf: int array
     ast.F4.[o] <- nodeIndex 0
     ast.F5.[o] <- -1
     ast.Aux.[o] <- 1
-    let _sStr = sym.Core.Str
-    if sid >= 0 && sid < _sStr.Off.Length then
-        let s = _sStr.Off.[sid]
-        let len = _sStr.Len.[sid]
+    if sid >= 0 && sid < sym.Core.Str.Off.Length then
+        let s = sym.Core.Str.Off.[sid]
+        let len = sym.Core.Str.Len.[sid]
         if s >= 0 && len > 0 && s + len <= strBuf.Length then
             // 1. FNV-1a value hash (matches `ccHashSlice`)
             let mutable h = 2166136261
