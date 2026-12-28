@@ -245,10 +245,45 @@ let ccAssumeFieldElimFacts (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                                 feAddLo fEnv fMeta fKh bias
                                 feAddHi fEnv fMeta fKh (bias + span)
 
-/// Assume `inv_T` for a match arm pattern `armPatN` destructuring `scrutN` (handles single-case DU `PatCtor` invariants).
+/// Assume `inv_T` for a match arm pattern `armPatN` destructuring `scrutN` (handles single-case DU `PatCtor` invariants and payload binder invariants).
 /// @spec-rule: rule.invariant.type.premise-eliminate@0159
+let rec ccAssumePatBinderInvs (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (depth: int) : unit =
+    require (0 <= depth && depth <= ast.Kind.Length && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    decreases (ast.Kind.Length - depth)
+    if patN >= 0 && patN < ast.Kind.Length && depth < ast.Kind.Length then
+        match toNodeKind (int ast.Kind.[patN]) with
+        | NodeKind.PatVar ->
+            if toPatVarKind ast.F4.[patN].Idx = PatVarKind.Bind && ast.F1.[patN].Idx >= 0 then
+                let pTy = ast.Ty.[patN].Idx
+                if tyDirectInvBlk sym pTy >= 0 then
+                    ccAssumeTypeInvForNode (ccBinderRef patN ast sym st) pTy src tok ast ex sym st fEnv relEnv fMeta ccPool
+        | NodeKind.PatCtor ->
+            let pS = ast.F2.[patN].Idx
+            let pC = max 0 ast.F3.[patN].Idx
+            let mutable i = 0
+            while i < pC && pS >= 0 && pS + i < ex.Length do
+                invariant (0 <= i && i <= pC)
+                decreases (pC - i)
+                ccAssumePatBinderInvs ex.[pS + i] src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
+                i <- i + 1
+        | NodeKind.PatTup ->
+            let pS = ast.F1.[patN].Idx
+            let pC = max 0 ast.F2.[patN].Idx
+            let mutable i = 0
+            while i < pC && pS >= 0 && pS + i < ex.Length do
+                invariant (0 <= i && i <= pC)
+                decreases (pC - i)
+                ccAssumePatBinderInvs ex.[pS + i] src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
+                i <- i + 1
+        | NodeKind.PatAnd ->
+            ccAssumePatBinderInvs ast.F1.[patN].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
+            ccAssumePatBinderInvs ast.F2.[patN].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
+        | _ -> ()
+
 let ccAssumeTypeInvForMatchArm (scrutN: int) (armPatN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if armPatN >= 0 && armPatN < ast.Kind.Length then
+        ccAssumePatBinderInvs armPatN src tok ast ex sym st fEnv relEnv fMeta ccPool 0
     if scrutN >= 0 && armPatN >= 0 && scrutN < ast.Kind.Length then
         let sTy = ast.Ty.[scrutN].Idx
         let invBlk = tyDirectInvBlk sym sTy

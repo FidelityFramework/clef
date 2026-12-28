@@ -5150,7 +5150,7 @@ let ccCheckSignatureSubtyping (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
             let mutable ei = 0
             while ei < seTot do
                 let eo = ei
-                if _sSigElem.SigIdx.[eo] = sigIdx && ei < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] > 0 then
+                if _sSigElem.SigIdx.[eo] = sigIdx && ei < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] > 0 then
                     let elN = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] - 1
                     let ek = ast.F1.[elN].Idx
                     let ctBlk = ast.F5.[elN]

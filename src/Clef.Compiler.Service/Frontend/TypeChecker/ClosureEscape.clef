@@ -1067,7 +1067,7 @@ let tcExternalSigValType (fi: int) (isZeroArg: bool) (src: int array) (tok: Toke
     let _sFn = sym.Core.Fn
     let fo = fi
     let sigEi = tcFindSealedSigValElem fi src sym st
-    let sigEl = if sigEi >= 0 && sigEi < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] - 1 else -1
+    let sigEl = if sigEi >= 0 && sigEi < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] - 1 else -1
     if sigEl < 0 then
         if isZeroArg then _sFn.RetTy.[fo]
         else getFnTypeTag fi ast ex sym st

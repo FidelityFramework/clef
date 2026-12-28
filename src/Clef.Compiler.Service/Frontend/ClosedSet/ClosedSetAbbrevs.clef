@@ -568,9 +568,9 @@ let csModSigScopeNoSt (modId: int) (ast: AstSoA) (sym: SymStore) : int =
             let sigIdx = _sMod.C3.[mo]
             let mutable hitSc = 0
             let mutable ei = 0
-            while ei < 2048 && hitSc = 0 do
-                invariant (0 <= ei && ei <= 2048)
-                decreases (2048 - ei)
+            while ei < SYM_SIG_NODE_CAP && hitSc = 0 do
+                invariant (0 <= ei && ei <= SYM_SIG_NODE_CAP)
+                decreases (SYM_SIG_NODE_CAP - ei)
                 let el1 = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei]
                 if el1 > 0 && _sSigElem.SigIdx.[ei] = sigIdx then
                     let el = el1 - 1

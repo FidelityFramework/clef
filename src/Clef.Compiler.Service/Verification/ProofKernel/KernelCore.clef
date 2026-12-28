@@ -926,13 +926,21 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                         if defHash.[di] = vh then foundDef <- di
                         di <- di - 1
                     if foundDef >= 0 && foundDef < defNode.Length then
+                        let defN = defNode.[foundDef]
                         let dTerms = pkNewLinear ()
                         let dMeta : int array = Array.zeroCreate 4
                         dMeta.[0] <- 1
                         dMeta.[1] <- 0
                         dMeta.[2] <- 0
-                        pkAccumLinear defNode.[foundDef] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode foundDef dTerms dMeta active (depth + 1)
-                        if dMeta.[0] <> 0 && dMeta.[2] >= 0 && dMeta.[2] <= dTerms.Keys.Length && dMeta.[2] <= dTerms.Coeffs.Length then
+                        dMeta.[3] <- if meta.Length >= 4 then meta.[3] else 0
+                        pkAccumLinear defN scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode foundDef dTerms dMeta active (depth + 1)
+                        let keepVarForOpaqueDef =
+                            dMeta.[3] = 0 && dMeta.[0] <> 0 && dMeta.[1] = 0 && dMeta.[2] = 1 &&
+                            dTerms.Coeffs.Length > 0 && dTerms.Keys.Length > 0 && dTerms.Coeffs.[0] = scale &&
+                            defN >= 0 && defN < ast.Kind.Length &&
+                            (ast.Kind.[defN] = NodeKind.If || ast.Kind.[defN] = NodeKind.Binop || ast.Kind.[defN] = NodeKind.Call) &&
+                            (let ak = pkStableAtom defN src tok ast ex subParamH subArgNode 0 in ak <> 0 && dTerms.Keys.[0] = ak)
+                        if not keepVarForOpaqueDef && dMeta.[0] <> 0 && dMeta.[2] >= 0 && dMeta.[2] <= dTerms.Keys.Length && dMeta.[2] <= dTerms.Coeffs.Length then
                             let nSum = meta.[1] + dMeta.[1]
                             if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
                             else
@@ -988,6 +996,7 @@ let pkCompareLinearSubst2 (lhsN: int) (lSubP: int array) (lSubA: int array) (lSu
     meta.[0] <- 1
     meta.[1] <- 0
     meta.[2] <- 0
+    meta.[3] <- 1
     pkAccumLinear lhsN 1 src tok ast ex sym st lSubP lSubA lSubCnt defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
     pkAccumLinear rhsN (-1) src tok ast ex sym st rSubP rSubA rSubCnt defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
     if meta.[0] = 0 then
@@ -1012,6 +1021,7 @@ let pkCompareLinearExact (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok
     meta.[0] <- 1
     meta.[1] <- 0
     meta.[2] <- 0
+    meta.[3] <- 1
     pkAccumLinear lhsN 1 src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
     pkAccumLinear rhsN (-1) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
     if meta.[0] = 0 then

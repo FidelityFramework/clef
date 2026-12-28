@@ -1000,7 +1000,7 @@ let ccIncHashSigContracts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
                     invariant (0 <= ei && ei <= seTot)
                     decreases (seTot - ei)
                     let eo = ei
-                    if _sSigElem.SigIdx.[eo] = sigIdx && ei < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] > 0 then
+                    if _sSigElem.SigIdx.[eo] = sigIdx && ei < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] > 0 then
                         let elN = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] - 1
                         let ek = ast.F1.[elN].Idx
                         let ctBlk = ast.F5.[elN]

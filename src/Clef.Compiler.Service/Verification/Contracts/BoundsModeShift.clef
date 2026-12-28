@@ -3289,8 +3289,7 @@ let ccAssumeMatchCallEnsure (scrutN: int) (patN: int) (src: int array) (tok: Tok
                     let pTag = ast.F5.[patN]
                     let callerSubP = ex.[ast.F2.[patN].Idx]
                     if callerSubP >= 0 && (int ast.Kind.[callerSubP]) = (int NodeKind.PatVar) && ast.F4.[callerSubP].Idx = int PatVarKind.Bind && ast.F1.[callerSubP].Idx >= 0 then
-                        let callerVarTok = ast.F1.[callerSubP].Idx
-                        let callerVarNode = astAllocWorkRow ast st (int NodeKind.Var) callerVarTok 0 0 0 0
+                        let callerVarNode = ccBinderRef callerSubP ast sym st
                         let pStart = _sFn.ParamStart.[cfo]
                         let pCnt = _sFn.ParamCnt.[cfo]
                         let aStart = phgValueArgs ast callN

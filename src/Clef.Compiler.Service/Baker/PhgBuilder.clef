@@ -3665,7 +3665,7 @@ let phgIndirectWrites (site: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
             i <- 0
             while i < count do
                 let arg = ex.[args + i]
-                if arg >= 0 && isContiguousTy ast.Ty.[arg].Idx then phgMarkWrite effects work (arg + 1) site 0
+                if arg >= 0 && isContiguousTy ast.Ty.[arg].Idx && not (isRoViewTy ast.Ty.[arg].Idx) then phgMarkWrite effects work (arg + 1) site 0
                 if phgCursorArgument arg ast sym then phgMarkCursor effects work (arg + 1) site 0 (CURSOR_RESET ||| CURSOR_ADVANCE)
                 i <- i + 1
 

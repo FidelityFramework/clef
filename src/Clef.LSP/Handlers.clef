@@ -49,7 +49,7 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
     let projCnt = wsCounters.[0]
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
-    bufEmitStr resp rpos ",\"result\":{\"engine\":\"clef-lsp-selfhost\",\"schemaVersion\":2,\"projects\":["
+    bufEmitStr resp rpos ",\"result\":{\"engine\":\"clef-lsp\",\"schemaVersion\":2,\"projects\":["
     let mutable pi = 0
     while pi >= 0 && pi < wsProjNames.Length && pi < wsProjPaths.Length && pi < wsProjDirs.Length && pi < projCnt && rpos.[0] < 245000 do
         let po = pi

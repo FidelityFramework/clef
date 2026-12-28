@@ -359,7 +359,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                             if ekG = SigElemKind.AbstractType then isAbstractGt <- true
                     seiG <- seiG + 1
         let useSigGt =
-            sigEiGt >= 0 && sigEiGt < 2048 && ownerModId >= 0 && st.[(stSlotIdx StateSlot.CurMod)] <> ownerModId &&
+            sigEiGt >= 0 && sigEiGt < SYM_SIG_NODE_CAP && ownerModId >= 0 && st.[(stSlotIdx StateSlot.CurMod)] <> ownerModId &&
             csHasAnyConstr CsOwnerKind.SigElem sigEiGt sym
         let csGtKind = if useSigGt then CsOwnerKind.SigElem else CsOwnerKind.GenericType
         let csGtId = if useSigGt then sigEiGt else gtId
@@ -1376,9 +1376,9 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                                 if _sMod.C2.[moSU] <> 0 then
                                     let sIdxSU = _sMod.C3.[moSU]
                                     let mutable eiSU = 0
-                                    while eiSU < 2048 && hitSU < 0 do
-                                        invariant (0 <= eiSU && eiSU <= 2048 && hitSU >= -1)
-                                        decreases (2048 - eiSU)
+                                    while eiSU < SYM_SIG_NODE_CAP && hitSU < 0 do
+                                        invariant (0 <= eiSU && eiSU <= SYM_SIG_NODE_CAP && hitSU >= -1)
+                                        decreases (SYM_SIG_NODE_CAP - eiSU)
                                         let enSU = sym.Raw.[(symSlot SymRegion.SigNodeBase) + eiSU] - 1
                                         if enSU >= 0 && _sSigElem.SigIdx.[eiSU] = sIdxSU && ast.Ty.[enSU].Idx = sigNodeU then hitSU <- smu
                                         eiSU <- eiSU + 1

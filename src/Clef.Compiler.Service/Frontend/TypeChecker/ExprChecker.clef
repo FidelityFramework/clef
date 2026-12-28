@@ -1956,7 +1956,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                         if cfiV >= 0 then
                                             resolvedFiV <- cfiV
                             let sigEiEscV = tcFindSealedSigValElem resolvedFiV src sym st
-                            let hasSigCsV = sigEiEscV >= 0 && sigEiEscV < 2048 && csHasAnyConstr CsOwnerKind.SigElem sigEiEscV sym
+                            let hasSigCsV = sigEiEscV >= 0 && sigEiEscV < SYM_SIG_NODE_CAP && csHasAnyConstr CsOwnerKind.SigElem sigEiEscV sym
                             if expTaCntV = 0 && ((hasFnFlag flagsV FnFlag.GenericTmpl && csHasAnyConstr CsOwnerKind.Fn fi sym) || hasSigCsV) then
                                 csRecordDiag ns nl (int DiagKind.CsNeedsExpected) sym st
                             if _sFn.ParamCnt.[resolvedFiV] = 0 then
@@ -2130,7 +2130,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 reportOblDiagAt "CCS8460 [SignatureConformance]: hidden module member not exposed by signature" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SigConform) sym st
                             tcCheckFnAccess fi (tokStart tok fTok) (tokLen tok fTok) sym st
                             let sigEiEscF = tcFindSealedSigValElem fi src sym st
-                            let hasSigCsF = sigEiEscF >= 0 && sigEiEscF < 2048 && csHasAnyConstr CsOwnerKind.SigElem sigEiEscF sym
+                            let hasSigCsF = sigEiEscF >= 0 && sigEiEscF < SYM_SIG_NODE_CAP && csHasAnyConstr CsOwnerKind.SigElem sigEiEscF sym
                             if (hasFnFlag flags FnFlag.GenericTmpl && csHasAnyConstr CsOwnerKind.Fn fi sym) || hasSigCsF then
                                 csRecordDiag (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.CsNeedsExpected) sym st
                             if _sFn.ParamCnt.[fi] = 0 then
@@ -5618,7 +5618,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 taiM <- taiM + 1
                             // §6.4: When calling a sealed module externally, enforce signature `val` constraints (`CsOwnerKind.SigElem`) for BOTH head-filtering & call verification!
                             let sigEi = tcFindSealedSigValElem modFi src sym st
-                            let useSigCs = sigEi >= 0 && sigEi < 2048 && csHasAnyConstr CsOwnerKind.SigElem sigEi sym
+                            let useSigCs = sigEi >= 0 && sigEi < SYM_SIG_NODE_CAP && csHasAnyConstr CsOwnerKind.SigElem sigEi sym
                             let csKindM = if useSigCs then CsOwnerKind.SigElem else CsOwnerKind.Fn
                             let csIdM = if useSigCs then sigEi else modFi
                             let csTpStartM = if useSigCs then _sFnCsMap.C0.[sigEi] else tpStart
@@ -5626,10 +5626,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             let modHasCs = csHasAnyConstr csKindM csIdM sym
                             let calleeScM = (mFlags >>> 16) &&& 4095
                             let argTys : int array = Array.create (if argCnt > 0 then argCnt else 1) (int PrimType.Unknown)
-                            let sigElDefM = if sigEi >= 0 && sigEi < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] - 1 else -1
+                            let sigElDefM = if sigEi >= 0 && sigEi < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] - 1 else -1
                             let sigScDefM = if sigElDefM >= 0 && ast.Ty.[sigElDefM].Idx >= 0 then -(ast.Ty.[sigElDefM].Idx + 1) else 0
-                            let seTpSDefM = if sigEi >= 0 && sigEi < 2048 then _sFnCsMap.C0.[sigEi] else tpStart
-                            let seTpCDefM = if sigEi >= 0 && sigEi < 2048 then _sFnCsMap.C1.[sigEi] else tpCntG
+                            let seTpSDefM = if sigEi >= 0 && sigEi < SYM_FN_CS_MAP_CAP then _sFnCsMap.C0.[sigEi] else tpStart
+                            let seTpCDefM = if sigEi >= 0 && sigEi < SYM_FN_CS_MAP_CAP then _sFnCsMap.C1.[sigEi] else tpCntG
                             let sigArDefM = if pCnt > 0 then pCnt else 0
                             let sigPNodesDefM : int array = Array.create (if sigArDefM > 0 then sigArDefM else 1) (-1)
                             let sigRetAstDefM =
@@ -5901,7 +5901,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                         let cfo = cfi
                                         let cpStart = _sFn.ParamStart.[cfo]
                                         let cpCnt = _sFn.ParamCnt.[cfo]
-                                        let sigElG = if sigEi >= 0 && sigEi < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] - 1 else -1
+                                        let sigElG = if sigEi >= 0 && sigEi < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] - 1 else -1
                                         let mutable extRetG = (int PrimType.Unknown)
                                         if sigElG >= 0 then
                                             let savedSubSE = sym.Raw.[(symSlot SymRegion.TSubCnt)]
@@ -5975,7 +5975,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             let pStart = _sFn.ParamStart.[fo]
                             let pCnt = _sFn.ParamCnt.[fo]
                             let sigEiNG = tcFindSealedSigValElem modFi src sym st
-                            let sigElNG = if sigEiNG >= 0 && sigEiNG < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNG] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNG] - 1 else -1
+                            let sigElNG = if sigEiNG >= 0 && sigEiNG < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNG] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNG] - 1 else -1
                             let sigScNG = if sigElNG >= 0 && ast.Ty.[sigElNG].Idx >= 0 then -(ast.Ty.[sigElNG].Idx + 1) else 0
                             let sigModTagNG = (_sFn.Flags.[fo] >>> 16) &&& 4095
                             let sigArNG = if pCnt > 0 then pCnt else 0
@@ -6749,17 +6749,17 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                         tai <- tai + 1
                                     // 2. Check informative non-lambda, non-nullary-generic-ctor (and for closed sets, non-None/tuple/array) arguments first
                                     let sigEiU = tcFindSealedSigValElem fi src sym st
-                                    let useSigCsU = sigEiU >= 0 && sigEiU < 2048 && csHasAnyConstr CsOwnerKind.SigElem sigEiU sym
+                                    let useSigCsU = sigEiU >= 0 && sigEiU < SYM_SIG_NODE_CAP && csHasAnyConstr CsOwnerKind.SigElem sigEiU sym
                                     let csKindU = if useSigCsU then CsOwnerKind.SigElem else CsOwnerKind.Fn
                                     let csIdU = if useSigCsU then sigEiU else fi
                                     let csTpStartU = if useSigCsU then _sFnCsMap.C0.[sigEiU] else tpStart
                                     let csTpCntU = if useSigCsU then _sFnCsMap.C1.[sigEiU] else tpCntG
                                     let fnHasCs = csHasAnyConstr csKindU csIdU sym
                                     let argTys : int array = Array.create (if argCnt > 0 then argCnt else 1) (int PrimType.Unknown)
-                                    let sigElDefU = if sigEiU >= 0 && sigEiU < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiU] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiU] - 1 else -1
+                                    let sigElDefU = if sigEiU >= 0 && sigEiU < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiU] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiU] - 1 else -1
                                     let sigScDefU = if sigElDefU >= 0 && ast.Ty.[sigElDefU].Idx >= 0 then -(ast.Ty.[sigElDefU].Idx + 1) else 0
-                                    let seTpSDefU = if sigEiU >= 0 && sigEiU < 2048 then _sFnCsMap.C0.[sigEiU] else tpStart
-                                    let seTpCDefU = if sigEiU >= 0 && sigEiU < 2048 then _sFnCsMap.C1.[sigEiU] else tpCntG
+                                    let seTpSDefU = if sigEiU >= 0 && sigEiU < SYM_FN_CS_MAP_CAP then _sFnCsMap.C0.[sigEiU] else tpStart
+                                    let seTpCDefU = if sigEiU >= 0 && sigEiU < SYM_FN_CS_MAP_CAP then _sFnCsMap.C1.[sigEiU] else tpCntG
                                     let sigArDefU = if pCnt > 0 then pCnt else 0
                                     let sigPNodesDefU : int array = Array.create (if sigArDefU > 0 then sigArDefU else 1) (-1)
                                     let sigRetAstDefU =
@@ -7031,7 +7031,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                             let cfo = cfi
                                             let cpStart = _sFn.ParamStart.[cfo]
                                             let cpCnt = _sFn.ParamCnt.[cfo]
-                                            let sigElGU = if sigEiU >= 0 && sigEiU < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiU] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiU] - 1 else -1
+                                            let sigElGU = if sigEiU >= 0 && sigEiU < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiU] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiU] - 1 else -1
                                             let mutable extRetGU = (int PrimType.Unknown)
                                             if sigElGU >= 0 then
                                                 let savedSubSEU = sym.Raw.[(symSlot SymRegion.TSubCnt)]
@@ -7125,7 +7125,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                     let pStart = _sFn.ParamStart.[fo]
                                     let pCnt = _sFn.ParamCnt.[fo]
                                     let sigEiNGU = tcFindSealedSigValElem fi src sym st
-                                    let sigElNGU = if sigEiNGU >= 0 && sigEiNGU < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNGU] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNGU] - 1 else -1
+                                    let sigElNGU = if sigEiNGU >= 0 && sigEiNGU < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNGU] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNGU] - 1 else -1
                                     let sigScNGU = if sigElNGU >= 0 && ast.Ty.[sigElNGU].Idx >= 0 then -(ast.Ty.[sigElNGU].Idx + 1) else 0
                                     let sigModTagNGU = (_sFn.Flags.[fo] >>> 16) &&& 4095
                                     let sigArNGU = if pCnt > 0 then pCnt else 0

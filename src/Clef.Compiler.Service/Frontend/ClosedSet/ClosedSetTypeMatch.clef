@@ -3045,7 +3045,7 @@ let csBuildFactorizedWitnessRows (ownerKind: CsOwnerKind) (ownerId: int) (bodyN:
             let activeBodyUsed = interactArr.[1] ||| matchMask
             if activeBodyUsed <> 0 && (activeBodyUsed &&& (activeBodyUsed - 1)) <> 0 then
                 interactArr.[0] <- interactArr.[0] ||| activeBodyUsed
-        elif ownerKind = CsOwnerKind.SigElem && bodyN >= 0 && ownerId >= 0 && ownerId < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ownerId] > 0 then
+        elif ownerKind = CsOwnerKind.SigElem && bodyN >= 0 && ownerId >= 0 && ownerId < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ownerId] > 0 then
             let elN = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ownerId] - 1
             let pStart = ast.F3.[elN].Idx
             let pCnt = ast.F4.[elN].Idx
@@ -4313,7 +4313,7 @@ let csOwnerScope (ok: CsOwnerKind) (oid: int) (ast: AstSoA) (sym: SymStore) (st:
     | CsOwnerKind.Abbrev ->
         if oid >= 0 && oid < SYM_ABBREV_CAP then csAbbrevLexScope sym.Raw.[(symSlot SymRegion.AbbrevOwnerBase) + oid] else 0
     | CsOwnerKind.SigElem ->
-        if oid >= 0 && oid < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + oid] > 0 then
+        if oid >= 0 && oid < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + oid] > 0 then
             let el = sym.Raw.[(symSlot SymRegion.SigNodeBase) + oid] - 1
             if el >= 0 && ast.Ty.[el].Idx >= 0 then -(ast.Ty.[el].Idx + 1) else 0
         else 0

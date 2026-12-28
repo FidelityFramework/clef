@@ -635,16 +635,23 @@ let rec enumExpression (o: int) (cn: int) (first: int) (count: int) (src: int ar
                 elif sym.Core.Const.Ty.[ci] = int PrimType.Int then enumOperand PrimType.Int sym.Core.Const.Val.[ci]
                 else invalid
         | NodeKind.Unary ->
-            let a = enumExpression ast.F2.[o].Idx cn first count src tok ast ex sym st
+            let child = ast.F2.[o].Idx
             let op = ast.F1.[o].Idx
-            if op = int TokenKind.Not then
-                if a.Kind <> PrimType.Bool then invalid elif not a.Defined then a else enumComparison (a.Number = 0)
-            elif a.Kind <> PrimType.Int then invalid
-            elif not a.Defined || op = int TokenKind.Plus then a
-            elif op = int TokenKind.Bnot then enumOperand PrimType.Int (~~~a.Number)
-            elif op <> int TokenKind.Minus then invalid
-            elif ccIntegerOverflows op true a.Number 0 then enumMissing PrimType.Int
-            else enumOperand PrimType.Int (0 - a.Number)
+            if op = int TokenKind.Minus && child >= 0 && ast.Kind.[child] = NodeKind.Int && tokKind tok ast.F1.[child].Idx <> int TokenKind.Char then
+                let magnitude = phgMagnitudeInput src tok ast.F1.[child].Idx true
+                if magnitude = -2 then enumOperand PrimType.Int (-9223372036854775807 - 1)
+                elif magnitude < 0 then enumMissing PrimType.Int
+                else enumOperand PrimType.Int (0 - magnitude)
+            else
+                let a = enumExpression child cn first count src tok ast ex sym st
+                if op = int TokenKind.Not then
+                    if a.Kind <> PrimType.Bool then invalid elif not a.Defined then a else enumComparison (a.Number = 0)
+                elif a.Kind <> PrimType.Int then invalid
+                elif not a.Defined || op = int TokenKind.Plus then a
+                elif op = int TokenKind.Bnot then enumOperand PrimType.Int (~~~a.Number)
+                elif op <> int TokenKind.Minus then invalid
+                elif ccIntegerOverflows op true a.Number 0 then enumMissing PrimType.Int
+                else enumOperand PrimType.Int (0 - a.Number)
         | NodeKind.Binop ->
             let a = enumExpression ast.F2.[o].Idx cn first count src tok ast ex sym st
             let b = enumExpression ast.F3.[o].Idx cn first count src tok ast ex sym st
@@ -1408,15 +1415,15 @@ let tcRegisterSigElems (sigNode: int) (sigIdx: int) (src: int array) (tok: Token
             let ek = toSigElemKind ast.F1.[el].Idx
             let eTok = ast.F2.[el].Idx
             let ei = st.[(stSlotIdx StateSlot.SigElemCnt)]
-            st.[(stSlotIdx StateSlot.SigElemCnt)] <- ei + 1
-            let eo = ei
-            _sSigElem.SigIdx.[eo] <- sigIdx
-            _sSigElem.C1.[eo] <- int ek
-            _sSigElem.C2.[eo] <- tokStart tok eTok
-            _sSigElem.C3.[eo] <- tokLen tok eTok
-            if ei >= 2048 then
+            if ei >= SYM_SIG_NODE_CAP then
                 csRecordDiag (tokStart tok eTok) (tokLen tok eTok) (int DiagKind.CsResourceBudget) sym st
             else
+                st.[(stSlotIdx StateSlot.SigElemCnt)] <- ei + 1
+                let eo = ei
+                _sSigElem.SigIdx.[eo] <- sigIdx
+                _sSigElem.C1.[eo] <- int ek
+                _sSigElem.C2.[eo] <- tokStart tok eTok
+                _sSigElem.C3.[eo] <- tokLen tok eTok
                 sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] <- el + 1
                 _sFnCsMap.C0.[ei] <- 0
                 _sFnCsMap.C1.[ei] <- 0
@@ -1821,7 +1828,7 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
                 lawInf.[liC] <- _sTSub.ConcreteTy.[subTopL - lTpCnt + liC]
                 liC <- liC + 1
         let lawSigEi = tcFindSealedSigProveElem lawFi src sym st
-        if lawSigEi >= 0 && lawSigEi < 2048 && csHasAnyConstr CsOwnerKind.SigElem lawSigEi sym then
+        if lawSigEi >= 0 && lawSigEi < SYM_SIG_NODE_CAP && csHasAnyConstr CsOwnerKind.SigElem lawSigEi sym then
             let lSigTpS = _sFnCsMap.C0.[lawSigEi]
             let lSigTpC = _sFnCsMap.C1.[lawSigEi]
             if not (tcVerifyCallSiteClosedSetFor CsOwnerKind.SigElem lawSigEi lSigTpS lSigTpC lawInf lns lnl src tok ast ex sym st) then
@@ -1997,7 +2004,7 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
                                 // Enforce sealed signature closed-set narrowing on generic witness `wFi` BEFORE `ST_CUR_MOD` switches to `lawOwnerTag` (§6.4)!
                                 let wSigEi = tcFindSealedSigValElem wFi src sym st
                                 let wCsOk =
-                                    if wSigEi >= 0 && wSigEi < 2048 && csHasAnyConstr CsOwnerKind.SigElem wSigEi sym then
+                                    if wSigEi >= 0 && wSigEi < SYM_SIG_NODE_CAP && csHasAnyConstr CsOwnerKind.SigElem wSigEi sym then
                                         let wSigTpS = _sFnCsMap.C0.[wSigEi]
                                         let wSigTpC = _sFnCsMap.C1.[wSigEi]
                                         tcVerifyCallSiteClosedSetFor CsOwnerKind.SigElem wSigEi wSigTpS wSigTpC wInf lns lnl src tok ast ex sym st
@@ -2502,7 +2509,7 @@ let rec tcDisableTemplateTypeMatchTrack (nid: int) (ast: AstSoA) (ex: int array)
 let tcCheckSigValConformance (sigIdx: int) (modId: int) (sigEi: int) (fi: int) (ens: int) (enl: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sFnCsMap = sym.Cs.FnCsMap
-    if sigEi >= 0 && sigEi < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 && fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
+    if sigEi >= 0 && sigEi < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 && fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
         let sigEl = sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] - 1
         if sigEl >= 0 && (ast.F4.[sigEl].Idx > 0 || ast.Aux.[sigEl] >= 0) then
             let implFo = fi
@@ -2605,7 +2612,7 @@ let tcCheckSealedGenericRetConformance (pfi: int) (wCfi: int) (tpCntW: int) (row
                        bytesEq src _sSigElem.C2.[seo] _sSigElem.C3.[seo] src _sFn.NameOff.[pfo] _sFn.NameLen.[pfo] then
                         hitEi <- sei
                     sei <- sei + 1
-                if hitEi >= 0 && hitEi < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + hitEi] > 0 then
+                if hitEi >= 0 && hitEi < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + hitEi] > 0 then
                     let sigEl = sym.Raw.[(symSlot SymRegion.SigNodeBase) + hitEi] - 1
                     let sigTpStart = _sFnCsMap.C0.[hitEi]
                     let sigTpCnt = _sFnCsMap.C1.[hitEi]
