@@ -3873,6 +3873,89 @@ let preparePhgAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
         bakeTurnFuel src tok ast ex sym st
     userAstCnt
 
+/// True iff closure `lamId` allocates a heap environment (`LamFlag.Escapes`) or packs any mutable/boxed/multi-word-vector
+/// capture through `emitPackToI64` (`@__phg_box_*` / `memref.alloc`).
+/// @spec-rule: rule.memory.no-dynamic-on-heap-free@0222, rule.region.target-reachability@0167
+let phgLambdaHasHeapOrBoxedCap (sym: SymStore) (lamId: int) : bool =
+    let _sLamMeta = sym.Ext.LamMeta
+    let _sCap = sym.Ext.Cap
+    if lamId < 0 || lamId >= SYM_LAM_META_CAP || lamId >= _sLamMeta.Flags.Length || lamId >= _sLamMeta.CapStart.Length || lamId >= _sLamMeta.CapCnt.Length then false
+    elif (_sLamMeta.Flags.[lamId] &&& (int LamFlag.Escapes)) <> 0 then true
+    else
+        let cStart = _sLamMeta.CapStart.[lamId]
+        let cCnt = _sLamMeta.CapCnt.[lamId]
+        if cStart < 0 || cCnt <= 0 || cStart + cCnt > _sCap.Flags.Length then false
+        else
+            let mutable hit = false
+            let mutable ci = 0
+            while ci < cCnt && not hit do
+                invariant (0 <= ci && ci <= cCnt)
+                decreases (cCnt - ci)
+                let co = cStart + ci
+                if (_sCap.Flags.[co] &&& 1) <> 0 || phgIsBoxedElemRepTy sym (symEffCapTy sym co) then
+                    hit <- true
+                ci <- ci + 1
+            hit
+
+/// True iff AST node `niF` emits dynamic heap allocation (`memref.alloc`) or heap boxing (`@__phg_box_*`)
+/// even when an enclosing container/record/closure was promoted to `PlacementKind.Stack` (freestanding `--target mcu` soundness).
+/// @spec-rule: rule.memory.no-dynamic-on-heap-free@0222, rule.region.target-reachability@0167
+let phgNodeRequiresHeapBox (niF: int) (astCnt: int) (fnCnt: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) : bool =
+    if niF < 0 || niF >= astCnt || niF >= ast.Kind.Length || niF >= ast.Ty.Length then false
+    else
+        let k = ast.Kind.[niF]
+        let ty = ast.Ty.[niF].Idx
+        let nn = niF + 1
+        if k = NodeKind.Let then
+            (ast.Aux.[niF] &&& 2) <> 0 || ((ast.Aux.[niF] &&& 1) <> 0 && phgIsBoxedElemRepTy sym ast.F5.[niF])
+        elif k = NodeKind.Call then
+            let ck = ast.F4.[niF].Idx
+            if ck = int CallKind.ArrZero || ck = int CallKind.ArrCreate ||
+               ck = int CallKind.ArenaAlloc || ck = int CallKind.ArenaAllocAligned ||
+               ck = int CallKind.ArenaAllocFill || ck = int CallKind.ArenaAllocInit then
+                phgIsBoxedContainerElem sym ty
+            elif ck = int CallKind.ArrBlit then
+                let aStart = ast.F2.[niF].Idx
+                let aCnt = ast.F3.[niF].Idx
+                if aCnt >= 3 && aStart >= 0 && aStart + 2 < ex.Length then
+                    let sN = ex.[aStart]
+                    let dN = ex.[aStart + 2]
+                    sN >= 0 && sN < astCnt && dN >= 0 && dN < astCnt &&
+                    phgIsBoxedContainerElem sym ast.Ty.[sN].Idx && phgIsBoxedContainerElem sym ast.Ty.[dN].Idx
+                else false
+            elif ck = int CallKind.ArenaTryAlloc || ck = int CallKind.ArenaTryAllocAligned ||
+                 ck = int CallKind.ArenaTryAllocFill || ck = int CallKind.ArenaTryAllocInit ||
+                 ck = int CallKind.ArenaCreate || ck = int CallKind.ArenaCreateWithFloor ||
+                 ck = int CallKind.ArenaFromArray ||
+                 ck = int CallKind.ListMap || ck = int CallKind.ListFilter || ck = int CallKind.ListOf then
+                true
+            else false
+        elif k = NodeKind.ArrLit then
+            ast.F2.[niF].Idx > 0 && not (hasArrFlag ast.Aux.[niF] ArrFlag.ConstFlash) && phgIsBoxedContainerElem sym ty
+        elif k = NodeKind.AssignIdx then
+            let arrN = ast.F1.[niF].Idx
+            arrN >= 0 && arrN < astCnt && phgIsBoxedContainerElem sym ast.Ty.[arrN].Idx
+        elif k = NodeKind.AssignField then
+            phgIsBoxedElemRepTy sym ast.F5.[niF]
+        elif k = NodeKind.Record then
+            let ri = ast.F4.[niF].Idx
+            if isSoaRec sym ri then true
+            elif not (isBitPackedRec sym ri) && not (isBoundedSingleIntStructRec sym ri) && not (isAnyUnboxedStructRec sym ri) then
+                phgRecHasBoxedField sym ri
+            else false
+        elif k = NodeKind.Lambda then
+            let fiL = ast.F5.[niF]
+            fiL >= 0 && fiL < fnCnt && fiL < sym.Core.Fn.Aux.Length && phgLambdaHasHeapOrBoxedCap sym sym.Core.Fn.Aux.[fiL]
+        elif k = NodeKind.Var then
+            let vk = toVarKind ast.F4.[niF].Idx
+            if vk = VarKind.OptionNone then not (isNicheOptCHandleTy sym ty) && not (isUnboxedOptTy sym ty)
+            elif vk = VarKind.NullaryDu then phgIsPayloadDuTy sym ty && nn >= 0 && nn < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[nn] = PlacementKind.Heap
+            elif vk = VarKind.FnRef then ast.Aux.[niF] = -2
+            else false
+        elif k = NodeKind.Binop then
+            ast.F1.[niF].Idx = int TokenKind.Coloncolon
+        else false
+
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
 /// @spec-rule: rule.placement.general-four-point-lattice@0225
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.borrow.no-escape@0168, rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225, rule.element-assignment.partial@0062, rule.range.step-required@0183
@@ -5199,10 +5282,10 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                 let dn = _sFn.DeclNode.[owner]
                 if dn >= 0 && dn < astCnt && phgNodes.Ana.Reach.[dn + 1] then
                     let k = ast.Kind.[niF]
-                    let boxed = k = NodeKind.Let && (ast.Aux.[niF] &&& 2) <> 0
                     let ck = ast.F4.[niF].Idx
                     let ctor = k = NodeKind.Call && (ck = int CallKind.CtorDu || ck = int CallKind.CtorSome || ck = int CallKind.CtorOk || ck = int CallKind.CtorErr)
-                    if boxed || (phgNodes.Ana.Plc.[nn] = PlacementKind.Heap && (ctor || k = NodeKind.Record || k = NodeKind.Tuple || phgIsOwnedHeapProducer niF ast sym)) then
+                    if phgNodeRequiresHeapBox niF astCnt fnCnt ast ex sym phgNodes ||
+                       (phgNodes.Ana.Plc.[nn] = PlacementKind.Heap && (ctor || k = NodeKind.Record || k = NodeKind.Tuple || phgIsOwnedHeapProducer niF ast sym)) then
                         phgHdr.[phgHdrSlot PhgHdrSlot.HeapSite] <- nn
         niF <- niF + 1
 
