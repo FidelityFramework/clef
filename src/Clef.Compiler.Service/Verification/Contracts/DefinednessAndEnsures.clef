@@ -1846,8 +1846,10 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
                         rSubA.[rsc] <- ex.[raStart + 1]
                         rsc <- rsc + 1
                     if rEnsRet >= 0 && rsc >= 0 && rsc <= 3 then
+                        let rr = ccProofReference en rTok NodeKind.Var ast sym st
+                        if rr >= 0 && retNid >= 0 then ast.Ty.[rr] <- ast.Ty.[retNid]
                         rSubP.[rsc] <- pkTokenKey src tok rEnsRet
-                        rSubA.[rsc] <- ccProofReference en rTok NodeKind.Var ast sym st
+                        rSubA.[rsc] <- rr
                         rsc <- rsc + 1
                     if rsc >= 0 && rsc <= 4 then
                         ccAssumePred rEnsN true src tok ast ex sym st fEnv relEnv fMeta rSubP rSubA rsc 0
@@ -1886,6 +1888,7 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
                                 csc <- csc + 1
                             cpi <- cpi + 1
                         let resultRef = ccProofReference en rTok NodeKind.Var ast sym st
+                        if resultRef >= 0 && retNid >= 0 then ast.Ty.[resultRef] <- ast.Ty.[retNid]
                         let mutable cei = 0
                         while cei < cCnts.[ccntSlot ClauseCntSlot.Ens] do
                             let cen = cEnss.[cei]

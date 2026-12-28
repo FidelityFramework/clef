@@ -1488,7 +1488,8 @@ let ccProofReference (site: int) (token: int) (kind: NodeKind) (ast: AstSoA) (sy
             ast.StorageEffects.[row] <- 0
             ast.ResolvedWrites.[row] <- 0
             ast.ValueArgs.[row] <- 0
-            if token = ast.F1.[site].Idx then ast.Definition.[row] <- nodeIndex (site + 1)
+            if token = ast.F1.[site].Idx || (ast.Kind.[site] = NodeKind.Ensure && token = ast.F3.[site].Idx) then
+                ast.Definition.[row] <- nodeIndex (site + 1)
             row
 
 let ccBinderRef (site: int) (ast: AstSoA) (sym: SymStore) (st: int array) : int =

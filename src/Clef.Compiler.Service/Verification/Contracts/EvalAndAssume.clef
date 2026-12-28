@@ -1084,10 +1084,26 @@ let ccCutSatSolveUnsatDispatch (cs: CutSatStore) (vCnt: int) (coreMask: int arra
                 let cIdx = pkBridgeCutSatDagToBoundCert relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT goalH cs premOut
                 if cIdx >= 0 then 1 else 0
             else
-                let tmpL = liveCertLedgerCreate 4 4
-                tmpL.Enabled.[0] <- 1
-                let cIdx = pkBridgeCutSatDagToBoundCert tmpL 0 0 0 CGOAL_CONTRACT goalH cs premOut
-                if cIdx >= 0 then 1 else 0
+                let tmpL = relEnv.LiveCerts
+                let cb = tmpL.Buf
+                if tmpL.Enabled.Length >= 1 && cb.Hdr.Length >= CH_HDR_LEN then
+                    cb.Hdr.[CH_CERT_CNT] <- 0
+                    cb.Hdr.[CH_I32_TOP] <- 0
+                    cb.Hdr.[CH_I64_TOP] <- 0
+                    cb.Hdr.[CH_BYTE_TOP] <- 0
+                    cb.Hdr.[CH_OVERFLOW] <- 0
+                    liveCertResetLast tmpL
+                    tmpL.Enabled.[0] <- 1
+                    let cIdx = pkBridgeCutSatDagToBoundCert tmpL 0 0 0 CGOAL_CONTRACT goalH cs premOut
+                    tmpL.Enabled.[0] <- 0
+                    cb.Hdr.[CH_CERT_CNT] <- 0
+                    cb.Hdr.[CH_I32_TOP] <- 0
+                    cb.Hdr.[CH_I64_TOP] <- 0
+                    cb.Hdr.[CH_BYTE_TOP] <- 0
+                    cb.Hdr.[CH_OVERFLOW] <- 0
+                    liveCertResetLast tmpL
+                    if cIdx >= 0 then 1 else 0
+                else 0
     else res
 
 /// Disconnected components share no variables. Refuting any one of
@@ -3619,6 +3635,28 @@ let rec ccExprMentionsAny (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
             hit
         else true
 
+/// Resolve a variable reference against an active parameter substitution table.
+/// Returns the substituted argument node index, or `-1` when unbound in `subParamH`.
+/// @spec-rule: rule.saturation.identity@0239
+let ccResolveSubVar (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (subCnt >= 0)
+    ensure fun r -> r = -1 || (r >= 0 && r < ast.Kind.Length)
+    if subCnt <= 0 || subCnt > subParamH.Length || subCnt > subArgNode.Length || nid < 0 || nid >= ast.Kind.Length || ast.Kind.[nid] <> NodeKind.Var then -1
+    elif toVarKind ast.F4.[nid].Idx = VarKind.NullaryDu || toVarKind ast.F4.[nid].Idx = VarKind.OptionNone then -1
+    else
+        let vt = ast.F1.[nid].Idx
+        if vt < 0 then -1
+        else
+            let vh = pkTokenKey src tok vt
+            let mutable si = 0
+            let mutable hit = -1
+            while si < subCnt && hit < 0 do
+                invariant (0 <= si && si <= subCnt)
+                decreases (subCnt - si)
+                if subParamH.[si] = vh then hit <- subArgNode.[si]
+                si <- si + 1
+            if hit >= 0 && hit < ast.Kind.Length then hit else -1
+
 /// A Boolean premise names the resolved immutable value in this frame.
 /// Substituted formals and mutable reads need their own storage context.
 /// @spec-rule: rule.saturation.identity@0239, rule.premise.only-what-holds@0033
@@ -3629,7 +3667,12 @@ let ccImmutableBool (nid: int) (ast: AstSoA) (subCnt: int) : bool =
     else
         let decl = ast.Definition.[nid].Idx - 1
         decl >= 0 && decl < ast.Kind.Length &&
-        (ast.Kind.[decl] = NodeKind.Param || (ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0))
+        (ast.Kind.[decl] = NodeKind.Param
+         || ast.Kind.[decl] = NodeKind.Ensure
+         || ast.Kind.[decl] = NodeKind.PatVar
+         || ast.Kind.[decl] = NodeKind.RequireLet
+         || ast.Kind.[decl] = NodeKind.ProveLet
+         || (ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0))
 
 /// Interval facts, common affine bases and checked relational paths all
 /// constrain one order. Apply the operator only after combining premises.
@@ -3734,7 +3777,7 @@ let ccCheckedOrder (op: int) (l: int array) (r: int array) (env: RelEnvStore) (m
         finRes
 
 /// Lightweight atomic evaluator for unit propagation inside `ccAssumePred` (`not (A && B)` / `A || B`).
-let rec ccQuickEvalAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+let rec ccQuickEvalAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0 && depth >= 0 && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then (int ProofOutcome.Unsettled)
@@ -3743,16 +3786,41 @@ let rec ccQuickEvalAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Bool) then
             if ast.F1.[o].Idx <> 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
-        elif k = int NodeKind.Var && ccImmutableBool o ast subCnt then
-            let key = ccKeyHash o src tok ast subParamH subArgNode subCnt 0
-            let row = feFind fEnv fMeta key
+        elif k = int NodeKind.Var then
+            let subN = ccResolveSubVar o src tok ast subParamH subArgNode subCnt
+            if subN >= 0 then
+                ccQuickEvalAtom subN src tok ast ex fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
+            elif ccImmutableBool o ast 0 then
+                let key = ccKeyHash o src tok ast subParamH subArgNode 0 0
+                let row = feFind fEnv fMeta key
+                let fv = fEnv.Var
+                if row < 0 || feHasLo fv row = 0 || feHasHi fv row = 0 || fv.Lo.[row] <> fv.Hi.[row] then int ProofOutcome.Unsettled
+                elif fv.Lo.[row] = 1 then int ProofOutcome.Proved
+                elif fv.Lo.[row] = 0 then int ProofOutcome.Refuted
+                else int ProofOutcome.Unsettled
+            else int ProofOutcome.Unsettled
+        elif k = int NodeKind.Field && ast.Ty.[o].Idx = int PrimType.Bool then
+            let red = ccReduceRecFieldExpr o src tok ast ex fEnv fMeta subParamH subArgNode subCnt 0
+            if red >= 0 && red <> o then
+                ccQuickEvalAtom red src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+            else
+                let key = ccKeyHash o src tok ast subParamH subArgNode subCnt 0
+                let row = if key <> 0 then feFind fEnv fMeta key else -1
+                let fv = fEnv.Var
+                if row < 0 || feHasLo fv row = 0 || feHasHi fv row = 0 || fv.Lo.[row] <> fv.Hi.[row] then int ProofOutcome.Unsettled
+                elif fv.Lo.[row] = 1 then int ProofOutcome.Proved
+                elif fv.Lo.[row] = 0 then int ProofOutcome.Refuted
+                else int ProofOutcome.Unsettled
+        elif k = int NodeKind.Call && ast.Ty.[o].Idx = int PrimType.Bool && ast.F4.[o].Idx = int CallKind.User then
+            let key = pkStableBoolAtom o src tok ast ex subParamH subArgNode subCnt
+            let row = if key <> 0 then feFind fEnv fMeta key else -1
             let fv = fEnv.Var
             if row < 0 || feHasLo fv row = 0 || feHasHi fv row = 0 || fv.Lo.[row] <> fv.Hi.[row] then int ProofOutcome.Unsettled
             elif fv.Lo.[row] = 1 then int ProofOutcome.Proved
             elif fv.Lo.[row] = 0 then int ProofOutcome.Refuted
             else int ProofOutcome.Unsettled
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
-            let inner = ccQuickEvalAtom ast.F2.[o].Idx src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+            let inner = ccQuickEvalAtom ast.F2.[o].Idx src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
             if inner = (int ProofOutcome.Proved) then (int ProofOutcome.Refuted)
             elif inner = (int ProofOutcome.Refuted) then (int ProofOutcome.Proved)
             else (int ProofOutcome.Unsettled)
@@ -3761,17 +3829,26 @@ let rec ccQuickEvalAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             let lN = ast.F2.[o].Idx
             let rN = ast.F3.[o].Idx
             if op = (int TokenKind.And) then
-                let lv = ccQuickEvalAtom lN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
-                let rv = ccQuickEvalAtom rN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                let lv = ccQuickEvalAtom lN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                let rv = ccQuickEvalAtom rN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
                 if lv = (int ProofOutcome.Refuted) || rv = (int ProofOutcome.Refuted) then (int ProofOutcome.Refuted)
                 elif lv = (int ProofOutcome.Proved) && rv = (int ProofOutcome.Proved) then (int ProofOutcome.Proved)
                 else (int ProofOutcome.Unsettled)
             elif op = (int TokenKind.Or) then
-                let lv = ccQuickEvalAtom lN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
-                let rv = ccQuickEvalAtom rN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                let lv = ccQuickEvalAtom lN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                let rv = ccQuickEvalAtom rN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
                 if lv = (int ProofOutcome.Proved) || rv = (int ProofOutcome.Proved) then (int ProofOutcome.Proved)
                 elif lv = (int ProofOutcome.Refuted) && rv = (int ProofOutcome.Refuted) then (int ProofOutcome.Refuted)
                 else (int ProofOutcome.Unsettled)
+            elif (op = int TokenKind.Eq || op = int TokenKind.Neq) && lN >= 0 && rN >= 0 && lN < ast.Kind.Length && rN < ast.Kind.Length &&
+                 (ast.Kind.[lN] = NodeKind.Bool || ast.Kind.[rN] = NodeKind.Bool) then
+                let literalN = if ast.Kind.[lN] = NodeKind.Bool then lN else rN
+                let operand = if literalN = lN then rN else lN
+                let wantTrue = (op = int TokenKind.Eq) = (ast.F1.[literalN].Idx <> 0)
+                let ov = ccQuickEvalAtom operand src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                if ov = int ProofOutcome.Proved then (if wantTrue then int ProofOutcome.Proved else int ProofOutcome.Refuted)
+                elif ov = int ProofOutcome.Refuted then (if wantTrue then int ProofOutcome.Refuted else int ProofOutcome.Proved)
+                else int ProofOutcome.Unsettled
             elif lN < 0 || rN < 0 || lN >= ast.Kind.Length || rN >= ast.Kind.Length ||
                  ccIsFloatExpr lN src tok ast subParamH subArgNode subCnt 0 ||
                  ccIsFloatExpr rN src tok ast subParamH subArgNode subCnt 0 then int ProofOutcome.Unsettled
@@ -4025,10 +4102,11 @@ let rec ccClonePredWithSub (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                     if argN < 0 || argN >= ast.Kind.Length then -1
                     elif (int ast.Kind.[argN]) = (int NodeKind.Var) then
                         // Materialize a permanent `NodeKind.Var` node in case `argN` is a temporarily flipped `NodeKind.Let`.
-                        let freshN = astAllocWorkRow ast st (int NodeKind.Var) ast.F1.[argN].Idx 0 0 0 0
+                        let freshN = astAllocWorkRow ast st (int NodeKind.Var) ast.F1.[argN].Idx 0 0 ast.F4.[argN].Idx ast.F5.[argN]
                         if freshN >= 0 then
                             ast.Ty.[freshN] <- nodeIndex (ast.Ty.[argN].Idx)
-                            ast.Aux.[freshN] <- 0
+                            ast.Aux.[freshN] <- ast.Aux.[argN]
+                            ast.Definition.[freshN] <- ast.Definition.[argN]
                             freshN
                         else -1
                     else argN
@@ -4248,7 +4326,7 @@ let rec ccWatchRequirement (nid: int) (ast: AstSoA) (fEnv: FEnvStore) (remaining
 /// Select only a proved arm. Leave the source comparison intact so the
 /// other path, or a later snapshot, can select a different value.
 /// @spec-rule: rule.saturation.identity@0239, rule.premise.only-what-holds@0033
-let ccPremiseValue (expr: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
+let ccPremiseValue (expr: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     ensure fun r -> r = -1 || (r >= 0 && r < ast.Kind.Length)
     let mutable value = expr
@@ -4256,7 +4334,7 @@ let ccPremiseValue (expr: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (f
     while remaining > 0 && value >= 0 && value < ast.Kind.Length && ast.Kind.[value] = NodeKind.If do
         invariant (remaining >= 0)
         decreases remaining
-        let outc = ccQuickEvalAtom ast.F1.[value].Idx src tok ast fEnv relEnv fMeta fMeta fMeta 0 0
+        let outc = ccQuickEvalAtom ast.F1.[value].Idx src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 0
         if outc = int ProofOutcome.Proved then value <- ast.F2.[value].Idx
         elif outc = int ProofOutcome.Refuted then value <- ast.F3.[value].Idx
         else value <- -1
@@ -4632,16 +4710,27 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Var ->
-            let decl = ast.Definition.[o].Idx - 1
-            if ccImmutableBool o ast subCnt then
-                let key = ccKeyHash o src tok ast subParamH subArgNode subCnt 0
+            let subN = ccResolveSubVar o src tok ast subParamH subArgNode subCnt
+            if subN >= 0 then
+                ccAssumePred subN truth src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
+            elif ccImmutableBool o ast 0 then
+                let decl = ast.Definition.[o].Idx - 1
+                let key = ccKeyHash o src tok ast subParamH subArgNode 0 0
                 let value = if truth then 1 else 0
                 feAddLo fEnv fMeta key value
                 feAddHi fEnv fMeta key value
-                if ast.Kind.[decl] = NodeKind.Let then
+                if decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Let then
                     let rhs = ast.F4.[decl].Idx
                     if ccTransparentGuard rhs ast true then
-                        ccAssumePred rhs truth src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                        ccAssumePred rhs truth src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
+        | NodeKind.Field ->
+            if ast.Ty.[o].Idx = int PrimType.Bool then
+                let key = ccKeyHash o src tok ast subParamH subArgNode subCnt 0
+                if key <> 0 then
+                    let value = if truth then 1 else 0
+                    feAddLo fEnv fMeta key value
+                    feAddHi fEnv fMeta key value
+                    ccTrackFieldPath fMeta key o src tok ast sym fEnv subParamH subArgNode subCnt
         | NodeKind.If ->
             let yes = ast.F2.[o].Idx
             let no = ast.F3.[o].Idx
@@ -4832,6 +4921,12 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                             ccAssumePred (if guard then guardN else ast.F5.[dn]) truth src tok ast ex sym st fEnv relEnv fMeta nSubP nSubA pCnt (depth + 1)
                         if fEnv.Raw.[(feSlot FeRegion.OrCnt)] = orCntBefore then
                             astSetWorkAstCnt ast st savedAstCnt
+                elif ast.Ty.[o].Idx = int PrimType.Bool then
+                    let key = pkStableBoolAtom o src tok ast ex subParamH subArgNode subCnt
+                    if key <> 0 then
+                        let value = if truth then 1 else 0
+                        feAddLo fEnv fMeta key value
+                        feAddHi fEnv fMeta key value
             | _ -> ()
         | NodeKind.Binop ->
             let rawOp = ast.F1.[o].Idx
@@ -4857,11 +4952,11 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                     ccAssumePred rN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
             elif rawOp = (int TokenKind.And) && not truth then
                 // Sound unit propagation: `not (A && B)` with `A` proved => `not B` (and symmetrically for `B` proved)!
-                let lv = ccQuickEvalAtom lN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                let lv = ccQuickEvalAtom lN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt 0
                 if lv = (int ProofOutcome.Proved) then
                     ccAssumePred rN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
                 else
-                    let rv = ccQuickEvalAtom rN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                    let rv = ccQuickEvalAtom rN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt 0
                     if rv = (int ProofOutcome.Proved) then
                         ccAssumePred lN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
                     elif lv <> int ProofOutcome.Refuted && rv <> int ProofOutcome.Refuted then
@@ -4875,11 +4970,11 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                 ccAssumePred rN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
             elif rawOp = (int TokenKind.Or) && truth then
                 // Sound unit propagation: `A || B` with `A` refuted => `B` (and symmetrically for `B` refuted)!
-                let lv = ccQuickEvalAtom lN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                let lv = ccQuickEvalAtom lN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt 0
                 if lv = (int ProofOutcome.Refuted) then
                     ccAssumePred rN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
                 else
-                    let rv = ccQuickEvalAtom rN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                    let rv = ccQuickEvalAtom rN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt 0
                     if rv = (int ProofOutcome.Refuted) then
                         ccAssumePred lN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
                     elif lv <> (int ProofOutcome.Proved) && rv <> (int ProofOutcome.Proved) then
@@ -5442,7 +5537,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                     let orN = orCol.[oi]
                     if not (ccClauseReady oi orN src tok ast fEnv relEnv fMeta) then ()
                     elif orN >= 0 && orN < ast.Kind.Length && ast.Kind.[orN] = NodeKind.If then
-                        let selected = ccPremiseValue orN src tok ast fEnv relEnv fMeta
+                        let selected = ccPremiseValue orN src tok ast ex fEnv relEnv fMeta
                         if selected >= 0 then
                             curCnt <- curCnt - 1
                             feRemoveClause fEnv oi curCnt
@@ -5454,9 +5549,9 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                         let lhs = ast.F2.[orN].Idx
                         let rhs = ast.F3.[orN].Idx
                         if ast.Ty.[lhs].Idx = int PrimType.Bool then
-                            let lv = ccQuickEvalAtom lhs src tok ast fEnv relEnv fMeta fMeta fMeta 0 0
+                            let lv = ccQuickEvalAtom lhs src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 0
                             let known = lv = int ProofOutcome.Proved || lv = int ProofOutcome.Refuted
-                            let side = if known then lv else ccQuickEvalAtom rhs src tok ast fEnv relEnv fMeta fMeta fMeta 0 0
+                            let side = if known then lv else ccQuickEvalAtom rhs src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 0
                             if side = int ProofOutcome.Proved || side = int ProofOutcome.Refuted then
                                 let selected = if known then rhs else lhs
                                 let expected = (side = int ProofOutcome.Proved) = (ast.F1.[orN].Idx = int TokenKind.Eq)
@@ -5468,7 +5563,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                         else
                             let target = if ast.Kind.[lhs] = NodeKind.Var then lhs else rhs
                             let expr = if target = lhs then rhs else lhs
-                            let value = ccPremiseValue expr src tok ast fEnv relEnv fMeta
+                            let value = ccPremiseValue expr src tok ast ex fEnv relEnv fMeta
                             let bounds = fEnv.ArithStk
                             if value >= 0 && bounds.Length >= 8 then
                                 let key = ccKeyHash target src tok ast fMeta fMeta 0 0
@@ -5503,7 +5598,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                         let excluded = if positive then int ProofOutcome.Refuted else int ProofOutcome.Proved
                         let oL = ast.F2.[orN].Idx
                         let oR = ast.F3.[orN].Idx
-                        let lv = ccQuickEvalAtom oL src tok ast fEnv relEnv fMeta fMeta fMeta 0 0
+                        let lv = ccQuickEvalAtom oL src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 0
                         if lv = satisfied then
                             curCnt <- curCnt - 1
                             feRemoveClause fEnv oi curCnt
@@ -5513,7 +5608,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                             ccAssumePred oR positive src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
                             propChanged <- true
                         else
-                            let rv = ccQuickEvalAtom oR src tok ast fEnv relEnv fMeta fMeta fMeta 0 0
+                            let rv = ccQuickEvalAtom oR src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 0
                             if rv = satisfied then
                                 curCnt <- curCnt - 1
                                 feRemoveClause fEnv oi curCnt

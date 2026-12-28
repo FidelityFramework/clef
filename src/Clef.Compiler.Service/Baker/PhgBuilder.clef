@@ -2694,6 +2694,11 @@ let phgScopedDefinition (site: int) (token: int) (key: int) (tok: TokenSoA) (ast
         remaining <- remaining - 1
         let parent = ast.Control.[child]
         if parent < 0 || parent >= ast.Kind.Length then child <- -1
+        elif ast.Kind.[parent] = NodeKind.Ensure then
+            let t = ast.F3.[parent].Idx
+            if t >= 0 && ((key = 0 && t = token) || (key > 0 && t < tok.Binder.Length && tok.Binder.[t] = key)) then
+                definition <- parent + 1
+            else child <- parent
         elif ast.Kind.[parent] <> NodeKind.Block then child <- parent
         else
             let start = ast.F1.[parent].Idx
@@ -2882,6 +2887,11 @@ let phgIndexUses (graph: PhgOperandGraph) (startAst: int) (startFn: int) (astCnt
                         uses.Definition.[o] <- nodeIndex (ast.F1.[m].Idx + 1)
         if kind = NodeKind.Let || kind = NodeKind.Param || kind = NodeKind.PatVar || kind = NodeKind.For || kind = NodeKind.Forall || kind = NodeKind.RequireLet || kind = NodeKind.ProveLet then
             let t = ast.F1.[o].Idx
+            if t >= 0 && t < tok.Binder.Length then
+                let key = tok.Binder.[t]
+                phgBindDefinition defs key o
+        elif kind = NodeKind.Ensure then
+            let t = ast.F3.[o].Idx
             if t >= 0 && t < tok.Binder.Length then
                 let key = tok.Binder.[t]
                 phgBindDefinition defs key o

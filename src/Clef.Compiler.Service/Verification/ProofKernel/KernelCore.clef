@@ -382,6 +382,23 @@ let pkStableAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             j <- j + 1
         if stable then ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0 else 0
 
+/// Pure boolean symbolic key for storage-free user calls returning `bool`.
+/// Only immutable, storage-free operands may outlive a transfer without a version edge.
+/// @spec-rule: rule.saturation.identity@0239
+/// @spec-rule: rule.index.required@0062
+let pkStableBoolAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (subCnt >= 0)
+    if subCnt < 0 || subCnt > subParamH.Length || subCnt > subArgNode.Length || nid < 0 || nid >= ast.Kind.Length || ast.Ty.[nid].Idx <> int PrimType.Bool then 0
+    elif ast.Kind.[nid] <> NodeKind.Call || ast.F4.[nid].Idx <> int CallKind.User then 0
+    else
+        let mutable stable = ast.StorageEffects.[nid] = 0
+        let mutable j = 0
+        while stable && j < subCnt do
+            let actual = subArgNode.[j]
+            stable <- actual >= 0 && actual < ast.Kind.Length && ast.StorageEffects.[actual] = 0
+            j <- j + 1
+        if stable then ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0 else 0
+
 /// Follow the recorded projection back to its root. A snapshot owns its value.
 /// A live projection must survive every write to its address and storage.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
