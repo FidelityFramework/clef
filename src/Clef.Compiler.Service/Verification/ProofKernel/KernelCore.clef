@@ -725,12 +725,11 @@ let pkBodyExprNode (bodyN: int) (ast: AstSoA) (ex: int array) : int =
             if ok then ex.[bStart + bCnt - 1] else -1
     else bodyN
 
-/// Accumulate `scale * expr(nid)` into canonical linear normal form `(terms.Keys, terms.Coeffs, meta)`,
-/// expanding immutable `let` / `prove let` definitions `(defHash, defNode, defCnt)` and
-/// unfolding pure user functions along acyclic call paths (T3b/T4a Product-PHG reduction).
-/// @spec-rule: rule.index.required@0062
-let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (terms: PkLinear) (meta: int array) (active: int array) (depth: int) : unit =
-    require (subCnt >= 0 && defCnt >= 0 && depth >= 0)
+/// Accumulate `scale * expr(nid)` into canonical linear normal form `(terms.Keys, terms.Coeffs, meta)`
+/// with a shared total-step `budget` (`rule.saturation.incomplete@0239`, prevents `2^N` DAG-to-tree blowup).
+/// @spec-rule: rule.index.required@0062, rule.saturation.incomplete@0239
+let rec pkAccumLinearRec (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (terms: PkLinear) (meta: int array) (active: int array) (budget: int array) (depth: int) : unit =
+    require (subCnt >= 0 && defCnt >= 0 && depth >= 0 && budget.Length >= 1)
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     // A call, substitution or local definition may introduce a rounded
@@ -739,13 +738,14 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
     if meta.Length < 3 then
         sym.Journal.State.[7] <- 1
         if meta.Length > 0 then meta.[0] <- 0
-    elif subCnt < 0 || subCnt > subParamH.Length || subCnt > subArgNode.Length || defCnt < 0 || defCnt > defHash.Length || defCnt > defNode.Length ||
+    elif budget.[0] <= 0 || subCnt < 0 || subCnt > subParamH.Length || subCnt > subArgNode.Length || defCnt < 0 || defCnt > defHash.Length || defCnt > defNode.Length ||
          nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || meta.[0] = 0 ||
        isFloatTy ast.Ty.[nid].Idx || not (pkMagnitudeWithin scale PK_SAFE_LIM) then
         meta.[0] <- 0
     elif scale = 0 then
         ()
     else
+        budget.[0] <- budget.[0] - 1
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Int ->
@@ -774,10 +774,10 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                 if kh <> 0 then pkAddTerm terms meta kh scale
                 else meta.[0] <- 0
         | NodeKind.EnumCast ->
-            pkAccumLinear ast.F3.[o].Idx scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
+            pkAccumLinearRec ast.F3.[o].Idx scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget (depth + 1)
         | NodeKind.Unary ->
             if ast.F1.[o].Idx = (int TokenKind.Minus) then
-                pkAccumLinear ast.F2.[o].Idx (0 - scale) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
+                pkAccumLinearRec ast.F2.[o].Idx (0 - scale) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget (depth + 1)
             else
                 meta.[0] <- 0
         | NodeKind.Binop ->
@@ -785,11 +785,11 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
             let rN = ast.F3.[o].Idx
             match toTokenKind (ast.F1.[o].Idx) with
             | TokenKind.Plus ->
-                pkAccumLinear lN scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
-                pkAccumLinear rN scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
+                pkAccumLinearRec lN scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget (depth + 1)
+                pkAccumLinearRec rN scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget (depth + 1)
             | TokenKind.Minus ->
-                pkAccumLinear lN scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
-                pkAccumLinear rN (0 - scale) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
+                pkAccumLinearRec lN scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget (depth + 1)
+                pkAccumLinearRec rN (0 - scale) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget (depth + 1)
             | TokenKind.Star ->
                 // Support constant * expr and expr * constant (exact overflow-free linearity over Z)
                 let lv = evalConstInt lN src tok ast sym st
@@ -798,7 +798,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                     else
                         let ns = scale * lv
                         if not (pkMagnitudeWithin ns PK_SAFE_LIM) then meta.[0] <- 0
-                        else pkAccumLinear rN ns src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
+                        else pkAccumLinearRec rN ns src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget (depth + 1)
                 else
                     let rv = evalConstInt rN src tok ast sym st
                     if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
@@ -806,7 +806,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                         else
                             let ns = scale * rv
                             if not (pkMagnitudeWithin ns PK_SAFE_LIM) then meta.[0] <- 0
-                            else pkAccumLinear lN ns src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
+                            else pkAccumLinearRec lN ns src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget (depth + 1)
                     else
                         let key = pkStableAtom nid src tok ast ex subParamH subArgNode subCnt
                         if key <> 0 then pkAddTerm terms meta key scale else meta.[0] <- 0
@@ -817,7 +817,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
             match toCallKind (ast.F4.[o].Idx) with
             | CallKind.CastInt ->
                 if ast.F5.[o] >= 0 then
-                    pkAccumLinear ast.F5.[o] scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
+                    pkAccumLinearRec ast.F5.[o] scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget (depth + 1)
                 else
                     meta.[0] <- 0
             | CallKind.ContractOld | CallKind.ArrLen | CallKind.ViewLength | CallKind.ListLen ->
@@ -859,7 +859,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                             calMeta.[0] <- 1
                             calMeta.[1] <- 0
                             calMeta.[2] <- 0
-                            pkAccumLinear retExpr 1 src tok ast ex sym st emptyArr emptyArr 0 emptyArr emptyArr 0 calTerms calMeta (pkEnterLinear active fi) (depth + 1)
+                            pkAccumLinearRec retExpr 1 src tok ast ex sym st emptyArr emptyArr 0 emptyArr emptyArr 0 calTerms calMeta (pkEnterLinear active fi) budget (depth + 1)
                             if calMeta.[0] = 0 || calMeta.[2] < 0 || calMeta.[2] > calTerms.Keys.Length || calMeta.[2] > calTerms.Coeffs.Length then
                                 meta.[0] <- 0
                             else
@@ -897,7 +897,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                                                 else
                                                     let ns = scale * cSum
                                                     if not (pkMagnitudeWithin ns PK_SAFE_LIM) then meta.[0] <- 0
-                                                    else pkAccumLinear ex.[aStart + pj] ns src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active (depth + 1)
+                                                    else pkAccumLinearRec ex.[aStart + pj] ns src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget (depth + 1)
                                             pj <- pj + 1
                         else
                             meta.[0] <- 0
@@ -935,7 +935,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                     if subParamH.[si] = vh then foundSub <- si
                     si <- si + 1
                 if foundSub >= 0 && foundSub < subArgNode.Length then
-                    pkAccumLinear subArgNode.[foundSub] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode defCnt terms meta active (depth + 1)
+                    pkAccumLinearRec subArgNode.[foundSub] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode defCnt terms meta active budget (depth + 1)
                 else
                     let mutable foundDef = -1
                     let mutable di = defCnt - 1
@@ -950,7 +950,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                         dMeta.[1] <- 0
                         dMeta.[2] <- 0
                         dMeta.[3] <- if meta.Length >= 4 then meta.[3] else 0
-                        pkAccumLinear defN scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode foundDef dTerms dMeta active (depth + 1)
+                        pkAccumLinearRec defN scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode foundDef dTerms dMeta active budget (depth + 1)
                         let keepVarForOpaqueDef =
                             dMeta.[3] = 0 && dMeta.[0] <> 0 && dMeta.[1] = 0 && dMeta.[2] = 1 &&
                             dTerms.Coeffs.Length > 0 && dTerms.Keys.Length > 0 && dTerms.Coeffs.[0] = scale &&
@@ -986,7 +986,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                             if dn >= 0 then
                                 let retExpr = pkBodyExprNode ast.F5.[dn] ast ex
                                 if retExpr >= 0 then
-                                    pkAccumLinear retExpr scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode 0 terms meta (pkEnterLinear active fi) (depth + 1)
+                                    pkAccumLinearRec retExpr scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode 0 terms meta (pkEnterLinear active fi) budget (depth + 1)
                                 else
                                     meta.[0] <- 0
                             else
@@ -1002,6 +1002,11 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
             else meta.[0] <- 0
         | _ ->
             meta.[0] <- 0
+
+let pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (terms: PkLinear) (meta: int array) (active: int array) (depth: int) : unit =
+    require (subCnt >= 0 && defCnt >= 0 && depth >= 0)
+    let budget : int array = Array.create 1 1024
+    pkAccumLinearRec nid scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active budget depth
 
 /// Exact algebraic equality comparison of `lhsN` (under `lSubP`/`lSubA`) vs `rhsN` (under `rSubP`/`rSubA`) over Z.
 /// Used for capture-avoiding alpha-equivalent functional extensionality (`fun x y -> ...` vs `fun y x -> ...`).
@@ -1353,11 +1358,18 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
                     if envCnt >= 0 && envCnt < keys.Length then keys.[envCnt] <- vh else okOut.[0] <- 0
                     let mutable cur = loV
                     let mutable allOk = true
-                    while ((step > 0 && cur <= hiV) || (step < 0 && cur >= hiV)) && allOk && okOut.[0] <> 0 do
+                    let mutable iters = 0
+                    while ((step > 0 && cur <= hiV) || (step < 0 && cur >= hiV)) && allOk && okOut.[0] <> 0 && iters < 1024 do
                         if envCnt >= 0 && envCnt < values.Length then values.[envCnt] <- cur else okOut.[0] <- 0
                         allOk <- pkEvalClosedBoolEnv ast.F4.[o].Idx keys values (envCnt + 1) src tok ast sym st okOut (depth + 1)
                         cur <- cur + step
-                    allOk && okOut.[0] <> 0
+                        iters <- iters + 1
+                    if ((step > 0 && cur <= hiV) || (step < 0 && cur >= hiV)) && allOk then
+                        // Fail closed (`rule.saturation.incomplete@0239`) rather than hanging on `10^9` concrete ranges.
+                        okOut.[0] <- 0
+                        false
+                    else
+                        allOk && okOut.[0] <> 0
             else
                 okOut.[0] <- 0
                 false

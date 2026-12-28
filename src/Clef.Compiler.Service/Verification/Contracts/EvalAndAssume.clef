@@ -1070,15 +1070,16 @@ let ccCutSatSolveUnsatDispatch (cs: CutSatStore) (vCnt: int) (coreMask: int arra
     let res =
         if fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 &&
            relEnv.CutSatSplit0.Hdr.Length = PK_CS_HDR_LEN && relEnv.CutSatSplit1.Hdr.Length = PK_CS_HDR_LEN then
-            pkCutSatSolveUnsatPooled cs vCnt coreMask relEnv.CutSatSplit0 relEnv.CutSatSplit1
+            pkCutSatSolveUnsatPooled cs vCnt coreMask relEnv.CutSatSplit0 relEnv.CutSatSplit1 relEnv.CutSatPool
         else
             pkCutSatSolveUnsat cs vCnt coreMask
     if res = 1 && cs.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] = 0 then
         // Gate 2 (`I4.3`/`N7`): Verify every pure-`Le` CutSAT UNSAT proof fail-closed via `certVerifyBoundOne`!
         // Missing `PK_CS_HDR_UNSAT_STEP` fails closed (returns `0`, NEVER accepting an unverified CutSAT refutation!).
-        if cs.Hdr.[PK_CS_HDR_UNSAT_STEP] < 0 then 0
+        if cs.Hdr.[PK_CS_HDR_UNSAT_STEP] < 0 || relEnv.AuditScratch.PremOut.Length < 3 then 0
         else
-            let premOut : int array = Array.zeroCreate 3
+            let premOut = relEnv.AuditScratch.PremOut
+            premOut.[0] <- 0; premOut.[1] <- 0; premOut.[2] <- 0
             let goalH = certMix64 2023 (if vCnt > 0 then vCnt else 1)
             if liveCertIsEnabled relEnv.LiveCerts then
                 let cIdx = pkBridgeCutSatDagToBoundCert relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT goalH cs premOut
@@ -1277,11 +1278,11 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
 
 /// The optional ledger records statistics. It cannot disable verification.
 /// @spec-rule: rule.premise.only-what-holds@0033, rule.saturation.evidence@0239
-let pkLiaCheckUnsatAudited (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
+let pkLiaCheckUnsatAudited (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= scratch.Length)
     let r = pkLiaCheckUnsatPooled inRows inRowsOff inRhs inRhsOff inCnt varCnt scratch scratchOff
     if r && inCnt >= 0 && inCnt <= 64 && varCnt >= 0 && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length then
-        if pkAuditLiaUnsatCertificate inRows inRowsOff inRhs inRhsOff inCnt varCnt then
+        if pkAuditLiaUnsatCertificate sc inRows inRowsOff inRhs inRhsOff inCnt varCnt then
             if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[1] <- auditOut.[1] + 1
             true
         else
@@ -1290,11 +1291,11 @@ let pkLiaCheckUnsatAudited (inRows: int array) (inRowsOff: int) (inRhs: int arra
     else false
 
 /// Live-ledger variant of `pkLiaCheckUnsatAudited`: verifies AND streams the exact `CFAM_LINEAR_CUT` certificate into `ledger`.
-let pkLiaCheckUnsatAuditedLive (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
+let pkLiaCheckUnsatAuditedLive (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= scratch.Length)
     let r = pkLiaCheckUnsatPooled inRows inRowsOff inRhs inRhsOff inCnt varCnt scratch scratchOff
     if r && inCnt >= 0 && inCnt <= 64 && varCnt >= 0 && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length then
-        if pkAuditLiaUnsatToLedger ledger inRows inRowsOff inRhs inRhsOff inCnt varCnt then
+        if pkAuditLiaUnsatToLedger sc ledger inRows inRowsOff inRhs inRhsOff inCnt varCnt then
             if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[1] <- auditOut.[1] + 1
             true
         else
@@ -1577,7 +1578,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                         Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                         Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt mulNeg rhsNeg
-                        if pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
+                        if pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
                             (int ProofOutcome.Proved)
                         elif not needRefute then
                             (int ProofOutcome.Unsettled)
@@ -1585,7 +1586,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                             Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                             Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt mulPos rhsPos
-                            if pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
+                            if pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
                                 (int ProofOutcome.Refuted)
                             else
                                 (int ProofOutcome.Unsettled)
@@ -1593,12 +1594,12 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                         Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                         Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt (-1) (c0 - 1)
-                        let leOk = pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut
+                        let leOk = pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut
                         if leOk then
                             Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                             Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt 1 (0 - c0 - 1)
-                            if pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
+                            if pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
                             else (int ProofOutcome.Unsettled)
                         elif not needRefute then
                             (int ProofOutcome.Unsettled)
@@ -1607,14 +1608,14 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                             Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt 1 (0 - c0)
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff (bCnt + 1) vCnt vars tVH tVC tCnt (-1) c0
-                            if pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Refuted)
+                            if pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Refuted)
                             else (int ProofOutcome.Unsettled)
                     else
                         Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                         Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt 1 (0 - c0)
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff (bCnt + 1) vCnt vars tVH tVC tCnt (-1) c0
-                        if pkLiaCheckUnsatAuditedLive relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
+                        if pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
                         else (int ProofOutcome.Unsettled)
             if fmRes <> (int ProofOutcome.Unsettled) then fmRes
             elif fMeta.Length >= FMETA_LEN then
@@ -5814,12 +5815,14 @@ let ccNelsonOppenRound (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array
             i <- i + 1
     changed
 
-/// Close equality exchange until there is no strict change or a contradiction is established.
+/// Close equality exchange until there is no strict change, a contradiction is established, or the round budget expires (`rule.saturation.incomplete@0239`).
 let ccNelsonOppenPropagate (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let mutable anyChanged = false
     let mutable keepGoing = true
-    while keepGoing do
+    let mutable rounds = 0
+    while keepGoing && rounds < 64 do
+        rounds <- rounds + 1
         if feHasIntervalContradiction fEnv fMeta || relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasOctagonNegCycle relEnv fMeta then
             keepGoing <- false
         else

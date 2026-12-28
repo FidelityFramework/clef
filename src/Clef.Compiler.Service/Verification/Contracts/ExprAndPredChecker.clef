@@ -875,6 +875,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             else
                                 allReqOk <- false
                                 ccReportDiagAt "CCS8486 [LemmaNotTotal]: recursive prove rec lemma requires a decreases measure" tok ast predN (int DiagKind.LemmaTotal) sym st
+                    let mutable lastReqCert = -1
                     let mutable ri = 0
                     while ri < lCnts.[ccntSlot ClauseCntSlot.Req] do
                         let rPred = ast.F2.[lReqs.[ri]].Idx
@@ -889,6 +890,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let reqCt = phgAddContract ast phgHdr phgCts ownerNid (predN + 1) (rPred + 1) (-1) (int ContractKind.Require) (int standing) 0 (ldn + 1)
                         if rv = int ProofOutcome.Proved && reqCt >= 0 then
                             ccBindLiveCertToCt ccPool.LiveCerts reqCt (predN + 1) ownerNid (int ContractKind.Require) (rPred + 1)
+                            if liveCertIsEnabled ccPool.LiveCerts && reqCt < ccPool.LiveCerts.CtCertIdx.Length then
+                                let rci = ccPool.LiveCerts.CtCertIdx.[reqCt].Idx
+                                if rci >= 0 then lastReqCert <- rci
                         if rv = (int ProofOutcome.Refuted) then
                             allReqOk <- false
                             ccReportDiag "CCS8482 [ContractRefuted]: lemma require premise refuted at prove site" st
@@ -901,11 +905,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let linked = recorded = int ProofOutcome.Proved
                         if linked && liveCertIsEnabled ccPool.LiveCerts then
                             let ctI = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] - 1
-                            if ctI >= 0 then
-                                if ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                    let pOut : int array = Array.zeroCreate 3
-                                    let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4405 nid) (predN + 1) (predN + 1) pOut
-                                    ()
+                            if ctI >= 0 && relEnv.AuditScratch.PremOut.Length >= 3 then
+                                let _ = pkEmitBoundSequentCut ccPool.LiveCerts (nid + 1) (nid + 1) ownerNid CGOAL_CONTRACT lastReqCert (certMix64 4404 (ldn + 1)) (certMix64 4405 (predN + 1)) relEnv.AuditScratch.PremOut
                                 ccBindLiveCertToCt ccPool.LiveCerts ctI (nid + 1) ownerNid (int ContractKind.TheoremApp) (predN + 1)
                         if not linked then
                             ccReportDiagAt "CCS8488 [KernelProofRejected]: lemma premises do not support this application" tok ast predN (int DiagKind.KernelRejected) sym st
@@ -2802,11 +2803,13 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                                 decreases (stmtLen - si2)
                                                 stmts.[si2] <- ex.[wbStartS + hdrCnt + si2]
                                                 si2 <- si2 + 1
-                                            splitOk <- ccVerifyWhileInvPathSplit predN stmts 0 stmtLen loopLetList loopLetCnt src tok ast ex sym st fEnv relEnv fMeta ccPool
+                                            let splitBudget : int array = Array.create 1 256
+                                            splitOk <- ccVerifyWhileInvPathSplit predN stmts 0 stmtLen loopLetList loopLetCnt src tok ast ex sym st fEnv relEnv fMeta ccPool splitBudget
                                     elif hdrCnt = 0 && bodyN >= 0 then
                                         let stmts : int array = Array.zeroCreate 1
                                         stmts.[0] <- bodyN
-                                        splitOk <- ccVerifyWhileInvPathSplit predN stmts 0 1 loopLetList loopLetCnt src tok ast ex sym st fEnv relEnv fMeta ccPool
+                                        let splitBudget : int array = Array.create 1 256
+                                        splitOk <- ccVerifyWhileInvPathSplit predN stmts 0 1 loopLetList loopLetCnt src tok ast ex sym st fEnv relEnv fMeta ccPool splitBudget
                                     if splitOk then
                                         stepOutc <- (int ProofOutcome.Proved)
                                 ccPoolPop ccPool spSave fEnv relEnv fMeta
@@ -4031,11 +4034,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 stepV <- pkRecordKernelCert ast ownerNid (nid + 1) (targetN + 1) (int ContractKind.TheoremApp) stepV phgHdr phgCts
                 if stepV = int ProofOutcome.Proved && liveCertIsEnabled ccPool.LiveCerts then
                     let ctI = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] - 1
-                    if ctI >= 0 then
-                        if ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                            let pOut : int array = Array.zeroCreate 3
-                            let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4432 nid) (targetN + 1) (targetN + 1) pOut
-                            ()
+                    if ctI >= 0 && relEnv.AuditScratch.PremOut.Length >= 3 then
+                        let stepCert = ccPool.LiveCerts.LastState.[LCL_LAST_CERT]
+                        let _ = pkEmitBoundSequentCut ccPool.LiveCerts (nid + 1) (nid + 1) ownerNid CGOAL_CONTRACT stepCert (certMix64 4431 (effCur + 1)) (certMix64 4432 (targetN + 1)) relEnv.AuditScratch.PremOut
                         ccBindLiveCertToCt ccPool.LiveCerts ctI (nid + 1) ownerNid (int ContractKind.TheoremApp) (targetN + 1)
                 if stepV = int ProofOutcome.Proved && not rounded && cmpOp = int TokenKind.Eq then
                     let cEg = egInternExpr effCur relEnv src tok ast ex sym st emptyP emptyA 0 4 0
@@ -4148,11 +4149,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if stepV = (int ProofOutcome.Proved) then
                     if liveCertIsEnabled ccPool.LiveCerts then
                         let ctI = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] - 1
-                        if ctI >= 0 then
-                            if ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                let pOut : int array = Array.zeroCreate 3
-                                let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4433 nid) (gNode + 1) (gNode + 1) pOut
-                                ()
+                        if ctI >= 0 && relEnv.AuditScratch.PremOut.Length >= 3 then
+                            let pwCert = ccPool.LiveCerts.LastState.[LCL_LAST_CERT]
+                            let _ = pkEmitBoundSequentCut ccPool.LiveCerts (nid + 1) (nid + 1) ownerNid CGOAL_CONTRACT pwCert (certMix64 4432 (effF + 1)) (certMix64 4433 (gNode + 1)) relEnv.AuditScratch.PremOut
                             ccBindLiveCertToCt ccPool.LiveCerts ctI (nid + 1) ownerNid (int ContractKind.TheoremApp) (gNode + 1)
                     let eArr : int array = Array.zeroCreate 1
                     let fEg = egInternExpr effF relEnv src tok ast ex sym st eArr eArr 0 4 0
@@ -4455,6 +4454,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let cEnss : int array = Array.zeroCreate (ccClauseSpace ast.F5.[dn] ast)
                         let cCnts : int array = Array.zeroCreate 2
                         ccCollectFnClauses ast.F5.[dn] ast ex cReqs cEnss cCnts
+                        let mutable lastReqCertC = -1
                         let mutable ri = 0
                         while ri < cCnts.[ccntSlot ClauseCntSlot.Req] do
                             let rPred = ast.F2.[cReqs.[ri]].Idx
@@ -4471,6 +4471,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 let accepted = phgAddContract ast phgHdr phgCts ownerNid (nid + 1) (rPred + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (dn + 1)
                                 if accepted >= 0 then
                                     ccBindLiveCertToCt ccPool.LiveCerts accepted (nid + 1) ownerNid (int ContractKind.Require) (rPred + 1)
+                                    if liveCertIsEnabled ccPool.LiveCerts && accepted < ccPool.LiveCerts.CtCertIdx.Length then
+                                        let rci = ccPool.LiveCerts.CtCertIdx.[accepted].Idx
+                                        if rci >= 0 then lastReqCertC <- rci
                                 if not (ccPublished accepted st) then callOk <- false
                             ri <- ri + 1
                         // @spec-rule: rule.require.obligation@0038, rule.ensure.premise@0038, rule.prove.premise@0039
@@ -4478,11 +4481,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let recorded = pkRecordKernelCert ast ownerNid (nid + 1) (nid + 1) (int ContractKind.TheoremApp) (int ProofOutcome.Proved) phgHdr phgCts
                             if recorded = int ProofOutcome.Proved && liveCertIsEnabled ccPool.LiveCerts then
                                 let ctI = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] - 1
-                                if ctI >= 0 then
-                                    if ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                        let pOut : int array = Array.zeroCreate 3
-                                        let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4441 nid) (nid + 1) (nid + 1) pOut
-                                        ()
+                                if ctI >= 0 && relEnv.AuditScratch.PremOut.Length >= 3 then
+                                    let _ = pkEmitBoundSequentCut ccPool.LiveCerts (nid + 1) (nid + 1) ownerNid CGOAL_CONTRACT lastReqCertC (certMix64 4440 (dn + 1)) (certMix64 4441 (nid + 1)) relEnv.AuditScratch.PremOut
                                     ccBindLiveCertToCt ccPool.LiveCerts ctI (nid + 1) ownerNid (int ContractKind.TheoremApp) (nid + 1)
                             if recorded <> int ProofOutcome.Proved then
                                 callOk <- false
@@ -5161,6 +5161,13 @@ let ccCheckSignatureSubtyping (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
     let modCnt = st.[(stSlotIdx StateSlot.ModCnt)]
     let seTotRaw = st.[(stSlotIdx StateSlot.SigElemCnt)]
     let seTot = if seTotRaw > 0 then seTotRaw else 0
+    let mutable anyModHasSig = false
+    let mutable mChk = 0
+    while mChk < modCnt && not anyModHasSig do
+        if _sMod.C2.[mChk] <> 0 then anyModHasSig <- true
+        mChk <- mChk + 1
+    if not anyModHasSig || seTot <= 0 then ()
+    else
     let sigReqs : int array = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.AstCnt] + 1))
     let sigEnss : int array = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.AstCnt] + 1))
     let sigCnts : int array = Array.zeroCreate 2

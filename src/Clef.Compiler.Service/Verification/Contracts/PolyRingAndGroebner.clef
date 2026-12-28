@@ -2696,7 +2696,7 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
                         bCnt <- bCnt + 1
                 li <- li + 1
             let fmUnsat =
-                if bCnt >= 2 then pkLiaCheckUnsatAudited relEnv.Raw bRowsOff relEnv.Raw bRhsOff bCnt vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) 0 fMeta
+                if bCnt >= 2 then pkLiaCheckUnsatAudited relEnv.AuditScratch relEnv.Raw bRowsOff relEnv.Raw bRhsOff bCnt vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) 0 fMeta
                 else false
             if fmUnsat then true
             elif lCnt > 0 && relEnv.CutSatBase.Hdr.Length = PK_CS_HDR_LEN &&

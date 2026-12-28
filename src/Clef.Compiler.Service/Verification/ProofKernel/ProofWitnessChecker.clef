@@ -474,7 +474,7 @@ let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int
                         else false
                     else false
                 else
-                    let cb = certBufCreate 1 i32Need 1 bNeed
+                    let cb = pkAuditScratchEnsureBuf eg.AuditScratch 1 i32Need 1 bNeed
                     let cIdx = pkBridgeEqualityToCertBuf cb 0 0 eg lhs rhs topoEdges topoCnt
                     cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
             else false
@@ -581,7 +581,7 @@ let pkAuditNegCycleWitness (relEnv: RelEnvStore) (liveEdges: int) (edges: int ar
                         else false
                     else false
                 else
-                    let cb = certBufCreate 1 i32Need edgeCnt 1
+                    let cb = pkAuditScratchEnsureBuf relEnv.AuditScratch 1 i32Need edgeCnt 1
                     let cIdx = pkBridgeOctagonToCertBuf cb 0 0 relEnv liveEdges edges edgeCnt
                     cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
             else false
@@ -669,7 +669,7 @@ let pkBridgeFarkasToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
 /// Verifies `mults.[0..cnt-1] >= 0`, `sum_i mults.[i] * A[i, v] = 0` for all `v in 0..varCnt-1`,
 /// and `sum_i mults.[i] * b[i] < 0` with strict overflow guards and flat `CertBufSoA` dual-check.
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.premise.only-what-holds@0033
-let pkAuditFarkasOrCutWitness (rows: int array) (rowBase: int) (rowStride: int) (rhs: int array) (rhsBase: int) (mults: int array) (cnt: int) (varCnt: int) : bool =
+let pkAuditFarkasOrCutWitness (sc: PkAuditScratch) (rows: int array) (rowBase: int) (rowStride: int) (rhs: int array) (rhsBase: int) (mults: int array) (cnt: int) (varCnt: int) : bool =
     require (rowBase >= 0 && rhsBase >= 0 && rowStride >= 1 && rowStride <= 64)
     ensure fun r -> r = false || (cnt >= 1 && cnt <= 64 && varCnt >= 1 && varCnt <= 64 && varCnt <= rowStride)
     if cnt < 1 || cnt > 64 || varCnt < 1 || varCnt > 64 || varCnt > rowStride then false
@@ -731,8 +731,8 @@ let pkAuditFarkasOrCutWitness (rows: int array) (rowBase: int) (rowStride: int) 
         else
             let i32Need = 4 + cnt + cnt * varCnt
             let i64Need = cnt * varCnt + cnt + cnt
-            if i32Need >= 4 && i32Need <= 8388608 && i64Need >= 1 && i64Need <= 8388608 then
-                let cb = certBufCreate 1 i32Need i64Need 1
+            if i32Need >= 4 && i64Need >= 1 then
+                let cb = pkAuditScratchEnsureBuf sc 1 i32Need i64Need 1
                 let cIdx = pkBridgeFarkasToCertBuf cb 0 0 rows rowBase rowStride rhs rhsBase mults cnt varCnt
                 cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
             else false
@@ -789,12 +789,12 @@ let pkBridgeCutToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
 ///   `stOp.[s]`: `1` = copy input row `stA.[s]`, `2` = non-negative combination `stM1.[s]*row(stA.[s]) + stM2.[s]*row(stB.[s])`,
 ///               `3` = integer Chvatal-Gomory cut `floor(row(stA.[s]) / stM1.[s])` (requires `g >= 2` dividing every coeff!).
 /// Returns `true` iff EVERY step is sound and the final step has all-zero coefficients and `rhs < 0`.
-let pkAuditVerifyCuttingPlaneChain (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (stOp: int array) (stA: int array) (stB: int array) (stM1: int array) (stM2: int array) (stepCnt: int) : bool =
+let pkAuditVerifyCuttingPlaneChain (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (stOp: int array) (stA: int array) (stB: int array) (stM1: int array) (stM2: int array) (stepCnt: int) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 1 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length && stOp.Length >= PK_AUDIT_CP_CAP && stA.Length >= PK_AUDIT_CP_CAP && stB.Length >= PK_AUDIT_CP_CAP && stM1.Length >= PK_AUDIT_CP_CAP && stM2.Length >= PK_AUDIT_CP_CAP)
-    if stepCnt < 1 || stepCnt > PK_AUDIT_CP_CAP then false
+    if stepCnt < 1 || stepCnt > PK_AUDIT_CP_CAP || sc.DRows.Length < PK_AUDIT_CP_CAP * 8 || sc.DRhs.Length < PK_AUDIT_CP_CAP then false
     else
-        let dRows : int array = Array.zeroCreate (PK_AUDIT_CP_CAP * 8)
-        let dRhs : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let dRows = sc.DRows
+        let dRhs = sc.DRhs
         let safeFac = PK_SAFE_LIM
         let safeAcc = PK_SAFE_SUM / 4
         let mutable ok = true
@@ -872,8 +872,8 @@ let pkAuditVerifyCuttingPlaneChain (inRows: int array) (inRowsOff: int) (inRhs: 
             else
                 let i32Need = 3 + stepCnt * 3
                 let i64Need = inCnt * varCnt + inCnt + stepCnt * 2
-                if inCnt >= 1 && i32Need >= 1 && i32Need <= 8388608 && i64Need >= 1 && i64Need <= 8388608 then
-                    let cb = certBufCreate 1 i32Need i64Need 1
+                if inCnt >= 1 && i32Need >= 1 && i64Need >= 1 then
+                    let cb = pkAuditScratchEnsureBuf sc 1 i32Need i64Need 1
                     let cIdx = pkBridgeCutToCertBuf cb 0 0 inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 stepCnt
                     cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
                 else false
@@ -944,23 +944,37 @@ let pkAuditLiaCombinePair (curRows: int array) (curRhs: int array) (curSid: int 
 
 /// Construct & independently verify a Chvatal-Gomory / Farkas cutting-plane certificate for an LIA system (`varCnt <= 8`).
 /// Returns `true` ONLY if `pkAuditVerifyCuttingPlaneChain` independently confirms `0 <= -k`.
-let pkAuditLiaUnsatCertificate (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
+let pkAuditLiaUnsatCertificate (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
-    if inCnt <= 0 || varCnt <= 0 then false
+    if inCnt <= 0 || varCnt <= 0 ||
+       sc.StOp.Length < PK_AUDIT_CP_CAP || sc.StA.Length < PK_AUDIT_CP_CAP || sc.StB.Length < PK_AUDIT_CP_CAP ||
+       sc.StM1.Length < PK_AUDIT_CP_CAP || sc.StM2.Length < PK_AUDIT_CP_CAP ||
+       sc.CurRows.Length < 512 || sc.CurRhs.Length < 64 || sc.CurSid.Length < 64 ||
+       sc.NxtRows.Length < 512 || sc.NxtRhs.Length < 64 || sc.NxtSid.Length < 64 ||
+       sc.Elim.Length < 8 || sc.StateBox.Length < 3 then false
     else
-        let stOp : int array = Array.zeroCreate PK_AUDIT_CP_CAP
-        let stA : int array = Array.zeroCreate PK_AUDIT_CP_CAP
-        let stB : int array = Array.zeroCreate PK_AUDIT_CP_CAP
-        let stM1 : int array = Array.zeroCreate PK_AUDIT_CP_CAP
-        let stM2 : int array = Array.zeroCreate PK_AUDIT_CP_CAP
-        let curRows : int array = Array.zeroCreate 512
-        let curRhs : int array = Array.zeroCreate 64
-        let curSid : int array = Array.zeroCreate 64
-        let nxtRows : int array = Array.zeroCreate 512
-        let nxtRhs : int array = Array.zeroCreate 64
-        let nxtSid : int array = Array.zeroCreate 64
-        let elim : int array = Array.zeroCreate 8
-        let stateBox : int array = Array.zeroCreate 3
+        let stOp = sc.StOp
+        let stA = sc.StA
+        let stB = sc.StB
+        let stM1 = sc.StM1
+        let stM2 = sc.StM2
+        let curRows = sc.CurRows
+        let curRhs = sc.CurRhs
+        let curSid = sc.CurSid
+        let nxtRows = sc.NxtRows
+        let nxtRhs = sc.NxtRhs
+        let nxtSid = sc.NxtSid
+        let elim = sc.Elim
+        let stateBox = sc.StateBox
+        let mutable zi = 0
+        while zi < 8 do
+            invariant (0 <= zi && zi <= 8)
+            decreases (8 - zi)
+            elim.[zi] <- 0
+            zi <- zi + 1
+        stateBox.[0] <- 0
+        stateBox.[1] <- 0
+        stateBox.[2] <- 0
         let mutable curCnt = 0
         let mutable i = 0
         while i < inCnt && curCnt < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 && stateBox.[2] = 0 do
@@ -1080,29 +1094,43 @@ let pkAuditLiaUnsatCertificate (inRows: int array) (inRowsOff: int) (inRhs: int 
             round <- round + 1
         let finSteps = stateBox.[1]
         if stateBox.[2] <> 0 && finSteps >= 1 && finSteps <= PK_AUDIT_CP_CAP then
-            pkAuditVerifyCuttingPlaneChain inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps
+            pkAuditVerifyCuttingPlaneChain sc inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps
         else false
 
 /// Construct, verify, AND stream a genuine bound `CFAM_LINEAR_CUT` cutting-plane certificate into `ledger` (if enabled).
-let pkAuditLiaUnsatToLedger (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
+let pkAuditLiaUnsatToLedger (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
     if not (liveCertIsEnabled ledger) then
-        pkAuditLiaUnsatCertificate inRows inRowsOff inRhs inRhsOff inCnt varCnt
-    elif inCnt <= 0 || varCnt <= 0 then false
+        pkAuditLiaUnsatCertificate sc inRows inRowsOff inRhs inRhsOff inCnt varCnt
+    elif inCnt <= 0 || varCnt <= 0 ||
+         sc.StOp.Length < PK_AUDIT_CP_CAP || sc.StA.Length < PK_AUDIT_CP_CAP || sc.StB.Length < PK_AUDIT_CP_CAP ||
+         sc.StM1.Length < PK_AUDIT_CP_CAP || sc.StM2.Length < PK_AUDIT_CP_CAP ||
+         sc.CurRows.Length < 512 || sc.CurRhs.Length < 64 || sc.CurSid.Length < 64 ||
+         sc.NxtRows.Length < 512 || sc.NxtRhs.Length < 64 || sc.NxtSid.Length < 64 ||
+         sc.Elim.Length < 8 || sc.StateBox.Length < 3 then false
     else
-        let stOp : int array = Array.zeroCreate PK_AUDIT_CP_CAP
-        let stA : int array = Array.zeroCreate PK_AUDIT_CP_CAP
-        let stB : int array = Array.zeroCreate PK_AUDIT_CP_CAP
-        let stM1 : int array = Array.zeroCreate PK_AUDIT_CP_CAP
-        let stM2 : int array = Array.zeroCreate PK_AUDIT_CP_CAP
-        let curRows : int array = Array.zeroCreate 512
-        let curRhs : int array = Array.zeroCreate 64
-        let curSid : int array = Array.zeroCreate 64
-        let nxtRows : int array = Array.zeroCreate 512
-        let nxtRhs : int array = Array.zeroCreate 64
-        let nxtSid : int array = Array.zeroCreate 64
-        let elim : int array = Array.zeroCreate 8
-        let stateBox : int array = Array.zeroCreate 3
+        let stOp = sc.StOp
+        let stA = sc.StA
+        let stB = sc.StB
+        let stM1 = sc.StM1
+        let stM2 = sc.StM2
+        let curRows = sc.CurRows
+        let curRhs = sc.CurRhs
+        let curSid = sc.CurSid
+        let nxtRows = sc.NxtRows
+        let nxtRhs = sc.NxtRhs
+        let nxtSid = sc.NxtSid
+        let elim = sc.Elim
+        let stateBox = sc.StateBox
+        let mutable zi = 0
+        while zi < 8 do
+            invariant (0 <= zi && zi <= 8)
+            decreases (8 - zi)
+            elim.[zi] <- 0
+            zi <- zi + 1
+        stateBox.[0] <- 0
+        stateBox.[1] <- 0
+        stateBox.[2] <- 0
         let mutable curCnt = 0
         let mutable i = 0
         while i < inCnt && curCnt < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 && stateBox.[2] = 0 do
@@ -1222,7 +1250,7 @@ let pkAuditLiaUnsatToLedger (ledger: LiveCertLedger) (inRows: int array) (inRows
             round <- round + 1
         let finSteps = stateBox.[1]
         if stateBox.[2] <> 0 && finSteps >= 1 && finSteps <= PK_AUDIT_CP_CAP &&
-           pkAuditVerifyCuttingPlaneChain inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps then
+           pkAuditVerifyCuttingPlaneChain sc inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps then
             let i32Need = 3 + finSteps * 3
             let i64Need = inCnt * varCnt + inCnt + finSteps * 2 + inCnt + 2
             if liveCertEnsureBuf ledger 1 i32Need i64Need 1 then
@@ -1259,14 +1287,15 @@ let pkAuditLiaUnsatToLedger (ledger: LiveCertLedger) (inRows: int array) (inRows
 /// `steps.[s*3 .. s*3+2]` holds `(cA, cB, pivotLit)` for `s in 0..stepCnt-1` (`1..128`).
 /// Independently verifies every resolution step (pivot present in `cA`, `-pivot` in `cB`, non-tautological resolvent)
 /// and returns `true` iff the final derived clause is the empty clause `[]`.
-let pkAuditResolutionWitness (lits: int array) (offsets: int array) (lens: int array) (origCnt: int) (steps: int array) (stepCnt: int) : bool =
+let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: int array) (lens: int array) (origCnt: int) (steps: int array) (stepCnt: int) : bool =
     ensure fun r -> r = false || (origCnt >= 1 && origCnt <= 128 && stepCnt >= 1 && stepCnt <= 128)
     if origCnt < 1 || origCnt > 128 || stepCnt < 1 || stepCnt > 128 then false
     elif offsets.Length < origCnt || lens.Length < origCnt || steps.Length < stepCnt * 3 then false
+    elif sc.ClOff.Length < 256 || sc.ClLen.Length < 256 || sc.ResArena.Length < 4096 then false
     else
-        let clOff : int array = Array.zeroCreate 256
-        let clLen : int array = Array.zeroCreate 256
-        let arena : int array = Array.zeroCreate 4096
+        let clOff = sc.ClOff
+        let clLen = sc.ClLen
+        let arena = sc.ResArena
         let mutable aTop = 0
         let mutable ok = true
         let mutable i = 0
@@ -1913,7 +1942,7 @@ let pkBridgeCdclLratToBoundCert (ledger: LiveCertLedger) (needId: int) (site: in
 /// Independent DRAT/LRAT verifier for a Kissat 2WL CDCL UNSAT proof (`Opt 7b-audit` + Gate 2 monotonic LRAT archive).
 /// Supports BOTH `CDCL_REDUCTIONS > 0` (via `ClLogicalId` append-only LRAT archive) and legacy zero-reduction runs!
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.premise.only-what-holds@0033
-let pkAuditCdclRup (cdcl: CdclStore) (isOrig: int array) : bool =
+let pkAuditCdclRup (sc: PkAuditScratch) (cdcl: CdclStore) (isOrig: int array) : bool =
     require (cdcl.Hdr.Length >= CDCL_HDR_LEN)
     let nVars = cdcl.Hdr.[CDCL_NVARS]
     let totalLog = cdcl.Hdr.[CDCL_NEXT_LOGICAL_ID]
@@ -1921,12 +1950,11 @@ let pkAuditCdclRup (cdcl: CdclStore) (isOrig: int array) : bool =
     if nVars <= 0 || cdcl.Hdr.[CDCL_HIT_CAP] <> 0 then false
     else
         let lratOk =
-            if totalLog > 0 && emptyLn > 0 then
+            if totalLog > 0 && emptyLn > 0 && sc.PremOut.Length >= 3 then
                 // Primary Gate 2 path: verify exact monotonic `ClLogicalId` LRAT proof (works with `pkCdclReduceDb` active!).
-                let tmpLedger = liveCertLedgerCreate 4 4
-                tmpLedger.Enabled.[0] <- 1
-                let premOut : int array = Array.zeroCreate 3
-                pkBridgeCdclLratToBoundCert tmpLedger 1 1 0 CGOAL_CONTRACT 1 cdcl premOut >= 0
+                let tmpLedger = pkAuditScratchResetLedger sc
+                sc.PremOut.[0] <- 0; sc.PremOut.[1] <- 0; sc.PremOut.[2] <- 0
+                pkBridgeCdclLratToBoundCert tmpLedger 1 1 0 CGOAL_CONTRACT 1 cdcl sc.PremOut >= 0
             else false
         if lratOk then true
         else
@@ -1946,12 +1974,10 @@ let pkAuditCdclRup (cdcl: CdclStore) (isOrig: int array) : bool =
                 else
                     let hintBudget = if nCl <= 4096 && nVars <= 2048 then (nCl + 1) * (nVars + 3) else 65536
                     let rawNeed = 3 + nCl + (if arenaTop > 0 then arenaTop else 0) + hintBudget
-                    let i32Need = if rawNeed < 16 then 16 elif rawNeed <= 8388608 then rawNeed else 8388608
-                    if nCl <= 4194304 then
-                        let cb = certBufCreate 1 i32Need 1 nCl
-                        let cIdx = pkBridgeCdclRupToCertBuf cb 0 0 cdcl isOrig
-                        cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
-                    else false
+                    let i32Need = if rawNeed < 16 then 16 else rawNeed
+                    let cb = pkAuditScratchEnsureBuf sc 1 i32Need 1 nCl
+                    let cIdx = pkBridgeCdclRupToCertBuf cb 0 0 cdcl isOrig
+                    cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
 
 // Pin trusted `certIsCommBinop` constants in `PhgCertEmitted` to live `EgNodeKind`/`TokenKind` enums (`I2`).
 prove cert_is_comm_binop_matches_egraph =

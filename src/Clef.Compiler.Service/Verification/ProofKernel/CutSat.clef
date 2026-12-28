@@ -868,8 +868,10 @@ let pkCutSatTightenNeqBoundaries (cs: CutSatStore) (nVars: int) (outCoreMask: in
         pkCutSatRowLinks cs nVars links
         let mutable unsat = 0
         let mutable changed = true
-        while changed && unsat = 0 do
+        let mutable rounds = 0
+        while changed && unsat = 0 && rounds < 256 do
             changed <- false
+            rounds <- rounds + 1
             let nLe = cs.Hdr.[PK_CS_HDR_NLE]
             let mutable ri = 0
             while ri < nLe && unsat = 0 do
@@ -1425,18 +1427,53 @@ let pkCutSatZeroModel (cs: CutSatStore) : bool =
         i <- i + 1
     ok
 
-/// Both recursive branches retire the chosen disequality. The input row
-/// count bounds the number of live frames. Reuse the first two stores.
-/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.closure@0239
-let rec pkCutSatSolveDepthPooled (level: int) (cs: CutSatStore) (numVars: int) (outCoreMask: int array) (splitDepth: int) (split0: CutSatStore) (split1: CutSatStore) : int =
-    require (cs.Hdr.Length = PK_CS_HDR_LEN && numVars >= 0 && outCoreMask.Length >= 1 && splitDepth >= 0)
+/// Reusable per-depth CutSAT branch pool (zero per-call `pkCutSatStoreCreate` inside `pkCutSatSolveDepthPooled`).
+type CutSatSplitPool =
+    { mutable Slots: CutSatStore array
+      Count: int array }
+
+let pkCutSatSplitPoolCreate () : CutSatSplitPool =
+    { Slots = Array.create 2 (pkCutSatStoreCreate ())
+      Count = Array.create 1 0 }
+
+let pkCutSatSplitPoolAt (pool: CutSatSplitPool) (level: int) : CutSatStore =
+    if level < 0 then pool.Slots.[0]
+    else
+        let need = level + 1
+        if need > pool.Slots.Length then
+            let oldLen = pool.Slots.Length
+            let dbl = oldLen * 2
+            let newCap = if dbl >= need then dbl else need
+            let grown : CutSatStore array = Array.create newCap pool.Slots.[0]
+            Array.blit pool.Slots 0 grown 0 oldLen
+            let mutable i = oldLen
+            while i < newCap do
+                grown.[i] <- pkCutSatStoreCreate ()
+                i <- i + 1
+            pool.Slots <- grown
+        let cnt = if pool.Count.Length > 0 then pool.Count.[0] else 0
+        let mutable j = cnt
+        while j <= level && j < pool.Slots.Length do
+            if j > 0 then pool.Slots.[j] <- pkCutSatStoreCreate ()
+            j <- j + 1
+        if pool.Count.Length > 0 && level + 1 > pool.Count.[0] then
+            pool.Count.[0] <- level + 1
+        pool.Slots.[level]
+
+/// Both recursive branches retire the chosen disequality. Bounded by shared `budget` (`rule.saturation.incomplete@0239`).
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.closure@0239, rule.saturation.incomplete@0239
+let rec pkCutSatSolveDepthPooled (level: int) (cs: CutSatStore) (numVars: int) (outCoreMask: int array) (splitDepth: int) (split0: CutSatStore) (split1: CutSatStore) (pool: CutSatSplitPool) (budget: int array) : int =
+    require (cs.Hdr.Length = PK_CS_HDR_LEN && numVars >= 0 && outCoreMask.Length >= 1 && splitDepth >= 0 && budget.Length >= 1)
     ensure fun r -> r = 0 || r = 1
     decreases splitDepth
+    if budget.[0] <= 0 then 0
+    else
+    budget.[0] <- budget.[0] - 1
     let model = pkCutSatZeroModel cs
     let finished : int array = Array.zeroCreate 1
     let r0 = if model then 0 else pkCutSatSolveCore cs numVars outCoreMask finished
     if r0 = 1 then 1
-    elif model || finished.[0] <> 0 || splitDepth = 0 || cs.Hdr.[PK_CS_HDR_NNEQ] <= 0 then 0
+    elif model || finished.[0] <> 0 || splitDepth = 0 || cs.Hdr.[PK_CS_HDR_NNEQ] <= 0 || budget.[0] <= 0 then 0
     else
         let nNeq = cs.Hdr.[PK_CS_HDR_NNEQ]
         let mutable splitIdx = -1
@@ -1467,7 +1504,7 @@ let rec pkCutSatSolveDepthPooled (level: int) (cs: CutSatStore) (numVars: int) (
                     v <- v + 1
                 if tc = 0 then 0
                 else
-                    let branch = if level = 0 then split0 elif level = 1 then split1 else pkCutSatStoreCreate ()
+                    let branch = if level = 0 then split0 elif level = 1 then split1 else pkCutSatSplitPoolAt pool (level - 2)
                     let leftMask : int array = Array.zeroCreate 1
                     let rightMask : int array = Array.zeroCreate 1
                     let result =
@@ -1475,25 +1512,25 @@ let rec pkCutSatSolveDepthPooled (level: int) (cs: CutSatStore) (numVars: int) (
                         else
                             branch.NeqActive.[splitIdx] <- 0
                             if not (pkCutSatAddLe branch vIds cPos tc (neqRhs - 1) neqMask) ||
-                               pkCutSatSolveDepthPooled (level + 1) branch numVars leftMask (splitDepth - 1) split0 split1 <> 1 then 0
+                               pkCutSatSolveDepthPooled (level + 1) branch numVars leftMask (splitDepth - 1) split0 split1 pool budget <> 1 then 0
                             elif not (pkCutSatClone branch cs) then 0
                             else
                                 branch.NeqActive.[splitIdx] <- 0
                                 if not (pkCutSatAddLe branch vIds cNeg tc (0 - neqRhs - 1) neqMask) ||
-                                   pkCutSatSolveDepthPooled (level + 1) branch numVars rightMask (splitDepth - 1) split0 split1 <> 1 then 0
+                                   pkCutSatSolveDepthPooled (level + 1) branch numVars rightMask (splitDepth - 1) split0 split1 pool budget <> 1 then 0
                                 else
                                     outCoreMask.[0] <- leftMask.[0] ||| rightMask.[0] ||| neqMask
                                     cs.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] <- 1
                                     cs.Hdr.[PK_CS_HDR_UNSAT] <- 1
                                     1
-                    if level > 1 then pkCutSatStoreRelease branch
                     if result = 1 then 1 else 0
 
-let pkCutSatSolveUnsatPooled (cs: CutSatStore) (numVars: int) (outCoreMask: int array) (split0: CutSatStore) (split1: CutSatStore) : int =
+let pkCutSatSolveUnsatPooled (cs: CutSatStore) (numVars: int) (outCoreMask: int array) (split0: CutSatStore) (split1: CutSatStore) (pool: CutSatSplitPool) : int =
     require (cs.Hdr.Length = PK_CS_HDR_LEN && numVars >= 0 && outCoreMask.Length >= 1)
     ensure fun r -> r = 0 || r = 1
     let rows = max 0 cs.Hdr.[PK_CS_HDR_NNEQ]
-    pkCutSatSolveDepthPooled 0 cs numVars outCoreMask rows split0 split1
+    let budget : int array = Array.create 1 256
+    pkCutSatSolveDepthPooled 0 cs numVars outCoreMask rows split0 split1 pool budget
 
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.standing.exactly-one@0009
 let pkCutSatSolveUnsat (cs: CutSatStore) (numVars: int) (outCoreMask: int array) : int =
@@ -1505,7 +1542,8 @@ let pkCutSatSolveUnsat (cs: CutSatStore) (numVars: int) (outCoreMask: int array)
     else
         let split0 = pkCutSatStoreCreate ()
         let split1 = pkCutSatStoreCreate ()
-        let result = pkCutSatSolveUnsatPooled cs numVars outCoreMask split0 split1
+        let pool = pkCutSatSplitPoolCreate ()
+        let result = pkCutSatSolveUnsatPooled cs numVars outCoreMask split0 split1 pool
         pkCutSatStoreRelease split1
         pkCutSatStoreRelease split0
         result

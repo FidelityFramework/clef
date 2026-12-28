@@ -716,7 +716,9 @@ type RelEnvStore =
       CutSatWork: CutSatStore
       CutSatSplit0: CutSatStore
       CutSatSplit1: CutSatStore
-      mutable LiveCerts: LiveCertLedger }
+      CutSatPool: CutSatSplitPool
+      mutable LiveCerts: LiveCertLedger
+      AuditScratch: PkAuditScratch }
 
 let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
     ensure fun r -> r.Raw.Length >= REL_LIA_ALLOC_LEN
@@ -805,7 +807,9 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       CutSatWork = pkCutSatStoreCreate ()
       CutSatSplit0 = pkCutSatStoreCreate ()
       CutSatSplit1 = pkCutSatStoreCreate ()
-      LiveCerts = liveCertLedgerCreate 16 16 }
+      CutSatPool = pkCutSatSplitPoolCreate ()
+      LiveCerts = liveCertLedgerCreate 16 16
+      AuditScratch = pkAuditScratchCreate () }
 
 /// Independent proof witnesses have no enclosing compiler revision.
 let relEnvStoreCreate (cap: int) : RelEnvStore =
@@ -3049,16 +3053,16 @@ let egUndoPat (bindEg: int array) (trail: int array) (saved: int) : unit =
         bindEg.[trail.[slot]] <- -1
         trail.[0] <- slot - 1
 
-/// E-graph pattern matcher: matches AST pattern `patN` against e-node `eNode` (or any equivalent node in `eNode`'s e-class when `depth > 0`).
-/// Binds pattern variables `pHashes.[0..pCnt-1]` into `bindEg.[0..pCnt-1]` (initialized to `-1`) with non-linear consistency checking.
-let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (pHashes: int array) (pCnt: int) (bindEg: int array) (trail: int array) (depth: int) : bool =
-    require (eg.Raw.Length >= EG_TOTAL_LEN && pCnt >= 0 && pCnt <= pHashes.Length && pCnt <= bindEg.Length && pCnt < trail.Length && depth >= 0 && depth <= ast.Kind.Length)
+/// E-graph pattern matcher with shared total-step budget (`rule.saturation.incomplete@0239`): matches AST pattern `patN` against e-node `eNode`.
+let rec egMatchPatBudget (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (pHashes: int array) (pCnt: int) (bindEg: int array) (trail: int array) (budget: int array) (depth: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN && pCnt >= 0 && pCnt <= pHashes.Length && pCnt <= bindEg.Length && pCnt < trail.Length && budget.Length >= 1 && depth >= 0 && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
     let _sConst = sym.Core.Const
     let egCore = eg.EgCore
     let egU = eg.EgU
-    if patN < 0 || eNode < 0 || depth = ast.Kind.Length then false
+    if patN < 0 || eNode < 0 || depth = ast.Kind.Length || budget.[0] <= 0 then false
     else
+        budget.[0] <- budget.[0] - 1
         let cntE = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
         if eNode >= cntE then false
         else
@@ -3119,18 +3123,18 @@ let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (
                            egCore.Arity.[eNode] = wantA then
                             let saved = trail.[0]
                             let okDirect =
-                                (wantA < 1 || egMatchPat hd.[3] egCore.Arg0.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
-                                (wantA < 2 || egMatchPat hd.[4] egCore.Arg1.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
-                                (wantA < 3 || egMatchPat hd.[5] egCore.Arg2.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
-                                (wantA < 4 || egMatchPat hd.[6] egCore.Arg3.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1))
+                                (wantA < 1 || egMatchPatBudget hd.[3] egCore.Arg0.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1)) &&
+                                (wantA < 2 || egMatchPatBudget hd.[4] egCore.Arg1.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1)) &&
+                                (wantA < 3 || egMatchPatBudget hd.[5] egCore.Arg2.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1)) &&
+                                (wantA < 4 || egMatchPatBudget hd.[6] egCore.Arg3.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1))
                             if okDirect then
                                 matched <- true
                             else
                                 egUndoPat bindEg trail saved
                                 if isComm then
                                     let okSwap =
-                                        egMatchPat hd.[3] egCore.Arg1.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1) &&
-                                        egMatchPat hd.[4] egCore.Arg0.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)
+                                        egMatchPatBudget hd.[3] egCore.Arg1.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1) &&
+                                        egMatchPatBudget hd.[4] egCore.Arg0.[eNode] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1)
                                     if okSwap then
                                         matched <- true
                                     else
@@ -3141,7 +3145,7 @@ let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (
                         let mutable cur = eRoot
                         let mutable steps = 0
                         let mutable doneRing = false
-                        while not matched && not doneRing && steps < lim do
+                        while not matched && not doneRing && steps < lim && budget.[0] > 0 do
                             invariant (0 <= steps && steps <= lim)
                             decreases (lim - steps)
                             if cur >= 0 && cur < lim then
@@ -3150,18 +3154,18 @@ let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (
                                    egCore.Arity.[cur] = wantA then
                                     let saved = trail.[0]
                                     let okDirect =
-                                        (wantA < 1 || egMatchPat hd.[3] egCore.Arg0.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
-                                        (wantA < 2 || egMatchPat hd.[4] egCore.Arg1.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
-                                        (wantA < 3 || egMatchPat hd.[5] egCore.Arg2.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)) &&
-                                        (wantA < 4 || egMatchPat hd.[6] egCore.Arg3.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1))
+                                        (wantA < 1 || egMatchPatBudget hd.[3] egCore.Arg0.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1)) &&
+                                        (wantA < 2 || egMatchPatBudget hd.[4] egCore.Arg1.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1)) &&
+                                        (wantA < 3 || egMatchPatBudget hd.[5] egCore.Arg2.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1)) &&
+                                        (wantA < 4 || egMatchPatBudget hd.[6] egCore.Arg3.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1))
                                     if okDirect then
                                         matched <- true
                                     else
                                         egUndoPat bindEg trail saved
                                         if isComm then
                                             let okSwap =
-                                                egMatchPat hd.[3] egCore.Arg1.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1) &&
-                                                egMatchPat hd.[4] egCore.Arg0.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail (depth + 1)
+                                                egMatchPatBudget hd.[3] egCore.Arg1.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1) &&
+                                                egMatchPatBudget hd.[4] egCore.Arg0.[cur] eg src tok ast ex sym pHashes pCnt bindEg trail budget (depth + 1)
                                             if okSwap then
                                                 matched <- true
                                             else
@@ -3173,6 +3177,11 @@ let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (
                                 doneRing <- true
                             steps <- steps + 1
                     matched
+
+let egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (pHashes: int array) (pCnt: int) (bindEg: int array) (trail: int array) (depth: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN && pCnt >= 0 && pCnt <= pHashes.Length && pCnt <= bindEg.Length && pCnt < trail.Length && depth >= 0 && depth <= ast.Kind.Length)
+    let budget : int array = Array.create 1 1024
+    egMatchPatBudget patN eNode eg src tok ast ex sym pHashes pCnt bindEg trail budget depth
 
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.unbounded@0239
 /// Opt 6: 64-bucket CSR symbol index + `ClassNext` ring subpattern matching + read-then-write batched deferred merges!
@@ -3211,8 +3220,11 @@ let egSearchSimpRules (lId: int) (rId: int) (eg: RelEnvStore) (rw: EgRewriteInde
         let mutable prevCnt = 0
         let mutable anyUnionPrev = true
         let mutable changed = true
-        while changed && egFind eg lId <> egFind eg rId && eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] = initialSat do
-            invariant (0 <= indexedCnt && indexedCnt <= maxCnt)
+        let mutable rounds = 0
+        while changed && rounds < EG_SIMP_MAX_ROUNDS && eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] - startCnt < EG_SIMP_MAX_GROWTH && egFind eg lId <> egFind eg rId && eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] = initialSat do
+            invariant (0 <= indexedCnt && indexedCnt <= maxCnt && 0 <= rounds && rounds <= EG_SIMP_MAX_ROUNDS)
+            decreases (EG_SIMP_MAX_ROUNDS - rounds)
+            rounds <- rounds + 1
             changed <- false
             let snapCnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
             let limCnt = if snapCnt < 0 then 0 elif snapCnt > maxCnt then maxCnt else snapCnt
@@ -3297,7 +3309,9 @@ let egPropagateBoolHyps (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast:
     let egCore = eg.EgCore
     let mutable fired : int array = Array.zeroCreate (max 1 (eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] + 1))
     let mutable progress = true
-    while progress && eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] = 0 do
+    let mutable rounds = 0
+    while progress && rounds < 64 && eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] = 0 do
+        rounds <- rounds + 1
         progress <- false
         let snapCnt = eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)]
         if snapCnt > fired.Length then

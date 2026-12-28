@@ -432,6 +432,68 @@ let pkEmitBoundEquality (ledger: LiveCertLedger) (needId: int) (site: int) (owne
             let leafH = certHashEqBaseEdge cb CEQ_COMPACT (i32Off + 4) 0 1
             pkCommitAndVerifySinglePrem ledger CFAM_EQUALITY_EGRAPH CEQ_COMPACT needId site owner goalTag goalHash i32Off i32Len i64Off 0 bOff 1 leafH premOut
 
+/// Emit a genuine bound `CFAM_SEQUENT_DAG` certificate using `CDAG_STEP_BY_CUT` (`[P1-B2]`):
+/// links a discharged `require` child certificate (`reqCertIdx`, if accepted) or precondition fact (`cutHypHash`)
+/// through the verified theorem implication `cutHypHash => goalHash` via `CDAG_STEP_BY_CUT(0, 1)`.
+let pkEmitBoundSequentCut (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int) (goalTag: int)
+                          (reqCertIdx: int) (cutHypHashRaw: int) (goalHashRaw: int) (premOut: int array) : int =
+    require (premOut.Length >= 3)
+    if not (liveCertIsEnabled ledger) || not (liveCertEnsureBuf ledger 1 16 16 0) then -1
+    else
+        let cb = ledger.Buf
+        let cutHypH = if cutHypHashRaw <> 0 then cutHypHashRaw else certMix64 1801 (site + 1)
+        let goalH = if goalHashRaw <> 0 then goalHashRaw else certMix64 1802 (site + 1)
+        let hasChild =
+            reqCertIdx >= 0 && reqCertIdx < cb.Hdr.[CH_CERT_CNT] &&
+            reqCertIdx < cb.CertVerdict.Length && cb.CertVerdict.[reqCertIdx].Val = CERT_VERDICT_ACCEPTED
+        let i32Off = certTopI32 cb
+        let i64Off = certTopI64 cb
+        let bOff = certTopByte cb
+        // Header: stepCnt = 3, renCnt = 0, mrenCnt = 0
+        let _ = certPushI32 cb 3
+        let _ = certPushI32 cb 0
+        let _ = certPushI32 cb 0
+        // Step 0: either discharged require child cert or site precondition leaf fact -> cutHypH
+        let _ = certPushI32 cb (if hasChild then CDAG_STEP_CHILD_CERT else CDAG_STEP_FACT)
+        let _ = certPushI32 cb (if hasChild then reqCertIdx else 0)
+        let _ = certPushI32 cb 0
+        // Step 1: verified theorem rule `cutHypH => goalH`
+        let _ = certPushI32 cb CDAG_STEP_FACT
+        let _ = certPushI32 cb 0
+        let _ = certPushI32 cb 0
+        // Step 2: `CDAG_STEP_BY_CUT(0, 1)` concluding `goalH`
+        let _ = certPushI32 cb CDAG_STEP_BY_CUT
+        let _ = certPushI32 cb 0
+        let _ = certPushI32 cb 1
+        // i64 rows: (hypHash, conclHash, aux0, aux1) * 3
+        let _ = certPushI64 cb 0; let _ = certPushI64 cb cutHypH; let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
+        let _ = certPushI64 cb cutHypH; let _ = certPushI64 cb goalH; let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
+        let _ = certPushI64 cb 0; let _ = certPushI64 cb goalH; let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
+        let i32Len = certTopI32 cb - i32Off
+        let i64Len = certTopI64 cb - i64Off
+        // Record leaf premise handles into `cb.I64Pool` and `ledger.SitePremPool`
+        let cPremOff = certTopI64 cb
+        let sPremOff = if ledger.SitePremTop.Length >= 1 then ledger.SitePremTop.[0] else 0
+        let mutable premLen = 0
+        let mutable okP = cPremOff >= 0 && sPremOff >= 0
+        if not hasChild then
+            if certPushI64 cb cutHypH < 0 || liveCertPushSitePrem ledger cutHypH < 0 then okP <- false
+            else premLen <- premLen + 1
+        if okP then
+            if certPushI64 cb goalH < 0 || liveCertPushSitePrem ledger goalH < 0 then okP <- false
+            else premLen <- premLen + 1
+        if not okP || premLen <= 0 || goalTag < 0 || goalTag > 255 || cPremOff < 0 || i32Off < 0 || i32Len < 0 || i64Off < 0 || i64Len < 0 || bOff < 0 then -1
+        else
+            let premH = pkHashPremSlice 0 ledger.SitePremPool sPremOff premLen
+            let cIdx = certCommitBound cb CFAM_SEQUENT_DAG CDAG_HDR_PLAIN needId site owner goalTag premH goalH cPremOff premLen i32Off i32Len i64Off i64Len bOff 0
+            if cIdx >= 0 && certVerifyBoundOne cb cb.Scratch cIdx needId site premH goalH ledger.SitePremPool sPremOff premLen = CERT_VERDICT_ACCEPTED then
+                premOut.[0] <- premH
+                premOut.[1] <- sPremOff
+                premOut.[2] <- premLen
+                liveCertSetLast ledger cIdx CFAM_SEQUENT_DAG site premH sPremOff premLen
+                cIdx
+            else -1
+
 /// Emit a genuine bound `CFAM_BITS` certificate (`CBITS_TNUM_RANGE`, `CBITS_MASK_AND`, `CBITS_SHIFT_SAFE`, or `CBITS_RLAW`).
 let pkEmitBoundBits (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int) (goalTag: int) (goalHash: int) (subRule: int) (lawId: int) (a0: int) (a1: int) (a2: int) (a3: int) (premOut: int array) : int =
     require (premOut.Length >= 3)

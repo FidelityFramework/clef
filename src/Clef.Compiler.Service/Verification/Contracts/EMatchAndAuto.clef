@@ -421,11 +421,19 @@ let ccProjectRangeElement (qi: int) (arrH: int) (element: int) (src: int array) 
                     true
                 else false
 
+let literal CC_EMATCH_MAX_INST = 512
+let literal CC_EMATCH_MAX_QUEUE = 2048
+
 let ccMaterializeTriggered (allowNew: bool) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let qc0 = ccClampCnt (ccClampCnt fMeta.[fmSlot FMetaSlot.QFactCnt] (feTblCap relEnv.QfTbl / QF_STRIDE)) (feTblCap fEnv.QBndTbl)
+    if qc0 <= 0 then false
+    else
     let count : int array = Array.zeroCreate 1
     let seeds = ccTriggerNodes nid src tok ast ex subParamH subArgNode subCnt true true count
     let seedCnt = if count.[0] < 0 then 0 elif count.[0] > seeds.Length then seeds.Length else count.[0]
+    if seedCnt <= 0 then false
+    else
     let mutable queued = seedCnt
     let initialSize = if queued > 128 then queued else 128
     let mutable queue : int array = Array.zeroCreate (initialSize * CC_TRIGGER_STRIDE)
@@ -522,7 +530,7 @@ let ccMaterializeTriggered (allowNew: bool) (nid: int) (src: int array) (tok: To
                                         hasCalls <- int ast.Kind.[templateNodes.[ti]] = int NodeKind.Call
                                         ti <- ti + 1
                                     let body = if hasCalls then ccGroundTriggerTerm pred src tok ast ex st qSubP qSubA (qSc + 1) seeds seedCnt allowNew 0 else pred
-                                    if body >= 0 && seenCnt >= 0 && seenCnt < 268435455 then
+                                    if body >= 0 && seenCnt >= 0 && seenCnt < CC_EMATCH_MAX_INST then
                                         let bodySc = if hasCalls then 0 else qSc + 1
                                         seen <- ccGrowMatchBuffer seen ((seenCnt + 1) * 4)
                                         seen.[seenCnt * 4] <- qi
@@ -536,7 +544,7 @@ let ccMaterializeTriggered (allowNew: bool) (nid: int) (src: int array) (tok: To
                                         let exposed = if hasCalls then ccTriggerNodes body src tok ast ex qSubP qSubA 0 true true count else templateNodes
                                         let exposedCount = count.[0]
                                         let expCnt = if exposedCount < 0 then 0 elif exposedCount > exposed.Length then exposed.Length else exposedCount
-                                        if used >= 0 && bodySc >= 0 && used + 2 * bodySc >= 0 && expCnt >= 0 && queued >= 0 && queued + expCnt < 67108864 then
+                                        if used >= 0 && bodySc >= 0 && used + 2 * bodySc >= 0 && expCnt >= 0 && queued >= 0 && queued + expCnt <= CC_EMATCH_MAX_QUEUE then
                                             queue <- ccGrowMatchBuffer queue ((queued + expCnt) * CC_TRIGGER_STRIDE)
                                             let start = used
                                             bindings <- ccGrowMatchBuffer bindings (used + 2 * bodySc)
@@ -555,7 +563,7 @@ let ccMaterializeTriggered (allowNew: bool) (nid: int) (src: int array) (tok: To
                                                 queue.[dest + 3] <- start
                                                 e <- e + 1
                                             queued <- firstQueued + expCnt
-                        if matched && historyCnt >= 0 && historyCnt < 268435455 then
+                        if matched && historyCnt >= 0 && historyCnt < CC_EMATCH_MAX_QUEUE then
                             history <- ccGrowMatchBuffer history ((historyCnt + 1) * 3)
                             history.[historyCnt * 3] <- qi
                             history.[historyCnt * 3 + 1] <- queue.[row + 4]
@@ -564,7 +572,7 @@ let ccMaterializeTriggered (allowNew: bool) (nid: int) (src: int array) (tok: To
                             queue.[row + 4] <- historyCnt
                 qi <- qi + 1
             ei <- ei + 1
-        progress <- seenCnt > before
+        progress <- seenCnt > before && seenCnt < CC_EMATCH_MAX_INST
     projected || seenCnt > 0
 
 let ccMaterializeQFactsDepth2 (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
@@ -2643,14 +2651,14 @@ let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN
             if res = 1 then
                 // Gate 2 (`F5`/`I5.4`/`N7`): Stream & verify monotonic `ClLogicalId` LRAT proof (works with `pkCdclReduceDb` active!).
                 let okLrat =
-                    if liveCertIsEnabled ccPool.LiveCerts then
-                        let premOut : int array = Array.zeroCreate 3
+                    if liveCertIsEnabled ccPool.LiveCerts && relEnv.AuditScratch.PremOut.Length >= 3 then
+                        relEnv.AuditScratch.PremOut.[0] <- 0; relEnv.AuditScratch.PremOut.[1] <- 0; relEnv.AuditScratch.PremOut.[2] <- 0
                         let gH = certMix64 5001 (cdcl.Hdr.[CDCL_NEXT_LOGICAL_ID])
-                        let cIdx = pkBridgeCdclLratToBoundCert ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH cdcl premOut
+                        let cIdx = pkBridgeCdclLratToBoundCert ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH cdcl relEnv.AuditScratch.PremOut
                         cIdx >= 0
                     else
                         isOrig <- ccCdclGrowFlags isOrig cdcl.Hdr.[CDCL_NCL]
-                        pkAuditCdclRup cdcl isOrig
+                        pkAuditCdclRup relEnv.AuditScratch cdcl isOrig
                 if ccRecordAuditVerdict sym st okLrat "cdcl-rup" then 1 else -1
             elif res = 0 then 0
             else -1
@@ -3033,11 +3041,13 @@ let ccFlattenOrDisjuncts (nid: int) (ast: AstSoA) (outD: int array) : int =
             steps <- steps + 1
         if ok && top = 0 && cnt >= 2 && cnt <= outD.Length then cnt else 0
 
-let rec ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
-    require (memo.Counts.Length >= 2 && subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+let rec ccEvalPredSearch (memo: AutoSearchMemo) (budget: int array) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    require (memo.Counts.Length >= 2 && budget.Length >= 1 && subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let aLem = ccPool.Auto.[0]
-    if nid < 0 || depth > ast.Kind.Length then (int ProofOutcome.Unsettled)
-    elif ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || ccHasOctagonNegCycleAudited relEnv fMeta sym st then
+    if nid < 0 || depth > ast.Kind.Length || budget.[0] <= 0 then (int ProofOutcome.Unsettled)
+    else
+    budget.[0] <- budget.[0] - 1
+    if ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || ccHasOctagonNegCycleAudited relEnv fMeta sym st then
         if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
             let pOut : int array = Array.zeroCreate 3
             let gH = certMix64 1303 nid
@@ -3066,7 +3076,7 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok
                 while ci < flatCnt && not anyRef && allOk do
                     invariant (0 <= ci && ci <= flatCnt && 0 <= assumedUpTo && assumedUpTo <= ci && -1 <= spFlat)
                     decreases (flatCnt - ci)
-                    let mutable cv = ccEvalPredSearch memo flatC.[ci] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                    let mutable cv = ccEvalPredSearch memo budget flatC.[ci] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                     if cv = (int ProofOutcome.Unsettled) && ci > 0 then
                         if spFlat < 0 then spFlat <- ccPoolPush ccPool fEnv relEnv fMeta
                         if spFlat >= 0 then
@@ -3076,7 +3086,7 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok
                                 ccAssumePred flatC.[assumedUpTo] true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0
                                 assumedUpTo <- assumedUpTo + 1
                             ccClearAutoFailures memo
-                            cv <- ccEvalPredSearch memo flatC.[ci] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                            cv <- ccEvalPredSearch memo budget flatC.[ci] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                     if cv = (int ProofOutcome.Refuted) then
                         let mutable priorSafe = true
                         let mutable pi = 0
@@ -3099,16 +3109,16 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok
             else
                 let lN = ast.F2.[o].Idx
                 let rN = ast.F3.[o].Idx
-                let lv = ccEvalPredSearch memo lN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                let lv = ccEvalPredSearch memo budget lN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                 if lv = (int ProofOutcome.Refuted) then res <- (int ProofOutcome.Refuted)
                 else
-                    let mutable rv = ccEvalPredSearch memo rN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                    let mutable rv = ccEvalPredSearch memo budget rN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                     if lv = (int ProofOutcome.Proved) && rv = (int ProofOutcome.Unsettled) then
                         let spA = ccPoolPush ccPool fEnv relEnv fMeta
                         if spA >= 0 then
                             ccAssumePred lN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0
                             ccClearAutoFailures memo
-                            rv <- ccEvalPredSearch memo rN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                            rv <- ccEvalPredSearch memo budget rN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                             ccClearAutoFailures memo
                             ccPoolPop ccPool spA fEnv relEnv fMeta
                     if rv = (int ProofOutcome.Refuted) then
@@ -3219,7 +3229,7 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok
                                 if not bDead then
                                     allDead <- false
                                     ccClearAutoFailures memo
-                                    let br = ccEvalPredSearch memo nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                                    let br = ccEvalPredSearch memo budget nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                                     if br = int ProofOutcome.Unsettled then
                                         aborted <- true
                                         allProved <- false
@@ -3285,7 +3295,7 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok
                                 let cycles = memo.Counts.[1]
                                 memo.Rows.[0].Active.[slot] <- memo.Rows.[0].Active.[slot] ||| bit
                                 // A lemma premise starts a separate expression traversal within the same search.
-                                let premRes = ccEvalPredSearch memo lReqN src tok ast ex sym st fEnv relEnv fMeta ccPool lSubP lSubA 1 1
+                                let premRes = ccEvalPredSearch memo budget lReqN src tok ast ex sym st fEnv relEnv fMeta ccPool lSubP lSubA 1 1
                                 memo.Rows.[0].Active.[slot] <- memo.Rows.[0].Active.[slot] &&& (~~~bit)
                                 if premRes = (int ProofOutcome.Proved) then
                                     let spAu = ccPoolPush ccPool fEnv relEnv fMeta
@@ -3310,7 +3320,8 @@ let ccEvalPredTactics (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
     let size = if count > 0 then 8 else 0
     let memo : AutoSearchMemo =
         { Rows = Array.create 1 (ccSearchRows size width); Width = width; Counts = Array.zeroCreate 2 }
-    ccEvalPredSearch memo nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+    let budget : int array = Array.create 1 4096
+    ccEvalPredSearch memo budget nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
 
 /// A theorem fingerprint is an index into possible proofs. Replay the
 /// candidate against current operands, substitutions and storage facts.
