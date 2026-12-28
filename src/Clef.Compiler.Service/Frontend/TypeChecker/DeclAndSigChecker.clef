@@ -1214,6 +1214,12 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                             sym.Raw.[(symSlot SymRegion.MutualGrpCnt)] <- nextGrp
                             curMutualGrp <- nextGrp
                         sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi] <- curMutualGrp
+                    elif dk = (int NodeKind.DeclFn) && (baseFlags &&& FN_FLAG_MUTUAL_HEAD) <> 0 then
+                        if (baseFlags &&& FN_FLAG_MUTUAL_SIBLING) = 0 then
+                            let nextGrp = sym.Raw.[(symSlot SymRegion.MutualGrpCnt)] + 1
+                            sym.Raw.[(symSlot SymRegion.MutualGrpCnt)] <- nextGrp
+                            curMutualGrp <- nextGrp
+                        sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi] <- curMutualGrp
                     else
                         sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi] <- 0
                         curMutualGrp <- 0

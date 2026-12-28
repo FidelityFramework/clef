@@ -2040,18 +2040,109 @@ let formFindFnForDecl (sym: SymStore) (st: int array) (dn: int) : int =
         i <- i + 1
     found
 
+let formMutualGrpOfFn (sym: SymStore) (fi: int) : int =
+    if fi >= 0 && fi < SYM_MUTUAL_GRP_CAP then
+        let slotM = symSlot SymRegion.MutualGrpBase + fi
+        if slotM < sym.Raw.Length then sym.Raw.[slotM] else 0
+    else 0
+
+let formAttachOneDeclMembers (ctx: FormBuildCtx) (declRow: int) (ownerTy: int) (fnLim: int) : unit =
+    require (ctx.Form.Counts.Length = FC_COUNTS_LEN && fnLim >= 0 && fnLim <= ctx.Sym.Core.Fn.Flags.Length && fnLim <= ctx.Sym.Core.Fn.DeclNode.Length && fnLim <= ctx.Sym.Core.Fn.NameOff.Length && fnLim <= ctx.Sym.Core.Fn.NameLen.Length)
+    let f = ctx.Form
+    if declRow >= 0 && declRow < f.DeclMemStart.Length && declRow < f.DeclMemCnt.Length &&
+       declRow < f.DeclDisposedBy.Length && declRow < f.DeclEquality.Length && declRow < f.DeclEqMember.Length &&
+       declRow < f.DeclOrder.Length && declRow < f.DeclOrdMember.Length then
+        let wantEnc = -(ownerTy + 1)
+        let memStart = f.Counts.[FC_DECL_MEM]
+        let mutable memCnt = 0
+        let mutable sawDisp = false
+        let mutable sawEq = false
+        let mutable sawOrd = false
+        let mutable fi = 0
+        while fi < fnLim do
+            invariant (0 <= fi && fi <= fnLim)
+            decreases (fnLim - fi)
+            let fl = ctx.Sym.Core.Fn.Flags.[fi]
+            if hasFnFlag fl FnFlag.TypeMember && not (hasFnFlag fl FnFlag.OptionalExt) then
+                let dn = ctx.Sym.Core.Fn.DeclNode.[fi]
+                if dn >= 0 && dn < ctx.Ast.Ty.Length && ctx.Ast.Ty.[dn].Idx = wantEnc && fi < ctx.FnToForm.Length then
+                    let bindRow = ctx.FnToForm.[fi]
+                    if bindRow >= 1 then
+                        let isStatic = hasFnFlag fl FnFlag.StaticMember
+                        let nOff = ctx.Sym.Core.Fn.NameOff.[fi]
+                        let nLen = ctx.Sym.Core.Fn.NameLen.[fi]
+                        let mutable mk = FMEM_OTHER
+                        if not isStatic && not sawDisp && bytesEqLit ctx.Src nOff nLen "Dispose" then
+                            mk <- FMEM_DISPOSE
+                            sawDisp <- true
+                            f.DeclDisposedBy.[declRow] <- bindRow
+                        elif not sawEq && bytesEqLit ctx.Src nOff nLen "=" then
+                            mk <- FMEM_OP_EQUALS
+                            sawEq <- true
+                            if f.DeclEquality.[declRow] <> FEQORD_NOT_AT_ALL then
+                                f.DeclEquality.[declRow] <- FEQORD_BY_OWN_SOME
+                            f.DeclEqMember.[declRow] <- bindRow
+                        elif not sawOrd && bytesEqLit ctx.Src nOff nLen "CompareTo" then
+                            mk <- FMEM_COMPARE_TO
+                            sawOrd <- true
+                            if f.DeclOrder.[declRow] <> FEQORD_NOT_AT_ALL then
+                                f.DeclOrder.[declRow] <- FEQORD_BY_OWN_SOME
+                            f.DeclOrdMember.[declRow] <- bindRow
+                        elif bytesEqLit ctx.Src nOff nLen "<" || bytesEqLit ctx.Src nOff nLen "<=" ||
+                             bytesEqLit ctx.Src nOff nLen ">" || bytesEqLit ctx.Src nOff nLen ">=" ||
+                             bytesEqLit ctx.Src nOff nLen "<>" then
+                            mk <- FMEM_FORBIDDEN_OP
+                        let mr = formAppendDeclMember f (formStatedOfBool isStatic) mk nOff nLen bindRow
+                        if mr >= 0 then memCnt <- memCnt + 1
+            fi <- fi + 1
+        if memCnt > 0 && memStart >= 0 then
+            f.DeclMemStart.[declRow] <- memStart
+            f.DeclMemCnt.[declRow] <- memCnt
+
+let formAttachUnitDeclMembers (ctx: FormBuildCtx) (unitId: int) : unit =
+    require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.St.Length >= 64)
+    let rawFn = ctx.St.[stSlotIdx StateSlot.FnCnt]
+    let fnLim =
+        if rawFn <= 0 then 0
+        elif rawFn <= ctx.Sym.Core.Fn.Flags.Length && rawFn <= ctx.Sym.Core.Fn.DeclNode.Length &&
+             rawFn <= ctx.Sym.Core.Fn.NameOff.Length && rawFn <= ctx.Sym.Core.Fn.NameLen.Length then rawFn
+        else 0
+    if fnLim > 0 && fnLim <= ctx.Sym.Core.Fn.Flags.Length && fnLim <= ctx.Sym.Core.Fn.DeclNode.Length &&
+       fnLim <= ctx.Sym.Core.Fn.NameOff.Length && fnLim <= ctx.Sym.Core.Fn.NameLen.Length then
+        let rawRec = ctx.St.[stSlotIdx StateSlot.RecCnt]
+        let recLim = if rawRec <= 0 then 0 elif rawRec <= ctx.RecToDecl.Length then rawRec else 0
+        let mutable ri = 0
+        while ri < recLim do
+            invariant (0 <= ri && ri <= recLim)
+            decreases (recLim - ri)
+            let dr = ctx.RecToDecl.[ri]
+            if dr >= 0 && dr < ctx.Form.DeclFileId.Length && ctx.Form.DeclFileId.[dr] = unitId then
+                formAttachOneDeclMembers ctx dr ((int TypeRange.RecBase) + ri) fnLim
+            ri <- ri + 1
+        let rawDu = ctx.St.[stSlotIdx StateSlot.DuCnt]
+        let duLim = if rawDu <= 0 then 0 elif rawDu <= ctx.DuToDecl.Length then rawDu else 0
+        let mutable di = 0
+        while di < duLim do
+            invariant (0 <= di && di <= duLim)
+            decreases (duLim - di)
+            let dr = ctx.DuToDecl.[di]
+            if dr >= 0 && dr < ctx.Form.DeclFileId.Length && ctx.Form.DeclFileId.[dr] = unitId then
+                formAttachOneDeclMembers ctx dr ((int TypeRange.DuBase) + di) fnLim
+            di <- di + 1
+
 let rec formEmitUnitDefs (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int) (fileSpans: FileSpanSoA) (fileCnt: int) (depth: int) : unit =
     require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.St.Length >= 64 && ctx.CurUnit.Length >= 1 && ctx.FallbackSpanOff.Length >= 1 && ctx.FallbackSpanLen.Length >= 1 && ctx.LocTop.Length >= 1 && ctx.NextPlaceholder.Length >= 1 && ctx.SeenPart.Length = FORM_LATER_PART_KINDS && unitId >= 0 && dCnt >= 0 && depth >= 0)
     decreases depth
     if depth <= 0 then
         ctx.Form.Counts.[FC_OVERFLOW] <- 1
     else
+    let mutable skipUntil = 0
     let mutable i = 0
     while i < dCnt && dStart >= 0 && dStart + i < ctx.Ex.Length do
         invariant (0 <= i && i <= dCnt)
         decreases (dCnt - i)
         let dn = ctx.Ex.[dStart + i]
-        if dn >= 0 && dn < ctx.Ast.Kind.Length then
+        if i >= skipUntil && dn >= 0 && dn < ctx.Ast.Kind.Length then
             let bOff = formDeclByteOff ctx.Ast ctx.Tok dn
             let dUnit = if bOff >= 0 then formUnitForByteOff bOff ctx.CorePreludeLimit fileSpans fileCnt else 0
             if dUnit = unitId then
@@ -2077,7 +2168,172 @@ let rec formEmitUnitDefs (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: 
                     let isMutMod = hasFnFlag fl FnFlag.ModuleMutable
                     let isEager = hasFnFlag fl FnFlag.Eager
                     let bound = if isExported then FBOUND_EXPORTED else FBOUND_IN_MODULE
-                    if isExtern then
+                    let fiGrp = if isRec && not isGeneric && not isExtern then formMutualGrpOfFn ctx.Sym fi else 0
+                    let mutable grpLen = 1
+                    if fiGrp > 0 then
+                        let mutable scanK = i + 1
+                        let mutable scanMatched = true
+                        while scanK < dCnt && scanMatched do
+                            invariant (i + 1 <= scanK && scanK <= dCnt)
+                            decreases (dCnt - scanK)
+                            let dn2 = if dStart + scanK < ctx.Ex.Length then ctx.Ex.[dStart + scanK] else -1
+                            let mutable isSib = false
+                            if dn2 >= 0 && dn2 < ctx.Ast.Kind.Length && ctx.Ast.Kind.[dn2] = NodeKind.DeclFn then
+                                let bOff2 = formDeclByteOff ctx.Ast ctx.Tok dn2
+                                let dUnit2 = if bOff2 >= 0 then formUnitForByteOff bOff2 ctx.CorePreludeLimit fileSpans fileCnt else 0
+                                let fi2 = formFindFnForDecl ctx.Sym ctx.St dn2
+                                let fl2 = if fi2 >= 0 && fi2 < ctx.Sym.Core.Fn.Flags.Length then ctx.Sym.Core.Fn.Flags.[fi2] else 0
+                                if dUnit2 = unitId && hasFnFlag fl2 FnFlag.Rec && not (hasFnFlag fl2 FnFlag.GenericTmpl) &&
+                                   not (hasFnFlag fl2 FnFlag.Extern) && not (hasFnFlag fl2 FnFlag.JsExtern) &&
+                                   formMutualGrpOfFn ctx.Sym fi2 = fiGrp then
+                                    isSib <- true
+                            let nextGrpLen = if isSib && i + grpLen < dCnt then grpLen + 1 else grpLen
+                            grpLen <- nextGrpLen
+                            scanMatched <- isSib
+                            scanK <- scanK + 1
+                    if fiGrp > 0 && grpLen >= 2 then
+                        let grpDns : int array = Array.zeroCreate grpLen
+                        let grpFis : int array = Array.create grpLen (-1)
+                        let grpPhs : int array = Array.zeroCreate grpLen
+                        let grpFuns : int array = Array.create grpLen (-1)
+                        let mutable gk = 0
+                        while gk < grpLen do
+                            invariant (0 <= gk && gk <= grpLen)
+                            decreases (grpLen - gk)
+                            let dnK = if dStart + i + gk < ctx.Ex.Length then ctx.Ex.[dStart + i + gk] else -1
+                            grpDns.[gk] <- dnK
+                            let fiK = if dnK >= 0 then formFindFnForDecl ctx.Sym ctx.St dnK else -1
+                            grpFis.[gk] <- fiK
+                            let phK = formAllocPlaceholder ctx
+                            grpPhs.[gk] <- phK
+                            if phK <= -2 && fiK >= 0 && fiK < ctx.FnToForm.Length then
+                                ctx.FnToForm.[fiK] <- phK
+                            gk <- gk + 1
+                        let grpBodyStart = ctx.Form.Counts.[FC_FORM]
+                        gk <- 0
+                        while gk < grpLen do
+                            invariant (0 <= gk && gk <= grpLen)
+                            decreases (grpLen - gk)
+                            let dnK = grpDns.[gk]
+                            let fiK = grpFis.[gk]
+                            if dnK >= 0 && dnK < ctx.Ast.Kind.Length then
+                                let retTyK = if fiK >= 0 && fiK < ctx.Sym.Core.Fn.RetTy.Length then ctx.Sym.Core.Fn.RetTy.[fiK] else int PrimType.Int
+                                let savedTopK = ctx.LocTop.[0]
+                                let pStartK = ctx.Ast.F2.[dnK].Idx
+                                let pCntK = ctx.Ast.F3.[dnK].Idx
+                                let bodyNK = ctx.Ast.F5.[dnK]
+                                let safePK = if pCntK <= 0 then 0 elif pStartK >= 0 && pStartK + pCntK <= ctx.Ex.Length then pCntK else 0
+                                let pRowsK : int array = Array.zeroCreate (if safePK > 0 then safePK else 1)
+                                let pTysK : int array = Array.zeroCreate (if safePK > 0 then safePK else 1)
+                                let mutable piK = 0
+                                while piK < safePK do
+                                    invariant (0 <= piK && piK <= safePK)
+                                    decreases (safePK - piK)
+                                    let pnK = ctx.Ex.[pStartK + piK]
+                                    let ptRowK = if pnK >= 0 && pnK < ctx.Ast.Ty.Length then formLowerType ctx ctx.Ast.Ty.[pnK].Idx 4 else formLowerType ctx (int PrimType.Int) 2
+                                    pTysK.[piK] <- ptRowK
+                                    let qvK = formEmit ctx FCON_QVAR 0 ptRowK 0 0 0 pnK false
+                                    pRowsK.[piK] <- qvK
+                                    if qvK >= 1 && pnK >= 0 && pnK < ctx.Ast.F1.Length then
+                                        let ptK = ctx.Ast.F1.[pnK].Idx
+                                        if ptK >= 0 && ptK < ctx.Tok.Start.Length && ptK < ctx.Tok.Len.Length then
+                                            formPushLoc ctx (tokStart ctx.Tok ptK) (tokLen ctx.Tok ptK) qvK
+                                    piK <- piK + 1
+                                let bodyRowK = if bodyNK >= 0 then formLowerExpr ctx bodyNK retTyK 512 else formEmitUnitConst ctx dnK true
+                                ctx.LocTop.[0] <- savedTopK
+                                let mutable fnValRowK = bodyRowK
+                                if safePK > 1 then
+                                    let mutable jk = safePK - 1
+                                    while jk >= 1 do
+                                        invariant (0 <= jk && jk < safePK)
+                                        decreases (jk + 1)
+                                        let ksK = ctx.Form.Counts.[FC_KID]
+                                        if ksK >= 0 then
+                                            let _ = formAppendKid ctx.Form pRowsK.[jk] 0
+                                            let _ = formAppendKid ctx.Form fnValRowK 1
+                                            fnValRowK <- formEmit ctx FCON_TFN 0 pTysK.[jk] 0 ksK 2 dnK true
+                                        jk <- jk - 1
+                                let fnTyRowK = formLowerType ctx retTyK 4
+                                let pat0K = if safePK > 0 then pRowsK.[0] else formEmit ctx FCON_QWILD 0 (-1) 0 0 0 dnK true
+                                let fKsK = ctx.Form.Counts.[FC_KID]
+                                if fKsK >= 0 then
+                                    let _ = formAppendKid ctx.Form pat0K 0
+                                    let _ = formAppendKid ctx.Form fnValRowK 1
+                                    let funRowK = formEmit ctx FCON_FUN 0 fnTyRowK 0 fKsK 2 dnK true
+                                    grpFuns.[gk] <- funRowK
+                            gk <- gk + 1
+                        let grpBodyEnd = ctx.Form.Counts.[FC_FORM]
+                        gk <- 0
+                        while gk < grpLen do
+                            invariant (0 <= gk && gk <= grpLen)
+                            decreases (grpLen - gk)
+                            if grpPhs.[gk] <= -2 && grpFuns.[gk] >= 1 then
+                                formBackpatchName ctx.Form grpBodyStart grpBodyEnd grpPhs.[gk] grpFuns.[gk]
+                            gk <- gk + 1
+                        let mutable anyExported = isExported
+                        let mutable expNameOff = if isExported then nameOff else -1
+                        let mutable expNameLen = if isExported then nameLen else 0
+                        gk <- 0
+                        while gk < grpLen do
+                            invariant (0 <= gk && gk <= grpLen)
+                            decreases (grpLen - gk)
+                            let fiE = grpFis.[gk]
+                            if not anyExported && fiE >= 0 && fiE < ctx.Sym.Core.Fn.Flags.Length &&
+                               fiE < ctx.Sym.Core.Fn.NameOff.Length && fiE < ctx.Sym.Core.Fn.NameLen.Length then
+                                let flE = ctx.Sym.Core.Fn.Flags.[fiE]
+                                if hasFnFlag flE FnFlag.CExport || hasFnFlag flE FnFlag.JsExportDefault then
+                                    anyExported <- true
+                                    expNameOff <- ctx.Sym.Core.Fn.NameOff.[fiE]
+                                    expNameLen <- ctx.Sym.Core.Fn.NameLen.[fiE]
+                            gk <- gk + 1
+                        let boundM = if anyExported then FBOUND_EXPORTED else FBOUND_IN_MODULE
+                        let rKsM = ctx.Form.Counts.[FC_KID]
+                        let mutable trecRow = -1
+                        if rKsM >= 0 then
+                            let mutable validFuns = 0
+                            gk <- 0
+                            while gk < grpLen do
+                                invariant (0 <= gk && gk <= grpLen && 0 <= validFuns && validFuns <= gk)
+                                decreases (grpLen - gk)
+                                if grpFuns.[gk] >= 1 then
+                                    let _ = formAppendKid ctx.Form grpFuns.[gk] validFuns
+                                    validFuns <- validFuns + 1
+                                gk <- gk + 1
+                            if validFuns > 0 then
+                                let _ = formAppendKid ctx.Form (-1) validFuns
+                                let fnTyHead = formLowerType ctx retTy 4
+                                let rFlM = formPackFlags 0 boundM
+                                trecRow <- formEmit ctx FCON_TREC_IN rFlM fnTyHead 0 rKsM (validFuns + 1) dn false
+                        if trecRow >= 1 then
+                            let _ = formAppendChain ctx.Form trecRow 1 unitId FSTATED_FALSE expNameOff expNameLen
+                            gk <- 0
+                            while gk < grpLen do
+                                invariant (0 <= gk && gk <= grpLen)
+                                decreases (grpLen - gk)
+                                let fiK = grpFis.[gk]
+                                let dnK = grpDns.[gk]
+                                let funRowK = grpFuns.[gk]
+                                let targetK = if funRowK >= 1 then funRowK else trecRow
+                                if fiK >= 0 && fiK < ctx.FnToForm.Length then
+                                    ctx.FnToForm.[fiK] <- targetK
+                                if fiK >= 0 && fiK < ctx.Sym.Core.Fn.Flags.Length && fiK < ctx.Sym.Core.Fn.NameOff.Length && fiK < ctx.Sym.Core.Fn.NameLen.Length then
+                                    let flK = ctx.Sym.Core.Fn.Flags.[fiK]
+                                    let nOffK = ctx.Sym.Core.Fn.NameOff.[fiK]
+                                    let nLenK = ctx.Sym.Core.Fn.NameLen.[fiK]
+                                    let pCntK = if dnK >= 0 && dnK < ctx.Ast.F3.Length && ctx.Ast.F3.[dnK].Idx > 0 then ctx.Ast.F3.[dnK].Idx else 0
+                                    let preservedK = flK &&& (formJsirFnFlagsMask ())
+                                    let _ = formAppendHostMeta ctx.Form FMETA_FN targetK trecRow preservedK nOffK nLenK pCntK
+                                    if hasFnFlag flK FnFlag.Inline && targetK >= 1 then
+                                        formAppendInlined ctx.Form targetK
+                                    if hasFnFlag flK FnFlag.CExport || hasFnFlag flK FnFlag.JsExportDefault then
+                                        let _ = formAppendLaterPart ctx.Form FLPART_EXPORT false targetK 0 0
+                                        ctx.SeenPart.[FLPART_EXPORT] <- true
+                                    if hasFnFlag flK FnFlag.GradeZero then
+                                        let _ = formAppendLaterPart ctx.Form FLPART_GRADE_ZERO false targetK 0 0
+                                        ctx.SeenPart.[FLPART_GRADE_ZERO] <- true
+                                gk <- gk + 1
+                        skipUntil <- i + grpLen
+                    elif isExtern then
                         let actNum = FORM_OUTSIDE_ACT_MIN + ctx.Form.Counts.[FC_OUTSIDE]
                         let pStart = ctx.Ast.F2.[dn].Idx
                         let pCnt = ctx.Ast.F3.[dn].Idx
@@ -2428,6 +2684,7 @@ let buildFormFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arr
             if uid >= 0 && uid < f.UnitStartRow.Length && uid < f.UnitEndRow.Length && uid < f.UnitDigest3.Length then
                 formEmitUnitDecls ctx uid dStart safeDCnt fileSpans fileCnt
                 formEmitUnitDefs ctx uid dStart safeDCnt fileSpans fileCnt 16
+                formAttachUnitDeclMembers ctx uid
                 if u = totalUnits - 1 then
                     let entryFi = st.[stSlotIdx StateSlot.EntryFn]
                     let endNode =

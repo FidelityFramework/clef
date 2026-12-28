@@ -5998,6 +5998,46 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                         ast.Aux.[d] <- flags
                         pushStk stk st d
                         emitDeclConstrMeta ast stk st d hdrOut
+                        if isRec <> 0 && mutTok < 0 && apCaseCnt = 0 then
+                            while curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "and" && curIsLineStart tok st && curCol tok st = letCol do
+                                let _ = advance tok st
+                                let sNameTok = parseBindingName src tok ast st
+                                let sHdrOut = Array.zeroCreate 4
+                                if curKind tok st = (int TokenKind.Lt) then
+                                    parseGenericHeader src tok ast ex stk st sHdrOut
+                                let spBase = st.[(stSlotIdx StateSlot.StkTop)]
+                                while (curKind tok st = (int TokenKind.Lparen) || curKind tok st = (int TokenKind.Ident)) && not (curIsLineStart tok st && curCol tok st <= letCol) do
+                                    let spNode = parseParam src tok ast ex stk st
+                                    pushStk stk st spNode
+                                let spCnt = st.[(stSlotIdx StateSlot.StkTop)] - spBase
+                                let spStart = flushStkToEx stk ex st spBase
+                                let mutable sRetTyNode = -1
+                                if curKind tok st = (int TokenKind.Colon) then
+                                    let _ = advance tok st
+                                    if not (isCol0DeclStart tok st) then
+                                        sRetTyNode <- parseType src tok ast ex stk st
+                                let sBodyNode =
+                                    if curKind tok st = (int TokenKind.Eq) then
+                                        let _ = advance tok st
+                                        parseRec ParserMode.Block (letCol + 1) 0 src tok ast ex stk st
+                                    else
+                                        let _ = expectAst tok ast st (int TokenKind.Eq)
+                                        if isCol0DeclStart tok st then
+                                            allocAst ast st (int NodeKind.ParseErr) (tokStart tok sNameTok) (tokLen tok sNameTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Eq) <<< 8)) 0 0
+                                        else
+                                            parseRec ParserMode.Block (letCol + 1) 0 src tok ast ex stk st
+                                ast.Aux.[d] <- ast.Aux.[d] ||| FN_FLAG_MUTUAL_HEAD
+                                let sFlags =
+                                    (isRec <<< 2)
+                                    ||| (if isGradeZero <> 0 then (int FnFlag.GradeZero) else 0)
+                                    ||| letAccFlag
+                                    ||| FN_FLAG_MUTUAL_HEAD
+                                    ||| FN_FLAG_MUTUAL_SIBLING
+                                let sd = allocAst ast st (int NodeKind.DeclFn) sNameTok spStart spCnt sRetTyNode sBodyNode
+                                ast.Ty.[sd] <- nodeIndex 0
+                                ast.Aux.[sd] <- sFlags
+                                pushStk stk st sd
+                                emitDeclConstrMeta ast stk st sd sHdrOut
                         if apCaseCnt > 0 then
                             let apMeta = allocAst ast st (int NodeKind.PatActive) d apCaseStart apCaseCnt apIsPartial 0
                             pushStk stk st apMeta
