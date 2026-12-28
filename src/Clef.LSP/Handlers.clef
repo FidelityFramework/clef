@@ -149,7 +149,7 @@ let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fil
         bufEmitStr resp rpos "\",\"source\":\"clef-lsp\",\"message\":\""
         bufEmitJsonEscStr resp rpos msgStr
         if hintStr.Length > 0 then
-            bufEmitStr resp rpos " — hint: "
+            bufEmitStr resp rpos " \\u2014 hint: "
             bufEmitJsonEscStr resp rpos hintStr
         bufEmitStr resp rpos "\"}"
         emitted.[0] <- emitted.[0] + 1
@@ -411,25 +411,25 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
             let bits = sw.WidthBits
             let isU = sw.IsUnsigned
             if bits > 0 then
-                bufEmitStr resp rpos " · Settled Width: `"
+                bufEmitStr resp rpos " \\u00b7 Settled Width: `"
                 bufEmitStr resp rpos (if isU then "u" else "i")
                 bufEmitInt resp rpos bits
                 bufEmitStr resp rpos "`"
-            bufEmitStr resp rpos " · Range: `["
+            bufEmitStr resp rpos " \\u00b7 Range: `["
             bufEmitInt resp rpos phgNodes.Ana.RMin.[phgNodeId]
             bufEmitStr resp rpos ".."
             bufEmitInt resp rpos phgNodes.Ana.RMax.[phgNodeId]
             bufEmitStr resp rpos "]`"
-        bufEmitStr resp rpos " · Placement: `"
+        bufEmitStr resp rpos " \\u00b7 Placement: `"
         bufEmitStr resp rpos plcStr
-        bufEmitStr resp rpos "` · Escape: `"
+        bufEmitStr resp rpos "` \\u00b7 Escape: `"
         bufEmitStr resp rpos escStr
-        bufEmitStr resp rpos "` · Reachable: `"
+        bufEmitStr resp rpos "` \\u00b7 Reachable: `"
         bufEmitStr resp rpos (if rch then "true`" else "false` (dead)")
         let dp = phgGetDispatchPlan phgNodes phgNodeId
         if dp <> (int DispatchPlanKind.None) then
             let rsn = phgGetFallbackReason phgNodes phgNodeId
-            bufEmitStr resp rpos " · Dispatch: `"
+            bufEmitStr resp rpos " \\u00b7 Dispatch: `"
             bufEmitStr resp rpos (phgDispatchPlanName dp)
             bufEmitStr resp rpos "`"
             if rsn <> (int DispatchFallbackReason.None) then
@@ -472,7 +472,7 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
             if obShown = 0 then bufEmitStr resp rpos "\\n\\n**Obligations:**"
             bufEmitStr resp rpos "\\n- `"
             bufEmitStr resp rpos (lspObKindName kind)
-            bufEmitStr resp rpos "` — **"
+            bufEmitStr resp rpos "` \\u2014 **"
             bufEmitStr resp rpos (lspObStatusName status)
             bufEmitStr resp rpos "**"
             match toObligationStatus status with
@@ -533,7 +533,7 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
                         else "runtime check"
                     bufEmitStr resp rpos "\\n- `"
                     bufEmitStr resp rpos kLbl
-                    bufEmitStr resp rpos "` — **"
+                    bufEmitStr resp rpos "` \\u2014 **"
                     bufEmitStr resp rpos dsLbl
                     bufEmitStr resp rpos "**"
                     ctShown <- ctShown + 1
@@ -585,17 +585,17 @@ let lspEmitRecLayoutHover (ri: int) (workBuf: int array) (sym: SymStore) (resp: 
             let tw = recLayoutTotalBits sym ri
             let cb = recLayoutCarrierBits sym ri
             let zi = recIsZeroInhabitedSettled sym ri
-            bufEmitStr resp rpos "\\n\\nSettled Layout: BitPacked · "
+            bufEmitStr resp rpos "\\n\\nSettled Layout: BitPacked \\u00b7 "
             bufEmitInt resp rpos tw
             bufEmitStr resp rpos "/"
             bufEmitInt resp rpos cb
             bufEmitStr resp rpos " bits (ZeroInhabited: "
-            bufEmitStr resp rpos (if zi then "yes" else "no — use allocFill / Array.create")
+            bufEmitStr resp rpos (if zi then "yes" else "no \\u2014 use allocFill / Array.create")
             bufEmitStr resp rpos ")\\nTargets: CPU/WASM/GPU i"
             bufEmitInt resp rpos cb
-            bufEmitStr resp rpos " · FPGA i"
+            bufEmitStr resp rpos " \\u00b7 FPGA i"
             bufEmitInt resp rpos tw
-            bufEmitStr resp rpos " · JSIR "
+            bufEmitStr resp rpos " \\u00b7 JSIR "
             if tw <= 31 then bufEmitStr resp rpos "SMI (Uint32Array)"
             elif tw = 32 then bufEmitStr resp rpos "Uint32Array"
             else bufEmitStr resp rpos "BigInt (BigUint64Array)"
@@ -657,15 +657,15 @@ let lspEmitRecLayoutHover (ri: int) (workBuf: int array) (sym: SymStore) (resp: 
             let ak = recLayoutAlignKind sym ri
             bufEmitStr resp rpos "\\n\\nSettled Layout: StructOfArrays (inferred, "
             bufEmitStr resp rpos (if tier = SoaTier.DisjointColumns then "disjoint" else "shared length")
-            bufEmitStr resp rpos ") · "
+            bufEmitStr resp rpos ") \\u00b7 "
             bufEmitInt resp rpos cols
             bufEmitStr resp rpos " columns, shared length ("
             bufEmitInt resp rpos (cols + 1)
             bufEmitStr resp rpos " words vs "
             bufEmitInt resp rpos (cols * 2)
             bufEmitStr resp rpos ")"
-            if ak = AlignmentKind.CacheLine then bufEmitStr resp rpos " · CacheLine-aligned"
-            elif ak = AlignmentKind.Page then bufEmitStr resp rpos " · Page-aligned"
+            if ak = AlignmentKind.CacheLine then bufEmitStr resp rpos " \\u00b7 CacheLine-aligned"
+            elif ak = AlignmentKind.Page then bufEmitStr resp rpos " \\u00b7 Page-aligned"
         elif recIsAllContigViews sym ri then
             bufEmitStr resp rpos "\\n\\nSettled Layout: Sequential Views"
 
@@ -940,7 +940,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                     bufEmitStr resp rpos "\\n\\n**Boundary:** `gradeZero` (pure Clef interior; zero JS host reachability)"
                 elif (fnFlags &&& (int FnFlag.JsExtern)) <> 0 then
                     if (fnFlags &&& (int FnFlag.JsTier0)) <> 0 then
-                        bufEmitStr resp rpos "\\n\\n**Boundary:** `[<JsExtern>]` (Tier 0 — direct elided JS binding)"
+                        bufEmitStr resp rpos "\\n\\n**Boundary:** `[<JsExtern>]` (Tier 0 \\u2014 direct elided JS binding)"
                     else
                         bufEmitStr resp rpos "\\n\\n**Boundary:** `[<JsExtern>]` (Guarded JS host boundary)"
                 elif (fnFlags &&& (int FnFlag.Extern)) <> 0 then
@@ -2456,7 +2456,7 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
                         elif dp = (int DispatchPlanKind.BranchlessSelect) then bufEmitStr resp rpos "branchless select"
                         elif dp = (int DispatchPlanKind.DirectChain) then bufEmitStr resp rpos "direct_chain"
                         elif dp = (int DispatchPlanKind.AllocaFallback) then
-                            bufEmitStr resp rpos "⚠ alloca fallback"
+                            bufEmitStr resp rpos "\\u26a0 alloca fallback"
                             if rsn <> (int DispatchFallbackReason.None) then
                                 bufEmitStr resp rpos ": "
                                 bufEmitStr resp rpos (phgFallbackReasonName rsn)
@@ -2547,15 +2547,15 @@ let lspHandleCodeLens (idRaw: string) (workBuf: int array) (activeStart: int) (a
                 bufEmitInt resp rpos ln
                 bufEmitStr resp rpos ",\"character\":1}},\"command\":{\"title\":\"Settled Layout: StructOfArrays (inferred, "
                 bufEmitStr resp rpos (if tier = SoaTier.DisjointColumns then "disjoint" else "shared length")
-                bufEmitStr resp rpos ") · "
+                bufEmitStr resp rpos ") \\u00b7 "
                 bufEmitInt resp rpos cols
                 bufEmitStr resp rpos " columns, shared length ("
                 bufEmitInt resp rpos (cols + 1)
                 bufEmitStr resp rpos " words vs "
                 bufEmitInt resp rpos (cols * 2)
                 bufEmitStr resp rpos ")"
-                if ak = AlignmentKind.CacheLine then bufEmitStr resp rpos " · CacheLine-aligned"
-                elif ak = AlignmentKind.Page then bufEmitStr resp rpos " · Page-aligned"
+                if ak = AlignmentKind.CacheLine then bufEmitStr resp rpos " \\u00b7 CacheLine-aligned"
+                elif ak = AlignmentKind.Page then bufEmitStr resp rpos " \\u00b7 Page-aligned"
                 bufEmitStr resp rpos "\",\"command\":\"clef.openWorkbenchForNode\",\"arguments\":[0]}}"
                 emitted <- emitted + 1
         rci <- rci + 1
@@ -3295,12 +3295,68 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
     bufEmitStr resp rpos "]}}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (fnCacheHdr: int array) : unit =
+/// Emit only facts carried by the current revision. Unknown metadata stays blank.
+/// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.proof-view.single-authority-six-states@0209
+let lspEmitGraphFacts (resp: int array) (rpos: int array) (nodes: PhgNodesSoA) (nid: int) : unit =
+    if nid > 0 && nid < nodes.Ana.Plc.Length && nid < nodes.Core.Selw.Length then
+        let placement = nodes.Ana.Plc.[nid]
+        let escape = nodes.Ana.Esc.[nid]
+        let width = nodes.Core.Selw.[nid]
+        let valid = nodes.Ana.RValid.[nid]
+        bufEmitStr resp rpos ",\"width\":\""
+        if valid && width.WidthBits > 0 then
+            bufEmitStr resp rpos (if width.IsUnsigned then "u" else "i")
+            bufEmitInt resp rpos width.WidthBits
+        bufEmitStr resp rpos "\",\"range\":\""
+        if valid then
+            bufEmitStr resp rpos "["
+            bufEmitInt resp rpos nodes.Ana.RMin.[nid]
+            bufEmitStr resp rpos ".."
+            bufEmitInt resp rpos nodes.Ana.RMax.[nid]
+            bufEmitStr resp rpos "]"
+        bufEmitStr resp rpos "\",\"placement\":\""
+        bufEmitStr resp rpos (if placement = PlacementKind.Arena then "Arena" elif placement = PlacementKind.Heap then "Heap" elif placement = PlacementKind.Stack then "Stack" elif placement = PlacementKind.Static then "Static" else "")
+        bufEmitStr resp rpos "\",\"escape\":\""
+        bufEmitStr resp rpos (if escape = EscapeKind.Return then "Return" elif escape = EscapeKind.Global then "Global" else "LocalStack")
+        bufEmitStr resp rpos "\",\"reachable\":"
+        bufEmitStr resp rpos (if nodes.Ana.Reach.[nid] then "true" else "false")
+
+/// @spec-rule: rule.proof-view.immutable-and-stale-rejected@0209
+let lspGraphOwner (ast: AstSoA) (sym: SymStore) (site: int) (fnCnt: int) : int =
+    ensure fun r -> r >= 0
+    let fns = sym.Core.Fn
+    if site >= 0 && site < ast.Owner.Length then
+        let fi = ast.Owner.[site]
+        if fi >= 0 && fi < fnCnt && fi < fns.DeclNode.Length then
+            let dn = fns.DeclNode.[fi]
+            if dn >= 0 && dn < ast.Kind.Length then dn + 1 else 0
+        else 0
+    else 0
+
+/// @spec-rule: rule.proof-view.immutable-and-stale-rejected@0209, rule.interactive.utf16-and-ccs0039@0209
+let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (fnCacheHdr: int array) : unit =
+    require (phgHdr.Length >= 32 && st.Length >= 64 && fnCacheHdr.Length >= 8)
     let resp : int array = Array.zeroCreate 262144
     let rpos : int array = Array.zeroCreate 1
     let n = phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
     let ec = phgHdr.[(phgHdrSlot PhgHdrSlot.EdgeCnt)]
     let obTot = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+    let visible : int array = Array.zeroCreate (max 1 (min n phgNodes.Core.Kind.Length))
+    // A range check and a lifetime marker can belong to the same allocation.
+    // Reserve one ID for both before serializing either check.
+    let mutable regionCount = 0
+    let mutable mark = 0
+    while mark < obTot && mark < phgObs.Site.Length do
+        let id = phgObs.Site.[mark].Idx
+        if id > 0 && id < visible.Length && phgObs.Kind.[mark] = ObligationKind.RegionLifetime && visible.[id] = 0 then
+            visible.[id] <- -1
+            regionCount <- regionCount + 1
+        mark <- mark + 1
+    let mutable refs = 0
+    let mutable scan = 0
+    while scan < ec && scan < phgEdges.Cro.Length do
+        if phgEdges.Cro.[scan].Idx = 257 then refs <- refs + 1
+        scan <- scan + 1
     let obDis = phgHdr.[(phgHdrSlot PhgHdrSlot.ObStatic)] + phgHdr.[(phgHdrSlot PhgHdrSlot.ObSolver)]
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
@@ -3313,14 +3369,16 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitStr resp rpos ",\"enrichmentNodes\":0,\"totalNodes\":"
     bufEmitInt resp rpos n
     bufEmitStr resp rpos ",\"structuralEdges\":"
-    bufEmitInt resp rpos ec
+    bufEmitInt resp rpos (ec - refs)
     bufEmitStr resp rpos ",\"t3KernelProved\":"
     bufEmitInt resp rpos phgHdr.[(phgHdrSlot PhgHdrSlot.T3KernelCnt)]
     bufEmitStr resp rpos ",\"t4Proved\":"
     bufEmitInt resp rpos phgHdr.[(phgHdrSlot PhgHdrSlot.T4ProvedCnt)]
     bufEmitStr resp rpos ",\"t4Flags\":"
     bufEmitInt resp rpos phgHdr.[(phgHdrSlot PhgHdrSlot.T4Flags)]
-    bufEmitStr resp rpos ",\"referenceEdges\":0,\"semanticEdges\":0,\"typedNodes\":"
+    bufEmitStr resp rpos ",\"referenceEdges\":"
+    bufEmitInt resp rpos refs
+    bufEmitStr resp rpos ",\"semanticEdges\":0,\"typedNodes\":"
     bufEmitInt resp rpos n
     bufEmitStr resp rpos ",\"reachableNodes\":"
     bufEmitInt resp rpos n
@@ -3362,70 +3420,156 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitInt resp rpos phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)]
     bufEmitStr resp rpos ",\"satMask\":"
     bufEmitInt resp rpos phgHdr.[(phgHdrSlot PhgHdrSlot.SatMask)]
-    bufEmitStr resp rpos ",\"regions\":0,\"continuations\":0},\"nodes\":["
+    bufEmitStr resp rpos ",\"regions\":"
+    bufEmitInt resp rpos regionCount
+    bufEmitStr resp rpos ",\"continuations\":0},\"nodes\":["
     let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
     let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    // Reuse the visibility table as a declaration index until each node is emitted.
+    // This avoids name-based lookups for shadowed and specialized functions.
+    let fnCnt = st.[stSlotIdx StateSlot.FnCnt]
+    let mutable fi = 0
+    while fi < fnCnt && fi < sym.Core.Fn.DeclNode.Length do
+        let dn = sym.Core.Fn.DeclNode.[fi]
+        if dn >= 0 && dn + 1 < visible.Length && visible.[dn + 1] = 0 then
+            visible.[dn + 1] <- -2 - fi
+        fi <- fi + 1
+    let sigBuf : int array = Array.zeroCreate 2048
+    let spos : int array = Array.zeroCreate 1
     let mutable emitted = 0
     let mutable i = 0
-    while i < dCnt && dStart + i >= 0 && dStart + i < ex.Length && emitted < 256 && rpos.[0] < 220000 do
+    while i < dCnt && dStart + i >= 0 && dStart + i < ex.Length && rpos.[0] < 220000 do
         let dn = ex.[dStart + i]
-        let dk = (int ast.Kind.[dn])
-        let mutable nt = -1
-        let mutable kStr = "value"
-        match toNodeKind (dk) with
-        | NodeKind.DeclFn ->
-            nt <- ast.F1.[dn].Idx
-            kStr <- "function"
-        | NodeKind.DeclRequire | NodeKind.DeclProve | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
-            nt <- ast.F1.[dn].Idx
-            kStr <- "lemma"
-        | NodeKind.DeclLit ->
-            nt <- ast.F1.[dn].Idx
-            kStr <- "value"
-        | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum ->
-            nt <- ast.F1.[dn].Idx
-            kStr <- "type"
-        | NodeKind.DeclMod ->
-            nt <- ast.F1.[dn].Idx
-            kStr <- "module"
-        | _ -> ()
-        if nt >= 0 then
-            let ns = tokStart tok nt
-            let nl = tokLen tok nt
-            if ns >= activeStart && ns < activeEnd then
-                let ln = lspLineInFile workBuf activeStart ns
-                let col = lspColInFile workBuf activeStart ns
-                let nid = dn + 1
-                let plc = if nid >= 0 && nid < phgNodes.Ana.Plc.Length then phgNodes.Ana.Plc.[nid] else PlacementKind.Stack
-                let rch = if nid >= 0 && nid < phgNodes.Ana.Reach.Length then phgNodes.Ana.Reach.[nid] else true
-                let plcStr =
-                    match plc with
-                    | PlacementKind.Arena -> "Arena"
-                    | PlacementKind.Heap -> "Heap"
-                    | _ -> "Stack"
+        if dn >= 0 && dn < ast.Kind.Length && dn + 1 < visible.Length then
+            let dk = (int ast.Kind.[dn])
+            let mutable nt = -1
+            let mutable kStr = "value"
+            match toNodeKind (dk) with
+            | NodeKind.DeclFn ->
+                nt <- ast.F1.[dn].Idx
+                kStr <- "function"
+            | NodeKind.DeclRequire | NodeKind.DeclProve | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
+                nt <- ast.F1.[dn].Idx
+                kStr <- "lemma"
+            | NodeKind.DeclLit ->
+                nt <- ast.F1.[dn].Idx
+                kStr <- "value"
+            | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum ->
+                nt <- ast.F1.[dn].Idx
+                kStr <- "type"
+            | NodeKind.DeclMod ->
+                nt <- ast.F1.[dn].Idx
+                kStr <- "module"
+            | _ -> ()
+            if nt >= 0 && nt < tok.Kind.Length then
+                let ns = tokStart tok nt
+                let nl = tokLen tok nt
+                if ns >= activeStart && ns < activeEnd then
+                    let ln = lspLineInFile workBuf activeStart ns
+                    let col = lspColInFile workBuf activeStart ns
+                    let nid = dn + 1
+                    if visible.[nid] <= 0 then
+                        let declFn = -2 - visible.[nid]
+                        visible.[nid] <- 1
+                        if emitted > 0 then bufEmitStr resp rpos ","
+                        bufEmitStr resp rpos "{\"id\":"
+                        bufEmitInt resp rpos nid
+                        bufEmitStr resp rpos ",\"name\":\""
+                        bufEmitJsonEscSlice resp rpos workBuf ns nl
+                        bufEmitStr resp rpos "\",\"kind\":\""
+                        bufEmitStr resp rpos kStr
+                        bufEmitStr resp rpos "\",\"uri\":\""
+                        bufEmitJsonEscStr resp rpos uri
+                        bufEmitStr resp rpos "\",\"line\":"
+                        bufEmitInt resp rpos ln
+                        bufEmitStr resp rpos ",\"character\":"
+                        bufEmitInt resp rpos col
+                        lspEmitGraphFacts resp rpos phgNodes nid
+                        bufEmitStr resp rpos ",\"typeStr\":\""
+                        if declFn >= 0 && declFn < fnCnt && declFn < sym.Core.Fn.DeclNode.Length then
+                            spos.[0] <- 0
+                            lspBuildUserFnSig sigBuf spos declFn workBuf tok ast ex sym
+                            if spos.[0] < sigBuf.Length then bufEmitJsonEscSlice resp rpos sigBuf 0 spos.[0]
+                        bufEmitStr resp rpos "\",\"demand\":\"\",\"carrier\":\"\",\"status\":\"none\",\"detail\":\"\"}"
+                        emitted <- emitted + 1
+        i <- i + 1
+    let mutable oi = 0
+    while oi < obTot && oi < phgObs.Site.Length && rpos.[0] < 235000 do
+        let id = phgObs.Site.[oi].Idx
+        if id > 0 && id < visible.Length && id <= ast.Kind.Length && visible.[id] <= 0 then
+            let off = lspAstOff tok ast (id - 1)
+            if off >= activeStart && off < activeEnd then
+                let region = visible.[id] = -1
+                visible.[id] <- if region then 3 else 2
                 if emitted > 0 then bufEmitStr resp rpos ","
                 bufEmitStr resp rpos "{\"id\":"
-                bufEmitInt resp rpos nid
+                bufEmitInt resp rpos id
                 bufEmitStr resp rpos ",\"name\":\""
-                bufEmitJsonEscSlice resp rpos workBuf ns nl
+                bufEmitStr resp rpos (lspObKindName (int phgObs.Kind.[oi]))
                 bufEmitStr resp rpos "\",\"kind\":\""
-                bufEmitStr resp rpos kStr
+                bufEmitStr resp rpos (if region then "region" else "obligation")
                 bufEmitStr resp rpos "\",\"uri\":\""
                 bufEmitJsonEscStr resp rpos uri
                 bufEmitStr resp rpos "\",\"line\":"
-                bufEmitInt resp rpos ln
+                bufEmitInt resp rpos (lspLineInFile workBuf activeStart off)
                 bufEmitStr resp rpos ",\"character\":"
-                bufEmitInt resp rpos col
-                bufEmitStr resp rpos ",\"typeStr\":\"\",\"width\":\"\",\"range\":\"\",\"placement\":\""
-                bufEmitStr resp rpos plcStr
-                bufEmitStr resp rpos "\",\"escape\":\"none\",\"demand\":\"live\",\"carrier\":\""
-                bufEmitStr resp rpos plcStr
-                bufEmitStr resp rpos "\",\"reachable\":"
-                bufEmitStr resp rpos (if rch then "true" else "false")
-                bufEmitStr resp rpos ",\"status\":\"none\",\"detail\":\"\"}"
+                bufEmitInt resp rpos (lspColInFile workBuf activeStart off)
+                lspEmitGraphFacts resp rpos phgNodes id
+                bufEmitStr resp rpos ",\"typeStr\":\"\",\"demand\":\"\",\"carrier\":\"\",\"status\":\""
+                bufEmitStr resp rpos (lspObStatusName (int phgObs.Status.[oi]))
+                bufEmitStr resp rpos "\",\"detail\":\"\"}"
                 emitted <- emitted + 1
-        i <- i + 1
-    bufEmitStr resp rpos "],\"edges\":[]}}"
+        oi <- oi + 1
+    bufEmitStr resp rpos "],\"edges\":["
+    let mutable links = 0
+    let mutable id = 1
+    while id < visible.Length && id <= ast.Kind.Length && rpos.[0] < 262000 do
+        if visible.[id] >= 2 then
+            let owner = lspGraphOwner ast sym (id - 1) fnCnt
+            if owner > 0 && owner < visible.Length && visible.[owner] = 1 then
+                if links > 0 then bufEmitStr resp rpos ","
+                bufEmitStr resp rpos "{\"from\":"
+                bufEmitInt resp rpos owner
+                bufEmitStr resp rpos ",\"to\":"
+                bufEmitInt resp rpos id
+                bufEmitStr resp rpos ",\"kind\":\""
+                bufEmitStr resp rpos (if visible.[id] = 3 then "region" else "obligation")
+                bufEmitStr resp rpos "\",\"label\":\"\"}"
+                links <- links + 1
+        id <- id + 1
+    // A resolved use points at a declaration. Project its actual owner, never the nearest source line.
+    let mutable e = 0
+    while e < ec && e < phgEdges.Cro.Length && rpos.[0] < 262000 do
+        if phgEdges.Cro.[e].Idx = 257 && phgEdges.SrcCount.[e].Idx = 1 then
+            let dst = phgEdges.Target.[e].Idx
+            let site = phgEdges.SrcStart.[e].Idx - 1
+            if dst > 0 && dst < visible.Length && visible.[dst] = 1 && site >= 0 && site < ast.Kind.Length then
+                let owner = lspGraphOwner ast sym site fnCnt
+                if owner > 0 && owner < visible.Length && visible.[owner] = 1 && not ast.Erased.[site] then
+                    let call = ast.Kind.[site] = NodeKind.Call
+                    let parent = ast.Control.[site]
+                    let callee = parent >= 0 && parent < ast.Kind.Length && ast.Kind.[parent] = NodeKind.Call && ast.F1.[parent].Idx = site
+                    if call || not callee then
+                        if links > 0 then bufEmitStr resp rpos ","
+                        bufEmitStr resp rpos "{\"from\":"
+                        bufEmitInt resp rpos owner
+                        bufEmitStr resp rpos ",\"to\":"
+                        bufEmitInt resp rpos dst
+                        bufEmitStr resp rpos ",\"kind\":\""
+                        bufEmitStr resp rpos (if call then "call" else "reference")
+                        bufEmitStr resp rpos "\",\"label\":\""
+                        let useOff = lspAstOff tok ast site
+                        if useOff >= activeStart && useOff < activeEnd then
+                            bufEmitStr resp rpos "L"
+                            bufEmitInt resp rpos (1 + lspLineInFile workBuf activeStart useOff)
+                            bufEmitStr resp rpos ":"
+                            bufEmitInt resp rpos (1 + lspColInFile workBuf activeStart useOff)
+                        bufEmitStr resp rpos "\"}"
+                        links <- links + 1
+        e <- e + 1
+    bufEmitStr resp rpos "],\"truncated\":"
+    bufEmitStr resp rpos (if i < dCnt || oi < obTot || e < ec || id < visible.Length then "true" else "false")
+    bufEmitStr resp rpos "}}"
     lspSendMessage resp rpos.[0]
 
 let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =

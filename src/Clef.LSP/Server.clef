@@ -1684,7 +1684,7 @@ let cmdLsp () : int =
                               lspHandleClefGutter idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgObs phgCts ccPool
                       elif meth = "clef/hypergraph" then
                           if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
-                              lspHandleClefHypergraph idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgEdges fnCacheHdr
+                              lspHandleClefHypergraph idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgEdges phgObs fnCacheHdr
                       elif meth = "clef/nodeDetail" then
                           if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
                               lspHandleClefNodeDetail idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast st phgHdr phgNodes
