@@ -678,7 +678,6 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     let _sDu = sym.Core.Du
     let _sFnSig = sym.Core.FnSig
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
     let _sGType = sym.Ext.GType
@@ -689,7 +688,6 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     let _sAbbrev = sym.Cs.Abbrev
     let _sCsConstr = sym.Cs.CsConstr
     let _sCsMem = sym.Cs.CsMem
-    let _sFnCsMap = sym.Cs.FnCsMap
     let rawDSkip = pfx.[0]
     let rawMSkip = pfx.[1]
     let dSkip = if isSuffix && rawDSkip > 0 then rawDSkip else 0
@@ -697,6 +695,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     let fnSkip = if isSuffix && pfx.[2] > 0 then pfx.[2] else 0
     let rfnSkip = if isSuffix && pfx.[3] > 0 then pfx.[3] else 0
     let seSkip = if isSuffix && pfx.[4] > 0 then pfx.[4] else 0
+    if not isSuffix then symSigElemResetTo sym 0
     let gtSkip = if isSuffix && pfx.[5] > 0 then pfx.[5] else 0
     let recSkip = if isSuffix && pfx.[6] > 0 then pfx.[6] else 0
     let duSkip = if isSuffix && pfx.[7] > 0 then pfx.[7] else 0
@@ -1007,8 +1006,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let mutable alreadyReg = false
                 let curSeTot = st.[(stSlotIdx StateSlot.SigElemCnt)]
                 let mutable rk = 0
-                while rk < curSeTot && rk < SYM_SIG_NODE_CAP && not alreadyReg do
-                    if sym.Raw.[(symSlot SymRegion.SigNodeBase) + rk] = firstEl + 1 then alreadyReg <- true
+                while rk < curSeTot && not alreadyReg do
+                    if symSigNode1 sym rk = firstEl + 1 then alreadyReg <- true
                     rk <- rk + 1
                 if not alreadyReg then
                     tcRegisterSigElems sdn (-1) src tok ast ex sym st
@@ -1116,10 +1115,10 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             let mutable ei = 0
             while ei < seTot do
                 let eo = ei
-                if _sSigElem.SigIdx.[eo] = sigIdx then
-                    let ek = toSigElemKind _sSigElem.C1.[eo]
-                    let ens = _sSigElem.C2.[eo]
-                    let enl = _sSigElem.C3.[eo]
+                if symSigElemSigIdx sym eo = sigIdx then
+                    let ek = toSigElemKind (symSigElemC1 sym eo)
+                    let ens = symSigElemC2 sym eo
+                    let enl = symSigElemC3 sym eo
                     if ek = SigElemKind.Val then
                         let fi = findFnInMod src sym st m1 ens enl
                         let mutable hasModLit = false
@@ -1139,8 +1138,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             ldi <- ldi + 1
                         if fi < 0 && not hasModLit then
                             reportOblDiagAt "CCS8460 [SignatureConformance]: module missing required val from signature" ens enl (int DiagKind.SigConform) sym st
-                        elif fi < 0 && hasModLit && ei < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] > 0 then
-                            let sigElL = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] - 1
+                        elif fi < 0 && hasModLit && symSigNode1 sym ei > 0 then
+                            let sigElL = symSigNode1 sym ei - 1
                             if sigElL >= 0 && (ast.F4.[sigElL].Idx > 0 || ast.Aux.[sigElL] >= 0) then
                                 let savedScL = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- m1 + 1
@@ -1176,11 +1175,11 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                             reportOblDiagAt "CCS8460 [SignatureConformance]: literal val type does not match signature" ens enl (int DiagKind.SigConform) sym st
                                     sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmL
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScL
-                        elif fi >= 0 && ei < SYM_SIG_NODE_CAP then
+                        elif fi >= 0 then
                             tcCheckSigValConformance sigIdx m1 ei fi ens enl src tok ast ex sym st
                             if csHasAnyConstr CsOwnerKind.SigElem ei sym || csHasAnyConstr CsOwnerKind.Fn fi sym then
-                                let sigTpStart = _sFnCsMap.C0.[ei]
-                                let sigTpCnt = _sFnCsMap.C1.[ei]
+                                let sigTpStart = symSigCsTpStart sym ei
+                                let sigTpCnt = symSigCsTpCnt sym ei
                                 let implFo = fi
                                 let implTpStart = if (_sFn.Flags.[implFo] &&& (int FnFlag.GenericTmpl)) <> 0 then _sFn.Aux.[implFo] >>> 8 else 0
                                 let implTpCnt = if (_sFn.Flags.[implFo] &&& (int FnFlag.GenericTmpl)) <> 0 then _sFn.Aux.[implFo] &&& 255 else 0
@@ -1217,7 +1216,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     modAbDn <- mdn
                             abi <- abi + 1
                         let hasAbbrev = modAbDn >= 0
-                        let sigEl = if ei < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] - 1 else -1
+                        let sigEl = if symSigNode1 sym ei > 0 then symSigNode1 sym ei - 1 else -1
                         let sigAbRhs = if sigEl >= 0 then ast.F5.[sigEl] else -1
                         if not hasRec && not hasDu && not hasEnum && not hasGenType && not hasAbbrev then
                             reportOblDiagAt "CCS8460 [SignatureConformance]: module missing required type from signature" ens enl (int DiagKind.SigConform) sym st
@@ -1282,8 +1281,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                         csCheckOwnerWidening CsOwnerKind.Abbrev implAbId iAbTpS iAbTpC CsOwnerKind.Abbrev sigAbId sAbTpS sAbTpC ens enl src tok ast ex sym st
                         elif sigEl >= 0 && sigAbRhs < 0 && hasGenType then
                             // §6.4: Generic record/DU conformance — verify arity & contravariant closed-set widening!
-                            let sigTpStartG = _sFnCsMap.C0.[ei]
-                            let sigTpCntG = _sFnCsMap.C1.[ei]
+                            let sigTpStartG = symSigCsTpStart sym ei
+                            let sigTpCntG = symSigCsTpCnt sym ei
                             let implTpStartG = _sGType.TpStart.[implGtId]
                             let implTpCntG = _sGType.TpCnt.[implGtId]
                             if sigTpCntG <> implTpCntG then
@@ -1292,8 +1291,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 csCheckOwnerWidening CsOwnerKind.SigElem ei sigTpStartG sigTpCntG CsOwnerKind.GenericType implGtId implTpStartG implTpCntG ens enl src tok ast ex sym st
                         elif sigEl >= 0 && sigAbRhs < 0 && ast.F4.[sigEl].Idx > 0 then
                             if hasAbbrev then
-                                let sigTpStartG = _sFnCsMap.C0.[ei]
-                                let sigTpCntG = _sFnCsMap.C1.[ei]
+                                let sigTpStartG = symSigCsTpStart sym ei
+                                let sigTpCntG = symSigCsTpCnt sym ei
                                 let implAbId = csFindAbbrevInScope src sym (m1 + 1) ens enl
                                 if ast.F4.[modAbDn].Idx <> ast.F4.[sigEl].Idx then
                                     reportOblDiagAt "CCS8460 [SignatureConformance]: module generic type arity mismatches signature" ens enl (int DiagKind.SigConform) sym st
@@ -1314,9 +1313,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             | _ -> (int NodeKind.DeclProveLet)
                         if fi < 0 || ldn < 0 || (int ast.Kind.[ldn]) <> expDeclK then
                             reportOblDiagAt "CCS8460 [SignatureConformance]: module missing required erased declaration from signature" ens enl (int DiagKind.SigConform) sym st
-                        elif ei >= 0 && ei < SYM_SIG_NODE_CAP && (csHasAnyConstr CsOwnerKind.SigElem ei sym || csHasAnyConstr CsOwnerKind.Fn fi sym) then
-                            let sigTpStartL = _sFnCsMap.C0.[ei]
-                            let sigTpCntL = _sFnCsMap.C1.[ei]
+                        elif ei >= 0 && (csHasAnyConstr CsOwnerKind.SigElem ei sym || csHasAnyConstr CsOwnerKind.Fn fi sym) then
+                            let sigTpStartL = symSigCsTpStart sym ei
+                            let sigTpCntL = symSigCsTpCnt sym ei
                             let implFoL = fi
                             let implTpStartL = if (_sFn.Flags.[implFoL] &&& (int FnFlag.GenericTmpl)) <> 0 then _sFn.Aux.[implFoL] >>> 8 else 0
                             let implTpCntL = if (_sFn.Flags.[implFoL] &&& (int FnFlag.GenericTmpl)) <> 0 then _sFn.Aux.[implFoL] &&& 255 else 0
@@ -1503,12 +1502,12 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             let mutable hitEiR = -1
                             while seiR < seTotR && hitEiR < 0 do
                                 let seoR = seiR
-                                if _sSigElem.SigIdx.[seoR] = sigIdxR && toSigElemKind _sSigElem.C1.[seoR] = SigElemKind.Val &&
-                                   bytesEq src _sSigElem.C2.[seoR] _sSigElem.C3.[seoR] src _sFn.NameOff.[fo] _sFn.NameLen.[fo] then
+                                if symSigElemSigIdx sym seoR = sigIdxR && toSigElemKind (symSigElemC1 sym seoR) = SigElemKind.Val &&
+                                   bytesEq src (symSigElemC2 sym seoR) (symSigElemC3 sym seoR) src _sFn.NameOff.[fo] _sFn.NameLen.[fo] then
                                     hitEiR <- seiR
                                 seiR <- seiR + 1
-                            if hitEiR >= 0 && hitEiR < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + hitEiR] > 0 then
-                                let sigElR = sym.Raw.[(symSlot SymRegion.SigNodeBase) + hitEiR] - 1
+                            if hitEiR >= 0 && symSigNode1 sym hitEiR > 0 then
+                                let sigElR = symSigNode1 sym hitEiR - 1
                                 if sigElR >= 0 then
                                     let arR = if pCnt > 0 then pCnt else 0
                                     let sigPNR : int array = Array.create (if arR > 0 then arR else 1) (-1)
@@ -1687,19 +1686,19 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     let sigWTys : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
     let mutable sei2 = seSkip
     while sei2 < seTot2 do
-        if sei2 < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sei2] > 0 then
-            let elN = sym.Raw.[(symSlot SymRegion.SigNodeBase) + sei2] - 1
+        if symSigNode1 sym sei2 > 0 then
+            let elN = symSigNode1 sym sei2 - 1
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if ast.Ty.[elN].Idx >= 0 then -(ast.Ty.[elN].Idx + 1) else 0
             let ek = toSigElemKind ast.F1.[elN].Idx
             let ctBlk = ast.F5.[elN]
             if ek = SigElemKind.Val || int ek >= (int SigElemKind.ProveLaw) then
                 let eo2 = sei2
-                let sigIdx2 = _sSigElem.SigIdx.[eo2]
+                let sigIdx2 = symSigElemSigIdx sym eo2
                 let ownerMod = if sigIdx2 >= 0 then tcFindSigOwnerMod sigIdx2 sym st else -1
                 sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if ownerMod >= 0 then ownerMod + 1 else 0
                 if ownerMod >= 0 then openModLoadMod ownerMod sym else openModReset sym
                 let implFi2 =
-                    if ownerMod >= 0 then findFnInMod src sym st ownerMod _sSigElem.C2.[eo2] _sSigElem.C3.[eo2]
+                    if ownerMod >= 0 then findFnInMod src sym st ownerMod (symSigElemC2 sym eo2) (symSigElemC3 sym eo2)
                     else -1
                 let spStart = ast.F3.[elN].Idx
                 let spCnt = ast.F4.[elN].Idx
@@ -1716,8 +1715,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     else (int ContractTier.Proof)
                 let sHasCs = csHasAnyConstr CsOwnerKind.SigElem sei2 sym
                 let sHasTm = (ctBlk >= 0 && csAstHasTypeMatch ctBlk ast ex 0) || (revExprN >= 0 && csAstHasTypeMatch revExprN ast ex 0)
-                let sTpStart2 = _sFnCsMap.C0.[sei2]
-                let sTpCnt2 = _sFnCsMap.C1.[sei2]
+                let sTpStart2 = symSigCsTpStart sym sei2
+                let sTpCnt2 = symSigCsTpCnt sym sei2
                 if sHasCs || sHasTm then
                     if sHasTm then
                         let savedLocSigTm = st.[(stSlotIdx StateSlot.LocCnt)]
@@ -1896,13 +1895,13 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             elif (ek = SigElemKind.TypeDef || ek = SigElemKind.AbstractType) && sigTypeInvBlk ast.Aux.[elN] >= 0 then
                 let sigInvBlk = sigTypeInvBlk ast.Aux.[elN]
                 let eo2 = sei2
-                let sigIdx2 = _sSigElem.SigIdx.[eo2]
+                let sigIdx2 = symSigElemSigIdx sym eo2
                 let ownerMod = if sigIdx2 >= 0 then tcFindSigOwnerMod sigIdx2 sym st else -1
                 if ctBlk >= 0 then
-                    reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: type invariant is forbidden on transparent type abbreviation in signature" _sSigElem.C2.[eo2] _sSigElem.C3.[eo2] (int DiagKind.TypeInvInvalid) sym st
+                    reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: type invariant is forbidden on transparent type abbreviation in signature" (symSigElemC2 sym eo2) (symSigElemC3 sym eo2) (int DiagKind.TypeInvInvalid) sym st
                 elif ownerMod >= 0 then
-                    let riSig = findRecInMod src sym ownerMod _sSigElem.C2.[eo2] _sSigElem.C3.[eo2]
-                    let diSig = if riSig < 0 then findDuInMod src sym ownerMod _sSigElem.C2.[eo2] _sSigElem.C3.[eo2] else -1
+                    let riSig = findRecInMod src sym ownerMod (symSigElemC2 sym eo2) (symSigElemC3 sym eo2)
+                    let diSig = if riSig < 0 then findDuInMod src sym ownerMod (symSigElemC2 sym eo2) (symSigElemC3 sym eo2) else -1
                     if riSig >= 0 && riSig < 1000 then
                         tcCheckTypeInvBlock sigInvBlk (makeTypeId TypeRange.RecBase riSig) ownerMod src tok ast ex sym strBuf st
                     elif diSig >= 0 && diSig < 1000 then
@@ -1910,7 +1909,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     else
                         let gTpCntSig = ast.F4.[elN].Idx
                         if gTpCntSig <= 0 then
-                            reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: signature type invariant target must be a nominal record or discriminated union" _sSigElem.C2.[eo2] _sSigElem.C3.[eo2] (int DiagKind.TypeInvInvalid) sym st
+                            reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: signature type invariant target must be a nominal record or discriminated union" (symSigElemC2 sym eo2) (symSigElemC3 sym eo2) (int DiagKind.TypeInvInvalid) sym st
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
             sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- 0
             openModReset sym
@@ -2324,14 +2323,14 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         match okM with
                         | CsOwnerKind.Fn -> if oidM >= 0 && oidM < st.[(stSlotIdx StateSlot.FnCnt)] then _sFn.Aux.[oidM] >>> 8 else 0
                         | CsOwnerKind.GenericType -> if oidM >= 0 && oidM < SYM_GTYPE_CAP then _sGType.TpStart.[oidM] else 0
-                        | CsOwnerKind.SigElem -> if oidM >= 0 && oidM < SYM_FN_CS_MAP_CAP then _sFnCsMap.C0.[oidM] else 0
+                        | CsOwnerKind.SigElem -> if oidM >= 0 then symSigCsTpStart sym oidM else 0
                         | CsOwnerKind.Abbrev -> if oidM >= 0 && oidM < SYM_ABBREV_CAP then _sAbbrev.C3.[oidM] else 0
                         | _ -> 0
                     let oTpCnt =
                         match okM with
                         | CsOwnerKind.Fn -> if oidM >= 0 && oidM < st.[(stSlotIdx StateSlot.FnCnt)] then _sFn.Aux.[oidM] &&& 255 else 0
                         | CsOwnerKind.GenericType -> if oidM >= 0 && oidM < SYM_GTYPE_CAP then _sGType.TpCnt.[oidM] else 0
-                        | CsOwnerKind.SigElem -> if oidM >= 0 && oidM < SYM_FN_CS_MAP_CAP then _sFnCsMap.C1.[oidM] else 0
+                        | CsOwnerKind.SigElem -> if oidM >= 0 then symSigCsTpCnt sym oidM else 0
                         | CsOwnerKind.Abbrev -> if oidM >= 0 && oidM < SYM_ABBREV_CAP then _sAbbrev.C4.[oidM] else 0
                         | _ -> 0
                     if oTpCnt > 0 && oTpCnt <= CS_MAX_TP then

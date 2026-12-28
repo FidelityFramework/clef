@@ -5158,9 +5158,9 @@ let ccCheckSignatureSubtyping (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     let modCnt = st.[(stSlotIdx StateSlot.ModCnt)]
-    let seTot = st.[(stSlotIdx StateSlot.SigElemCnt)]
+    let seTotRaw = st.[(stSlotIdx StateSlot.SigElemCnt)]
+    let seTot = if seTotRaw > 0 then seTotRaw else 0
     let sigReqs : int array = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.AstCnt] + 1))
     let sigEnss : int array = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.AstCnt] + 1))
     let sigCnts : int array = Array.zeroCreate 2
@@ -5177,13 +5177,14 @@ let ccCheckSignatureSubtyping (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
             let mutable ei = 0
             while ei < seTot do
                 let eo = ei
-                if _sSigElem.SigIdx.[eo] = sigIdx && ei < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] > 0 then
-                    let elN = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] - 1
+                let el1 = symSigNode1 sym ei
+                if symSigElemSigIdx sym eo = sigIdx && el1 > 0 then
+                    let elN = el1 - 1
                     let ek = ast.F1.[elN].Idx
                     let ctBlk = ast.F5.[elN]
                     if (ek = (int SigElemKind.Val) || ek >= (int SigElemKind.ProveLaw)) && ctBlk >= 0 then
-                        let ens = _sSigElem.C2.[eo]
-                        let enl = _sSigElem.C3.[eo]
+                        let ens = symSigElemC2 sym eo
+                        let enl = symSigElemC3 sym eo
                         let implFi = findFnInMod src sym st m1 ens enl
                         if implFi >= 0 then
                             let implBody = ccFnBodyNode implFi ast sym
@@ -5270,8 +5271,8 @@ let ccCheckSignatureSubtyping (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                         sei <- sei + 1
                     elif ek = (int SigElemKind.TypeDef) || ek = (int SigElemKind.AbstractType) then
                         let sigInvBlk = sigTypeInvBlk ast.Aux.[elN]
-                        let ensT = _sSigElem.C2.[eo]
-                        let enlT = _sSigElem.C3.[eo]
+                        let ensT = symSigElemC2 sym eo
+                        let enlT = symSigElemC3 sym eo
                         let riT = findRecInMod src sym m1 ensT enlT
                         let diT = if riT < 0 then findDuInMod src sym m1 ensT enlT else -1
                         let implInvBlk =

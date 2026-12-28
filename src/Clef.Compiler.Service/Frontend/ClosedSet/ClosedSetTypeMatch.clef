@@ -3045,8 +3045,8 @@ let csBuildFactorizedWitnessRows (ownerKind: CsOwnerKind) (ownerId: int) (bodyN:
             let activeBodyUsed = interactArr.[1] ||| matchMask
             if activeBodyUsed <> 0 && (activeBodyUsed &&& (activeBodyUsed - 1)) <> 0 then
                 interactArr.[0] <- interactArr.[0] ||| activeBodyUsed
-        elif ownerKind = CsOwnerKind.SigElem && bodyN >= 0 && ownerId >= 0 && ownerId < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ownerId] > 0 then
-            let elN = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ownerId] - 1
+        elif ownerKind = CsOwnerKind.SigElem && bodyN >= 0 && ownerId >= 0 && symSigNode1 sym ownerId > 0 then
+            let elN = symSigNode1 sym ownerId - 1
             let pStart = ast.F3.[elN].Idx
             let pCnt = ast.F4.[elN].Idx
             let vOffs : int array = Array.zeroCreate 64
@@ -4313,8 +4313,9 @@ let csOwnerScope (ok: CsOwnerKind) (oid: int) (ast: AstSoA) (sym: SymStore) (st:
     | CsOwnerKind.Abbrev ->
         if oid >= 0 && oid < SYM_ABBREV_CAP then csAbbrevLexScope sym.Raw.[(symSlot SymRegion.AbbrevOwnerBase) + oid] else 0
     | CsOwnerKind.SigElem ->
-        if oid >= 0 && oid < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + oid] > 0 then
-            let el = sym.Raw.[(symSlot SymRegion.SigNodeBase) + oid] - 1
+        let el1 = symSigNode1 sym oid
+        if el1 > 0 then
+            let el = el1 - 1
             if el >= 0 && ast.Ty.[el].Idx >= 0 then -(ast.Ty.[el].Idx + 1) else 0
         else 0
     | CsOwnerKind.Fn ->
@@ -4330,7 +4331,6 @@ let csOwnerScope (ok: CsOwnerKind) (oid: int) (ast: AstSoA) (sym: SymStore) (st:
 let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
     require (0 <= depth && depth <= 16)
     decreases (16 - depth)
-    let _sSigElem = sym.Core.SigElem
     let _sTParam = sym.Ext.TParam
     let _sAbbrev = sym.Cs.Abbrev
     if tyN < 0 || depth >= 16 then tyN
@@ -4353,8 +4353,8 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
                         invariant (0 <= sei)
                         decreases (seTot - sei)
                         let seo = sei
-                        if _sSigElem.SigIdx.[seo] = sigIdx && toSigElemKind _sSigElem.C1.[seo] = SigElemKind.AbstractType &&
-                           bytesEq src _sSigElem.C2.[seo] _sSigElem.C3.[seo] src ns nl then
+                        if symSigElemSigIdx sym seo = sigIdx && toSigElemKind (symSigElemC1 sym seo) = SigElemKind.AbstractType &&
+                           bytesEq src (symSigElemC2 sym seo) (symSigElemC3 sym seo) src ns nl then
                             isSigAbs <- true
                         sei <- sei + 1
                 if isSigAbs && aCnt = 0 then
@@ -4596,7 +4596,6 @@ let csParseLawWitnesses (witStart: int) (witCnt: int) (tok: TokenSoA) (wKinds: i
 let csCheckOwnerWidening (sigKind: CsOwnerKind) (sigId: int) (sigTpStart: int) (sigTpCnt: int) (implKind: CsOwnerKind) (implId: int) (implTpStart: int) (implTpCnt: int) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (sigId >= 0 && implId >= 0)
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     let _sCsConstr = sym.Cs.CsConstr
     let _sCsLaw = sym.Cs.CsLaw
     if csHasAnyConstr sigKind sigId sym || csHasAnyConstr implKind implId sym then
@@ -4611,7 +4610,7 @@ let csCheckOwnerWidening (sigKind: CsOwnerKind) (sigId: int) (sigTpStart: int) (
             let implScW = csOwnerScope implKind implId ast sym st
             let posImplScW = if implScW > 0 then implScW elif sigScW > 0 then sigScW else 0
             let sigIdxW =
-                if sigKind = CsOwnerKind.SigElem && sigId < st.[(stSlotIdx StateSlot.SigElemCnt)] then _sSigElem.SigIdx.[sigId]
+                if sigKind = CsOwnerKind.SigElem && sigId < st.[(stSlotIdx StateSlot.SigElemCnt)] then symSigElemSigIdx sym sigId
                 elif posImplScW > 0 && posImplScW - 1 < st.[(stSlotIdx StateSlot.ModCnt)] && _sMod.C2.[posImplScW - 1] <> 0 then
                     _sMod.C3.[posImplScW - 1]
                 else -1

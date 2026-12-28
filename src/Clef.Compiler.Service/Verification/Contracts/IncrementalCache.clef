@@ -976,7 +976,6 @@ let ccIncHashSigContracts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
     outSigH.[1] <- 0
     if st.[(stSlotIdx StateSlot.SigCnt)] > 0 then
         let _sMod = sym.Core.Mod
-        let _sSigElem = sym.Core.SigElem
         let modCntRaw = st.[(stSlotIdx StateSlot.ModCnt)]
         let modCnt = if modCntRaw > 0 then modCntRaw else 0
         let seTotRaw = st.[(stSlotIdx StateSlot.SigElemCnt)]
@@ -1000,11 +999,12 @@ let ccIncHashSigContracts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
                     invariant (0 <= ei && ei <= seTot)
                     decreases (seTot - ei)
                     let eo = ei
-                    if _sSigElem.SigIdx.[eo] = sigIdx && ei < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] > 0 then
-                        let elN = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] - 1
+                    let el1 = symSigNode1 sym ei
+                    if symSigElemSigIdx sym eo = sigIdx && el1 > 0 then
+                        let elN = el1 - 1
                         let ek = ast.F1.[elN].Idx
                         let ctBlk = ast.F5.[elN]
-                        let nh = ccHashSlice src _sSigElem.C2.[eo] _sSigElem.C3.[eo]
+                        let nh = ccHashSlice src (symSigElemC2 sym eo) (symSigElemC3 sym eo)
                         hSigAcc.[0] <- (hSigAcc.[0] ^^^ (ek * 37 + nh + ast.F4.[elN].Idx * 17)) * 1099511628211
                         if ctBlk >= 0 then
                             ccIncHashAst ctBlk true fnIface fnCnt tyDig src tok ast ex sym hSigAcc 0

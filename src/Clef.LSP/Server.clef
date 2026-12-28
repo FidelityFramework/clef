@@ -584,6 +584,7 @@ let lspAnalyzeWorkBuf
                         lspCopyIntArr4 sym.Raw prefixSnap.SymRaw SYM_CAP
                     astUnfreezeForSuffix ast prefixSnap.Meta.[6]
                     symWorkResetForSuffix sym prefixSnap.Pfx.[2] st.[(stSlotIdx StateSlot.RecFldCnt)] sym.Raw.[(symSlot SymRegion.CapCnt)]
+                    symSigElemResetTo sym prefixSnap.Pfx.[4]
                     st.[(stSlotIdx StateSlot.SrcLen)] <- workLen
                     st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
                     st.[(stSlotIdx StateSlot.TokCnt)] <- prefixSnap.Meta.[5]

@@ -38,7 +38,7 @@ let phgIsStackRecTy (sym: SymStore) (ty: int) : bool =
     if rty >= (int TypeRange.RecBase) && rty < (int TypeRange.DuBase) then
         let ri = rty - (int TypeRange.RecBase)
         ri >= 0 && ri < sym.Core.Rec.FldCnt.Length &&
-        not (isBitPackedRec sym ri) && not (isBoundedSingleIntStructRec sym ri) && not (isSoaRec sym ri) &&
+        not (isBitPackedRec sym ri) && not (isBoundedSingleIntStructRec sym ri) && not (isAnyUnboxedStructRec sym ri) && not (isSoaRec sym ri) &&
         sym.Core.Rec.FldCnt.[ri] >= 1 && sym.Core.Rec.FldCnt.[ri] <= 32
     else false
 
@@ -50,7 +50,7 @@ let phgIsOwnedHeapCarrierTy (sym: SymStore) (ty: int) : bool =
     elif rty >= (int TypeRange.RecBase) && rty < (int TypeRange.DuBase) then
         let ri = rty - (int TypeRange.RecBase)
         ri >= 0 && ri < sym.Core.Rec.FldCnt.Length &&
-        not (isBitPackedRec sym ri) && not (isBoundedSingleIntStructRec sym ri) && not (isSoaRec sym ri)
+        not (isBitPackedRec sym ri) && not (isBoundedSingleIntStructRec sym ri) && not (isAnyUnboxedStructRec sym ri) && not (isSoaRec sym ri)
     elif phgIsPayloadDuTy sym rty then true
     elif rty >= (int TypeRange.TupBase) && rty < (int TypeRange.OptBase) then true
     elif rty >= (int TypeRange.OptBase) && rty < (int TypeRange.ResBase) then not (isNicheOptCHandleTy sym rty) && not (isUnboxedOptTy sym rty)
@@ -586,7 +586,7 @@ let rec phgUnwrapViewBorrowArg (nid: int) (ast: AstSoA) (ex: int array) (depth: 
 
 /// @spec-rule: rule.placement.general-four-point-lattice@0225
 let phgPlacementForType (sym: SymStore) (ty: int) : int =
-    if ty = (int PrimType.Int) || ty = (int PrimType.Bool) || ty = (int PrimType.Unit) || ty = (int PrimType.Char) || isFloatTy ty || isEnumTy ty || isTagOnlyDuTy sym ty || isUnboxedScalarDuTy sym ty || isUnboxedResTy sym ty || isUnboxedOptTy sym ty then (int PlacementKind.Stack)
+    if ty = (int PrimType.Int) || ty = (int PrimType.Bool) || ty = (int PrimType.Unit) || ty = (int PrimType.Char) || isFloatTy ty || isEnumTy ty || isTagOnlyDuTy sym ty || isBitPackedTy sym ty || isBoundedSingleIntStructTy sym ty || isSingleScalarWordStructTy sym ty || isUnboxedValueStructTy sym ty || isUnboxedScalarDuTy sym ty || isUnboxedResTy sym ty || isUnboxedOptTy sym ty then (int PlacementKind.Stack)
     elif ty = (int PrimType.IntArr) || ty = (int PrimType.StrArr) || ty = (int PrimType.Str) || ty >= (int TypeRange.RecBase) then (int PlacementKind.Arena)
     else (int PlacementKind.Stack)
 
@@ -4254,16 +4254,22 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
 
         // Region lifetime marker for arena/stack/heap allocations (records, arrays, comprehensions)
         if k = (int NodeKind.Record) then
-            hasAnyArrZero <- true
-            let owner = ast.Aux.[ao] - 1
-            let decl = if owner >= 0 && owner < _sFn.Flags.Length && hasFnFlag _sFn.Flags.[owner] FnFlag.ModuleMutable then _sFn.DeclNode.[owner] else -1
-            let globalCell = decl >= 0 && decl < astCnt && ast.F5.[decl] = ao
-            let placement = if globalCell then PlacementKind.Static else PlacementKind.Arena
-            if nid < phgNodes.Ana.Plc.Length then
-                phgNodes.Ana.Plc.[nid] <- placement
-            if globalCell && nid < phgNodes.Ana.Esc.Length then phgNodes.Ana.Esc.[nid] <- EscapeKind.Global
-            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RegionLifetime) (int ObligationStatus.Static) 0 0 (int placement)
-            ()
+            let isUnboxedRec = isBitPackedTy sym ty || isBoundedSingleIntStructTy sym ty || isSingleScalarWordStructTy sym ty || isUnboxedValueStructTy sym ty
+            if isUnboxedRec then
+                if nid < phgNodes.Ana.Plc.Length then
+                    phgNodes.Ana.Plc.[nid] <- PlacementKind.Stack
+                ()
+            else
+                hasAnyArrZero <- true
+                let owner = ast.Aux.[ao] - 1
+                let decl = if owner >= 0 && owner < _sFn.Flags.Length && hasFnFlag _sFn.Flags.[owner] FnFlag.ModuleMutable then _sFn.DeclNode.[owner] else -1
+                let globalCell = decl >= 0 && decl < astCnt && ast.F5.[decl] = ao
+                let placement = if globalCell then PlacementKind.Static else PlacementKind.Arena
+                if nid < phgNodes.Ana.Plc.Length then
+                    phgNodes.Ana.Plc.[nid] <- placement
+                if globalCell && nid < phgNodes.Ana.Esc.Length then phgNodes.Ana.Esc.[nid] <- EscapeKind.Global
+                let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RegionLifetime) (int ObligationStatus.Static) 0 0 (int placement)
+                ()
         elif k = (int NodeKind.ArrLit) then
             let isFlashOrEmpty = ast.F2.[ao].Idx = 0 || hasArrFlag ast.Aux.[ao] ArrFlag.ConstFlash
             if isFlashOrEmpty then

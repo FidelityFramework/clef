@@ -296,7 +296,6 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
     let _sDu = sym.Core.Du
     let _sDuCase = sym.Core.DuCase
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     let _sGType = sym.Ext.GType
     let _sTParam = sym.Ext.TParam
     let _sMonoType = sym.Ext.MonoType
@@ -306,7 +305,6 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
     let _sAbbrev = sym.Cs.Abbrev
     let _sCsConstr = sym.Cs.CsConstr
     let _sCsMem = sym.Cs.CsMem
-    let _sFnCsMap = sym.Cs.FnCsMap
     let _sCsAblaw = sym.Cs.CsAblaw
     if mode = 1 || mode = 2 then
         // Mode 1 (ac <= 3) / Mode 2 (ac > 3, args pushed on SYM_TSUB_*): Arbitrary-arity generic record/DU monomorphization (Â§0.6, Â§6.2)!
@@ -351,20 +349,20 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 let mutable seiG = 0
                 while seiG < seTotGt && sigEiGt < 0 do
                     let seoG = seiG
-                    if _sSigElem.SigIdx.[seoG] = sIdxGt then
-                        let ekG = toSigElemKind _sSigElem.C1.[seoG]
+                    if symSigElemSigIdx sym seoG = sIdxGt then
+                        let ekG = toSigElemKind (symSigElemC1 sym seoG)
                         if (ekG = SigElemKind.TypeDef || ekG = SigElemKind.AbstractType) &&
-                           bytesEq src _sSigElem.C2.[seoG] _sSigElem.C3.[seoG] src _sGType.NameOff.[go] _sGType.NameLen.[go] then
+                           bytesEq src (symSigElemC2 sym seoG) (symSigElemC3 sym seoG) src _sGType.NameOff.[go] _sGType.NameLen.[go] then
                             sigEiGt <- seiG
                             if ekG = SigElemKind.AbstractType then isAbstractGt <- true
                     seiG <- seiG + 1
         let useSigGt =
-            sigEiGt >= 0 && sigEiGt < SYM_SIG_NODE_CAP && ownerModId >= 0 && st.[(stSlotIdx StateSlot.CurMod)] <> ownerModId &&
+            sigEiGt >= 0 && ownerModId >= 0 && st.[(stSlotIdx StateSlot.CurMod)] <> ownerModId &&
             csHasAnyConstr CsOwnerKind.SigElem sigEiGt sym
         let csGtKind = if useSigGt then CsOwnerKind.SigElem else CsOwnerKind.GenericType
         let csGtId = if useSigGt then sigEiGt else gtId
-        let csGtTpStart = if useSigGt then _sFnCsMap.C0.[sigEiGt] else tpStart
-        let csGtTpCnt = if useSigGt then _sFnCsMap.C1.[sigEiGt] else tpCnt
+        let csGtTpStart = if useSigGt then symSigCsTpStart sym sigEiGt else tpStart
+        let csGtTpCnt = if useSigGt then symSigCsTpCnt sym sigEiGt else tpCnt
         // Â§2.1 / Â§3.4 / Â§6.2 / Â§6.4: Direct O(cCnt * mc) arbitrary-arity closed-set & relational enforcement in owner/signature scope!
         if csHasAnyConstr csGtKind csGtId sym then
             let errOffG = _sGType.NameOff.[go]
@@ -384,7 +382,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                     let savedScGt = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                     let savedSigModGt = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
                     if useSigGt then
-                        let elGt = if sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiGt] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiGt] - 1 else -1
+                        let elGt = if symSigNode1 sym sigEiGt > 0 then symSigNode1 sym sigEiGt - 1 else -1
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if elGt >= 0 && ast.Ty.[elGt].Idx >= 0 then -(ast.Ty.[elGt].Idx + 1) else 0
                         sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if ownerModId >= 0 then ownerModId + 1 else 0
                     else
@@ -1239,7 +1237,6 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
     let _sRes = sym.Core.Res
     let _sFnSig = sym.Core.FnSig
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     let _sGType = sym.Ext.GType
     let _sTParam = sym.Ext.TParam
     let _sMonoType = sym.Ext.MonoType
@@ -1375,12 +1372,13 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                                 let moSU = smu
                                 if _sMod.C2.[moSU] <> 0 then
                                     let sIdxSU = _sMod.C3.[moSU]
+                                    let seLimSU = symSigElemCount sym
                                     let mutable eiSU = 0
-                                    while eiSU < SYM_SIG_NODE_CAP && hitSU < 0 do
-                                        invariant (0 <= eiSU && eiSU <= SYM_SIG_NODE_CAP && hitSU >= -1)
-                                        decreases (SYM_SIG_NODE_CAP - eiSU)
-                                        let enSU = sym.Raw.[(symSlot SymRegion.SigNodeBase) + eiSU] - 1
-                                        if enSU >= 0 && _sSigElem.SigIdx.[eiSU] = sIdxSU && ast.Ty.[enSU].Idx = sigNodeU then hitSU <- smu
+                                    while eiSU < seLimSU && hitSU < 0 do
+                                        invariant (0 <= eiSU && eiSU <= seLimSU && hitSU >= -1)
+                                        decreases (seLimSU - eiSU)
+                                        let enSU = symSigNode1 sym eiSU - 1
+                                        if enSU >= 0 && symSigElemSigIdx sym eiSU = sIdxSU && ast.Ty.[enSU].Idx = sigNodeU then hitSU <- smu
                                         eiSU <- eiSU + 1
                                 smu <- smu + 1
                             hitSU

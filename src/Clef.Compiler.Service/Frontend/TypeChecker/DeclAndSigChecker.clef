@@ -543,7 +543,6 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
         ciS <- ciS + 1
 
 let sigHasElem (sigIdx: int) (wantKind: SigElemKind) (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : bool =
-    let _sSigElem = sym.Core.SigElem
     let cnt = st.[(stSlotIdx StateSlot.SigElemCnt)]
     let mutable i = 0
     let mutable found = false
@@ -551,7 +550,7 @@ let sigHasElem (sigIdx: int) (wantKind: SigElemKind) (src: int array) (sym: SymS
         invariant (0 <= i)
         decreases (cnt - i)
         let eo = i
-        if _sSigElem.SigIdx.[eo] = sigIdx && toSigElemKind _sSigElem.C1.[eo] = wantKind && bytesEq src _sSigElem.C2.[eo] _sSigElem.C3.[eo] src ns nl then
+        if symSigElemSigIdx sym eo = sigIdx && toSigElemKind (symSigElemC1 sym eo) = wantKind && bytesEq src (symSigElemC2 sym eo) (symSigElemC3 sym eo) src ns nl then
             found <- true
         i <- i + 1
     found
@@ -1397,9 +1396,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
 /// Register all `NK_SIG_ELEM` members of a signature declaration `sigNode` under `sigIdx` (`-1` for standalone unsealed signatures),
 /// validating closed-set constraints and registering nodes for Pass 2 contract/type-match def-site checking.
 let tcRegisterSigElems (sigNode: int) (sigIdx: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let _sSigElem = sym.Core.SigElem
     let _sTParam = sym.Ext.TParam
-    let _sFnCsMap = sym.Cs.FnCsMap
     let savedScS = sym.Raw.[(symSlot SymRegion.CsCurScope)]
     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- -(sigNode + 1)
     let seStart = ast.F2.[sigNode].Idx
@@ -1415,18 +1412,9 @@ let tcRegisterSigElems (sigNode: int) (sigIdx: int) (src: int array) (tok: Token
             let ek = toSigElemKind ast.F1.[el].Idx
             let eTok = ast.F2.[el].Idx
             let ei = st.[(stSlotIdx StateSlot.SigElemCnt)]
-            if ei >= SYM_SIG_NODE_CAP then
-                csRecordDiag (tokStart tok eTok) (tokLen tok eTok) (int DiagKind.CsResourceBudget) sym st
-            else
+            if ei >= 0 then
                 st.[(stSlotIdx StateSlot.SigElemCnt)] <- ei + 1
-                let eo = ei
-                _sSigElem.SigIdx.[eo] <- sigIdx
-                _sSigElem.C1.[eo] <- int ek
-                _sSigElem.C2.[eo] <- tokStart tok eTok
-                _sSigElem.C3.[eo] <- tokLen tok eTok
-                sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] <- el + 1
-                _sFnCsMap.C0.[ei] <- 0
-                _sFnCsMap.C1.[ei] <- 0
+                symSigElemSetEntry sym ei sigIdx (int ek) (tokStart tok eTok) (tokLen tok eTok) (el + 1)
                 let cmS = csFindDeclConstrMeta seStart seCnt el ast ex
                 let isGenericTypeElem = (ek = SigElemKind.TypeDef || ek = SigElemKind.AbstractType) && ast.F4.[el].Idx > 0
                 let isCallableSigElem = ek = SigElemKind.Val || int ek >= (int SigElemKind.ProveLaw)
@@ -1483,8 +1471,7 @@ let tcRegisterSigElems (sigNode: int) (sigIdx: int) (src: int array) (tok: Token
                     let stiTot = sTpCntBox.[0]
                     if stiTot > 0 then
                         sym.Raw.[(symSlot SymRegion.TParamCnt)] <- sTpStart + stiTot
-                        _sFnCsMap.C0.[ei] <- sTpStart
-                        _sFnCsMap.C1.[ei] <- stiTot
+                        symSigElemSetCsTp sym ei sTpStart stiTot
                         if cmS >= 0 then
                             csRegisterDeclConstrMeta CsOwnerKind.SigElem ei cmS sTpStart stiTot src tok ast ex sym st
                         if isCallableSigElem then
@@ -1808,7 +1795,6 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
     let _sFnSig = sym.Core.FnSig
     let _sTParam = sym.Ext.TParam
     let _sTSub = sym.Ext.TSub
-    let _sFnCsMap = sym.Cs.FnCsMap
     let witStart = ast.F2.[ln].Idx
     let witCnt = ast.F3.[ln].Idx
     let lawFo0 = lawFi
@@ -1828,9 +1814,9 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
                 lawInf.[liC] <- _sTSub.ConcreteTy.[subTopL - lTpCnt + liC]
                 liC <- liC + 1
         let lawSigEi = tcFindSealedSigProveElem lawFi src sym st
-        if lawSigEi >= 0 && lawSigEi < SYM_SIG_NODE_CAP && csHasAnyConstr CsOwnerKind.SigElem lawSigEi sym then
-            let lSigTpS = _sFnCsMap.C0.[lawSigEi]
-            let lSigTpC = _sFnCsMap.C1.[lawSigEi]
+        if lawSigEi >= 0 && csHasAnyConstr CsOwnerKind.SigElem lawSigEi sym then
+            let lSigTpS = symSigCsTpStart sym lawSigEi
+            let lSigTpC = symSigCsTpCnt sym lawSigEi
             if not (tcVerifyCallSiteClosedSetFor CsOwnerKind.SigElem lawSigEi lSigTpS lSigTpC lawInf lns lnl src tok ast ex sym st) then
                 lawSelfCsOk <- false
         elif csHasAnyConstr CsOwnerKind.Fn lawFi sym then
@@ -2004,9 +1990,9 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
                                 // Enforce sealed signature closed-set narrowing on generic witness `wFi` BEFORE `ST_CUR_MOD` switches to `lawOwnerTag` (§6.4)!
                                 let wSigEi = tcFindSealedSigValElem wFi src sym st
                                 let wCsOk =
-                                    if wSigEi >= 0 && wSigEi < SYM_SIG_NODE_CAP && csHasAnyConstr CsOwnerKind.SigElem wSigEi sym then
-                                        let wSigTpS = _sFnCsMap.C0.[wSigEi]
-                                        let wSigTpC = _sFnCsMap.C1.[wSigEi]
+                                    if wSigEi >= 0 && csHasAnyConstr CsOwnerKind.SigElem wSigEi sym then
+                                        let wSigTpS = symSigCsTpStart sym wSigEi
+                                        let wSigTpC = symSigCsTpCnt sym wSigEi
                                         tcVerifyCallSiteClosedSetFor CsOwnerKind.SigElem wSigEi wSigTpS wSigTpC wInf lns lnl src tok ast ex sym st
                                     else
                                         tcVerifyCallSiteClosedSet wFi wTpStart wTpCnt wInf lns lnl src tok ast ex sym st
@@ -2137,7 +2123,6 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
 let tcDischargeOwnerLawsOnRow (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCnt: int) (rowConc: int array) (isFirstRow: bool) (wTys: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (rowConc.Length >= CS_MAX_TP && wTys.Length >= CS_MAX_TP)
     let _sFn = sym.Core.Fn
-    let _sSigElem = sym.Core.SigElem
     let _sTParam = sym.Ext.TParam
     let _sTSub = sym.Ext.TSub
     let _sCsConstr = sym.Cs.CsConstr
@@ -2146,7 +2131,7 @@ let tcDischargeOwnerLawsOnRow (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: 
     let ownerScD = csOwnerScope ownerKind ownerId ast sym st
     let ownerModD =
         if ownerKind = CsOwnerKind.SigElem && ownerId >= 0 && ownerId < st.[(stSlotIdx StateSlot.SigElemCnt)] then
-            let sIdxD = _sSigElem.SigIdx.[ownerId]
+            let sIdxD = symSigElemSigIdx sym ownerId
             if sIdxD >= 0 then tcFindSigOwnerMod sIdxD sym st else -1
         elif ownerScD > 0 then ownerScD - 1
         else -1
@@ -2508,17 +2493,16 @@ let rec tcDisableTemplateTypeMatchTrack (nid: int) (ast: AstSoA) (ex: int array)
 /// @spec-diag: CLEF6012@0162
 let tcCheckSigValConformance (sigIdx: int) (modId: int) (sigEi: int) (fi: int) (ens: int) (enl: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
-    let _sFnCsMap = sym.Cs.FnCsMap
-    if sigEi >= 0 && sigEi < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 && fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
-        let sigEl = sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] - 1
+    if sigEi >= 0 && symSigNode1 sym sigEi > 0 && fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
+        let sigEl = symSigNode1 sym sigEi - 1
         if sigEl >= 0 && (ast.F4.[sigEl].Idx > 0 || ast.Aux.[sigEl] >= 0) then
             let implFo = fi
             let implDn = _sFn.DeclNode.[implFo]
             let implPStart = _sFn.ParamStart.[implFo]
             let implPCnt = _sFn.ParamCnt.[implFo]
             let implIsGen = (_sFn.Flags.[implFo] &&& (int FnFlag.GenericTmpl)) <> 0
-            let sigTpStart = _sFnCsMap.C0.[sigEi]
-            let sigTpCnt = _sFnCsMap.C1.[sigEi]
+            let sigTpStart = symSigCsTpStart sym sigEi
+            let sigTpCnt = symSigCsTpCnt sym sigEi
             let implTpStart = if implIsGen then _sFn.Aux.[implFo] >>> 8 else 0
             let implTpCnt = if implIsGen then _sFn.Aux.[implFo] &&& 255 else 0
             let sigNode = ast.Ty.[sigEl].Idx
@@ -2589,10 +2573,8 @@ let tcCheckSealedGenericRetConformance (pfi: int) (wCfi: int) (tpCntW: int) (row
     require (tpCntW >= 0 && rowArgs.Length >= CS_MAX_TP)
     let _sFn = sym.Core.Fn
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     let _sTParam = sym.Ext.TParam
     let _sTSub = sym.Ext.TSub
-    let _sFnCsMap = sym.Cs.FnCsMap
     if pfi >= 0 && pfi < st.[(stSlotIdx StateSlot.FnCnt)] && wCfi >= 0 && wCfi < st.[(stSlotIdx StateSlot.FnCnt)] then
         let pfo = pfi
         let ownerTag = (_sFn.Flags.[pfo] >>> 16) &&& 4095
@@ -2608,14 +2590,14 @@ let tcCheckSealedGenericRetConformance (pfi: int) (wCfi: int) (tpCntW: int) (row
                     invariant (0 <= sei && hitEi >= -1)
                     decreases (seTot - sei)
                     let seo = sei
-                    if _sSigElem.SigIdx.[seo] = sigIdx && toSigElemKind _sSigElem.C1.[seo] = SigElemKind.Val &&
-                       bytesEq src _sSigElem.C2.[seo] _sSigElem.C3.[seo] src _sFn.NameOff.[pfo] _sFn.NameLen.[pfo] then
+                    if symSigElemSigIdx sym seo = sigIdx && toSigElemKind (symSigElemC1 sym seo) = SigElemKind.Val &&
+                       bytesEq src (symSigElemC2 sym seo) (symSigElemC3 sym seo) src _sFn.NameOff.[pfo] _sFn.NameLen.[pfo] then
                         hitEi <- sei
                     sei <- sei + 1
-                if hitEi >= 0 && hitEi < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + hitEi] > 0 then
-                    let sigEl = sym.Raw.[(symSlot SymRegion.SigNodeBase) + hitEi] - 1
-                    let sigTpStart = _sFnCsMap.C0.[hitEi]
-                    let sigTpCnt = _sFnCsMap.C1.[hitEi]
+                if hitEi >= 0 && symSigNode1 sym hitEi > 0 then
+                    let sigEl = symSigNode1 sym hitEi - 1
+                    let sigTpStart = symSigCsTpStart sym hitEi
+                    let sigTpCnt = symSigCsTpCnt sym hitEi
                     if sigEl >= 0 && sigTpCnt = tpCntW then
                         let savedSubG = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                         let savedScG = sym.Raw.[(symSlot SymRegion.CsCurScope)]

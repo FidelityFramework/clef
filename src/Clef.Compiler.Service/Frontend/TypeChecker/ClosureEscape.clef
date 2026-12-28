@@ -861,7 +861,6 @@ let tcHasLeadingFnParam (pdn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
 let tcFindSealedSigValElem (fi: int) (src: int array) (sym: SymStore) (st: int array) : int =
     let _sFn = sym.Core.Fn
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] then -1
     else
         let fo = fi
@@ -876,8 +875,8 @@ let tcFindSealedSigValElem (fi: int) (src: int array) (sym: SymStore) (st: int a
                 invariant (0 <= seiC && sigEi >= -1)
                 decreases (seTotC - seiC)
                 let seo = seiC
-                if _sSigElem.SigIdx.[seo] = mSigIdx && toSigElemKind _sSigElem.C1.[seo] = SigElemKind.Val &&
-                   bytesEq src _sSigElem.C2.[seo] _sSigElem.C3.[seo] src _sFn.NameOff.[fo] _sFn.NameLen.[fo] then
+                if symSigElemSigIdx sym seo = mSigIdx && toSigElemKind (symSigElemC1 sym seo) = SigElemKind.Val &&
+                   bytesEq src (symSigElemC2 sym seo) (symSigElemC3 sym seo) src _sFn.NameOff.[fo] _sFn.NameLen.[fo] then
                     sigEi <- seiC
                 seiC <- seiC + 1
             sigEi
@@ -887,7 +886,6 @@ let tcFindSealedSigValElem (fi: int) (src: int array) (sym: SymStore) (st: int a
 let tcFindSealedSigProveElem (fi: int) (src: int array) (sym: SymStore) (st: int array) : int =
     let _sFn = sym.Core.Fn
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] then -1
     else
         let fo = fi
@@ -902,8 +900,8 @@ let tcFindSealedSigProveElem (fi: int) (src: int array) (sym: SymStore) (st: int
                 invariant (0 <= seiC && sigEi >= -1)
                 decreases (seTotC - seiC)
                 let seo = seiC
-                if _sSigElem.SigIdx.[seo] = mSigIdx && toSigElemKind _sSigElem.C1.[seo] = SigElemKind.ProveLaw &&
-                   bytesEq src _sSigElem.C2.[seo] _sSigElem.C3.[seo] src _sFn.NameOff.[fo] _sFn.NameLen.[fo] then
+                if symSigElemSigIdx sym seo = mSigIdx && toSigElemKind (symSigElemC1 sym seo) = SigElemKind.ProveLaw &&
+                   bytesEq src (symSigElemC2 sym seo) (symSigElemC3 sym seo) src _sFn.NameOff.[fo] _sFn.NameLen.[fo] then
                     sigEi <- seiC
                 seiC <- seiC + 1
             sigEi
@@ -1067,7 +1065,7 @@ let tcExternalSigValType (fi: int) (isZeroArg: bool) (src: int array) (tok: Toke
     let _sFn = sym.Core.Fn
     let fo = fi
     let sigEi = tcFindSealedSigValElem fi src sym st
-    let sigEl = if sigEi >= 0 && sigEi < SYM_SIG_NODE_CAP && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] - 1 else -1
+    let sigEl = if symSigNode1 sym sigEi > 0 then symSigNode1 sym sigEi - 1 else -1
     if sigEl < 0 then
         if isZeroArg then _sFn.RetTy.[fo]
         else getFnTypeTag fi ast ex sym st
@@ -1352,7 +1350,6 @@ let tcEvalConcreteGuard (gn: int) (platMode: CsPlatMode) (src: int array) (tok: 
 /// constrained type parameters (e.g. `'C = array<int>`) via unique matching closed-set member AST.
 let tcInferRigidOuterClosedSetTypars (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCntG: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (inferred.Length >= CS_MAX_TP)
-    let _sSigElem = sym.Core.SigElem
     let _sCsConstr = sym.Cs.CsConstr
     let _sCsMem = sym.Cs.CsMem
     if csHasAnyConstr ownerKind ownerId sym && tpCntG > 0 && tpCntG <= CS_MAX_TP then
@@ -1361,7 +1358,7 @@ let tcInferRigidOuterClosedSetTypars (ownerKind: CsOwnerKind) (ownerId: int) (tp
         let savedSigModR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csOwnerScope ownerKind ownerId ast sym st
         if ownerKind = CsOwnerKind.SigElem && ownerId >= 0 && ownerId < st.[(stSlotIdx StateSlot.SigElemCnt)] then
-            let sIdxR = _sSigElem.SigIdx.[ownerId]
+            let sIdxR = symSigElemSigIdx sym ownerId
             let omR = if sIdxR >= 0 then tcFindSigOwnerMod sIdxR sym st else -1
             sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if omR >= 0 then omR + 1 else 0
         let mutable ci = 0
@@ -1400,7 +1397,6 @@ let tcInferRigidOuterClosedSetTypars (ownerKind: CsOwnerKind) (ownerId: int) (tp
 /// @spec-diag: CLEF3026@0027, CLEF4002@0150
 let tcVerifyCallSiteClosedSetFor (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCntG: int) (inferred: int array) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (inferred.Length >= CS_MAX_TP)
-    let _sSigElem = sym.Core.SigElem
     let _sTParam = sym.Ext.TParam
     let _sTSub = sym.Ext.TSub
     let _sCsConstr = sym.Cs.CsConstr
@@ -1433,7 +1429,7 @@ let tcVerifyCallSiteClosedSetFor (ownerKind: CsOwnerKind) (ownerId: int) (tpStar
             let savedSigModV = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csOwnerScope ownerKind ownerId ast sym st
             if ownerKind = CsOwnerKind.SigElem && ownerId >= 0 && ownerId < st.[(stSlotIdx StateSlot.SigElemCnt)] then
-                let sIdxV = _sSigElem.SigIdx.[ownerId]
+                let sIdxV = symSigElemSigIdx sym ownerId
                 let omV = if sIdxV >= 0 then tcFindSigOwnerMod sIdxV sym st else -1
                 sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if omV >= 0 then omV + 1 else 0
             let mutable subBudgetOk = true

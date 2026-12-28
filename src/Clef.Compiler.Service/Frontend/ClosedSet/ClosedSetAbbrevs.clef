@@ -559,20 +559,20 @@ let rec csSubstTypeAst (tyN: int) (tpSrcOffs: int array) (tpSrcLens: int array) 
 /// Return negative signature scope `-(sigNode + 1)` for sealed module `modId` (else `0`), without requiring `st`.
 let csModSigScopeNoSt (modId: int) (ast: AstSoA) (sym: SymStore) : int =
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     if modId < 0 || modId >= _sMod.NameOff.Length then 0
     else
         let mo = modId
         if _sMod.C2.[mo] = 0 then 0
         else
             let sigIdx = _sMod.C3.[mo]
+            let seLim = symSigElemCount sym
             let mutable hitSc = 0
             let mutable ei = 0
-            while ei < SYM_SIG_NODE_CAP && hitSc = 0 do
-                invariant (0 <= ei && ei <= SYM_SIG_NODE_CAP)
-                decreases (SYM_SIG_NODE_CAP - ei)
-                let el1 = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei]
-                if el1 > 0 && _sSigElem.SigIdx.[ei] = sigIdx then
+            while ei < seLim && hitSc = 0 do
+                invariant (0 <= ei && ei <= seLim)
+                decreases (seLim - ei)
+                let el1 = symSigNode1 sym ei
+                if el1 > 0 && symSigElemSigIdx sym ei = sigIdx then
                     let el = el1 - 1
                     if el >= 0 && el < ast.Kind.Length && ast.Ty.[el].Idx >= 0 then
                         hitSc <- -(ast.Ty.[el].Idx + 1)
@@ -1675,7 +1675,6 @@ let csConstIsHiddenBySealedMod (ci: int) (curMod: int) (src: int array) (tok: To
     require (ci >= 0)
     let _sConst = sym.Core.Const
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     let co = ci
     let cOff = _sConst.NameOff.[co]
     let cLen = _sConst.NameLen.[co]
@@ -1708,8 +1707,8 @@ let csConstIsHiddenBySealedMod (ci: int) (curMod: int) (src: int array) (tok: To
                     invariant (0 <= sei)
                     decreases (seCnt - sei)
                     let seo = sei
-                    if _sSigElem.SigIdx.[seo] = sIdx && toSigElemKind _sSigElem.C1.[seo] = SigElemKind.Val &&
-                       bytesEq src _sSigElem.C2.[seo] _sSigElem.C3.[seo] src cOff cLen then
+                    if symSigElemSigIdx sym seo = sIdx && toSigElemKind (symSigElemC1 sym seo) = SigElemKind.Val &&
+                       bytesEq src (symSigElemC2 sym seo) (symSigElemC3 sym seo) src cOff cLen then
                         exported <- true
                     sei <- sei + 1
                 if not exported then hidden <- true

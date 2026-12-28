@@ -1469,7 +1469,6 @@ let findRecInMod (src: int array) (sym: SymStore) (modId: int) (ns: int) (nl: in
 /// @spec-rule: rule.signature.hides-unlisted@0162
 let tcTypeIsHiddenOutside (ownerMod: int) (ns: int) (nl: int) (src: int array) (sym: SymStore) (st: int array) : bool =
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     if ownerMod < 0 || ownerMod >= st.[(stSlotIdx StateSlot.ModCnt)] then false
     elif st.[(stSlotIdx StateSlot.CurMod)] = ownerMod && sym.Raw.[(symSlot SymRegion.CsCurScope)] >= 0 then false
     elif sym.Raw.[(symSlot SymRegion.CsCurScope)] = ownerMod + 1 then false
@@ -1485,10 +1484,10 @@ let tcTypeIsHiddenOutside (ownerMod: int) (ns: int) (nl: int) (src: int array) (
                 invariant (0 <= ei)
                 decreases (seTot - ei)
                 let eo = ei
-                if _sSigElem.SigIdx.[eo] = sigIdx then
-                    let ek = toSigElemKind _sSigElem.C1.[eo]
+                if symSigElemSigIdx sym eo = sigIdx then
+                    let ek = toSigElemKind (symSigElemC1 sym eo)
                     if (ek = SigElemKind.TypeDef || ek = SigElemKind.AbstractType) &&
-                       bytesEq src _sSigElem.C2.[eo] _sSigElem.C3.[eo] src ns nl then
+                       bytesEq src (symSigElemC2 sym eo) (symSigElemC3 sym eo) src ns nl then
                         exported <- true
                 ei <- ei + 1
             not exported
@@ -2000,7 +1999,6 @@ let findGenericTypeInMod (src: int array) (sym: SymStore) (modId: int) (ns: int)
 let findGenericTypeScoped (src: int array) (sym: SymStore) (st: int array) (prefMod: int) (ns: int) (nl: int) : int =
     let _sGType = sym.Ext.GType
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     let g0 = findGenericTypeInMod src sym prefMod ns nl
     if g0 >= 0 then g0
     else
@@ -2027,15 +2025,16 @@ let findGenericTypeScoped (src: int array) (sym: SymStore) (st: int array) (pref
                                     tcTypeIsHiddenOutside om _sGType.NameOff.[go] _sGType.NameLen.[go] src sym st
                                 elif om < SYM_MOD_CAP && _sMod.C2.[om] <> 0 then
                                     let sigIdxU = _sMod.C3.[om]
+                                    let seLimU = symSigElemCount sym
                                     let mutable expU = false
                                     let mutable eiU = 0
-                                    while eiU < SYM_SIG_NODE_CAP && not expU do
-                                        invariant (0 <= eiU && eiU <= SYM_SIG_NODE_CAP)
-                                        decreases (SYM_SIG_NODE_CAP - eiU)
-                                        if _sSigElem.SigIdx.[eiU] = sigIdxU && sym.Raw.[(symSlot SymRegion.SigNodeBase) + eiU] > 0 then
-                                            let ekU = toSigElemKind _sSigElem.C1.[eiU]
+                                    while eiU < seLimU && not expU do
+                                        invariant (0 <= eiU && eiU <= seLimU)
+                                        decreases (seLimU - eiU)
+                                        if symSigElemSigIdx sym eiU = sigIdxU && symSigNode1 sym eiU > 0 then
+                                            let ekU = toSigElemKind (symSigElemC1 sym eiU)
                                             if (ekU = SigElemKind.TypeDef || ekU = SigElemKind.AbstractType) &&
-                                               bytesEq src _sSigElem.C2.[eiU] _sSigElem.C3.[eiU] src _sGType.NameOff.[go] _sGType.NameLen.[go] then
+                                               bytesEq src (symSigElemC2 sym eiU) (symSigElemC3 sym eiU) src _sGType.NameOff.[go] _sGType.NameLen.[go] then
                                                 expU <- true
                                         eiU <- eiU + 1
                                     not expU
@@ -2056,22 +2055,23 @@ let findGenericTypeScoped (src: int array) (sym: SymStore) (st: int array) (pref
 /// (honoring explicit active signature-owner module `SYM_CS_CUR_SCOPE + 1` for multi-module shared named signatures!).
 let tcScopePreferredMod (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     let sc = csAbbrevLexScope sym.Raw.[(symSlot SymRegion.CsCurScope)]
     if sc > 0 then sc - 1
     elif sc < 0 then
         if sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] > 0 then sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] - 1
         else
             let sigN = -sc - 1
-            let seTot = st.[(stSlotIdx StateSlot.SigElemCnt)]
+            let seTotRaw = st.[(stSlotIdx StateSlot.SigElemCnt)]
+            let seTot = if seTotRaw > 0 then seTotRaw else 0
             let mutable sigIdxF = -1
             let mutable ei = 0
-            while ei < seTot && ei < SYM_SIG_NODE_CAP && sigIdxF < 0 do
-                invariant (0 <= ei && ei <= SYM_SIG_NODE_CAP)
-                decreases (SYM_SIG_NODE_CAP - ei)
-                let el1 = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei]
-                if el1 > 0 && ast.Ty.[(el1 - 1)].Idx = sigN && _sSigElem.SigIdx.[ei] >= 0 then
-                    sigIdxF <- _sSigElem.SigIdx.[ei]
+            while ei < seTot && sigIdxF < 0 do
+                invariant (0 <= ei && ei <= seTot)
+                decreases (seTot - ei)
+                let el1 = symSigNode1 sym ei
+                let si = symSigElemSigIdx sym ei
+                if el1 > 0 && ast.Ty.[(el1 - 1)].Idx = sigN && si >= 0 then
+                    sigIdxF <- si
                 ei <- ei + 1
             if sigIdxF < 0 then -1
             else
@@ -2090,21 +2090,22 @@ let tcScopePreferredMod (ast: AstSoA) (sym: SymStore) (st: int array) : int =
 /// Return negative signature scope `-(sigNode + 1)` for sealed module `modId` (else `0` if unsealed or not found).
 let tcModSigScope (modId: int) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     let _sMod = sym.Core.Mod
-    let _sSigElem = sym.Core.SigElem
     if modId < 0 || modId >= st.[(stSlotIdx StateSlot.ModCnt)] then 0
     else
         let mo = modId
         if _sMod.C2.[mo] = 0 then 0
         else
             let sigIdx = _sMod.C3.[mo]
-            let seTot = st.[(stSlotIdx StateSlot.SigElemCnt)]
+            let seTotRaw = st.[(stSlotIdx StateSlot.SigElemCnt)]
+            let seTot = if seTotRaw > 0 then seTotRaw else 0
             let mutable hitSc = 0
             let mutable ei = 0
-            while ei < seTot && ei < SYM_SIG_NODE_CAP && hitSc = 0 do
-                invariant (0 <= ei && ei <= SYM_SIG_NODE_CAP)
-                decreases (SYM_SIG_NODE_CAP - ei)
-                if _sSigElem.SigIdx.[ei] = sigIdx && sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] > 0 then
-                    let el = sym.Raw.[(symSlot SymRegion.SigNodeBase) + ei] - 1
+            while ei < seTot && hitSc = 0 do
+                invariant (0 <= ei && ei <= seTot)
+                decreases (seTot - ei)
+                let el1 = symSigNode1 sym ei
+                if symSigElemSigIdx sym ei = sigIdx && el1 > 0 then
+                    let el = el1 - 1
                     if ast.Ty.[el].Idx >= 0 then hitSc <- -(ast.Ty.[el].Idx + 1)
                 ei <- ei + 1
             hitSc
