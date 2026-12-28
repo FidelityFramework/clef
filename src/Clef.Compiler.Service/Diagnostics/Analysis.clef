@@ -4724,37 +4724,89 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
                 let bStart = ast.F1.[bodyN].Idx
                 let bCnt = ast.F2.[bodyN].Idx
                 let mutable hasReq = false
+                let mutable reqApplied = false
+                let mutable straightOk = true
                 let mutable bi = 0
-                while bi < bCnt do
+                while bi < bCnt && straightOk do
                     let sn = ex.[bStart + bi]
                     let sk = (int ast.Kind.[sn])
                     if sk = (int NodeKind.Require) then
                         hasReq <- true
                         ccAssumePred ast.F2.[sn].Idx true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                     elif sk = (int NodeKind.Let) || sk = (int NodeKind.RequireLet) || sk = (int NodeKind.ProveLet) then
-                        let rhsN = if sk = (int NodeKind.Let) then ast.F4.[sn].Idx else ast.F3.[sn].Idx
-                        if rhsN >= 0 && ast.Ty.[rhsN].Idx = (int PrimType.Int) then
-                            ccEvalArith rhsN src tok ast fEnv fMeta emptyP emptyA 0 resB 0
-                            let lower = resB.[1]
-                            let upper = resB.[3]
-                            if resB.[0] <> 0 && resB.[2] <> 0 && lower <= upper then
-                                if sk = (int NodeKind.Let) then
-                                    let snid = sn + 1
-                                    if snid >= 0 && snid < phgNodes.Core.Selw.Length && snid < phgNodes.Ana.RValid.Length then
-                                        phgNodes.Ana.RValid.[snid] <- true
-                                        phgNodes.Ana.RMin.[snid] <- lower
-                                        phgNodes.Ana.RMax.[snid] <- upper
-                                        let swS = selectNtuWidth lower upper
-                                        let ebS = phgExactBitsRange lower upper
-                                        phgNodes.Core.Selw.[snid] <- { phgSelwOfWidth (swS &&& 255) ((swS &&& 256) <> 0) with ExactBits = ebS }
-                                let vTok = ast.F1.[sn].Idx
-                                if vTok <> -1 then
-                                    let vh = tokHashSynth src tok vTok
+                        // N1: Apply parameter widths strictly from leading `require` clauses BEFORE any `let` /
+                        // `require let` / `prove let` can shadow a parameter, and latch `reqApplied <- true`
+                        // unconditionally so a later `require` after a shadowing `require let` can never
+                        // retroactively stamp an unconstrained parameter with the local binding's width.
+                        if not reqApplied then
+                            reqApplied <- true
+                            if hasReq && fMeta.[fmSlot FMetaSlot.VarCnt] > 0 then
+                                let mutable pi2 = 0
+                                while pi2 < pCnt do
+                                    let pn = ex.[pStart + pi2]
+                                    let pnt = ast.F1.[pn].Idx
+                                    if pnt >= 0 then
+                                        let ph = pkTokenKey src tok pnt
+                                        let idx = feFind fEnv fMeta ph
+                                        if idx >= 0 then
+                                            let fv = fEnv.Var
+                                            if idx < fv.Flags.Length && feHasLo fv idx <> 0 && feHasHi fv idx <> 0 then
+                                                let pLo = fv.Lo.[idx]
+                                                let pHi = fv.Hi.[idx]
+                                                if pLo <= pHi then
+                                                    let pnid = pn + 1
+                                                    if pnid >= 0 && pnid < phgNodes.Core.Selw.Length && pnid < phgNodes.Ana.RValid.Length then
+                                                        phgNodes.Ana.RValid.[pnid] <- true
+                                                        phgNodes.Ana.RMin.[pnid] <- pLo
+                                                        phgNodes.Ana.RMax.[pnid] <- pHi
+                                                        let swP = selectNtuWidth pLo pHi
+                                                        let ebP = phgExactBitsRange pLo pHi
+                                                        phgNodes.Core.Selw.[pnid] <- { phgSelwOfWidth (swP &&& 255) ((swP &&& 256) <> 0) with ExactBits = ebP }
+                                    pi2 <- pi2 + 1
+                        let isMutLet = sk = (int NodeKind.Let) && ast.F2.[sn].Idx <> 0
+                        let vTok = ast.F1.[sn].Idx
+                        if isMutLet then
+                            // N1: Never narrow a mutable `let` to its initializer width; havoc and abort seeding.
+                            if vTok <> -1 then
+                                let vh = tokHashSynth src tok vTok
+                                feDropVar fEnv relEnv fMeta vh
+                            straightOk <- false
+                        else
+                            let rhsN = if sk = (int NodeKind.Let) then ast.F4.[sn].Idx else ast.F3.[sn].Idx
+                            let mutable hasRng = false
+                            let mutable lower = 0
+                            let mutable upper = 0
+                            if rhsN >= 0 && ast.Ty.[rhsN].Idx = (int PrimType.Int) then
+                                ccEvalArith rhsN src tok ast fEnv fMeta emptyP emptyA 0 resB 0
+                                lower <- resB.[1]
+                                upper <- resB.[3]
+                                if resB.[0] <> 0 && resB.[2] <> 0 && lower <= upper then
+                                    hasRng <- true
+                                    if sk = (int NodeKind.Let) then
+                                        let snid = sn + 1
+                                        if snid >= 0 && snid < phgNodes.Core.Selw.Length && snid < phgNodes.Ana.RValid.Length then
+                                            phgNodes.Ana.RValid.[snid] <- true
+                                            phgNodes.Ana.RMin.[snid] <- lower
+                                            phgNodes.Ana.RMax.[snid] <- upper
+                                            let swS = selectNtuWidth lower upper
+                                            let ebS = phgExactBitsRange lower upper
+                                            phgNodes.Core.Selw.[snid] <- { phgSelwOfWidth (swS &&& 255) ((swS &&& 256) <> 0) with ExactBits = ebS }
+                            if vTok <> -1 then
+                                let vh = tokHashSynth src tok vTok
+                                // N1: Always havoc any prior binding of `vh` before installing the new binding (prevents shadowing intersection into empty range).
+                                if feFind fEnv fMeta vh >= 0 then
+                                    feDropVar fEnv relEnv fMeta vh
+                                if hasRng then
                                     feAddLo fEnv fMeta vh lower
                                     feAddHi fEnv fMeta vh upper
+                    elif sk = (int NodeKind.Ensure) || sk = (int NodeKind.Decreases) || sk = (int NodeKind.Prove) then
+                        ()
+                    else
+                        // N1: Abort seeding on `AssignVar`, `While`, `For`, `If`, `Match`, `LetTup`, or any control-flow/mutating statement.
+                        straightOk <- false
                     bi <- bi + 1
-                // Apply settled parameter widths from `require` bounds directly onto parameter PHG nodes!
-                if hasReq && fMeta.[fmSlot FMetaSlot.VarCnt] > 0 then
+                // Apply settled parameter widths from `require` bounds if not already applied before the first `let`.
+                if hasReq && not reqApplied && fMeta.[fmSlot FMetaSlot.VarCnt] > 0 then
                     let mutable pi2 = 0
                     while pi2 < pCnt do
                         let pn = ex.[pStart + pi2]

@@ -287,7 +287,7 @@ let pkBridgeEqualityToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
             let k0 = edges.[ei0 * 3 + 2]
             if k0 <= 0 || k0 > 6 then okEdges <- false
             elif k0 <> 2 then
-                if cnt <= feTblCap eg.EgCoreTbl && pkAuditHasRecordedBaseEdge eg cnt u0 v0 k0 head next then
+                if cnt <= feTblCap eg.EgCoreTbl && pkAuditHasRecordedBaseEdge eg cnt u0 v0 k0 head next && ei0 < baseOk.Length then
                     baseOk.[ei0] <- 1
             ei0 <- ei0 + 1
         if not okEdges then -1
@@ -327,7 +327,7 @@ let pkBridgeEqualityToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
                 let v = edges.[ei * 3 + 1]
                 let k = edges.[ei * 3 + 2]
                 let stepKind = if k = 2 then 2 else 1
-                let isBaseOk = baseOk.[ei]
+                let isBaseOk = if ei < baseOk.Length then baseOk.[ei] else 0
                 let _ = certPushI32 cb stepKind
                 let _ = certPushI32 cb u
                 let _ = certPushI32 cb v
@@ -368,12 +368,14 @@ let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int
                 next.[i] <- head.[key]
                 head.[key] <- i
             i <- i + 1
+        let topoEdges : int array = Array.zeroCreate (edgeCnt * 3)
+        let mutable topoCnt = 0
         let mutable ok = true
         let mutable pending = 0
         let mutable top = 0
         let mutable ei = 0
         while ei < edgeCnt && ok do
-            invariant (0 <= ei && ei <= edgeCnt && 0 <= pending && pending <= ei)
+            invariant (0 <= ei && ei <= edgeCnt && 0 <= pending && pending <= ei && 0 <= topoCnt && topoCnt <= ei)
             decreases (edgeCnt - ei)
             let u = edges.[ei * 3]
             let v = edges.[ei * 3 + 1]
@@ -406,6 +408,11 @@ let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int
             else
                 top <- pkAuditUnion forest u v top
                 if top < 0 then ok <- false
+                elif topoCnt < edgeCnt then
+                    topoEdges.[topoCnt * 3] <- u
+                    topoEdges.[topoCnt * 3 + 1] <- v
+                    topoEdges.[topoCnt * 3 + 2] <- k
+                    topoCnt <- topoCnt + 1
             ei <- ei + 1
         // A failed check stays dormant until an argument's class changes.
         // Only a checked edge can cause a union. Circular explanations stall.
@@ -419,16 +426,21 @@ let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int
             elif pkAuditCheckCongrStep eg u v cnt forest.Parent then
                 forest.Done.[edge] <- true
                 pending <- pending - 1
+                if topoCnt < edgeCnt then
+                    topoEdges.[topoCnt * 3] <- u
+                    topoEdges.[topoCnt * 3 + 1] <- v
+                    topoEdges.[topoCnt * 3 + 2] <- 2
+                    topoCnt <- topoCnt + 1
                 top <- pkAuditUnion forest u v top
                 if top < 0 then ok <- false
         let localOk = ok && pending = 0 && cnt <= forest.Parent.Length && pkAuditUfSame forest.Parent cnt lhs rhs
         if not localOk then false
         else
-            let i32Need = 4 + cnt * 8 + edgeCnt * 3
-            let bNeed = if edgeCnt > 0 then edgeCnt else 1
+            let i32Need = 4 + cnt * 8 + topoCnt * 3
+            let bNeed = if topoCnt > 0 then topoCnt else 1
             if i32Need >= 1 && i32Need <= 8388608 && bNeed <= 4194304 then
                 let cb = certBufCreate 1 i32Need 1 bNeed
-                let cIdx = pkBridgeEqualityToCertBuf cb 0 0 eg lhs rhs edges edgeCnt
+                let cIdx = pkBridgeEqualityToCertBuf cb 0 0 eg lhs rhs topoEdges topoCnt
                 cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
             else false
 
@@ -516,9 +528,42 @@ let pkBridgeFarkasToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
     if cnt < 1 || varCnt < 1 || varCnt > rowStride || cnt > rows.Length / rowStride then -1
     elif rowBase > rows.Length - cnt * rowStride || rhsBase > rhs.Length - cnt || mults.Length < cnt then -1
     else
+        // P3: Sparse CSR layout `i32 = [rowCnt, varCnt, nnz, rowOff_0..rowOff_rowCnt, varId_0..varId_{nnz-1}]`,
+        // `i64 = [coeff_0..coeff_{nnz-1}, b_0..b_{rowCnt-1}, m_0..m_{rowCnt-1}]`.
+        let mutable nnz = 0
+        let mutable r0 = 0
+        while r0 < cnt do
+            invariant (0 <= r0 && r0 <= cnt)
+            decreases (cnt - r0)
+            let mutable v0 = 0
+            while v0 < varCnt do
+                invariant (0 <= v0 && v0 <= varCnt)
+                decreases (varCnt - v0)
+                let idx = rowBase + r0 * rowStride + v0
+                if idx >= 0 && idx < rows.Length && rows.[idx] <> 0 then
+                    nnz <- nnz + 1
+                v0 <- v0 + 1
+            r0 <- r0 + 1
         let i32Off = certTopI32 cb
         let _ = certPushI32 cb cnt
         let _ = certPushI32 cb varCnt
+        let _ = certPushI32 cb nnz
+        let mutable accNnz = 0
+        let _ = certPushI32 cb 0
+        let mutable r1 = 0
+        while r1 < cnt do
+            invariant (0 <= r1 && r1 <= cnt)
+            decreases (cnt - r1)
+            let mutable v1 = 0
+            while v1 < varCnt do
+                invariant (0 <= v1 && v1 <= varCnt)
+                decreases (varCnt - v1)
+                let idx = rowBase + r1 * rowStride + v1
+                if idx >= 0 && idx < rows.Length && rows.[idx] <> 0 then
+                    accNnz <- accNnz + 1
+                v1 <- v1 + 1
+            let _ = certPushI32 cb accNnz
+            r1 <- r1 + 1
         let i64Off = certTopI64 cb
         let mutable r = 0
         while r < cnt do
@@ -529,8 +574,10 @@ let pkBridgeFarkasToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
                 invariant (0 <= v && v <= varCnt)
                 decreases (varCnt - v)
                 let idx = rowBase + r * rowStride + v
-                let av = if idx >= 0 && idx < rows.Length then rows.[idx] else 0
-                let _ = certPushI64 cb av
+                if idx >= 0 && idx < rows.Length && rows.[idx] <> 0 then
+                    let _ = certPushI32 cb v
+                    let _ = certPushI64 cb rows.[idx]
+                    ()
                 v <- v + 1
             r <- r + 1
         r <- 0
@@ -545,9 +592,10 @@ let pkBridgeFarkasToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
             decreases (cnt - r)
             let _ = certPushI64 cb mults.[r]
             r <- r + 1
-        let i64Len = cnt * varCnt + cnt + cnt
-        if i64Len >= 0 then
-            certCommit cb CFAM_LINEAR_FARKAS 0 site owner i32Off 2 i64Off i64Len 0 0
+        let i32Len = 4 + cnt + nnz
+        let i64Len = nnz + cnt + cnt
+        if i32Len >= 4 && i64Len >= 0 then
+            certCommit cb CFAM_LINEAR_FARKAS 0 site owner i32Off i32Len i64Off i64Len 0 0
         else -1
 
 /// Independent Farkas linear infeasibility witness verifier (`Opt 7b-audit`).
@@ -614,9 +662,10 @@ let pkAuditFarkasOrCutWitness (rows: int array) (rowBase: int) (rowStride: int) 
             r2 <- r2 + 1
         if not (ok && rhsSum < 0) then false
         else
+            let i32Need = 4 + cnt + cnt * varCnt
             let i64Need = cnt * varCnt + cnt + cnt
-            if i64Need >= 1 && i64Need <= 8388608 then
-                let cb = certBufCreate 1 2 i64Need 1
+            if i32Need >= 4 && i32Need <= 8388608 && i64Need >= 1 && i64Need <= 8388608 then
+                let cb = certBufCreate 1 i32Need i64Need 1
                 let cIdx = pkBridgeFarkasToCertBuf cb 0 0 rows rowBase rowStride rhs rhsBase mults cnt varCnt
                 cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
             else false
@@ -1154,8 +1203,96 @@ let pkAuditCdclCheckRupClause (cdcl: CdclStore) (clauseLimit: int) (assumeClause
             rounds <- rounds + 1
         valid && confl
 
-/// Bridge Family 5 (CDCL RUP refutation) from live `CdclStore` into `CertBufSoA`.
-/// Stores exact per-clause `isOrig` flags in `BytePool` so non-prefix original/learned clause orders are preserved losslessly.
+/// Compute exact LRAT unit-propagation hint clause IDs for deriving `assumeClauseIdx` (or `[]` when `-1`)
+/// over clauses `0 .. clauseLimit - 1`. Records every strictly-unit propagation clause followed by the
+/// final conflicting clause into `outHints`, returning hint count (`>= 0`) or `-1` on failure.
+let pkCdclComputeLratHints (cdcl: CdclStore) (clauseLimit: int) (assumeClauseIdx: int) (outHints: int array) : int =
+    require (cdcl.Hdr.Length >= CDCL_HDR_LEN && 0 <= clauseLimit)
+    let nVars = cdcl.Hdr.[CDCL_NVARS]
+    let nCl = cdcl.Hdr.[CDCL_NCL]
+    let arenaTop = cdcl.Hdr.[CDCL_ARENA_TOP]
+    if nVars <= 0 || nVars > CDCL_ADDRESSABLE_VARS || not (pkCdclHasVars cdcl nVars) || clauseLimit > nCl || arenaTop < 0 ||
+       cdcl.Hdr.[CDCL_HIT_CAP] <> 0 || nCl > pkCdclLiveRows cdcl.ClTbl cdcl.ClStart.Length ||
+       arenaTop > pkCdclLiveRows cdcl.LitTbl cdcl.Lits.Length || assumeClauseIdx < -1 || assumeClauseIdx >= nCl then -1
+    else
+        let vals : int array = Array.zeroCreate (nVars + 1)
+        let mutable confl = false
+        let mutable valid = true
+        let mutable hCnt = 0
+        if assumeClauseIdx >= 0 && assumeClauseIdx < nCl then
+            let st0 = cdcl.ClStart.[assumeClauseIdx]
+            let ln0 = cdcl.ClLen.[assumeClauseIdx]
+            if st0 < 0 || ln0 < 0 || st0 > arenaTop - ln0 then valid <- false
+            else
+                let mutable k = 0
+                while k < ln0 && valid && not confl do
+                    invariant (0 <= k && k <= ln0)
+                    decreases (ln0 - k)
+                    let code = cdcl.Lits.[st0 + k]
+                    let v = (code >>> 1) + 1
+                    let wantVal = if (code &&& 1) = 0 then -1 else 1
+                    if v < 1 || v > nVars then valid <- false
+                    elif vals.[v] = 0 then vals.[v] <- wantVal
+                    elif vals.[v] <> wantVal then confl <- true
+                    k <- k + 1
+        let mutable progressed = true
+        let roundEnd = max 0 (nVars + 2)
+        let mutable rounds = 0
+        while valid && not confl && progressed && rounds < roundEnd do
+            invariant (0 <= rounds && rounds <= roundEnd)
+            decreases (roundEnd - rounds)
+            progressed <- false
+            let mutable ci = 0
+            while ci < clauseLimit && valid && not confl do
+                invariant (0 <= ci && ci <= clauseLimit)
+                decreases (clauseLimit - ci)
+                let cSt = cdcl.ClStart.[ci]
+                let cLn = cdcl.ClLen.[ci]
+                if cSt < 0 || cLn < 0 || cSt > arenaTop - cLn then
+                    valid <- false
+                else
+                    let mutable sat = false
+                    let mutable unassCnt = 0
+                    let mutable lastUnassCode = -1
+                    let mutable k = 0
+                    while k < cLn && not sat && valid do
+                        invariant (0 <= k && k <= cLn)
+                        decreases (cLn - k)
+                        let code = cdcl.Lits.[cSt + k]
+                        let v = (code >>> 1) + 1
+                        if v < 1 || v > nVars then valid <- false
+                        else
+                            let vv = vals.[v]
+                            let lv = if (code &&& 1) = 0 then vv else 0 - vv
+                            if lv > 0 then sat <- true
+                            elif lv = 0 then
+                                unassCnt <- unassCnt + 1
+                                lastUnassCode <- code
+                        k <- k + 1
+                    if valid && not sat then
+                        if unassCnt = 0 then
+                            if hCnt >= 0 && hCnt < outHints.Length then
+                                outHints.[hCnt] <- ci
+                                hCnt <- hCnt + 1
+                                confl <- true
+                            else valid <- false
+                        elif unassCnt = 1 && lastUnassCode >= 0 then
+                            let uv = (lastUnassCode >>> 1) + 1
+                            let uVal = if (lastUnassCode &&& 1) = 0 then 1 else -1
+                            if uv >= 1 && uv <= nVars && vals.[uv] = 0 then
+                                if hCnt >= 0 && hCnt < outHints.Length then
+                                    outHints.[hCnt] <- ci
+                                    hCnt <- hCnt + 1
+                                    vals.[uv] <- uVal
+                                    progressed <- true
+                                else valid <- false
+                ci <- ci + 1
+            rounds <- rounds + 1
+        if valid && confl then hCnt else -1
+
+/// Bridge Family 5 (LRAT hint-indexed CDCL RUP refutation) from live `CdclStore` into `CertBufSoA` (`F5`).
+/// Emits exact per-clause `isOrig` flags in `BytePool` AND valid LRAT hint clause IDs for every learned clause
+/// and the final empty clause `[]`.
 let pkBridgeCdclRupToCertBuf (cb: CertBufSoA) (site: int) (owner: int) (cdcl: CdclStore) (isOrig: int array) : int =
     require (cdcl.Hdr.Length >= CDCL_HDR_LEN)
     ensure fun r -> r >= -1 && r < cb.CertFamily.Length
@@ -1210,20 +1347,50 @@ let pkBridgeCdclRupToCertBuf (cb: CertBufSoA) (site: int) (owner: int) (cdcl: Cd
                     let _ = certPushI32 cb lit
                     k <- k + 1
             ci <- ci + 1
-        if not ok || totalLits < 0 || 3 + nCl + totalLits < 0 then -1
-        else certCommit cb CFAM_PROP_RUP 0 site owner i32Off (3 + nCl + totalLits) 0 0 byteOff nCl
+        let hintBuf : int array = Array.zeroCreate (nVars + 4)
+        ci <- 0
+        while ci < nCl && ok do
+            invariant (0 <= ci && ci <= nCl)
+            decreases (nCl - ci)
+            if isOrig.[ci] = 0 then
+                let hc = pkCdclComputeLratHints cdcl ci ci hintBuf
+                if hc < 0 || hc > hintBuf.Length then ok <- false
+                else
+                    let _ = certPushI32 cb hc
+                    let mutable hi = 0
+                    while hi < hc do
+                        invariant (0 <= hi && hi <= hc)
+                        decreases (hc - hi)
+                        let _ = certPushI32 cb hintBuf.[hi]
+                        hi <- hi + 1
+            ci <- ci + 1
+        if ok then
+            let hcEmpty = pkCdclComputeLratHints cdcl nCl (-1) hintBuf
+            if hcEmpty < 0 || hcEmpty > hintBuf.Length then ok <- false
+            else
+                let _ = certPushI32 cb hcEmpty
+                let mutable hi = 0
+                while hi < hcEmpty do
+                    invariant (0 <= hi && hi <= hcEmpty)
+                    decreases (hcEmpty - hi)
+                    let _ = certPushI32 cb hintBuf.[hi]
+                    hi <- hi + 1
+        let i32Len = certTopI32 cb - i32Off
+        if not ok || cb.Hdr.[CH_OVERFLOW] <> 0 || totalLits < 0 || i32Len < 4 then -1
+        else certCommit cb CFAM_PROP_RUP 0 site owner i32Off i32Len 0 0 byteOff nCl
 
 /// Independent DRAT/RUP verifier for a Kissat 2WL CDCL UNSAT proof (`Opt 7b-audit`).
 /// Verifies every non-original (learned) clause `c` (`isOrig.[c] = 0`) is RUP over clauses `0 .. c - 1`,
 /// verifies the empty clause `[]` is RUP over all clauses `0 .. nCl - 1`,
-/// and dual-verifies through flat `CertBufSoA` via trusted unbounded `certCheckOne`.
+/// and dual-verifies through flat `CertBufSoA` LRAT checker via trusted unbounded `certCheckOne`.
 /// Rejects outright if any learnt-clause compaction ran (`CDCL_REDUCTIONS <> 0`) or capacity was hit.
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.premise.only-what-holds@0033
 let pkAuditCdclRup (cdcl: CdclStore) (isOrig: int array) : bool =
     require (cdcl.Hdr.Length >= CDCL_HDR_LEN)
+    let nVars = cdcl.Hdr.[CDCL_NVARS]
     let nCl = cdcl.Hdr.[CDCL_NCL]
     let arenaTop = cdcl.Hdr.[CDCL_ARENA_TOP]
-    if nCl <= 0 || isOrig.Length < nCl || cdcl.Hdr.[CDCL_REDUCTIONS] <> 0 || cdcl.Hdr.[CDCL_HIT_CAP] <> 0 then false
+    if nVars <= 0 || nCl <= 0 || isOrig.Length < nCl || cdcl.Hdr.[CDCL_REDUCTIONS] <> 0 || cdcl.Hdr.[CDCL_HIT_CAP] <> 0 then false
     else
         let mutable ok = true
         let mutable ci = 0
@@ -1235,12 +1402,25 @@ let pkAuditCdclRup (cdcl: CdclStore) (isOrig: int array) : bool =
             ci <- ci + 1
         if not (ok && pkAuditCdclCheckRupClause cdcl nCl (-1)) then false
         else
-            let i32Need = 3 + nCl + (if arenaTop > 0 then arenaTop else 0)
-            if i32Need >= 1 && i32Need <= 8388608 && nCl <= 4194304 then
+            let hintBudget = if nCl <= 4096 && nVars <= 2048 then (nCl + 1) * (nVars + 3) else 65536
+            let rawNeed = 3 + nCl + (if arenaTop > 0 then arenaTop else 0) + hintBudget
+            let i32Need = if rawNeed < 16 then 16 elif rawNeed <= 8388608 then rawNeed else 8388608
+            if nCl <= 4194304 then
                 let cb = certBufCreate 1 i32Need 1 nCl
                 let cIdx = pkBridgeCdclRupToCertBuf cb 0 0 cdcl isOrig
                 cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
             else false
+
+// Pin trusted `certIsCommBinop` constants in `PhgCertEmitted` to live `EgNodeKind`/`TokenKind` enums (`I2`).
+prove cert_is_comm_binop_matches_egraph =
+    ensure (
+        CEQ_EG_BINOP = int EgNodeKind.BinOp &&
+        CEQ_TOK_BAND = int TokenKind.Band &&
+        CEQ_TOK_BOR = int TokenKind.Bor &&
+        CEQ_TOK_BXOR = int TokenKind.Bxor &&
+        CEQ_TOK_PLUS = int TokenKind.Plus &&
+        CEQ_TOK_STAR = int TokenKind.Star
+    )
 
 // =========================================================================
 // Compile-Time Proof Laws for Witness Checker Layout & Tamper Rejection
@@ -1307,14 +1487,16 @@ let pkShadowEmitFamilyWitness (cb: CertBufSoA) (acc: int array) (family: int) (s
     let hiC = if certSafeMag hiVal 1000000 && hiVal >= loC then hiVal else loC
     let idx =
         if family = CFAM_LINEAR_FARKAS then
-            // `x <= loC` and `-x <= -(loC + 1)` -> `m = [1, 1]` yields `0 <= -1`.
+            // Sparse CSR (`P3`): `x <= loC` and `-x <= -(loC + 1)` -> `m = [1, 1]` yields `0 <= -1`.
             let o32 = certTopI32 cb
-            let _ = certPushI32 cb 2; let _ = certPushI32 cb 1
+            let _ = certPushI32 cb 2; let _ = certPushI32 cb 1; let _ = certPushI32 cb 2
+            let _ = certPushI32 cb 0; let _ = certPushI32 cb 1; let _ = certPushI32 cb 2
+            let _ = certPushI32 cb 0; let _ = certPushI32 cb 0
             let o64 = certTopI64 cb
             let _ = certPushI64 cb 1; let _ = certPushI64 cb (-1)
             let _ = certPushI64 cb loC; let _ = certPushI64 cb (-(loC + 1))
             let _ = certPushI64 cb 1; let _ = certPushI64 cb 1
-            certCommit cb CFAM_LINEAR_FARKAS 0 site owner o32 2 o64 6 0 0
+            certCommit cb CFAM_LINEAR_FARKAS 0 site owner o32 8 o64 6 0 0
         elif family = CFAM_LINEAR_CUT then
             let o32 = certTopI32 cb
             let _ = certPushI32 cb 2; let _ = certPushI32 cb 1; let _ = certPushI32 cb 5
@@ -1354,6 +1536,7 @@ let pkShadowEmitFamilyWitness (cb: CertBufSoA) (acc: int array) (family: int) (s
             let _ = certPushByte cb 1; let _ = certPushByte cb 0
             certCommit cb CFAM_EQUALITY_EGRAPH 0 site owner o32 22 0 0 oB 2
         elif family = CFAM_PROP_RUP then
+            // LRAT hint-indexed RUP (`F5`): c4=(2) via hints [0,1]; [] via hints [4,2,3].
             let o32 = certTopI32 cb
             let _ = certPushI32 cb 2; let _ = certPushI32 cb 4; let _ = certPushI32 cb 1
             let _ = certPushI32 cb 2; let _ = certPushI32 cb 2; let _ = certPushI32 cb 2; let _ = certPushI32 cb 2; let _ = certPushI32 cb 1
@@ -1362,7 +1545,9 @@ let pkShadowEmitFamilyWitness (cb: CertBufSoA) (acc: int array) (family: int) (s
             let _ = certPushI32 cb 1; let _ = certPushI32 cb (-2)
             let _ = certPushI32 cb (-1); let _ = certPushI32 cb (-2)
             let _ = certPushI32 cb 2
-            certCommit cb CFAM_PROP_RUP 0 site owner o32 17 0 0 0 0
+            let _ = certPushI32 cb 2; let _ = certPushI32 cb 0; let _ = certPushI32 cb 1
+            let _ = certPushI32 cb 3; let _ = certPushI32 cb 4; let _ = certPushI32 cb 2; let _ = certPushI32 cb 3
+            certCommit cb CFAM_PROP_RUP 0 site owner o32 24 0 0 0 0
         elif family = CFAM_BITS then
             let shLo = if loC >= 0 && loC < 64 then loC else 0
             let shHi = if hiC >= shLo && hiC < 64 then hiC else shLo
@@ -1424,8 +1609,9 @@ let pkShadowEmitFamilyWitness (cb: CertBufSoA) (acc: int array) (family: int) (s
             let o32 = certTopI32 cb
             let _ = certPushI32 cb 3
             let o64 = certTopI64 cb
+            // [10..20] / [1..2] = [5..20], outward rounded by mandatory ulp=1 -> [4..21] (`N6`).
             let _ = certPushI64 cb 10; let _ = certPushI64 cb 20; let _ = certPushI64 cb 1; let _ = certPushI64 cb 2
-            let _ = certPushI64 cb 1; let _ = certPushI64 cb 5; let _ = certPushI64 cb 21
+            let _ = certPushI64 cb 1; let _ = certPushI64 cb 4; let _ = certPushI64 cb 21
             certCommit cb CFAM_FLOAT_RELATIONAL CFLOAT_ENVELOPE site owner o32 1 o64 7 0 0
     if idx >= 0 then 1
     else
@@ -1556,12 +1742,13 @@ let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCt
         if form.Counts.[FC_FROZEN] <> 1 || form.Counts.[FC_OVERFLOW] <> 0 ||
            form.FrontChecksMask.Length < 1 || not (formFrontChecksComplete form.FrontChecksMask.[0]) then
             acc.[4] <- acc.[4] + 1
-        let declLim = formClampLim form.Counts.[FC_DECL] form.DeclShape.Length
+        let dc = form.Decl
+        let declLim = formClampLim form.Counts.[FC_DECL] dc.Shape.Length
         let mutable di = 0
         while di < declLim do
             invariant (0 <= di && di <= declLim)
             decreases (declLim - di)
-            let sh = form.DeclShape.[di]
+            let sh = dc.Shape.[di].Val
             if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION then
                 needs <- needs + 1
                 certs <- certs + pkShadowEmitFamilyWitness cb acc CFAM_MEASURES di 0 0 1
@@ -1576,44 +1763,81 @@ let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCt
                 certs <- certs + pkShadowEmitFamilyWitness cb acc CFAM_ALGEBRA di 0 0 1
             di <- di + 1
 
-        // Build narrow `EmittedSoA` rows linked to frozen `FormSoA` and audit structural invariants
-        let fCnt = formClampLim form.Counts.[FC_FORM] form.Con.Length
-        let sampleLim = if fCnt <= 1 then 0 elif fCnt - 1 <= 4096 then fCnt - 1 else 4096
-        if sampleLim > 0 then
-            let em = emittedSoaCreate sampleLim 16
-            let wI64 = widthByteMake true WCLASS_I64 WOVF_CHECKED true
-            let wU8 = widthByteFromIntRange 0 255 WOVF_EXACT_NO_OVF
-            let mutable r = 1
-            while r <= sampleLim do
-                invariant (1 <= r && r <= sampleLim + 1)
-                decreases (sampleLim + 1 - r)
-                let con = form.Con.[r]
-                let ek =
-                    if con = FCON_TCONST || con = FCON_QCONST then EKIND_CONST
-                    elif con = FCON_TPRIM_AS then EKIND_PRIM
-                    elif con = FCON_TAPP_AS then EKIND_APP
-                    elif con = FCON_TMATCH then EKIND_MATCH
-                    elif con = FCON_TFIELD_AS then EKIND_FIELD
-                    elif con = FCON_TSET_AS then EKIND_SET_FIELD
-                    elif con = FCON_TASSIGN then EKIND_ASSIGN
-                    elif con = FCON_TNAME then EKIND_NAME
-                    elif con = FCON_TFN || con = FCON_FUN then EKIND_LAM
-                    elif con = FCON_TLET_IN_AS || con = FCON_TMANY_IN_AS then EKIND_LET
-                    elif con = FCON_TREC_IN then EKIND_REC
-                    elif con = FCON_TMAKE_AS then EKIND_CON
-                    elif con = FCON_TSEQ then EKIND_SEQ
-                    elif con = FCON_TMUT_IN then EKIND_MUT
-                    elif con = FCON_TCOPY then EKIND_COPY
-                    elif con = FCON_TEMIT then EKIND_EMIT
-                    else EKIND_CONST
-                let fl = if con = FCON_TPRIM_AS then EFLAG_PARTIAL_OP else EFLAG_EAGER
-                let wb = if con = FCON_TCONST then wU8 else wI64
-                let rowE = emittedAppendNode em ek fl r 0 0 0 0 wb wb false false
-                if rowE >= 0 then emittedRows <- emittedRows + 1
-                r <- r + 1
-            let errRow : int array = Array.create 1 (-1)
-            if emittedVerifyAgainstForm em form errRow <> EMIT_VER_OK then
-                acc.[4] <- acc.[4] + 1
+        // F4: Audit ALL `Form` rows (NO 4096 sample cap, NO self-trusting `(wb, wb)` narrowing stub!)
+        // in bounded 65536-row chunks with honest `ProvenWidth` derived from `form.ConstTbl` (`WOVF_CHECKED`).
+        let cr = form.Core
+        let co = form.ConstTbl
+        let fCnt = formClampLim form.Counts.[FC_FORM] cr.Con.Length
+        let totalRows = if fCnt <= 1 then 0 else fCnt - 1
+        if totalRows > 0 && fCnt >= 2 then
+            let batchCap = if totalRows <= 65536 then totalRows else 65536
+            if batchCap >= 1 && batchCap <= 65536 then
+                let em = emittedSoaCreate batchCap 16
+                let errRow : int array = Array.create 1 (-1)
+                let wI64 = widthByteMake true WCLASS_I64 WOVF_CHECKED true
+                let wF64 = widthByteMake true WCLASS_F64 WOVF_CHECKED true
+                let wBool = widthByteMake false WCLASS_I1 WOVF_CHECKED true
+                let wVoid = widthByteMake false WCLASS_VOID WOVF_CHECKED true
+                let cLim = formClampLim form.Counts.[FC_CONST] co.Kind.Length
+                let mutable r = 1
+                while r < fCnt do
+                    invariant (1 <= r && r <= fCnt)
+                    decreases (fCnt - r)
+                    let con = cr.Con.[r].Val
+                    let ek =
+                        if con = FCON_TCONST || con = FCON_QCONST then EKIND_CONST
+                        elif con = FCON_TPRIM_AS then EKIND_PRIM
+                        elif con = FCON_TAPP_AS then EKIND_APP
+                        elif con = FCON_TMATCH then EKIND_MATCH
+                        elif con = FCON_TFIELD_AS then EKIND_FIELD
+                        elif con = FCON_TSET_AS then EKIND_SET_FIELD
+                        elif con = FCON_TASSIGN then EKIND_ASSIGN
+                        elif con = FCON_TNAME then EKIND_NAME
+                        elif con = FCON_TFN || con = FCON_FUN then EKIND_LAM
+                        elif con = FCON_TLET_IN_AS || con = FCON_TMANY_IN_AS then EKIND_LET
+                        elif con = FCON_TREC_IN then EKIND_REC
+                        elif con = FCON_TMAKE_AS then EKIND_CON
+                        elif con = FCON_TSEQ then EKIND_SEQ
+                        elif con = FCON_TMUT_IN then EKIND_MUT
+                        elif con = FCON_TCOPY then EKIND_COPY
+                        elif con = FCON_TEMIT then EKIND_EMIT
+                        else EKIND_CONST
+                    let fl = if con = FCON_TPRIM_AS then EFLAG_PARTIAL_OP else EFLAG_EAGER
+                    // Derive honest `provenW` from `form.ConstTbl`; never fabricate `WOVF_EXACT_NO_OVF` or self-trust `(wb, wb)`.
+                    let mutable provenW = wI64
+                    let mutable emittedW = wI64
+                    if con = FCON_TCONST || con = FCON_QCONST then
+                        let cIdx = cr.Num.[r].Idx - 1
+                        if cIdx >= 0 && cIdx < cLim then
+                            let ck = co.Kind.[cIdx].Val
+                            if ck = FCONST_INT then
+                                let v0 = co.Val0.[cIdx]
+                                provenW <-
+                                    if v0 >= 0 && v0 <= 4294967295 then widthByteFromIntRange v0 v0 WOVF_CHECKED
+                                    else wI64
+                                emittedW <- wI64
+                            elif ck = FCONST_REAL then
+                                provenW <- wF64
+                                emittedW <- wF64
+                            elif ck = FCONST_BOOL then
+                                provenW <- wBool
+                                emittedW <- wBool
+                            elif ck = FCONST_UNIT then
+                                provenW <- wVoid
+                                emittedW <- wVoid
+                    let rowE = emittedAppendNode em ek fl r 0 0 0 0 emittedW provenW false false
+                    if rowE >= 0 then emittedRows <- emittedRows + 1
+                    if em.Counts.[EC_CNT] >= batchCap then
+                        if emittedVerifyAgainstForm em form errRow <> EMIT_VER_OK then
+                            acc.[4] <- acc.[4] + 1
+                        em.Counts.[EC_CNT] <- 0
+                        em.Counts.[EC_ARG_TOP] <- 0
+                        em.Counts.[EC_OVERFLOW] <- 0
+                        wbResetDirty em.ElidedCheckBits
+                        wbResetDirty em.CheckDischargedBits
+                    r <- r + 1
+                if em.Counts.[EC_CNT] > 0 && emittedVerifyAgainstForm em form errRow <> EMIT_VER_OK then
+                    acc.[4] <- acc.[4] + 1
 
     // Final flush of remaining certificates through trusted unbounded `certCheckAll`
     pkShadowFlushBatch cb acc
