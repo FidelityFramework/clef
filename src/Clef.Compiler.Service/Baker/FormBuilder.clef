@@ -374,10 +374,10 @@ let formFloatTokRawBits (src: int array) (tok: TokenSoA) (ti: int) (negated: boo
                     if src.[s + ei] = int '-' then expNeg <- true
                     ei <- ei + 1
                 let mutable rawE = 0
-                while ei < l && src.[s + ei] >= int '0' && src.[s + ei] <= int '9' do
+                while ei < l && ((src.[s + ei] >= int '0' && src.[s + ei] <= int '9') || src.[s + ei] = int '_') do
                     invariant (0 <= ei && ei <= l)
                     decreases (l - ei)
-                    if rawE < 10000 then
+                    if src.[s + ei] <> int '_' && rawE < 10000 then
                         rawE <- rawE * 10 + (src.[s + ei] - int '0')
                     ei <- ei + 1
                 decExp <- decExp + (if expNeg then 0 - rawE else rawE)
@@ -474,6 +474,95 @@ let formFloatTokRawBits (src: int array) (tok: TokenSoA) (ti: int) (negated: boo
                                 let frac52 = q &&& ((1 <<< 52) - 1)
                                 let raw = (sign <<< 63) ||| (ieeeExp <<< 52) ||| frac52
                                 if raw = FORM_NEG_ZERO_BITS then 0 else raw
+
+/// Parse a source decimal literal token into a format-independent canonical exact decimal
+/// (`(signedMantissa, exp10)` inline for <= 18 significant digits, or canonical `FormSoA.RealDecDigits`
+/// slice for > 18 digits) with trailing decimal zeros stripped (`1.0`, `1.00`, `1e0`, `10e-1` -> `(1, 0)`).
+/// ZERO IEEE-754 rounding occurs here: `FormSoA` preserves exact decimals for `posit64`, `f32`, `f64`, and `Q(m,f)`.
+let formInternRealTokExact (ctx: FormBuildCtx) (ti: int) (negated: bool) (tyRow: int) : int =
+    require (ctx.Form.Counts.Length = FC_COUNTS_LEN)
+    let src = ctx.Src
+    let tok = ctx.Tok
+    if ti < 0 || ti >= tok.Start.Length || ti >= tok.Len.Length then
+        formInternConstFast ctx.Form ctx.Intern FCONST_REAL 0 0 tyRow
+    else
+        let s = tokStart tok ti
+        let l = tokLen tok ti
+        if s < 0 || l <= 0 || s + l > src.Length then
+            formInternConstFast ctx.Form ctx.Intern FCONST_REAL 0 0 tyRow
+        else
+            let mutable sign = if negated then 1 else 0
+            let mutable i = 0
+            if i < l && (src.[s + i] = int '+' || src.[s + i] = int '-') then
+                if src.[s + i] = int '-' then sign <- sign ^^^ 1
+                i <- i + 1
+            let digits : ByteTag array = Array.zeroCreate 768
+            let mutable dLen = 0
+            let mutable decExp = 0
+            let mutable inFrac = false
+            let mutable expIdx = -1
+            let mutable doneMant = false
+            while i < l && not doneMant do
+                invariant (0 <= i && i <= l && 0 <= dLen && dLen <= 768)
+                decreases (l - i)
+                let c = src.[s + i]
+                if c = int '_' then ()
+                elif c = int '.' then inFrac <- true
+                elif c = int 'e' || c = int 'E' then
+                    expIdx <- i
+                    doneMant <- true
+                elif c >= int '0' && c <= int '9' then
+                    let d = c - int '0'
+                    if dLen = 0 && d = 0 then
+                        if inFrac then decExp <- decExp - 1
+                    elif dLen < 768 then
+                        digits.[dLen] <- byteTag d
+                        dLen <- dLen + 1
+                        if inFrac then decExp <- decExp - 1
+                    else
+                        if not inFrac then decExp <- decExp + 1
+                else
+                    doneMant <- true
+                i <- i + 1
+            if expIdx >= 0 && expIdx + 1 < l then
+                let mutable ei = expIdx + 1
+                let mutable expNeg = false
+                if ei < l && (src.[s + ei] = int '+' || src.[s + ei] = int '-') then
+                    if src.[s + ei] = int '-' then expNeg <- true
+                    ei <- ei + 1
+                let mutable rawE = 0
+                while ei < l && ((src.[s + ei] >= int '0' && src.[s + ei] <= int '9') || src.[s + ei] = int '_') do
+                    invariant (0 <= ei && ei <= l)
+                    decreases (l - ei)
+                    if src.[s + ei] <> int '_' && rawE < 10000 then
+                        rawE <- rawE * 10 + (src.[s + ei] - int '0')
+                    ei <- ei + 1
+                decExp <- decExp + (if expNeg then 0 - rawE else rawE)
+            // Canonicalize trailing decimal zeros (`1.0`, `1.00`, `1e0`, `10e-1` -> `(1, 0)`)
+            while dLen > 0 && digits.[dLen - 1].Val = 0 do
+                invariant (0 <= dLen && dLen <= 768)
+                decreases dLen
+                dLen <- dLen - 1
+                decExp <- decExp + 1
+            if dLen <= 0 then
+                formInternConstFast ctx.Form ctx.Intern FCONST_REAL 0 0 tyRow
+            elif dLen <= 18 then
+                let mutable mant = 0
+                let mutable k = 0
+                while k < dLen do
+                    invariant (0 <= k && k <= dLen && 0 <= mant && mant <= FORM_REAL_INLINE_MANT_MAX)
+                    decreases (dLen - k)
+                    let d = digits.[k].Val
+                    if mant <= 99999999999999999 && d >= 0 && d <= 9 then
+                        let nxtM = mant * 10 + d
+                        if nxtM >= 0 && nxtM <= FORM_REAL_INLINE_MANT_MAX then
+                            mant <- nxtM
+                    k <- k + 1
+                let signedMant = if sign = 1 then 0 - mant else mant
+                formInternConstFast ctx.Form ctx.Intern FCONST_REAL signedMant decExp tyRow
+            else
+                let safeSign = if sign = 1 then 1 else 0
+                formInternRealBigFast ctx.Form ctx.Intern safeSign digits 0 dLen decExp tyRow
 
 let rec formLowerType (ctx: FormBuildCtx) (tyId: int) (depth: int) : int =
     require (ctx.Form.Counts.Length = FC_COUNTS_LEN && depth >= 0)
@@ -1237,8 +1326,7 @@ let rec formLowerExpr (ctx: FormBuildCtx) (nid: int) (fnRetTy: int) (depth: int)
             formEmit ctx FCON_TCONST 0 tyRow c1 0 0 nid false
         | NodeKind.Float ->
             let ti = ctx.Ast.F1.[o].Idx
-            let rawBits = formFloatTokRawBits ctx.Src ctx.Tok ti false
-            let c1 = formInternConstFast ctx.Form ctx.Intern FCONST_REAL rawBits 0 tyRow
+            let c1 = formInternRealTokExact ctx ti false tyRow
             let row = formEmit ctx FCON_TCONST 0 tyRow c1 0 0 nid false
             if row >= 1 then
                 let _ = formAppendWrittenConst ctx.Form row row true
@@ -1281,10 +1369,8 @@ let rec formLowerExpr (ctx: FormBuildCtx) (nid: int) (fnRetTy: int) (depth: int)
             let argN = ctx.Ast.F2.[o].Idx
             if opT = (int TokenKind.Minus) && argN >= 0 && argN < ctx.Ast.Kind.Length && ctx.Ast.Kind.[argN] = NodeKind.Float then
                 let fti = ctx.Ast.F1.[argN].Idx
-                let rawNegBits = formFloatTokRawBits ctx.Src ctx.Tok fti true
-                let c1 = formInternConstFast ctx.Form ctx.Intern FCONST_REAL rawNegBits 0 tyRow
-                let posBits = formFloatTokRawBits ctx.Src ctx.Tok fti false
-                let posC1 = formInternConstFast ctx.Form ctx.Intern FCONST_REAL posBits 0 tyRow
+                let c1 = formInternRealTokExact ctx fti true tyRow
+                let posC1 = formInternRealTokExact ctx fti false tyRow
                 let posNode = formEmit ctx FCON_TCONST 0 tyRow posC1 0 0 argN false
                 let negKs = ctx.Form.Counts.[FC_KID]
                 let writtenExpr =

@@ -554,16 +554,17 @@ let pkEmitBoundSos (ledger: LiveCertLedger) (needId: int) (site: int) (owner: in
         let leafH = certMix64 (certMix64 (certMix64 1502 p0) p1) p2
         pkCommitAndVerifySinglePrem ledger CFAM_EUCLIDEAN_NONLINEAR CEUCLID_SOS_IDENTITY needId site owner goalTag goalHash i32Off i32Len i64Off i64Len bOff 0 leafH premOut
 
-/// Emit a genuine bound `CFAM_FLOAT_RELATIONAL` certificate (`CFLOAT_ENVELOPE` or `CFLOAT_RELATIONAL_COUPLE`).
+/// Emit a genuine bound `CFAM_FLOAT_RELATIONAL` certificate (`CFLOAT_ENVELOPE` tagged `CREAL_FMT_IEEE64` or `CFLOAT_RELATIONAL_COUPLE`).
 let pkEmitBoundFloatEnvelope (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int) (goalTag: int) (goalHash: int) (opKind: int) (loA: int) (hiA: int) (loB: int) (hiB: int) (ulp: int) (loR: int) (hiR: int) (premOut: int array) : int =
     require (premOut.Length >= 3)
-    if not (liveCertIsEnabled ledger) || not (liveCertEnsureBuf ledger 1 2 10 0) then -1
+    if not (liveCertIsEnabled ledger) || not (liveCertEnsureBuf ledger 1 4 10 0) then -1
     else
         let cb = ledger.Buf
         let i32Off = certTopI32 cb
         let i64Off = certTopI64 cb
         let bOff = certTopByte cb
         let _ = certPushI32 cb opKind
+        let _ = certPushI32 cb CREAL_FMT_IEEE64
         let _ = certPushI64 cb loA
         let _ = certPushI64 cb hiA
         let _ = certPushI64 cb loB

@@ -179,12 +179,105 @@ prove dossier_extern_budget_exhausted (outBufLen: int) (headerEnd: int) (exactEx
     let maxExtBudget = 0
     ensure (bodyLimit + 768 = outBufLen && maxExtBudget = 0 && exactExtLen = 0)
 
+let literal DOSSIER_OB_KIND_COUNT = 14
+
+let dossierObligationKindName (k: int) : string =
+    match toObligationKind k with
+    | ObligationKind.DivNonZero -> "DivNonZero"
+    | ObligationKind.ArrBounds -> "ArrBounds"
+    | ObligationKind.RangeBounds -> "RangeBounds"
+    | ObligationKind.MatchExhaustive -> "MatchExhaustive"
+    | ObligationKind.RegionLifetime -> "RegionLifetime"
+    | ObligationKind.BitwiseBounds -> "BitwiseBounds"
+    | ObligationKind.RealRange -> "RealRange"
+    | ObligationKind.ContractCheck -> "ContractCheck"
+    | ObligationKind.AxisShape -> "AxisShape"
+    | ObligationKind.BitsDomain -> "BitsDomain"
+    | ObligationKind.ArenaCapacity -> "ArenaCapacity"
+    | ObligationKind.EnumConstant -> "EnumConstant"
+    | ObligationKind.AbiArgument -> "AbiArgument"
+    | ObligationKind.LiteralConstant -> "LiteralConstant"
+    | _ -> "None"
+
+/// Count exact per-`ObligationKind` totals (`totOut.[1..14]`) and pending rows (`pendOut.[1..14]`).
+let dossierCountObligationsByKind (phgHdr: int array) (phgObs: PhgObsSoA) (totOut: int array) (pendOut: int array) : unit =
+    require (phgHdr.Length >= 32 && totOut.Length >= 15 && pendOut.Length >= 15)
+    let mutable kz = 0
+    while kz < 15 do
+        invariant (0 <= kz && kz <= 15)
+        decreases (15 - kz)
+        totOut.[kz] <- 0
+        pendOut.[kz] <- 0
+        kz <- kz + 1
+    let rawOb = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+    let lim0 = if rawOb <= 0 then 0 elif rawOb <= phgObs.Kind.Length then rawOb else phgObs.Kind.Length
+    let obLim = if lim0 <= phgObs.Status.Length then lim0 else phgObs.Status.Length
+    let mutable oi = 0
+    while oi < obLim do
+        invariant (0 <= oi && oi <= obLim)
+        decreases (obLim - oi)
+        let k = int phgObs.Kind.[oi]
+        if k >= 1 && k <= DOSSIER_OB_KIND_COUNT then
+            totOut.[k] <- totOut.[k] + 1
+            if phgObs.Status.[oi] = ObligationStatus.Pending then
+                pendOut.[k] <- pendOut.[k] + 1
+        oi <- oi + 1
+
+let dossierEmitKindBreakdownJson (dst: int array) (pos: int array) (counts: int array) : unit =
+    require (pos.Length >= 1 && counts.Length >= 15)
+    fdEmitByte dst pos 123
+    let mutable k = 1
+    while k <= DOSSIER_OB_KIND_COUNT do
+        invariant (1 <= k && k <= DOSSIER_OB_KIND_COUNT + 1)
+        decreases (DOSSIER_OB_KIND_COUNT + 1 - k)
+        if k > 1 then fdEmitByte dst pos 44
+        fdEmitByte dst pos 34
+        fdEmitStr dst pos (dossierObligationKindName k)
+        fdEmitStr dst pos "\":"
+        fdEmitInt dst pos counts.[k]
+        k <- k + 1
+    fdEmitByte dst pos 125
+
+/// Format a concise non-zero `pendingByKind=[Kind:N,...]` line (Houston Action #4).
+/// Returns `true` iff at least one pending obligation was emitted.
+let dossierFormatPendingByKindLine (phgHdr: int array) (phgObs: PhgObsSoA) (prefix: string) (dst: int array) (pos: int array) : bool =
+    require (phgHdr.Length >= 32 && pos.Length >= 1)
+    let totK : int array = Array.zeroCreate 16
+    let pendK : int array = Array.zeroCreate 16
+    dossierCountObligationsByKind phgHdr phgObs totK pendK
+    let mutable totalPend = 0
+    let mutable k = 1
+    while k <= DOSSIER_OB_KIND_COUNT do
+        invariant (1 <= k && k <= DOSSIER_OB_KIND_COUNT + 1)
+        decreases (DOSSIER_OB_KIND_COUNT + 1 - k)
+        totalPend <- totalPend + pendK.[k]
+        k <- k + 1
+    if totalPend <= 0 then false
+    else
+        fdEmitStr dst pos prefix
+        fdEmitStr dst pos "pendingByKind=["
+        let mutable first = true
+        k <- 1
+        while k <= DOSSIER_OB_KIND_COUNT do
+            invariant (1 <= k && k <= DOSSIER_OB_KIND_COUNT + 1)
+            decreases (DOSSIER_OB_KIND_COUNT + 1 - k)
+            if pendK.[k] > 0 then
+                if not first then fdEmitByte dst pos 44
+                fdEmitStr dst pos (dossierObligationKindName k)
+                fdEmitByte dst pos 58
+                fdEmitInt dst pos pendK.[k]
+                first <- false
+            k <- k + 1
+        fdEmitStr dst pos "] totalPending="
+        fdEmitInt dst pos totalPend
+        true
+
 prove dossier_header_and_footer_sound (outBufLen: int) =
     require (outBufLen >= 4096)
     let bodyLimit = outBufLen - 768
-    let nameLimit = bodyLimit - 896
-    let verLimit = bodyLimit - 768
-    ensure (bodyLimit >= 3328 && nameLimit >= 2432 && verLimit >= 2560 && verLimit + 560 + 160 + 768 < outBufLen)
+    let nameLimit = bodyLimit - 1792
+    let verLimit = bodyLimit - 1664
+    ensure (bodyLimit >= 3328 && nameLimit >= 1536 && verLimit >= 1664 && verLimit + 1464 + 160 + 768 < outBufLen)
 
 /// Emit RFC 8259 JSON-escaped UTF-8 string interior into `buf` without crossing `limit`,
 /// never splitting an escape sequence or multi-byte UTF-8 character. Returns `true` iff all bytes fit.
@@ -376,12 +469,15 @@ let dossierEmitJson
             | _ -> "rejected"
 
     // Emit variable-length package header and summary prefix FIRST with explicit byte limits
-    // (`nameLimit = bodyLimit - 896`, `verLimit = bodyLimit - 768`) so even pathological metadata
-    // can never clip the summary, section brackets, truncation object, or admission verdict!
+    // (`nameLimit = bodyLimit - 1792`, `verLimit = bodyLimit - 1664`) so even pathological metadata
+    // plus 14-kind `obligationsByKind`/`pendingByKind` maps can never clip summary or admission verdict!
     let bodyLimit = outBuf.Length - 768
-    let nameLimit = bodyLimit - 896
-    let verLimit = bodyLimit - 768
+    let nameLimit = bodyLimit - 1792
+    let verLimit = bodyLimit - 1664
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let obTotByKind : int array = Array.zeroCreate 16
+    let obPendByKind : int array = Array.zeroCreate 16
+    dossierCountObligationsByKind phgHdr phgObs obTotByKind obPendByKind
 
     fdEmitStr outBuf pos "{\"schema\":\"clef.dossier.v1\",\"package\":{\"name\":\""
     let pkgNameOk = dossierEmitJsonEscStrBounded outBuf pos pkgName nameLimit
@@ -404,6 +500,10 @@ let dossierEmitJson
     fdEmitInt outBuf pos phgHdr.[(phgHdrSlot PhgHdrSlot.ObPending)]
     fdEmitStr outBuf pos ",\"obligationsViolated\":"
     fdEmitInt outBuf pos phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)]
+    fdEmitStr outBuf pos ",\"obligationsByKind\":"
+    dossierEmitKindBreakdownJson outBuf pos obTotByKind
+    fdEmitStr outBuf pos ",\"pendingByKind\":"
+    dossierEmitKindBreakdownJson outBuf pos obPendByKind
     fdEmitStr outBuf pos ",\"contractsTotal\":"
     fdEmitInt outBuf pos stats.[4]
     fdEmitStr outBuf pos ",\"contractsProved\":"

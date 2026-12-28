@@ -70,6 +70,7 @@ sources = [
     "Verification/Contracts/BoundsModeShift.clef",
     "Verification/Contracts/ExprAndPredChecker.clef",
     "Verification/Contracts/AnfUnfold.clef",
+    "Verification/Contracts/FormKernelDriver.clef",
     "Verification/Contracts/IncrementalCache.clef",
     "Diagnostics/Analysis.clef",
     "Diagnostics/Diagnostics.clef",

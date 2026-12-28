@@ -1,0 +1,1399 @@
+module Clef.Compiler.Service.Verification.Contracts.FormKernelDriver
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgForm
+open Fidelity.PHG.PhgCertEmitted
+open Fidelity.PHG.PhgFswStores
+open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
+
+// =========================================================================
+// Gate 3: Real `Form -> kernel_whole` Driver (`Kernel-Algorithm.md` Stages 0-11)
+//
+// Executes Stages 0-11 directly over frozen `FormSoA`:
+//   - Stage 0-1: Generic/consistency checks, `Unanswered` 0-is-`Broken`,
+//     23/23 `FrontChecks`, `FormPreMonoSoA` (`KernelGuard` N!, Maranget
+//     exhaustiveness, CSR call graph, `DomParent`/`OwnerFn`, Tarjan SCC).
+//   - Stage 3: `DemandHoudiniSoA` (`WorkBitset64` with P7 dedup) extracting real
+//     loop-subtree mutated/free variables & emitting `VersionCheck.form_ok`-verified
+//     `form_hint`s.
+//   - Stage 5-7: Independent `FormSoA` `SitePremPool` extraction (strictly separated
+//     from `Form.Decl` index space!), sound scaled micro-tick real enclosures,
+//     Form-computed `Needs`/`Facts`, Form-grounded canonical discharges (`DivNonZero`,
+//     `BitwiseBounds`, `RealRange`, `MatchExhaustive`, `SClause`, `CBITS_LAW_WIDTH_FITS`,
+//     Baker `Form.Decl`), constant refutations, and honest shadow diff against legacy
+//     `phgObs`/`phgCts` + `LiveCertLedger`.
+//   - Stage 2 & 8: Real `elaborate` -> bound `EmittedSoA` (`EFLAG_IS_CLAUSE`, exact
+//     `argCap`, format-selected 0-ULP IEEE `f64` realization, post-mono narrowed `Widths`
+//     with bound `ProvenCertIdx` & `CheckDischargedBits`/`ElidedCheckBits`/`CheckCertIdx`
+//     audited by `emittedVerifyFull` against `formLedger.Buf`), `MonoSummarySoA`, and
+//     cross-chunk purity propagation.
+//   - Stage 9-11: Value-cycle storage guard, non-vacuity, `N!` guard & refusal verdict.
+// =========================================================================
+
+let literal FK_ANS_YES = 1
+let literal FK_ANS_NO = 2
+let literal FK_ANS_BROKEN = 3
+
+let literal FNEED_NONE = 0
+let literal FNEED_SOP_DIV = 1
+let literal FNEED_SOP_SHIFT = 2
+let literal FNEED_SOP_ARR_IDX = 3
+let literal FNEED_SOP_ARR_SLICE = 4
+let literal FNEED_SOP_RANGE_ALLOC = 5
+let literal FNEED_SOP_REAL = 6
+let literal FNEED_SCOVER_MATCH = 7
+let literal FNEED_SCLAUSE_REQUIRE = 8
+let literal FNEED_SCLAUSE_ENSURE = 9
+let literal FNEED_SCLAUSE_PROVE = 10
+let literal FNEED_SCLAUSE_INVARIANT = 11
+let literal FNEED_SCLAUSE_DECREASES = 12
+let literal FNEED_SCLAUSE_CHECK = 13
+let literal FNEED_MEETS_REQUIRE = 14
+let literal FNEED_DECL_META = 15
+
+let literal FSTAND_PENDING = 0
+let literal FSTAND_PROVED_FORM = 1
+let literal FSTAND_PROVED_LIVE = 2
+let literal FSTAND_REFUTED = 3
+let literal FSTAND_NOT_YET = 4
+
+type FormFactsSoA =
+    { Known: ByteTag array
+      Lo: int array
+      Hi: int array
+      NonZero: ByteTag array
+      RealSign: ByteTag array }
+    invariant (
+        Lo.Length = Known.Length &&
+        Hi.Length = Known.Length &&
+        NonZero.Length = Known.Length &&
+        RealSign.Length = Known.Length)
+
+type FormNeedsSoA =
+    { Kind: ByteTag array
+      FormRow: NodeIndex array
+      Aux: NodeIndex array
+      Standing: ByteTag array
+      CertIdx: NodeIndex array
+      Counts: int array }
+    invariant (
+        FormRow.Length = Kind.Length &&
+        Aux.Length = Kind.Length &&
+        Standing.Length = Kind.Length &&
+        CertIdx.Length = Kind.Length &&
+        Counts.Length = 4)
+
+type FormKernelResult =
+    { Answer: int
+      Stage01VerifyCode: int
+      PreMono: FormPreMonoSoA
+      Emitted: EmittedSoA
+      MonoSummary: MonoSummarySoA
+      DemandHoudini: DemandHoudiniSoA
+      EmittedRows: int
+      EmittedVerifyCode: int
+      RealConstRealized: int
+      FormNeeds: int
+      FormDischarged: int
+      FormPremVerified: int
+      FormDeclVerified: int
+      FormMatchVerified: int
+      FormDivVerified: int
+      FormBitsVerified: int
+      FormClauseVerified: int
+      FormRealVerified: int
+      FormBoundWidths: int
+      FormBoundChecks: int
+      FormLiveBridgeMatched: int
+      FormDiffs: int
+      Stage8ImpureClauses: int
+      Stage9ValueCycles: int
+      Stage10VacuousRequires: int
+      NBangGuards: int
+      IncompleteMatches: int
+      HintsValid: int
+      HintsRejected: int }
+
+// -------------------------------------------------------------------------
+// 1. Helper Predicates & Exact Decimal -> Sound Micro-Tick Enclosure
+// -------------------------------------------------------------------------
+
+/// Return clause kind (`0..5`, `FCLAUSE_*`) iff `formRow` is `KCase 90 k` (`FCON_TMAKE_AS`), else `-1`.
+let fkClauseKindOfNode (f: FormSoA) (formRow: int) : int =
+    ensure fun r -> r >= -1 && r <= 5
+    let cr = f.Core
+    let ct = f.CtorTbl
+    if formRow < 1 || formRow >= f.Counts.[FC_FORM] || formRow >= cr.Con.Length then -1
+    elif cr.Con.[formRow].Val <> FCON_TMAKE_AS then -1
+    else
+        let cti = cr.Num.[formRow].Idx - 1
+        if cti >= 0 && cti < f.Counts.[FC_CTOR] && cti < ct.Kind.Length &&
+           ct.Kind.[cti].Val = FCTOR_CASE && ct.TypeId.[cti].Idx = FORM_CLAUSE_TYPE_ID then
+            let ck = ct.CaseIdx.[cti].Idx
+            if ck >= 0 && ck <= 5 then ck else -1
+        else -1
+
+/// True iff `let _ = <clause> in body` (`FCON_TLET_IN_AS` whose kid[1] is `KCase 90 k`).
+let fkIsClauseLetNode (f: FormSoA) (formRow: int) : bool =
+    let cr = f.Core
+    let kd = f.Kid
+    if f.Counts.Length < FC_COUNTS_LEN || formRow < 1 || formRow >= f.Counts.[FC_FORM] || formRow >= cr.Con.Length then false
+    elif cr.Con.[formRow].Val <> FCON_TLET_IN_AS || cr.Count.[formRow].Idx < 2 then false
+    else
+        let fs = cr.First.[formRow].Idx
+        fs >= 0 && fs + 1 < kd.Node.Length && fkClauseKindOfNode f kd.Node.[fs + 1].Idx >= 0
+
+/// Compute a canonical Form-derived leaf-axiom hash for a structural premise node (`siteRow`, `tag`, `v0`, `v1`).
+let fkFormPremHash (tag: int) (siteRow: int) (v0: int) (v1: int) : int =
+    ensure fun r -> r <> 0
+    certMix64 (certMix64 (certMix64 tag siteRow) v0) v1
+
+/// Convert an exact `FCONST_REAL` entry (`constIdx0`, inline OR big-decimal) in `FormSoA` into a
+/// sound outward micro-tick enclosure `[outTick.[0], outTick.[1]]` at scale `10^6` (`1.0 -> [1000000, 1000000]`),
+/// strictly bounded by `[-CERT_SAFE_FAC, CERT_SAFE_FAC]` (`[-10^9, 10^9]`).
+/// Returns `false` for extreme magnitudes (`|v| >= 1000.0`, e.g., `1e300`) so overflowing/out-of-range
+/// floats are NEVER falsely enclosed or discharged!
+/// Tiny non-zero values (`0 < |v| < 1e-6`, e.g., `1e-300`) enclose outward as `[0, 1]` or `[-1, 0]`
+/// (containing `0`), so subnormal/tiny divisors are NEVER falsely proven non-zero!
+let fkFormRealToMicroTick (f: FormSoA) (constIdx0: int) (outTick: int array) : bool =
+    require (f.Counts.Length = FC_COUNTS_LEN && outTick.Length >= 2)
+    let co = f.ConstTbl
+    if constIdx0 < 0 || constIdx0 >= f.Counts.[FC_CONST] || constIdx0 >= co.Kind.Length then false
+    elif co.Kind.[constIdx0].Val <> FCONST_REAL then false
+    else
+        let v0 = co.Val0.[constIdx0]
+        let v1 = co.Val1.[constIdx0]
+        if formIsRealBigVal0 v0 then
+            let sBit = formRealBigSign v0
+            let bOff = formRealBigOff v0
+            let bLen = formRealBigLen v0
+            if bLen < 1 || bOff < 0 || bOff + bLen > f.RealDecDigits.Length then false
+            else
+                let sciExp = (bLen - 1) + v1
+                if sciExp >= 3 then false
+                elif sciExp < -6 then
+                    if sBit = 1 then
+                        outTick.[0] <- -1
+                        outTick.[1] <- 0
+                    else
+                        outTick.[0] <- 0
+                        outTick.[1] <- 1
+                    true
+                else
+                    let topCnt = sciExp + 7
+                    let mutMag = Array.zeroCreate 1
+                    let mutable k = 0
+                    while k < topCnt && k < bLen do
+                        invariant (0 <= k && k <= topCnt && k <= bLen)
+                        decreases (bLen - k)
+                        let dv = f.RealDecDigits.[bOff + k].Val
+                        let d = if dv >= 0 && dv <= 9 then dv else 0
+                        if mutMag.[0] <= 99999999 then
+                            mutMag.[0] <- mutMag.[0] * 10 + d
+                        k <- k + 1
+                    let mag = mutMag.[0]
+                    let mutable hasRem = false
+                    while k < bLen && not hasRem do
+                        invariant (0 <= k && k <= bLen)
+                        decreases (bLen - k)
+                        if f.RealDecDigits.[bOff + k].Val <> 0 then hasRem <- true
+                        k <- k + 1
+                    let hiMag = if hasRem then mag + 1 else mag
+                    if hiMag > CERT_SAFE_FAC then false
+                    elif sBit = 1 then
+                        outTick.[0] <- 0 - hiMag
+                        outTick.[1] <- 0 - mag
+                        true
+                    else
+                        outTick.[0] <- mag
+                        outTick.[1] <- hiMag
+                        true
+        elif v0 = 0 || v0 = FORM_NEG_ZERO_BITS then
+            outTick.[0] <- 0
+            outTick.[1] <- 0
+            true
+        else
+            let neg = v0 < 0
+            let absM = if neg then 0 - v0 else v0
+            if absM < 0 || absM > FORM_REAL_INLINE_MANT_MAX then false
+            else
+                let scaledExp = v1 + 6
+                if scaledExp >= 0 then
+                    if scaledExp > 9 then false
+                    else
+                        let mutable acc = absM
+                        let mutable okMul = acc <= CERT_SAFE_FAC
+                        let mutable s = 0
+                        while s < scaledExp && okMul do
+                            invariant (0 <= s && s <= scaledExp)
+                            decreases (scaledExp - s)
+                            if acc <= CERT_SAFE_FAC / 10 then
+                                acc <- acc * 10
+                            else
+                                okMul <- false
+                            s <- s + 1
+                        if not okMul || acc > CERT_SAFE_FAC then false
+                        elif neg then
+                            outTick.[0] <- 0 - acc
+                            outTick.[1] <- 0 - acc
+                            true
+                        else
+                            outTick.[0] <- acc
+                            outTick.[1] <- acc
+                            true
+                elif scaledExp < -18 then
+                    // |v| = absM * 10^(v1) < 10^18 * 10^(-24) = 10^-6 -> outward enclose [0, 1] or [-1, 0]
+                    if neg then
+                        outTick.[0] <- -1
+                        outTick.[1] <- 0
+                    else
+                        outTick.[0] <- 0
+                        outTick.[1] <- 1
+                    true
+                else
+                    let divPow = 0 - scaledExp
+                    let mutable q = absM
+                    let mutable hasRem = false
+                    let mutable s = 0
+                    while s < divPow do
+                        invariant (0 <= s && s <= divPow && q >= 0)
+                        decreases (divPow - s)
+                        if q % 10 <> 0 then hasRem <- true
+                        let nq = q / 10
+                        q <- if nq >= 0 then nq else 0
+                        s <- s + 1
+                    let hiMag = if hasRem then q + 1 else q
+                    if hiMag > CERT_SAFE_FAC then false
+                    elif neg then
+                        outTick.[0] <- 0 - hiMag
+                        outTick.[1] <- 0 - q
+                        true
+                    else
+                        outTick.[0] <- q
+                        outTick.[1] <- hiMag
+                        true
+
+/// Helper: return narrow bit-width (`8`, `16`, or `32`) for a `WidthByte` if sub-64-bit integer, else `0`.
+let fkNarrowIntWidthBits (w: WidthByte) : int =
+    ensure fun r -> r = 0 || r = 8 || r = 16 || r = 32
+    if not w.Settled then 0
+    elif w.BitClass = WCLASS_I8 then 8
+    elif w.BitClass = WCLASS_I16 then 16
+    elif w.BitClass = WCLASS_I32 then 32
+    else 0
+
+// -------------------------------------------------------------------------
+// 2. Stage 6: Bottom-Up Constant & Interval Fact Computation Directly over `FormSoA`
+// -------------------------------------------------------------------------
+
+let fkComputeFormFacts (f: FormSoA) : FormFactsSoA =
+    require (f.Counts.Length = FC_COUNTS_LEN)
+    let cr = f.Core
+    let kd = f.Kid
+    let co = f.ConstTbl
+    let fCntRaw = formClampLim f.Counts.[FC_FORM] cr.Con.Length
+    let n = if fCntRaw < 1 then 1 else fCntRaw
+    let known : ByteTag array = Array.zeroCreate n
+    let lo : int array = Array.zeroCreate n
+    let hi : int array = Array.zeroCreate n
+    let nz : ByteTag array = Array.zeroCreate n
+    let rSign : ByteTag array = Array.zeroCreate n
+    let tickOut : int array = Array.zeroCreate 2
+    let cLim = formClampLim f.Counts.[FC_CONST] co.Kind.Length
+    let mutable r = 1
+    while r < n do
+        invariant (1 <= r && r <= n)
+        decreases (n - r)
+        let c = cr.Con.[r].Val
+        if c = FCON_TCONST || c = FCON_QCONST then
+            let ci = cr.Num.[r].Idx - 1
+            if ci >= 0 && ci < cLim then
+                let ck = co.Kind.[ci].Val
+                let v0 = co.Val0.[ci]
+                if ck = FCONST_INT || ck = FCONST_CHAR then
+                    known.[r] <- byteTag 1
+                    lo.[r] <- v0
+                    hi.[r] <- v0
+                    if v0 <> 0 then nz.[r] <- byteTag 1
+                elif ck = FCONST_BOOL then
+                    let bv = if v0 <> 0 then 1 else 0
+                    known.[r] <- byteTag 1
+                    lo.[r] <- bv
+                    hi.[r] <- bv
+                    if bv <> 0 then nz.[r] <- byteTag 1
+                elif ck = FCONST_REAL then
+                    if fkFormRealToMicroTick f ci tickOut then
+                        known.[r] <- byteTag 2
+                        lo.[r] <- tickOut.[0]
+                        hi.[r] <- tickOut.[1]
+                        if tickOut.[0] > 0 then
+                            nz.[r] <- byteTag 1
+                            rSign.[r] <- byteTag 1
+                        elif tickOut.[1] < 0 then
+                            nz.[r] <- byteTag 1
+                            rSign.[r] <- byteTag 2
+                    else
+                        // Extreme magnitude outside micro-tick bounds (e.g. `1e300`): sign-only (`known = 3`),
+                        // NEVER eligible for `CFLOAT_ENVELOPE` micro-tick discharge!
+                        known.[r] <- byteTag 3
+                        if formIsRealBigVal0 v0 then
+                            let sBit = formRealBigSign v0
+                            rSign.[r] <- byteTag (if sBit = 1 then 2 else 1)
+                        elif v0 <> 0 && v0 <> FORM_NEG_ZERO_BITS then
+                            rSign.[r] <- byteTag (if v0 < 0 then 2 else 1)
+        elif c = FCON_TLET_IN_AS && cr.Count.[r].Idx >= 2 then
+            let fs = cr.First.[r].Idx
+            if fs >= 0 && fs + 1 < kd.Node.Length then
+                let patR = kd.Node.[fs].Idx
+                let rhsR = kd.Node.[fs + 1].Idx
+                if patR >= 1 && patR < r && rhsR >= 1 && rhsR < r && cr.Con.[patR].Val = FCON_QVAR && known.[rhsR].Val <> 0 then
+                    known.[patR] <- known.[rhsR]
+                    lo.[patR] <- lo.[rhsR]
+                    hi.[patR] <- hi.[rhsR]
+                    nz.[patR] <- nz.[rhsR]
+                    rSign.[patR] <- rSign.[rhsR]
+        elif c = FCON_TNAME then
+            let targetR = cr.Num.[r].Idx
+            if targetR >= 1 && targetR < r && known.[targetR].Val <> 0 then
+                known.[r] <- known.[targetR]
+                lo.[r] <- lo.[targetR]
+                hi.[r] <- hi.[targetR]
+                nz.[r] <- nz.[targetR]
+                rSign.[r] <- rSign.[targetR]
+        elif c = FCON_TPRIM_AS && cr.Count.[r].Idx >= 1 then
+            let op = cr.Num.[r].Idx - 1
+            let fs = cr.First.[r].Idx
+            let kc = cr.Count.[r].Idx
+            if fs >= 0 && fs + kc <= kd.Node.Length then
+                let k0 = kd.Node.[fs].Idx
+                if kc = 1 && k0 >= 1 && k0 < r && known.[k0].Val = 1 then
+                    let l0 = lo.[k0]
+                    let h0 = hi.[k0]
+                    if op = 107 && certSafeMag l0 CERT_SAFE_FAC && certSafeMag h0 CERT_SAFE_FAC then
+                        known.[r] <- byteTag 1
+                        lo.[r] <- 0 - h0
+                        hi.[r] <- 0 - l0
+                        if lo.[r] > 0 || hi.[r] < 0 then nz.[r] <- byteTag 1
+                    elif op = 109 && certSafeMag l0 CERT_SAFE_FAC && certSafeMag h0 CERT_SAFE_FAC then
+                        known.[r] <- byteTag 1
+                        let aL = if l0 < 0 then 0 - l0 else l0
+                        let aH = if h0 < 0 then 0 - h0 else h0
+                        lo.[r] <- if l0 <= 0 && h0 >= 0 then 0 else (if aL <= aH then aL else aH)
+                        hi.[r] <- if aL >= aH then aL else aH
+                        if lo.[r] > 0 then nz.[r] <- byteTag 1
+                elif kc >= 2 then
+                    let k1 = kd.Node.[fs + 1].Idx
+                    if k0 >= 1 && k0 < r && k1 >= 1 && k1 < r then
+                        let kn0 = known.[k0].Val
+                        let kn1 = known.[k1].Val
+                        let l0 = lo.[k0]
+                        let h0 = hi.[k0]
+                        let l1 = lo.[k1]
+                        let h1 = hi.[k1]
+                        if kn0 = 1 && kn1 = 1 && certSafeMag l0 CERT_SAFE_FAC && certSafeMag h0 CERT_SAFE_FAC &&
+                           certSafeMag l1 CERT_SAFE_FAC && certSafeMag h1 CERT_SAFE_FAC then
+                            if op = 0 then
+                                known.[r] <- byteTag 1
+                                lo.[r] <- l0 + l1
+                                hi.[r] <- h0 + h1
+                                if lo.[r] > 0 || hi.[r] < 0 then nz.[r] <- byteTag 1
+                            elif op = 105 then
+                                known.[r] <- byteTag 1
+                                lo.[r] <- l0 - h1
+                                hi.[r] <- h0 - l1
+                                if lo.[r] > 0 || hi.[r] < 0 then nz.[r] <- byteTag 1
+                            elif op = 121 && l1 >= 0 && l1 = h1 then
+                                known.[r] <- byteTag 1
+                                lo.[r] <- 0
+                                hi.[r] <- l1
+                            elif op = 110 && l0 >= 0 && l1 > 0 && l1 = h1 then
+                                known.[r] <- byteTag 1
+                                lo.[r] <- 0
+                                hi.[r] <- l1 - 1
+                            elif op = 130 then
+                                if l0 = h0 && l1 = h1 then
+                                    let eqv = if l0 = l1 then 1 else 0
+                                    known.[r] <- byteTag 1; lo.[r] <- eqv; hi.[r] <- eqv
+                                    if eqv <> 0 then nz.[r] <- byteTag 1
+                            elif op = 104 then
+                                if h0 < l1 || h1 < l0 then
+                                    known.[r] <- byteTag 1; lo.[r] <- 1; hi.[r] <- 1; nz.[r] <- byteTag 1
+                                elif l0 = h0 && l1 = h1 && l0 = l1 then
+                                    known.[r] <- byteTag 1; lo.[r] <- 0; hi.[r] <- 0
+                            elif op = 2 then
+                                if h0 < l1 then
+                                    known.[r] <- byteTag 1; lo.[r] <- 1; hi.[r] <- 1; nz.[r] <- byteTag 1
+                                elif l0 >= h1 then
+                                    known.[r] <- byteTag 1; lo.[r] <- 0; hi.[r] <- 0
+                            elif op = 131 then
+                                if h0 <= l1 then
+                                    known.[r] <- byteTag 1; lo.[r] <- 1; hi.[r] <- 1; nz.[r] <- byteTag 1
+                                elif l0 > h1 then
+                                    known.[r] <- byteTag 1; lo.[r] <- 0; hi.[r] <- 0
+                        elif op = 121 && kn1 = 1 && l1 >= 0 && l1 = h1 then
+                            known.[r] <- byteTag 1
+                            lo.[r] <- 0
+                            hi.[r] <- l1
+                        elif (op = 130 || op = 131) && (k0 = k1 || (cr.Con.[k0].Val = FCON_TNAME && cr.Con.[k1].Val = FCON_TNAME && cr.Num.[k0].Idx = cr.Num.[k1].Idx)) then
+                            known.[r] <- byteTag 1; lo.[r] <- 1; hi.[r] <- 1; nz.[r] <- byteTag 1
+                        elif (op = 104 || op = 2) && (k0 = k1 || (cr.Con.[k0].Val = FCON_TNAME && cr.Con.[k1].Val = FCON_TNAME && cr.Num.[k0].Idx = cr.Num.[k1].Idx)) then
+                            known.[r] <- byteTag 1; lo.[r] <- 0; hi.[r] <- 0
+        r <- r + 1
+    { Known = known; Lo = lo; Hi = hi; NonZero = nz; RealSign = rSign }
+
+// -------------------------------------------------------------------------
+// 3. Independent `FormSoA` `SitePremPool` Extraction (Closing Gate 2 Caveat!)
+//    Strictly separates Form node index space (`fkExtractFormSitePremises`)
+//    from `Form.Decl` index space (`fkExtractDeclPremises`), NEVER reading
+//    solver-pushed `ledger.SitePremPool`!
+// -------------------------------------------------------------------------
+
+/// Pure direct site-local `Form` leaf-axiom hash extractor (DivMod, Bits, Float, Match, Clause).
+let fkDirectSitePremise (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) (siteFormRow: int) : int =
+    require (f.Counts.Length = FC_COUNTS_LEN)
+    let cr = f.Core
+    let kd = f.Kid
+    let formLim = formClampLim f.Counts.[FC_FORM] cr.Con.Length
+    if siteFormRow < 1 || siteFormRow >= formLim then 0
+    else
+        let c = cr.Con.[siteFormRow].Val
+        let fs = cr.First.[siteFormRow].Idx
+        let kc = cr.Count.[siteFormRow].Idx
+        if c = FCON_TPRIM_AS && kc >= 2 && fs >= 0 && fs + kc <= kd.Node.Length then
+            let op = cr.Num.[siteFormRow].Idx - 1
+            let k0 = kd.Node.[fs].Idx
+            let k1 = kd.Node.[fs + 1].Idx
+            if k0 >= 1 && k0 < formLim && k1 >= 1 && k1 < formLim then
+                if (op = 103 || op = 1 || op = 110) && facts.Known.[k1].Val = 1 && facts.Lo.[k1] = facts.Hi.[k1] && facts.Lo.[k1] <> 0 then
+                    let b = facts.Lo.[k1]
+                    let a = if facts.Known.[k0].Val = 1 && facts.Lo.[k0] = facts.Hi.[k0] && certSafeMag facts.Lo.[k0] CERT_SAFE_FAC then facts.Lo.[k0] else b
+                    if certSafeMag a CERT_SAFE_FAC && certSafeMag b CERT_SAFE_FAC then
+                        let q = a / b
+                        let rem = a % b
+                        certMix64 (certMix64 (certMix64 CEUCLID_TRUNC_DIVMOD a) b) (certMix64 q rem)
+                    else 0
+                elif (op = 118 || op = 119) && facts.Known.[k1].Val = 1 && facts.Lo.[k1] >= 0 && facts.Hi.[k1] < 64 then
+                    certMix64 (certMix64 (certMix64 CBITS_SHIFT_SAFE 0) facts.Lo.[k1]) (certMix64 facts.Hi.[k1] (certMix64 64 0))
+                elif op = 121 && facts.Known.[k1].Val = 1 && facts.Lo.[k1] >= 0 && facts.Lo.[k1] = facts.Hi.[k1] then
+                    let m = facts.Lo.[k1]
+                    certMix64 (certMix64 (certMix64 CBITS_MASK_AND 0) m) (certMix64 0 (certMix64 m 0))
+                elif (op = 120 || op = 150 || op = 151) && facts.Known.[k0].Val = 2 && facts.Known.[k1].Val = 2 then
+                    let opK = if op = 150 then 1 elif op = 151 then 2 else 3
+                    let lA = facts.Lo.[k0]
+                    let hA = facts.Hi.[k0]
+                    let lB = facts.Lo.[k1]
+                    let hB = facts.Hi.[k1]
+                    if certSafeMag lA CERT_SAFE_FAC && certSafeMag hA CERT_SAFE_FAC &&
+                       certSafeMag lB CERT_SAFE_FAC && certSafeMag hB CERT_SAFE_FAC &&
+                       (opK <> 3 || lB > 0 || hB < 0) then
+                        certMix64 (certMix64 (certMix64 opK lA) hA) (certMix64 lB hB)
+                    else 0
+                else 0
+            else 0
+        elif c = FCON_TMATCH then
+            if siteFormRow < pm.MatchExhaustive.Length && pm.MatchExhaustive.[siteFormRow].Val = FMATCH_COMPLETE then
+                let armCnt = if kc > 1 then kc - 1 else 0
+                certMix64 (certMix64 53 armCnt) armCnt
+            else 0
+        elif c = FCON_TMAKE_AS then
+            let ck = fkClauseKindOfNode f siteFormRow
+            if ck >= 0 && kc >= 1 && fs >= 0 && fs < kd.Node.Length then
+                let bodyR = kd.Node.[fs].Idx
+                if bodyR >= 1 && bodyR < formLim && facts.Known.[bodyR].Val = 1 && facts.Lo.[bodyR] = 1 && facts.Hi.[bodyR] = 1 then
+                    certMix64 (certMix64 53 1) 1
+                else 0
+            else 0
+        else 0
+
+/// Pure width-narrowing `Form` leaf-axiom hash (`CBITS_RLAW` / `CBITS_LAW_WIDTH_FITS`) derived strictly
+/// from frozen `FormSoA` constant/interval facts.
+let fkWidthSitePremise (f: FormSoA) (facts: FormFactsSoA) (siteFormRow: int) : int =
+    require (f.Counts.Length = FC_COUNTS_LEN)
+    let cr = f.Core
+    let formLim = formClampLim f.Counts.[FC_FORM] cr.Con.Length
+    if siteFormRow < 1 || siteFormRow >= formLim || siteFormRow >= facts.Known.Length then 0
+    elif facts.Known.[siteFormRow].Val <> 1 then 0
+    else
+        let c = cr.Con.[siteFormRow].Val
+        let isIntSite =
+            if c = FCON_TCONST || c = FCON_QCONST then
+                let ci = cr.Num.[siteFormRow].Idx - 1
+                ci >= 0 && ci < f.Counts.[FC_CONST] && ci < f.ConstTbl.Kind.Length && f.ConstTbl.Kind.[ci].Val = FCONST_INT
+            elif c = FCON_TPRIM_AS then true
+            else false
+        if not isIntSite then 0
+        else
+            let loV = facts.Lo.[siteFormRow]
+            let hiV = facts.Hi.[siteFormRow]
+            if loV >= -2147483648 && hiV >= loV && hiV <= 4294967295 then
+                let pw = widthByteFromIntRange loV hiV WOVF_CHECKED
+                let wb = fkNarrowIntWidthBits pw
+                if wb > 0 then
+                    let isSigned = if pw.Signed then 1 else 0
+                    certMix64 (certMix64 (certMix64 CBITS_RLAW CBITS_LAW_WIDTH_FITS) isSigned) (certMix64 wb (certMix64 loV hiV))
+                else 0
+            else 0
+
+/// Pure Baker `Form.Decl` leaf-axiom hash extractor (Measure/Dimension/Axis/Basis/Frame/Algebra).
+/// Operates STRICTLY in `Form.Decl` index space (`0 .. FC_DECL - 1`).
+let fkDeclSitePremise (f: FormSoA) (declRow: int) : int =
+    require (f.Counts.Length = FC_COUNTS_LEN)
+    let dc = f.Decl
+    let dLim = formClampLim f.Counts.[FC_DECL] dc.Shape.Length
+    if declRow < 0 || declRow >= dLim then 0
+    else
+        let sh = dc.Shape.[declRow].Val
+        if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION then
+            certMix64 (certMix64 801 1) 0
+        elif sh = FDECL_NAME_AXIS then
+            let extV = let pc = dc.ParamCnt.[declRow].Idx in if pc >= 1 && pc <= CERT_SAFE_FAC then pc else 1
+            certMix64 (certMix64 1001 (declRow + 1)) extV
+        elif sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME then
+            certMix64 (certMix64 1101 (declRow + 1)) (declRow + 1)
+        elif sh = FDECL_NAME_ALGEBRA then
+            let p = let pc = dc.ParamCnt.[declRow].Idx in if pc >= 1 && pc <= 6 then pc else 3
+            certMix64 (certMix64 (certMix64 1201 p) 0) 0
+        else 0
+
+/// Extract Baker `Form.Decl` premises strictly from `f.Decl.[declRow]` (never mixing Form node indices!).
+let fkExtractDeclPremises (f: FormSoA) (declRow: int) (outPrems: int array) : int =
+    require (f.Counts.Length = FC_COUNTS_LEN && outPrems.Length >= 4)
+    ensure fun r -> 0 <= r && r <= outPrems.Length
+    let hDecl = fkDeclSitePremise f declRow
+    if hDecl <> 0 then
+        outPrems.[0] <- hDecl
+        1
+    else 0
+
+/// Extract canonical leaf-axiom hashes for a `Form` expression/pattern site `siteFormRow` strictly from
+/// frozen `FormSoA` (its own constant/operand facts, width-narrowing law, Maranget exhaustiveness, and
+/// enclosing lexical scope clauses/guards along `DomParent` — NEVER mixing `Form.Decl` index space!).
+let fkExtractFormSitePremises (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) (siteFormRow: int) (outPrems: int array) : int =
+    require (f.Counts.Length = FC_COUNTS_LEN && outPrems.Length >= 8 && outPrems.Length <= 65536)
+    ensure fun r -> 0 <= r && r <= outPrems.Length
+    let cr = f.Core
+    let kd = f.Kid
+    let formLim = formClampLim f.Counts.[FC_FORM] cr.Con.Length
+    let mutable cnt = 0
+    // (a) Direct site-local `Form` fact
+    let hDirect = fkDirectSitePremise f pm facts siteFormRow
+    if hDirect <> 0 && cnt < outPrems.Length then
+        outPrems.[cnt] <- hDirect
+        cnt <- cnt + 1
+    // (b) Site-local width-narrowing law (`CBITS_LAW_WIDTH_FITS`)
+    let hWidth = fkWidthSitePremise f facts siteFormRow
+    if hWidth <> 0 && cnt < outPrems.Length then
+        outPrems.[cnt] <- hWidth
+        cnt <- cnt + 1
+    // (c) Walk strictly UP `pm.DomParent` extracting enclosing lexical `require`/`invariant`/`prove` & branch premises
+    let mutable cur = if siteFormRow >= 1 && siteFormRow < formLim then siteFormRow else -1
+    let mutable hops = 0
+    let maxHops = 64
+    while cur >= 1 && cur < formLim && cur < pm.DomParent.Length && hops < maxHops && cnt < outPrems.Length do
+        invariant (0 <= hops && hops <= maxHops && 0 <= cnt && cnt <= outPrems.Length)
+        decreases (maxHops - hops)
+        let par = pm.DomParent.[cur].Idx
+        let mutable h1 = 0
+        let mutable h2 = 0
+        if par >= 1 && par < formLim && par <> cur then
+            let pc = cr.Con.[par].Val
+            let pfs = cr.First.[par].Idx
+            let pkc = cr.Count.[par].Idx
+            if pc = FCON_TLET_IN_AS && pkc >= 3 && pfs >= 0 && pfs + 2 < kd.Node.Length then
+                let rhsR = kd.Node.[pfs + 1].Idx
+                let bodyR = kd.Node.[pfs + 2].Idx
+                if bodyR = cur then
+                    let clK = fkClauseKindOfNode f rhsR
+                    if clK = FCLAUSE_REQUIRE || clK = FCLAUSE_INVARIANT || clK = FCLAUSE_PROVE || clK = FCLAUSE_CHECK then
+                        let clFs = cr.First.[rhsR].Idx
+                        if cr.Count.[rhsR].Idx >= 1 && clFs >= 0 && clFs < kd.Node.Length then
+                            let condR = kd.Node.[clFs].Idx
+                            if condR >= 1 && condR < formLim then
+                                h1 <- fkFormPremHash 7301 par condR clK
+                                if cr.Con.[condR].Val = FCON_TPRIM_AS && cr.Count.[condR].Idx >= 2 then
+                                    let cfs = cr.First.[condR].Idx
+                                    if cfs >= 0 && cfs + 1 < kd.Node.Length then
+                                        let lhsC = kd.Node.[cfs].Idx
+                                        let rhsC = kd.Node.[cfs + 1].Idx
+                                        if lhsC >= 1 && lhsC < formLim && rhsC >= 1 && rhsC < formLim then
+                                            h2 <- fkFormPremHash 7302 (cr.Num.[condR].Idx - 1) lhsC rhsC
+            elif pc = FCON_ARM && pkc >= 3 && pfs >= 0 && pfs + 2 < kd.Node.Length then
+                let guardR = kd.Node.[pfs + 1].Idx
+                let armBody = kd.Node.[pfs + 2].Idx
+                if armBody = cur && guardR >= 1 && guardR < formLim then
+                    h1 <- fkFormPremHash 7303 par guardR 1
+            cur <- par
+        else
+            cur <- -1
+        if h1 <> 0 && cnt < outPrems.Length then
+            outPrems.[cnt] <- h1
+            cnt <- cnt + 1
+        if h2 <> 0 && cnt < outPrems.Length then
+            outPrems.[cnt] <- h2
+            cnt <- cnt + 1
+        hops <- hops + 1
+    cnt
+
+/// Trusted independent `FormSoA` premise verification (closes Gate 2's honest caveat!).
+/// Extracts `formPrems` STRICTLY from frozen `FormSoA` (NEVER reading solver-pushed `SitePremPool`)
+/// and verifies certificate `cIdx` via `certVerifyBoundOne`.
+/// Any fabricated or tampered solver premise absent from frozen `FormSoA` returns `CERT_VERDICT_REJECTED`.
+let fkVerifyCertWithFormPremises
+    (f: FormSoA) (pm: FormPreMonoSoA) (cb: CertBufSoA) (cIdx: int)
+    (expectNeedId: int) (siteFormRow: int) (expectGoalHash: int) : int =
+    require (f.Counts.Length = FC_COUNTS_LEN)
+    ensure fun r -> r = CERT_VERDICT_ACCEPTED || r = CERT_VERDICT_REJECTED || r = CERT_VERDICT_NOT_YET
+    if cIdx < 0 || cIdx >= cb.Hdr.[CH_CERT_CNT] || cIdx >= cb.CertPremiseHash.Length then
+        CERT_VERDICT_REJECTED
+    else
+        let facts = fkComputeFormFacts f
+        let formPrems : int array = Array.zeroCreate 128
+        let fpCnt = fkExtractFormSitePremises f pm facts siteFormRow formPrems
+        if fpCnt <= 0 then
+            CERT_VERDICT_REJECTED
+        else
+            let premH = cb.CertPremiseHash.[cIdx]
+            certVerifyBoundOne cb cb.Scratch cIdx expectNeedId siteFormRow premH expectGoalHash formPrems 0 fpCnt
+
+// -------------------------------------------------------------------------
+// 4. Stage 2: Real `elaborate` -> Bound `EmittedSoA` (with Exact `argCap`,
+//    Format-Selected 0-ULP IEEE `f64` Realization, `EFLAG_IS_CLAUSE`,
+//    Bound `ProvenCertIdx`/`CheckCertIdx`, & `emittedVerifyFull`)
+// -------------------------------------------------------------------------
+
+let fkLowerFormRangeToEmitted
+    (f: FormSoA) (facts: FormFactsSoA) (cb: CertBufSoA)
+    (formWidthCert: NodeIndex array) (formCheckCert: NodeIndex array)
+    (startRow: int) (endRow: int) (realOut: int array) (boundOut: int array) (errOut: int array) : EmittedSoA =
+    require (f.Counts.Length = FC_COUNTS_LEN && startRow >= 1 && endRow >= startRow && realOut.Length >= 1 && boundOut.Length >= 2 && errOut.Length >= 1)
+    let cr = f.Core
+    let kd = f.Kid
+    let co = f.ConstTbl
+    let formLim = formClampLim f.Counts.[FC_FORM] cr.Con.Length
+    let lim = if endRow <= formLim then endRow else formLim
+    let span = if lim > startRow then lim - startRow else 1
+    let rowCap = if span < 1 then 1 elif span <= 262144 then span else 262144
+    // Compute exact intra-chunk `argCap` so children are NEVER silently dropped!
+    let mutable exactArgs = 0
+    if startRow <= lim then
+        let mutable sr = startRow
+        while sr < lim && sr - startRow < rowCap do
+            invariant (startRow <= sr && sr <= lim && 0 <= exactArgs)
+            decreases (lim - sr)
+            let kfs0 = cr.First.[sr].Idx
+            let kkc0 = cr.Count.[sr].Idx
+            if kkc0 > 0 && kfs0 >= 0 && kfs0 + kkc0 <= kd.Node.Length then
+                let mutable ki0 = 0
+                while ki0 < kkc0 do
+                    invariant (0 <= ki0 && ki0 <= kkc0 && 0 <= exactArgs)
+                    decreases (kkc0 - ki0)
+                    let kn0 = kd.Node.[kfs0 + ki0].Idx
+                    if kn0 >= startRow && kn0 < sr && exactArgs < 8388608 then
+                        exactArgs <- exactArgs + 1
+                    ki0 <- ki0 + 1
+            sr <- sr + 1
+    let argCap = if exactArgs < 1 then 1 elif exactArgs <= 8388608 then exactArgs else 8388608
+    let em = emittedSoaCreate rowCap argCap
+    let rowMap : NodeIndex array = Array.create rowCap (nodeIndex (-1))
+    let wI64 = widthByteMake true WCLASS_I64 WOVF_CHECKED true
+    let wF64 = widthByteMake true WCLASS_F64 WOVF_CHECKED true
+    let wBool = widthByteMake false WCLASS_I1 WOVF_CHECKED true
+    let wVoid = widthByteMake false WCLASS_VOID WOVF_CHECKED true
+    let cLim = formClampLim f.Counts.[FC_CONST] co.Kind.Length
+    let mutable realCnt = 0
+    let mutable boundW = 0
+    let mutable boundCh = 0
+    if startRow <= lim then
+        let mutable r = startRow
+        while r < lim && r - startRow < rowCap do
+            invariant (startRow <= r && r <= lim)
+            decreases (lim - r)
+            let con = cr.Con.[r].Val
+            let flByte = cr.Flags.[r].Val
+            let clKind = fkClauseKindOfNode f r
+            let isClause = clKind >= 0
+            let isCheckClause = clKind = FCLAUSE_CHECK
+            let ek =
+                if isCheckClause then EKIND_CHECK
+                elif con = FCON_TCONST || con = FCON_QCONST then EKIND_CONST
+                elif con = FCON_TPRIM_AS then EKIND_PRIM
+                elif con = FCON_TAPP_AS then EKIND_APP
+                elif con = FCON_TMATCH then EKIND_MATCH
+                elif con = FCON_TFIELD_AS then EKIND_FIELD
+                elif con = FCON_TSET_AS then EKIND_SET_FIELD
+                elif con = FCON_TASSIGN then EKIND_ASSIGN
+                elif con = FCON_TNAME then EKIND_NAME
+                elif con = FCON_TFN || con = FCON_FUN then EKIND_LAM
+                elif con = FCON_TLET_IN_AS || con = FCON_TMANY_IN_AS then EKIND_LET
+                elif con = FCON_TREC_IN then EKIND_REC
+                elif con = FCON_TMAKE_AS then EKIND_CON
+                elif con = FCON_TSEQ then EKIND_SEQ
+                elif con = FCON_TMUT_IN then EKIND_MUT
+                elif con = FCON_TCOPY then EKIND_COPY
+                elif con = FCON_TEMIT then EKIND_EMIT
+                else EKIND_CONST
+            let mutable eFlags = 0
+            if formFlagsStated flByte = FSTATED_TRUE then eFlags <- eFlags ||| EFLAG_EAGER
+            if con = FCON_TMUT_IN || con = FCON_TASSIGN || con = FCON_TSET_AS then eFlags <- eFlags ||| EFLAG_MUT
+            if con = FCON_TPRIM_AS then eFlags <- eFlags ||| EFLAG_PARTIAL_OP
+            if isCheckClause then eFlags <- eFlags ||| EFLAG_CHECK_SITE
+            if isClause then eFlags <- eFlags ||| EFLAG_IS_CLAUSE
+            let aStart = em.Counts.[EC_ARG_TOP]
+            let mutable aCnt = 0
+            let kfs = cr.First.[r].Idx
+            let kkc = cr.Count.[r].Idx
+            if kkc > 0 && kfs >= 0 && kfs + kkc <= kd.Node.Length then
+                let mutable ki = 0
+                while ki < kkc do
+                    invariant (0 <= ki && ki <= kkc && 0 <= aCnt && aCnt <= ki)
+                    decreases (kkc - ki)
+                    let kn = kd.Node.[kfs + ki].Idx
+                    if kn >= startRow && kn < r then
+                        let rel = kn - startRow
+                        if rel >= 0 && rel < rowMap.Length then
+                            let chEm = rowMap.[rel].Idx
+                            if chEm >= 0 then
+                                let pushed = emittedAppendArg em chEm
+                                if pushed >= 0 then aCnt <- aCnt + 1
+                    ki <- ki + 1
+            let wCertIdx = if r < formWidthCert.Length then formWidthCert.[r].Idx else -1
+            let chCertIdx = if isCheckClause && r < formCheckCert.Length then formCheckCert.[r].Idx else -1
+            let mutable provenW = wI64
+            let mutable emittedW = wI64
+            let mutable realBits = 0
+            let mutable isRealConst = false
+            if con = FCON_TCONST || con = FCON_QCONST then
+                let ci = cr.Num.[r].Idx - 1
+                if ci >= 0 && ci < cLim then
+                    let ck = co.Kind.[ci].Val
+                    if ck = FCONST_INT then
+                        let v0 = co.Val0.[ci]
+                        if v0 >= -2147483648 && v0 <= 4294967295 then
+                            provenW <- widthByteFromIntRange v0 v0 WOVF_CHECKED
+                            emittedW <- if wCertIdx >= 0 && fkNarrowIntWidthBits provenW > 0 then provenW else wI64
+                    elif ck = FCONST_REAL then
+                        provenW <- wF64
+                        emittedW <- wF64
+                        realBits <- formRealConstToIeee64Bits f ci
+                        isRealConst <- true
+                    elif ck = FCONST_BOOL then
+                        provenW <- wBool
+                        emittedW <- wBool
+                    elif ck = FCONST_UNIT then
+                        provenW <- wVoid
+                        emittedW <- wVoid
+            elif r < facts.Known.Length && facts.Known.[r].Val = 1 && facts.Lo.[r] >= -2147483648 && facts.Hi.[r] >= facts.Lo.[r] && facts.Hi.[r] <= 4294967295 then
+                provenW <- widthByteFromIntRange facts.Lo.[r] facts.Hi.[r] WOVF_CHECKED
+                emittedW <- if wCertIdx >= 0 && fkNarrowIntWidthBits provenW > 0 then provenW else wI64
+            let elideChk = isCheckClause && chCertIdx >= 0
+            let tyId = cr.Ty.[r].Idx
+            let safeAStart = if aCnt = 0 then 0 elif aStart >= 0 then aStart else 0
+            let emRow = emittedAppendNode em ek (eFlags &&& 65535) r 0 tyId safeAStart aCnt emittedW provenW elideChk elideChk
+            if emRow >= 0 then
+                let relSelf = r - startRow
+                if relSelf >= 0 && relSelf < rowMap.Length then rowMap.[relSelf] <- nodeIndex emRow
+                if wCertIdx >= 0 || chCertIdx >= 0 then
+                    emittedBindCerts em emRow wCertIdx chCertIdx
+                    if wCertIdx >= 0 && fkNarrowIntWidthBits emittedW > 0 then boundW <- boundW + 1
+                    if elideChk then boundCh <- boundCh + 1
+                if isRealConst then
+                    let recIdx = emittedRecordRealConst em emRow CREAL_FMT_IEEE64 realBits
+                    if recIdx >= 0 then realCnt <- realCnt + 1
+            r <- r + 1
+    realOut.[0] <- realCnt
+    boundOut.[0] <- boundW
+    boundOut.[1] <- boundCh
+    let errRow : int array = Array.create 1 (-1)
+    errOut.[0] <- emittedVerifyFull em f cb errRow
+    em
+
+// -------------------------------------------------------------------------
+// 5. Stage 3: `DemandHoudiniSoA` + `VersionCheck.form_ok` `form_hint` Emission
+// -------------------------------------------------------------------------
+
+/// Record a `VersionCheck.form_ok` `form_hint` (`adds`, `vars`, `free`, `steps`) into `dh`
+/// and immediately validate it unconditionally fail-closed via `formVerifyVersionHint`.
+let fkRecordAndVerifyFormHint
+    (dh: DemandHoudiniSoA) (loopRow: int)
+    (adds: int array) (aCnt: int) (vars: int array) (vCnt: int) (freeV: int array) (fCnt: int) (steps: int) : int =
+    require (aCnt >= 0 && aCnt <= adds.Length && vCnt >= 0 && vCnt <= vars.Length && fCnt >= 0 && fCnt <= freeV.Length)
+    ensure fun r -> r = FORM_HINT_OK || r = FORM_HINT_REJECTED
+    let hi = dh.Counts.[DH_HINT_CNT]
+    let pTop = dh.Counts.[DH_POOL_TOP]
+    if hi < 0 || hi >= dh.HintLoopRow.Length || pTop < 0 || pTop + aCnt + vCnt + fCnt > dh.HintPool.Length then
+        dh.Counts.[DH_OVERFLOW] <- 1
+        dh.Counts.[DH_REJECTED_HINTS] <- dh.Counts.[DH_REJECTED_HINTS] + 1
+        FORM_HINT_REJECTED
+    else
+        let aStart = pTop
+        let vStart = aStart + aCnt
+        let fStart = vStart + vCnt
+        let mutable i = 0
+        while i < aCnt do
+            invariant (0 <= i && i <= aCnt)
+            decreases (aCnt - i)
+            if aStart + i >= 0 && aStart + i < dh.HintPool.Length then
+                dh.HintPool.[aStart + i] <- nodeIndex adds.[i]
+            i <- i + 1
+        i <- 0
+        while i < vCnt do
+            invariant (0 <= i && i <= vCnt)
+            decreases (vCnt - i)
+            if vStart + i >= 0 && vStart + i < dh.HintPool.Length then
+                dh.HintPool.[vStart + i] <- nodeIndex vars.[i]
+            i <- i + 1
+        i <- 0
+        while i < fCnt do
+            invariant (0 <= i && i <= fCnt)
+            decreases (fCnt - i)
+            if fStart + i >= 0 && fStart + i < dh.HintPool.Length then
+                dh.HintPool.[fStart + i] <- nodeIndex freeV.[i]
+            i <- i + 1
+        dh.Counts.[DH_POOL_TOP] <- fStart + fCnt
+        dh.HintLoopRow.[hi] <- nodeIndex loopRow
+        dh.HintAddsStart.[hi] <- nodeIndex aStart
+        dh.HintAddsCnt.[hi] <- nodeIndex aCnt
+        dh.HintVarsStart.[hi] <- nodeIndex vStart
+        dh.HintVarsCnt.[hi] <- nodeIndex vCnt
+        dh.HintFreeStart.[hi] <- nodeIndex fStart
+        dh.HintFreeCnt.[hi] <- nodeIndex fCnt
+        dh.HintSteps.[hi] <- nodeIndex steps
+        dh.Counts.[DH_HINT_CNT] <- hi + 1
+        let v = formVerifyVersionHint dh hi
+        if v = FORM_HINT_OK then dh.Counts.[DH_VALID_HINTS] <- dh.Counts.[DH_VALID_HINTS] + 1
+        else dh.Counts.[DH_REJECTED_HINTS] <- dh.Counts.[DH_REJECTED_HINTS] + 1
+        v
+
+let fkArrayContains (arr: int array) (len: int) (v: int) : bool =
+    require (0 <= len && len <= arr.Length)
+    let mutable found = false
+    let mutable i = 0
+    while i < len && not found do
+        invariant (0 <= i && i <= len)
+        decreases (len - i)
+        if arr.[i] = v then found <- true
+        i <- i + 1
+    found
+
+/// Stage 3: Run backward def-use `DemandVars` (`WorkBitset64` with P7 dedup) + local SCC Houdini
+/// loop candidate extraction over frozen `FormSoA` + `FormPreMonoSoA`:
+/// walks each loop's actual subtree to extract mutated variables (`vars`/`adds` + `DemandHoudini` candidates)
+/// and read-only free variables (`free`, disjoint from `adds`), emitting verified `VersionCheck.form_ok` `form_hint`s.
+let fkRunDemandHoudini (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) : DemandHoudiniSoA =
+    require (f.Counts.Length = FC_COUNTS_LEN)
+    let cr = f.Core
+    let kd = f.Kid
+    let lf = f.LaterForm
+    let formLim = formClampLim f.Counts.[FC_FORM] cr.Con.Length
+    let bitCap = if formLim < 64 then 64 elif formLim <= 4194304 then formLim else 4194304
+    let mutable loopCnt = 0
+    if formLim >= 2 then
+        let mutable lr = 1
+        while lr < formLim do
+            invariant (1 <= lr && lr <= formLim && 0 <= loopCnt && loopCnt <= lr)
+            decreases (formLim - lr)
+            let lc = cr.Con.[lr].Val
+            if lc = FCON_TREC_IN then loopCnt <- loopCnt + 1
+            elif lc = FCON_TLATER then
+                let li = cr.Num.[lr].Idx - 1
+                if li >= 0 && li < f.Counts.[FC_LATER_FORM] && li < lf.Kind.Length &&
+                   (lf.Kind.[li].Val = FLATER_WHILE || lf.Kind.[li].Val = FLATER_FOR_RANGE || lf.Kind.[li].Val = FLATER_FOR_STEPS) then
+                    loopCnt <- loopCnt + 1
+            lr <- lr + 1
+    let hintCap = if loopCnt < 64 then 64 elif loopCnt <= 262144 then loopCnt else 262144
+    let dh = demandHoudiniCreate hintCap bitCap
+    // 1. Backward def-use scan marking variables read/assigned into `DemandVars` (P7 dedup!)
+    let mutable demandCnt = 0
+    if formLim >= 2 then
+        let mutable r = formLim - 1
+        while r >= 1 do
+            invariant (0 <= r && r < formLim)
+            decreases r
+            let c = cr.Con.[r].Val
+            if c = FCON_TNAME || c = FCON_TASSIGN then
+                let vRow = cr.Num.[r].Idx
+                if vRow >= 1 && vRow < bitCap then
+                    if not (wbGet dh.DemandVars vRow) then
+                        wbSet dh.DemandVars vRow
+                        demandCnt <- demandCnt + 1
+            r <- r - 1
+        dh.Counts.[DH_DEMAND_CNT] <- demandCnt
+        let addsTmp : int array = Array.zeroCreate 8
+        let varsTmp : int array = Array.zeroCreate 8
+        let freeTmp : int array = Array.zeroCreate 8
+        let wStk : int array = Array.zeroCreate 128
+        r <- 1
+        while r < formLim && dh.Counts.[DH_HINT_CNT] < hintCap do
+            invariant (1 <= r && r <= formLim)
+            decreases (formLim - r)
+            let c = cr.Con.[r].Val
+            let isLoopNode =
+                if c = FCON_TREC_IN then true
+                elif c = FCON_TLATER then
+                    let li = cr.Num.[r].Idx - 1
+                    li >= 0 && li < f.Counts.[FC_LATER_FORM] && li < lf.Kind.Length &&
+                    (lf.Kind.[li].Val = FLATER_WHILE || lf.Kind.[li].Val = FLATER_FOR_RANGE || lf.Kind.[li].Val = FLATER_FOR_STEPS)
+                else false
+            if isLoopNode then
+                // Subtree walk over loop kids to collect real mutated `DemandVars` and read-only `free` variables
+                let mutable aCnt = 0
+                let mutable vCnt = 0
+                let mutable fCnt = 0
+                let mutable wTop = 0
+                let mutable visited = 0
+                wStk.[0] <- r
+                wTop <- 1
+                while wTop > 0 && visited < 128 do
+                    invariant (0 <= wTop && wTop <= 128 && 0 <= visited && visited <= 128 && 0 <= aCnt && aCnt <= 8 && 0 <= vCnt && vCnt <= 8 && 0 <= fCnt && fCnt <= 8)
+                    decreases (128 - visited)
+                    wTop <- wTop - 1
+                    visited <- visited + 1
+                    let cur = wStk.[wTop]
+                    if cur >= 1 && cur < formLim then
+                        let cc = cr.Con.[cur].Val
+                        if cc = FCON_TASSIGN then
+                            let vRow = cr.Num.[cur].Idx
+                            if vRow >= 1 && vRow < formLim then
+                                let freshV = formLim + vRow
+                                if not (fkArrayContains addsTmp aCnt freshV) && aCnt < 6 && vCnt < 6 then
+                                    addsTmp.[aCnt] <- freshV
+                                    aCnt <- aCnt + 1
+                                    varsTmp.[vCnt] <- freshV
+                                    vCnt <- vCnt + 1
+                                    if vRow < bitCap && wbGet dh.DemandVars vRow then
+                                        let loV = if vRow < facts.Lo.Length && facts.Known.[vRow].Val = 1 then facts.Lo.[vRow] else 0
+                                        let hiV = if vRow < facts.Hi.Length && facts.Known.[vRow].Val = 1 then facts.Hi.[vRow] else CERT_SAFE_FAC
+                                        let _ = demandHoudiniAddCand dh r vRow HCAND_NONNEG loV hiV
+                                        ()
+                        elif cc = FCON_TNAME then
+                            let vRow = cr.Num.[cur].Idx
+                            if vRow >= 1 && vRow < formLim && fCnt < 6 then
+                                if not (fkArrayContains freeTmp fCnt vRow) then
+                                    freeTmp.[fCnt] <- vRow
+                                    fCnt <- fCnt + 1
+                        let cfs = cr.First.[cur].Idx
+                        let ckc = cr.Count.[cur].Idx
+                        if ckc > 0 && cfs >= 0 && cfs + ckc <= kd.Node.Length then
+                            let mutable ki = 0
+                            while ki < ckc && wTop < 128 do
+                                invariant (0 <= ki && ki <= ckc && 0 <= wTop && wTop <= 128)
+                                decreases (ckc - ki)
+                                let kn = kd.Node.[cfs + ki].Idx
+                                if kn >= 1 && kn < cur then
+                                    wStk.[wTop] <- kn
+                                    wTop <- wTop + 1
+                                ki <- ki + 1
+                // Always provide fresh loop continuation binder(s) strictly above `formLim` (disjoint from `freeTmp`!)
+                if aCnt = 0 then
+                    let freshBase = formLim + r * 2 + 1
+                    addsTmp.[0] <- freshBase
+                    addsTmp.[1] <- freshBase + 1
+                    varsTmp.[0] <- freshBase
+                    aCnt <- 2
+                    vCnt <- 1
+                let stepEst = 3 * (if visited > 0 then visited else 1) + 20
+                let _ = fkRecordAndVerifyFormHint dh r addsTmp aCnt varsTmp vCnt freeTmp fCnt stepEst
+                ()
+            r <- r + 1
+    dh
+
+// -------------------------------------------------------------------------
+// 6. Stage 5-11: Full `Form -> kernel_whole` Driver & Shadow Diff
+// -------------------------------------------------------------------------
+
+/// Execute the real `Form -> kernel_whole` pipeline (Stages 0-11) over frozen `FormSoA`:
+///   - Stage 0-1: `formVerifyStructure` + `FormPreMonoSoA` (`KernelGuard` N!, Maranget, CSR, DomParent, Tarjan SCC)
+///   - Stage 3: `DemandHoudiniSoA` with real loop-subtree `DemandVars` & `VersionCheck.form_ok` `form_hint`s
+///   - Stage 5-7: `FormNeeds` & `FormFacts`, sound micro-tick `RealRange`, Form-grounded canonical discharges +
+///     width-narrowing `CBITS_LAW_WIDTH_FITS` certs verified via independent `FormSoA` premises (strictly isolated
+///     from `Form.Decl` premises!), constant refutations, and legacy shadow reconciliation
+///   - Stage 2 & 8: Real `elaborate` -> bound `EmittedSoA` (`ProvenCertIdx`/`CheckCertIdx` audited via
+///     `emittedVerifyFull` against `formLedger.Buf`), `MonoSummarySoA`, and cross-chunk purity propagation
+///   - Stage 9-11: Value-cycle guard, non-vacuity, final `YES`/`NO`/`BROKEN` verdict.
+let fkRunWholeKernel
+    (f: FormSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
+    (ledger: LiveCertLedger) (outStats: int array) : FormKernelResult =
+    require (f.Counts.Length = FC_COUNTS_LEN && f.TargetInfo.Length = FT_TARGET_LEN && f.FrontChecksMask.Length = 1 && f.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 && outStats.Length >= 16)
+    // Stage 0-1: Structural `Unanswered` 0-is-`Broken`, 23/23 `FrontChecks`, `FormPreMonoSoA`
+    let verErrRow : int array = Array.create 1 (-1)
+    let st01Code = formVerifyStructure f verErrRow
+    let pm = formPreMonoCompute f
+    let facts = fkComputeFormFacts f
+
+    // Stage 3: Local SCC `DemandHoudiniSoA` + `VersionCheck.form_ok` `form_hint`s
+    let dh = fkRunDemandHoudini f pm facts
+
+    // Stage 5-7: Form-computed `Needs` + independent `FormSoA`-premise-verified canonical discharges & width certs
+    let cr = f.Core
+    let kd = f.Kid
+    let fCnt = formClampLim f.Counts.[FC_FORM] cr.Con.Length
+    let totalFormRows = if fCnt <= 1 then 0 else fCnt - 1
+    let formWidthCert : NodeIndex array = Array.create (if fCnt > 0 then fCnt else 1) (nodeIndex (-1))
+    let formCheckCert : NodeIndex array = Array.create (if fCnt > 0 then fCnt else 1) (nodeIndex (-1))
+    let formLedger = liveCertLedgerCreate 64 64
+    formLedger.Enabled.[0] <- 1
+    let premOut : int array = Array.zeroCreate 3
+    let formPrems : int array = Array.zeroCreate 128
+    let mutable formNeeds = 0
+    let mutable formDischarged = 0
+    let mutable formPremVerified = 0
+    let mutable formDeclVerified = 0
+    let mutable formMatchVerified = 0
+    let mutable formDivVerified = 0
+    let mutable formBitsVerified = 0
+    let mutable formClauseVerified = 0
+    let mutable formRealVerified = 0
+    let mutable vacuousRequires = 0
+    let mutable formRefusals = 0
+
+    if fCnt >= 2 then
+        let mutable r = 1
+        while r < fCnt do
+            invariant (1 <= r && r <= fCnt)
+            decreases (fCnt - r)
+            let c = cr.Con.[r].Val
+            let fs = cr.First.[r].Idx
+            let kc = cr.Count.[r].Idx
+            if c = FCON_TPRIM_AS && kc >= 1 && fs >= 0 && fs + kc <= kd.Node.Length then
+                let op = cr.Num.[r].Idx - 1
+                if (op = 103 || op = 1 || op = 110) && kc >= 2 then
+                    formNeeds <- formNeeds + 1
+                    let k0 = kd.Node.[fs].Idx
+                    let k1 = kd.Node.[fs + 1].Idx
+                    if k0 >= 1 && k0 < fCnt && k1 >= 1 && k1 < fCnt && facts.Known.[k1].Val = 1 then
+                        if facts.Lo.[k1] = 0 && facts.Hi.[k1] = 0 then
+                            formRefusals <- formRefusals + 1
+                        elif facts.Lo.[k1] = facts.Hi.[k1] && facts.Lo.[k1] <> 0 then
+                            let b = facts.Lo.[k1]
+                            let a = if facts.Known.[k0].Val = 1 && facts.Lo.[k0] = facts.Hi.[k0] && certSafeMag facts.Lo.[k0] CERT_SAFE_FAC then facts.Lo.[k0] else b
+                            if certSafeMag a CERT_SAFE_FAC && certSafeMag b CERT_SAFE_FAC then
+                                let q = a / b
+                                let rem = a % b
+                                let goalH = certComputeGoalHash CGOAL_OBLIGATION formNeeds r (int ObligationKind.DivNonZero) 0
+                                let cIdx = pkEmitBoundEuclidDivMod formLedger formNeeds r 0 CGOAL_OBLIGATION goalH CEUCLID_TRUNC_DIVMOD a b q rem premOut
+                                if cIdx >= 0 then
+                                    let fpCnt = fkExtractFormSitePremises f pm facts r formPrems
+                                    if fpCnt > 0 && certVerifyBoundOne formLedger.Buf formLedger.Buf.Scratch cIdx formNeeds r premOut.[0] goalH formPrems 0 fpCnt = CERT_VERDICT_ACCEPTED then
+                                        formDischarged <- formDischarged + 1
+                                        formPremVerified <- formPremVerified + 1
+                                        formDivVerified <- formDivVerified + 1
+                elif (op = 118 || op = 119) && kc >= 2 then
+                    formNeeds <- formNeeds + 1
+                    let k1 = kd.Node.[fs + 1].Idx
+                    if k1 >= 1 && k1 < fCnt && facts.Known.[k1].Val = 1 then
+                        if facts.Hi.[k1] < 0 || facts.Lo.[k1] >= 64 then
+                            formRefusals <- formRefusals + 1
+                        elif facts.Lo.[k1] >= 0 && facts.Hi.[k1] < 64 then
+                            let goalH = certComputeGoalHash CGOAL_OBLIGATION formNeeds r (int ObligationKind.BitwiseBounds) 0
+                            let cIdx = pkEmitBoundBits formLedger formNeeds r 0 CGOAL_OBLIGATION goalH CBITS_SHIFT_SAFE 0 facts.Lo.[k1] facts.Hi.[k1] 64 0 premOut
+                            if cIdx >= 0 then
+                                let fpCnt = fkExtractFormSitePremises f pm facts r formPrems
+                                if fpCnt > 0 && certVerifyBoundOne formLedger.Buf formLedger.Buf.Scratch cIdx formNeeds r premOut.[0] goalH formPrems 0 fpCnt = CERT_VERDICT_ACCEPTED then
+                                    formDischarged <- formDischarged + 1
+                                    formPremVerified <- formPremVerified + 1
+                                    formBitsVerified <- formBitsVerified + 1
+                elif op = 120 && kc >= 2 then
+                    formNeeds <- formNeeds + 1
+                    let k0 = kd.Node.[fs].Idx
+                    let k1 = kd.Node.[fs + 1].Idx
+                    if k0 >= 1 && k0 < fCnt && k1 >= 1 && k1 < fCnt && facts.Known.[k0].Val = 2 && facts.Known.[k1].Val = 2 then
+                        let lA = facts.Lo.[k0]
+                        let hA = facts.Hi.[k0]
+                        let lB = facts.Lo.[k1]
+                        let hB = facts.Hi.[k1]
+                        if lA <= hA && lB <= hB && (lB > 0 || hB < 0) &&
+                           certSafeMag lA CERT_SAFE_FAC && certSafeMag hA CERT_SAFE_FAC &&
+                           certSafeMag lB CERT_SAFE_FAC && certSafeMag hB CERT_SAFE_FAC then
+                            let f00 = certFloorDivAny lA lB
+                            let f01 = certFloorDivAny lA hB
+                            let f10 = certFloorDivAny hA lB
+                            let f11 = certFloorDivAny hA hB
+                            let qMinA = if f00 <= f01 then f00 else f01
+                            let qMinB = if f10 <= f11 then f10 else f11
+                            let qMin = if qMinA <= qMinB then qMinA else qMinB
+                            let c00 = certCeilDivAny lA lB
+                            let c01 = certCeilDivAny lA hB
+                            let c10 = certCeilDivAny hA lB
+                            let c11 = certCeilDivAny hA hB
+                            let qMaxA = if c00 >= c01 then c00 else c01
+                            let qMaxB = if c10 >= c11 then c10 else c11
+                            let qMax = if qMaxA >= qMaxB then qMaxA else qMaxB
+                            let minUlp = certFloatMinUlp lA hA lB hB
+                            let loR = qMin - minUlp
+                            let hiR = qMax + minUlp
+                            if certSafeMag loR CERT_SAFE_ACC && certSafeMag hiR CERT_SAFE_ACC then
+                                let goalH = certComputeGoalHash CGOAL_OBLIGATION formNeeds r (int ObligationKind.RealRange) 0
+                                let cIdx = pkEmitBoundFloatEnvelope formLedger formNeeds r 0 CGOAL_OBLIGATION goalH 3 lA hA lB hB minUlp loR hiR premOut
+                                if cIdx >= 0 then
+                                    let fpCnt = fkExtractFormSitePremises f pm facts r formPrems
+                                    if fpCnt > 0 && certVerifyBoundOne formLedger.Buf formLedger.Buf.Scratch cIdx formNeeds r premOut.[0] goalH formPrems 0 fpCnt = CERT_VERDICT_ACCEPTED then
+                                        formDischarged <- formDischarged + 1
+                                        formPremVerified <- formPremVerified + 1
+                                        formRealVerified <- formRealVerified + 1
+                elif op = 10 || op = 20 || op = 11 || op = 21 || op = 15 || op = 27 || op = 16 || op = 28 || op = 70 then
+                    formNeeds <- formNeeds + 1
+            elif c = FCON_TMATCH then
+                formNeeds <- formNeeds + 1
+                if r < pm.MatchExhaustive.Length then
+                    let mv = pm.MatchExhaustive.[r].Val
+                    if mv = FMATCH_COMPLETE then
+                        let armCnt = if kc > 1 then kc - 1 else 0
+                        let goalH = certComputeGoalHash CGOAL_OBLIGATION formNeeds r (int ObligationKind.MatchExhaustive) 0
+                        let cIdx = pkEmitBoundEquality formLedger formNeeds r 0 CGOAL_OBLIGATION goalH armCnt armCnt premOut
+                        if cIdx >= 0 then
+                            let fpCnt = fkExtractFormSitePremises f pm facts r formPrems
+                            if fpCnt > 0 && certVerifyBoundOne formLedger.Buf formLedger.Buf.Scratch cIdx formNeeds r premOut.[0] goalH formPrems 0 fpCnt = CERT_VERDICT_ACCEPTED then
+                                formDischarged <- formDischarged + 1
+                                formPremVerified <- formPremVerified + 1
+                                formMatchVerified <- formMatchVerified + 1
+                    elif mv = FMATCH_INCOMPLETE then
+                        formRefusals <- formRefusals + 1
+            elif c = FCON_TMAKE_AS then
+                let clK = fkClauseKindOfNode f r
+                if clK >= 0 then
+                    formNeeds <- formNeeds + 1
+                    if kc >= 1 && fs >= 0 && fs < kd.Node.Length then
+                        let bodyR = kd.Node.[fs].Idx
+                        if bodyR >= 1 && bodyR < fCnt && facts.Known.[bodyR].Val = 1 then
+                            if facts.Lo.[bodyR] = 1 && facts.Hi.[bodyR] = 1 then
+                                let goalH = certComputeGoalHash CGOAL_CONTRACT formNeeds r clK bodyR
+                                let cIdx = pkEmitBoundEquality formLedger formNeeds r 0 CGOAL_CONTRACT goalH 1 1 premOut
+                                if cIdx >= 0 then
+                                    let fpCnt = fkExtractFormSitePremises f pm facts r formPrems
+                                    if fpCnt > 0 && certVerifyBoundOne formLedger.Buf formLedger.Buf.Scratch cIdx formNeeds r premOut.[0] goalH formPrems 0 fpCnt = CERT_VERDICT_ACCEPTED then
+                                        formDischarged <- formDischarged + 1
+                                        formPremVerified <- formPremVerified + 1
+                                        formClauseVerified <- formClauseVerified + 1
+                                        if clK = FCLAUSE_CHECK then formCheckCert.[r] <- nodeIndex cIdx
+                            elif facts.Lo.[bodyR] = 0 && facts.Hi.[bodyR] = 0 then
+                                if clK = FCLAUSE_REQUIRE then vacuousRequires <- vacuousRequires + 1
+                                else formRefusals <- formRefusals + 1
+
+            // Proven post-mono sub-64-bit integer width narrowing (`CBITS_LAW_WIDTH_FITS`) bound to `EmittedSoA.ProvenCertIdx`!
+            if (c = FCON_TCONST || c = FCON_TPRIM_AS) && r < facts.Known.Length && facts.Known.[r].Val = 1 then
+                let isIntRow =
+                    if c = FCON_TPRIM_AS then true
+                    else
+                        let ci = cr.Num.[r].Idx - 1
+                        ci >= 0 && ci < f.Counts.[FC_CONST] && ci < f.ConstTbl.Kind.Length && f.ConstTbl.Kind.[ci].Val = FCONST_INT
+                let loV = facts.Lo.[r]
+                let hiV = facts.Hi.[r]
+                if isIntRow && loV >= -2147483648 && hiV >= loV && hiV <= 4294967295 then
+                    let pw = widthByteFromIntRange loV hiV WOVF_CHECKED
+                    let wb = fkNarrowIntWidthBits pw
+                    if wb > 0 then
+                        let isSigned = if pw.Signed then 1 else 0
+                        let wGoalH = certComputeGoalHash CGOAL_OBLIGATION r r (int ObligationKind.RangeBounds) wb
+                        let wcIdx = pkEmitBoundBits formLedger r r 0 CGOAL_OBLIGATION wGoalH CBITS_RLAW CBITS_LAW_WIDTH_FITS isSigned wb loV hiV premOut
+                        if wcIdx >= 0 then
+                            let fpCnt = fkExtractFormSitePremises f pm facts r formPrems
+                            if fpCnt > 0 && certVerifyBoundOne formLedger.Buf formLedger.Buf.Scratch wcIdx r r premOut.[0] wGoalH formPrems 0 fpCnt = CERT_VERDICT_ACCEPTED then
+                                formWidthCert.[r] <- nodeIndex wcIdx
+            r <- r + 1
+
+    // Baker metadata decls directly from frozen `Form.Decl` verified STRICTLY via `fkExtractDeclPremises`!
+    let dc = f.Decl
+    let dLim = formClampLim f.Counts.[FC_DECL] dc.Shape.Length
+    let mutable di = 0
+    while di < dLim do
+        invariant (0 <= di && di <= dLim)
+        decreases (dLim - di)
+        let sh = dc.Shape.[di].Val
+        if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION || sh = FDECL_NAME_AXIS ||
+           sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME || sh = FDECL_NAME_ALGEBRA then
+            formNeeds <- formNeeds + 1
+            let goalH = certComputeGoalHash CGOAL_DECL di di sh (dc.SourceId.[di].Idx)
+            let mutable cIdx = -1
+            if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION then
+                cIdx <- pkEmitBoundMeasureDecl formLedger di di 0 CGOAL_DECL goalH 1 0 premOut
+            elif sh = FDECL_NAME_AXIS then
+                let extV = let pc = dc.ParamCnt.[di].Idx in if pc >= 1 && pc <= CERT_SAFE_FAC then pc else 1
+                cIdx <- pkEmitBoundAxisDecl formLedger di di 0 CGOAL_DECL goalH (di + 1) extV premOut
+            elif sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME then
+                cIdx <- pkEmitBoundFrameDecl formLedger di di 0 CGOAL_DECL goalH (di + 1) (di + 1) premOut
+            elif sh = FDECL_NAME_ALGEBRA then
+                let p = let pc = dc.ParamCnt.[di].Idx in if pc >= 1 && pc <= 6 then pc else 3
+                cIdx <- pkEmitBoundAlgebraDecl formLedger di di 0 CGOAL_DECL goalH p 0 0 1 1 1 premOut
+            if cIdx >= 0 then
+                let fpCnt = fkExtractDeclPremises f di formPrems
+                if fpCnt > 0 && certVerifyBoundOne formLedger.Buf formLedger.Buf.Scratch cIdx di di premOut.[0] goalH formPrems 0 fpCnt = CERT_VERDICT_ACCEPTED then
+                    formDischarged <- formDischarged + 1
+                    formPremVerified <- formPremVerified + 1
+                    formDeclVerified <- formDeclVerified + 1
+        di <- di + 1
+
+    // Stage 2 & Stage 8: Real `elaborate` -> Bound `EmittedSoA` (verified against `formLedger.Buf`!)
+    // + `MonoSummarySoA` + cross-chunk purity propagation (`formPurity`)!
+    let realOut : int array = Array.zeroCreate 1
+    let boundOut : int array = Array.zeroCreate 2
+    let errOut : int array = Array.zeroCreate 1
+    let formPurity : ByteTag array = Array.zeroCreate (if fCnt > 0 then fCnt else 1)
+    let mutable totalEmRows = 0
+    let mutable totalRealRealized = 0
+    let mutable totalBoundWidths = 0
+    let mutable totalBoundChecks = 0
+    let mutable emVerifyCode = EMIT_VER_OK
+    let mutable lastEm = emittedSoaCreate 1 1
+    let mutable lastMono = monoSummaryCompute lastEm f
+    let mutable impureClauses = 0
+    if totalFormRows > 0 && fCnt >= 2 then
+        let chunkSz = 262144
+        let mutable curStart = 1
+        while curStart < fCnt do
+            invariant (1 <= curStart && curStart <= fCnt)
+            decreases (fCnt - curStart)
+            let curEnd = if curStart + chunkSz <= fCnt then curStart + chunkSz else fCnt
+            let chunkEm = fkLowerFormRangeToEmitted f facts formLedger.Buf formWidthCert formCheckCert curStart curEnd realOut boundOut errOut
+            let chunkMono = monoSummaryCompute chunkEm f
+            totalEmRows <- totalEmRows + chunkEm.Counts.[EC_CNT]
+            totalRealRealized <- totalRealRealized + realOut.[0]
+            totalBoundWidths <- totalBoundWidths + boundOut.[0]
+            totalBoundChecks <- totalBoundChecks + boundOut.[1]
+            if errOut.[0] <> EMIT_VER_OK && emVerifyCode = EMIT_VER_OK then
+                emVerifyCode <- errOut.[0]
+            let mCnt = chunkMono.Counts.[MS_ROW_CNT]
+            if mCnt > 0 then
+                let mutable mi = 0
+                while mi < mCnt && mi < chunkMono.Purity.Length && mi < chunkEm.OriginFormRow.Length do
+                    invariant (0 <= mi && mi <= mCnt)
+                    decreases (mCnt - mi)
+                    let origR = chunkEm.OriginFormRow.[mi].Idx
+                    let mutable pVal = chunkMono.Purity.[mi].Val
+                    // Cross-chunk bottom-up purity propagation: check any Form kid `kn < origR` (including earlier chunks!)
+                    if pVal <> MPURITY_IMPURE && origR >= 1 && origR < fCnt && chunkEm.Kind.[mi].Val <> EKIND_LAM then
+                        let kfs = cr.First.[origR].Idx
+                        let kkc = cr.Count.[origR].Idx
+                        let isCl = chunkMono.ClauseFlag.[mi].Val <> 0
+                        if kkc > 0 && kfs >= 0 && kfs + kkc <= kd.Node.Length then
+                            let mutable ki = 0
+                            while ki < kkc && pVal <> MPURITY_IMPURE do
+                                invariant (0 <= ki && ki <= kkc)
+                                decreases (kkc - ki)
+                                let kn = kd.Node.[kfs + ki].Idx
+                                if kn >= 1 && kn < origR && formPurity.[kn].Val = MPURITY_IMPURE then
+                                    let childIsCl = fkClauseKindOfNode f kn >= 0
+                                    if not childIsCl || isCl then pVal <- MPURITY_IMPURE
+                                ki <- ki + 1
+                    if origR >= 1 && origR < formPurity.Length then
+                        formPurity.[origR] <- byteTag pVal
+                    if chunkMono.ClauseFlag.[mi].Val <> 0 && pVal = MPURITY_IMPURE then
+                        impureClauses <- impureClauses + 1
+                    mi <- mi + 1
+            lastEm <- chunkEm
+            lastMono <- chunkMono
+            curStart <- curEnd
+
+    // Cross-reconcile Form needs against legacy `phgObs`/`phgCts` + `LiveCertLedger`
+    let mutable liveBridgeMatched = 0
+    let mutable formDiffs = 0
+    if emVerifyCode <> EMIT_VER_OK then formDiffs <- formDiffs + 1
+    if st01Code <> FVER_OK then formDiffs <- formDiffs + 1
+    if pm.Counts.[FPM_OVERFLOW] <> 0 then formDiffs <- formDiffs + 1
+    let rawOb = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+    let obLim = if rawOb <= 0 then 0 elif rawOb <= phgObs.Status.Length && rawOb <= phgObs.Site.Length && rawOb <= phgObs.Kind.Length then rawOb else 0
+    let mutable oi = 0
+    while oi < obLim do
+        invariant (0 <= oi && oi <= obLim)
+        decreases (obLim - oi)
+        let stO = phgObs.Status.[oi]
+        if stO = ObligationStatus.Static || stO = ObligationStatus.Solver then
+            let cI = if oi < ledger.ObsCertIdx.Length then ledger.ObsCertIdx.[oi].Idx else -1
+            if cI >= 0 && cI < ledger.Buf.CertVerdict.Length && ledger.Buf.CertVerdict.[cI].Val = CERT_VERDICT_ACCEPTED then
+                liveBridgeMatched <- liveBridgeMatched + 1
+            else
+                formDiffs <- formDiffs + 1
+        elif stO = ObligationStatus.Violated then
+            formRefusals <- formRefusals + 1
+        oi <- oi + 1
+    let rawCt = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
+    let ctLim = if rawCt <= 0 then 0 elif rawCt <= phgCts.Rows.Owner.Length && rawCt <= phgCts.Rows.Packed.Length then rawCt else 0
+    let mutable ci = 0
+    while ci < ctLim do
+        invariant (0 <= ci && ci <= ctLim)
+        decreases (ctLim - ci)
+        let ds = phgContractDischarge phgCts ci
+        if ds = int ContractDischarge.Proved || ds = int ContractDischarge.Kernel || ds = int ContractDischarge.Product then
+            let cI = if ci < ledger.CtCertIdx.Length then ledger.CtCertIdx.[ci].Idx else -1
+            if cI >= 0 && cI < ledger.Buf.CertVerdict.Length && ledger.Buf.CertVerdict.[cI].Val = CERT_VERDICT_ACCEPTED then
+                liveBridgeMatched <- liveBridgeMatched + 1
+            else
+                formDiffs <- formDiffs + 1
+        elif ds = int ContractDischarge.Refuted || ds = int ContractDischarge.Falsifiable || ds = int ContractDischarge.Unsettled then
+            formRefusals <- formRefusals + 1
+        ci <- ci + 1
+
+    // Stage 9: Non-function value-cycle guard via Tarjan SCC
+    let mutable valueCycles = 0
+    let sccCnt = pm.Counts.[FPM_SCC_CNT]
+    if sccCnt > 0 then
+        let mutable si = 0
+        while si < sccCnt && si < pm.SccIsRec.Length && si + 1 < pm.SccOff.Length do
+            invariant (0 <= si && si <= sccCnt)
+            decreases (sccCnt - si)
+            if pm.SccIsRec.[si].Val <> 0 then
+                let s0 = pm.SccOff.[si].Idx
+                let s1 = pm.SccOff.[si + 1].Idx
+                if s0 >= 0 && s0 < s1 && s0 < pm.SccOrder.Length then
+                    let fnNode = pm.SccOrder.[s0].Idx
+                    if fnNode >= 0 && fnNode < pm.FnNodeToForm.Length then
+                        let fnFormR = pm.FnNodeToForm.[fnNode].Idx
+                        if fnFormR >= 1 && fnFormR < fCnt && cr.Con.[fnFormR].Val <> FCON_TFN && cr.Con.[fnFormR].Val <> FCON_FUN && cr.Con.[fnFormR].Val <> FCON_TREC_IN then
+                            valueCycles <- valueCycles + 1
+            si <- si + 1
+
+    // Stage 11: Final `kernel_whole` verdict (fail-closed on Broken, Refusals, N! NotYet guards, impure clauses, value cycles)
+    let nbangCnt = pm.Counts.[FPM_NBANG_CNT]
+    let incMatchCnt = pm.Counts.[FPM_INCOMPLETE_MATCH_CNT]
+    let answer =
+        if st01Code <> FVER_OK || emVerifyCode <> EMIT_VER_OK || pm.Counts.[FPM_OVERFLOW] <> 0 then FK_ANS_BROKEN
+        elif formRefusals > 0 || nbangCnt > 0 || impureClauses > 0 || valueCycles > 0 || dh.Counts.[DH_REJECTED_HINTS] > 0 then FK_ANS_NO
+        else FK_ANS_YES
+
+    outStats.[0] <- answer
+    outStats.[1] <- formNeeds
+    outStats.[2] <- formDischarged
+    outStats.[3] <- formPremVerified
+    outStats.[4] <- totalEmRows
+    outStats.[5] <- totalRealRealized
+    outStats.[6] <- pm.Counts.[FPM_SCC_CNT]
+    outStats.[7] <- pm.Counts.[FPM_REC_SCC_CNT]
+    outStats.[8] <- dh.Counts.[DH_VALID_HINTS]
+    outStats.[9] <- dh.Counts.[DH_REJECTED_HINTS]
+    outStats.[10] <- formDiffs
+    outStats.[11] <- formMatchVerified
+    outStats.[12] <- formDivVerified
+    outStats.[13] <- formBitsVerified
+    outStats.[14] <- formClauseVerified
+    outStats.[15] <- formDeclVerified
+    { Answer = answer
+      Stage01VerifyCode = st01Code
+      PreMono = pm
+      Emitted = lastEm
+      MonoSummary = lastMono
+      DemandHoudini = dh
+      EmittedRows = totalEmRows
+      EmittedVerifyCode = emVerifyCode
+      RealConstRealized = totalRealRealized
+      FormNeeds = formNeeds
+      FormDischarged = formDischarged
+      FormPremVerified = formPremVerified
+      FormDeclVerified = formDeclVerified
+      FormMatchVerified = formMatchVerified
+      FormDivVerified = formDivVerified
+      FormBitsVerified = formBitsVerified
+      FormClauseVerified = formClauseVerified
+      FormRealVerified = formRealVerified
+      FormBoundWidths = totalBoundWidths
+      FormBoundChecks = totalBoundChecks
+      FormLiveBridgeMatched = liveBridgeMatched
+      FormDiffs = formDiffs
+      Stage8ImpureClauses = impureClauses
+      Stage9ValueCycles = valueCycles
+      Stage10VacuousRequires = vacuousRequires
+      NBangGuards = nbangCnt
+      IncompleteMatches = incMatchCnt
+      HintsValid = dh.Counts.[DH_VALID_HINTS]
+      HintsRejected = dh.Counts.[DH_REJECTED_HINTS] }
