@@ -2111,11 +2111,14 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                                     ()
                                 bRes
                             elif loB.[abSlot ArithBoundSlot.Lo] <= hiB.[abSlot ArithBoundSlot.Lo] && pkMagnitudeWithin loB.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM && pkMagnitudeWithin hiB.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM then
-                                // Concrete bounded unrolling against live `fEnv` (handles array/nested universals like `for i in 0..1 -> for j in 0..1 -> a.[i] + b.[j] >= 0`)
+                                // Concrete bounded unrolling against live `fEnv` (bounded to 1024 iterations; fail-closed `rule.saturation.incomplete@0239`)
                                 let mutable curV = if stride < 0 then hiB.[abSlot ArithBoundSlot.Lo] else loB.[abSlot ArithBoundSlot.Lo]
                                 let mutable allRes = (int ProofOutcome.Proved)
                                 let mutable more = true
-                                while more && allRes = (int ProofOutcome.Proved) do
+                                let mutable uIters = 0
+                                while more && allRes = (int ProofOutcome.Proved) && uIters < 1024 do
+                                    invariant (0 <= uIters && uIters <= 1024)
+                                    decreases (1024 - uIters)
                                     let spU = ccPoolPush ccPool fEnv relEnv fMeta
                                     if spU < 0 then allRes <- int ProofOutcome.Unsettled
                                     else
@@ -2128,7 +2131,9 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                                         elif cv <> (int ProofOutcome.Proved) then allRes <- (int ProofOutcome.Unsettled)
                                     curV <- curV + stride
                                     more <- if stride < 0 then curV >= loB.[abSlot ArithBoundSlot.Lo] else curV <= hiB.[abSlot ArithBoundSlot.Lo]
-                                allRes
+                                    uIters <- uIters + 1
+                                if more && allRes = (int ProofOutcome.Proved) then (int ProofOutcome.Unsettled)
+                                else allRes
                             else
                                 (int ProofOutcome.Unsettled)
                         else
@@ -3475,7 +3480,6 @@ let ccReportDiagAt (code: string) (tok: TokenSoA) (ast: AstSoA) (aid: int) (diag
 
 let ccReportDiagAtAux (code: string) (tok: TokenSoA) (ast: AstSoA) (aid: int) (diagId: int) (aux: int) (sym: SymStore) (st: int array) : unit =
     require (diagId >= 0 && aux >= 0)
-    let _sDiag = sym.Ext.Diag
     st.[(stSlotIdx StateSlot.ContractErr)] <- st.[(stSlotIdx StateSlot.ContractErr)] + 1
     let ti = tcAstTok ast aid 0
     let off = if ti >= 0 then tokStart tok ti else 0

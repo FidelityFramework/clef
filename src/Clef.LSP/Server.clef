@@ -528,6 +528,7 @@ let lspAnalyzeWorkBuf
                     let tokBeforeEof = st.[(stSlotIdx StateSlot.TokCnt)]
                     pushTok tok st (int TokenKind.Eof) splitOff 0 0 1
                     astUnfreezeForSuffix ast 0
+                    symStoreReset sym
                     symWorkResetForSuffix sym 0 0 0
                     parseFileWithSpans isCoreDoc fileSpans prefixSnap.RtTrust fileCnt workBuf tok ast ex stk st
                     let pDeclStart = st.[(stSlotIdx StateSlot.DeclStart)]
@@ -616,6 +617,7 @@ let lspAnalyzeWorkBuf
                     didCheckpointPath <- true
     if not didCheckpointPath then
         astUnfreezeForSuffix ast 0
+        symStoreReset sym
         symWorkResetForSuffix sym 0 0 0
         let mutable zi = 0
         while zi < 64 do

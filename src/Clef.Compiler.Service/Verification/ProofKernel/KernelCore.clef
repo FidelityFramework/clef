@@ -1414,7 +1414,7 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
             okOut.[0] <- 0
             false
 
-/// @spec-rule: rule.saturation.unbounded@0239
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.incomplete@0239
 /// @spec-rule: rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009
 let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     if loVal > hiVal then
@@ -1428,12 +1428,20 @@ let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (sr
         envH.[0] <- varH
         let mutable cur = loVal
         let mutable verdict = (int ProofOutcome.Proved)
-        while cur <= hiVal && verdict = (int ProofOutcome.Proved) do
+        let mutable iters = 0
+        while cur <= hiVal && verdict = (int ProofOutcome.Proved) && iters < 1024 do
+            invariant (0 <= iters && iters <= 1024)
+            decreases (1024 - iters)
             okOut.[0] <- 1
             envV.[0] <- cur
             let b = pkEvalClosedBoolEnv predN envH envV 1 src tok ast sym st okOut 0
             if okOut.[0] = 0 then verdict <- (int ProofOutcome.Unsettled)
             elif not b then verdict <- (int ProofOutcome.Refuted)
             cur <- cur + 1
-        verdict
+            iters <- iters + 1
+        if cur <= hiVal && verdict = (int ProofOutcome.Proved) then
+            // Fail closed (`rule.saturation.incomplete@0239`) rather than looping 10^9 times on huge concrete ranges.
+            (int ProofOutcome.Unsettled)
+        else
+            verdict
 

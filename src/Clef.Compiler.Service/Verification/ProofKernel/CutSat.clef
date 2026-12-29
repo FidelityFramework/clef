@@ -1433,11 +1433,12 @@ type CutSatSplitPool =
       Count: int array }
 
 let pkCutSatSplitPoolCreate () : CutSatSplitPool =
-    { Slots = Array.create 2 (pkCutSatStoreCreate ())
-      Count = Array.create 1 0 }
+    let s0 = pkCutSatStoreCreate ()
+    { Slots = Array.create 1 s0
+      Count = Array.create 1 1 }
 
 let pkCutSatSplitPoolAt (pool: CutSatSplitPool) (level: int) : CutSatStore =
-    if level < 0 then pool.Slots.[0]
+    if level <= 0 then pool.Slots.[0]
     else
         let need = level + 1
         if need > pool.Slots.Length then
@@ -1445,20 +1446,25 @@ let pkCutSatSplitPoolAt (pool: CutSatSplitPool) (level: int) : CutSatStore =
             let dbl = oldLen * 2
             let newCap = if dbl >= need then dbl else need
             let grown : CutSatStore array = Array.create newCap pool.Slots.[0]
-            Array.blit pool.Slots 0 grown 0 oldLen
+            if oldLen > 0 then Array.blit pool.Slots 0 grown 0 oldLen
             let mutable i = oldLen
             while i < newCap do
+                invariant (oldLen <= i && i <= newCap)
+                decreases (newCap - i)
                 grown.[i] <- pkCutSatStoreCreate ()
                 i <- i + 1
             pool.Slots <- grown
-        let cnt = if pool.Count.Length > 0 then pool.Count.[0] else 0
-        let mutable j = cnt
-        while j <= level && j < pool.Slots.Length do
-            if j > 0 then pool.Slots.[j] <- pkCutSatStoreCreate ()
-            j <- j + 1
-        if pool.Count.Length > 0 && level + 1 > pool.Count.[0] then
-            pool.Count.[0] <- level + 1
+            if pool.Count.Length > 0 then pool.Count.[0] <- newCap
         pool.Slots.[level]
+
+let pkCutSatSplitPoolRelease (pool: CutSatSplitPool) : unit =
+    let n = pool.Slots.Length
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n)
+        decreases (n - i)
+        pkCutSatStoreRelease pool.Slots.[i]
+        i <- i + 1
 
 /// Both recursive branches retire the chosen disequality. Bounded by shared `budget` (`rule.saturation.incomplete@0239`).
 /// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.closure@0239, rule.saturation.incomplete@0239
@@ -1544,6 +1550,7 @@ let pkCutSatSolveUnsat (cs: CutSatStore) (numVars: int) (outCoreMask: int array)
         let split1 = pkCutSatStoreCreate ()
         let pool = pkCutSatSplitPoolCreate ()
         let result = pkCutSatSolveUnsatPooled cs numVars outCoreMask split0 split1 pool
+        pkCutSatSplitPoolRelease pool
         pkCutSatStoreRelease split1
         pkCutSatStoreRelease split0
         result

@@ -42,10 +42,10 @@ type FormBuildCtx =
       TotalUnits: int
       FallbackSpanOff: int array
       FallbackSpanLen: int array
-      LocOff: int array
-      LocLen: int array
-      LocHash: int array
-      LocRow: int array
+      mutable LocOff: int array
+      mutable LocLen: int array
+      mutable LocHash: int array
+      mutable LocRow: int array
       LocTop: int array
       NextPlaceholder: int array
       SeenPart: bool array
@@ -53,7 +53,28 @@ type FormBuildCtx =
       TyMemo: NodeIndex array
       ArgScratch: int array }
 
-let literal FORM_LOC_CAP = 1024
+let formEnsureLocCap (ctx: FormBuildCtx) (need: int) : unit =
+    let cur = ctx.LocOff.Length
+    if need > cur then
+        let dbl = if cur > 0 then cur * 2 else 64
+        let nextCap = if dbl >= need then dbl else need
+        let gOff : int array = Array.zeroCreate nextCap
+        let gLen : int array = Array.zeroCreate nextCap
+        let gHash : int array = Array.zeroCreate nextCap
+        let gRow : int array = Array.zeroCreate nextCap
+        if cur > 0 then
+            let nOff = if cur <= ctx.LocOff.Length then cur else ctx.LocOff.Length
+            let nLen = if cur <= ctx.LocLen.Length then cur else ctx.LocLen.Length
+            let nHash = if cur <= ctx.LocHash.Length then cur else ctx.LocHash.Length
+            let nRow = if cur <= ctx.LocRow.Length then cur else ctx.LocRow.Length
+            if nOff > 0 then Array.blit ctx.LocOff 0 gOff 0 nOff
+            if nLen > 0 then Array.blit ctx.LocLen 0 gLen 0 nLen
+            if nHash > 0 then Array.blit ctx.LocHash 0 gHash 0 nHash
+            if nRow > 0 then Array.blit ctx.LocRow 0 gRow 0 nRow
+        ctx.LocOff <- gOff
+        ctx.LocLen <- gLen
+        ctx.LocHash <- gHash
+        ctx.LocRow <- gRow
 
 let formAllocPlaceholder (ctx: FormBuildCtx) : int =
     require (ctx.NextPlaceholder.Length >= 1)
@@ -91,17 +112,19 @@ let formHashSliceBytes (src: int array) (off: int) (len: int) : int =
 let formPushLoc (ctx: FormBuildCtx) (off: int) (len: int) (formRow: int) : unit =
     require (ctx.LocTop.Length >= 1)
     let top = ctx.LocTop.[0]
-    if top >= 0 && top < FORM_LOC_CAP && top < ctx.LocOff.Length && top < ctx.LocLen.Length && top < ctx.LocHash.Length && top < ctx.LocRow.Length then
-        ctx.LocOff.[top] <- off
-        ctx.LocLen.[top] <- len
-        ctx.LocHash.[top] <- formHashSliceBytes ctx.Src off len
-        ctx.LocRow.[top] <- formRow
-        ctx.LocTop.[0] <- top + 1
+    if top >= 0 then
+        formEnsureLocCap ctx (top + 1)
+        if top < ctx.LocOff.Length && top < ctx.LocLen.Length && top < ctx.LocHash.Length && top < ctx.LocRow.Length then
+            ctx.LocOff.[top] <- off
+            ctx.LocLen.[top] <- len
+            ctx.LocHash.[top] <- formHashSliceBytes ctx.Src off len
+            ctx.LocRow.[top] <- formRow
+            ctx.LocTop.[0] <- top + 1
 
 let formFindLoc (ctx: FormBuildCtx) (off: int) (len: int) : int =
     require (ctx.LocTop.Length >= 1)
     let rawTop = ctx.LocTop.[0]
-    let top = if rawTop <= 0 then 0 elif rawTop <= FORM_LOC_CAP && rawTop <= ctx.LocOff.Length && rawTop <= ctx.LocLen.Length && rawTop <= ctx.LocHash.Length && rawTop <= ctx.LocRow.Length then rawTop else 0
+    let top = if rawTop <= 0 then 0 elif rawTop <= ctx.LocOff.Length && rawTop <= ctx.LocLen.Length && rawTop <= ctx.LocHash.Length && rawTop <= ctx.LocRow.Length then rawTop else 0
     let h = formHashSliceBytes ctx.Src off len
     let mutable found = -1
     let mutable i = top - 1
@@ -3570,10 +3593,10 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
           TotalUnits = totalUnits
           FallbackSpanOff = Array.zeroCreate 1
           FallbackSpanLen = Array.create 1 1
-          LocOff = Array.zeroCreate FORM_LOC_CAP
-          LocLen = Array.zeroCreate FORM_LOC_CAP
-          LocHash = Array.zeroCreate FORM_LOC_CAP
-          LocRow = Array.zeroCreate FORM_LOC_CAP
+          LocOff = Array.zeroCreate 64
+          LocLen = Array.zeroCreate 64
+          LocHash = Array.zeroCreate 64
+          LocRow = Array.zeroCreate 64
           LocTop = Array.zeroCreate 1
           NextPlaceholder = nextPh
           SeenPart = Array.zeroCreate FORM_LATER_PART_KINDS

@@ -1511,7 +1511,7 @@ let tcRegisterSigElems (sigNode: int) (sigIdx: int) (src: int array) (tok: Token
     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScS
 
 /// Lazily populate `wTys.[0..CS_MAX_TP-1]` with distinct opaque nominal witness records for unconstrained rigid outer typars (§2.1.3).
-/// Fails closed with `DIAG_CS_RESOURCE_BUDGET` (`CCS8514`) if `ST_REC_CNT` would alias `TY_DU_BASE` (`>= 1000`).
+/// Fails closed with `DIAG_CS_RESOURCE_BUDGET` (`CCS8514`) if `ST_REC_CNT` would alias `TypeRange.DuBase` (`>= TYPE_RANGE_STRIDE`).
 let tcEnsureOpaqueWitnesses (wTys: int array) (sym: SymStore) (st: int array) : unit =
     require (wTys.Length >= CS_MAX_TP)
     if wTys.[0] = (int PrimType.Unknown) then
