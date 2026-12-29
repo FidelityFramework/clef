@@ -156,6 +156,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.LinearInverseMultiplicity -> "CCS8475"
     | DiagKind.UncancelledNegativeResidual -> "CCS8476"
     | DiagKind.FractionalValueDischargeUnsat -> "CCS8477"
+    | DiagKind.FractionalNotComparable -> "CLEF7055"
     | DiagKind.NumericalReversalUnwitnessed -> "CCS8478"
     | DiagKind.MeasureExponentZeroDenominator -> "CLEF3051"
     | DiagKind.PowerMeasureExponentNoValue -> "CLEF4035"
@@ -411,7 +412,7 @@ let diagKindToKernelOutcomeWithAux (dk: DiagKind) (aux: int) : KernelVerdict * K
     | DiagKind.OctetAbove127 | DiagKind.WhileBangOutsideCe -> (KernelVerdict.Refused, KernelReason.TypeRules)
     | DiagKind.YieldOutsideSeq -> (KernelVerdict.Refused, KernelReason.Sequences)
     // 172..183: Fractional/linear/real/measure semantics
-    | DiagKind.WriteOnlySplit | DiagKind.ParallelLaneViolation | DiagKind.UncancelledNegativeResidual | DiagKind.NumericalReversalUnwitnessed -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.WriteOnlySplit | DiagKind.ParallelLaneViolation | DiagKind.UncancelledNegativeResidual | DiagKind.NumericalReversalUnwitnessed | DiagKind.FractionalNotComparable -> (KernelVerdict.Refused, KernelReason.TypeRules)
     | DiagKind.FractionalValueDischargeUnsat -> (KernelVerdict.Unknown, KernelReason.Clauses)
     | DiagKind.MeasureExponentZeroDenominator | DiagKind.PowerMeasureExponentNoValue -> (KernelVerdict.Refused, KernelReason.TupleMeasures)
     | DiagKind.RealConstantNoValue -> (KernelVerdict.Refused, KernelReason.Domains)
@@ -557,6 +558,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.ParallelLaneViolation -> "SequentialLaneConstraintViolation"
     | DiagKind.UncancelledNegativeResidual -> "UncancelledNegativeResidual"
     | DiagKind.FractionalValueDischargeUnsat -> "FractionalValueDischargeUnsat"
+    | DiagKind.FractionalNotComparable -> "FractionalNotComparable"
     | DiagKind.NumericalReversalUnwitnessed -> "NumericalReversalUnwitnessed"
     | DiagKind.MeasureExponentZeroDenominator -> "MeasureExponentZeroDenominator"
     | DiagKind.PowerMeasureExponentNoValue -> "PowerMeasureExponentNoValue"
@@ -951,7 +953,8 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.WriteOnlySplit -> "Cannot split a WriteOnly capability across concurrent `and!` arms without disjoint sub-slicing"
     | DiagKind.ParallelLaneViolation -> "Region constrained to a parallel execution lane (`Tensor` or `Inet`) contains a sequential-lane anchor or conflicting mutable write"
     | DiagKind.UncancelledNegativeResidual -> "Uncancelled `Neg<'A>` or `Frac<'A>` value cannot escape `main`, an FFI boundary, or a non-reversible entry point"
-    | DiagKind.FractionalValueDischargeUnsat -> "`Frac.discharge` value-equality obligation is refuted statically by a counterexample"
+    | DiagKind.FractionalValueDischargeUnsat -> "`Frac.discharge` values are proved never equal across all reachable runs"
+    | DiagKind.FractionalNotComparable -> "`Frac.alloc` is applied to a type that lacks `=`, carries `noCopy`, or holds mutable storage"
     | DiagKind.NumericalReversalUnwitnessed -> "`Neg.adjoint` cannot reverse lossy floating-point arithmetic without an exactness witness"
     | DiagKind.MeasureExponentZeroDenominator -> "Measure exponent fraction cannot have denominator zero"
     | DiagKind.PowerMeasureExponentNoValue -> "Constant exponent on a measured power expression has no value"
@@ -1042,7 +1045,8 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.ParallelLaneViolation -> "Keep `while` loops, outer mutable writes, and FFI calls outside `Parallel` (`Tensor`/`Inet`) lane regions"
     | DiagKind.LinearInverseMultiplicity -> "Cancel each linear Neg<'T> token with `Neg.eps` (or Frac<'T> with `Frac.discharge`) exactly once across every branch outside loops"
     | DiagKind.UncancelledNegativeResidual -> "Cancel every `Neg<'A>` (`Neg.eps`) and `Frac<'A>` (`Frac.discharge`) before returning from `main` or crossing an FFI boundary"
-    | DiagKind.FractionalValueDischargeUnsat -> "Pass a value provably equal to the value supplied to `Frac.alloc`"
+    | DiagKind.FractionalValueDischargeUnsat -> "Ensure the discharged value can equal the value supplied to `Frac.alloc`"
+    | DiagKind.FractionalNotComparable -> "Use an immutable, copyable type supporting `=` with `Frac.alloc`"
     | DiagKind.NumericalReversalUnwitnessed -> "Apply `Neg.adjoint` to exact integer/discrete functions or supply a verified exactness witness"
     | DiagKind.LemmaTotal -> "Use `prove rec` with a `decreases` measure, and define helper lemmas before their callers"
     | DiagKind.DecreasesWf -> "Ensure each recursive call passes a strictly smaller non-negative measure (or strict ADT subterm)"

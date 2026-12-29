@@ -204,11 +204,10 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: 
         phgFreezeStated false ast ex sym st
         let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
         let phgNodes = phgNodesSoaCreate (phgN + 2)
-        let phgEdges = phgEdgesSoaCreate (phgN * 2 + 32)
         let phgObs = phgObsSoaCreate (if phgN > 256 then phgN else 256)
         let phgCts = phgCtsSoaCreate (if phgN > 256 then phgN else 256)
         if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-            buildPhgFromAst userAstCnt probe tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+            buildPhgFromAst userAstCnt probe tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
             checkContracts probe tok ast ex sym st phgHdr phgObs phgCts
             runNtuAnalysis probe tok ast ex sym st phgHdr phgNodes phgCts
         let stats : int array = Array.zeroCreate 35
@@ -304,11 +303,10 @@ let replEvalProbeExpr
     phgFreezeStated false ast ex sym stProbe
     let phgN1 = stProbe.[(stSlotIdx StateSlot.AstCnt)] + 1
     let phgNodes1 = phgNodesSoaCreate (phgN1 + 2)
-    let phgEdges1 = phgEdgesSoaCreate (phgN1 * 2 + 32)
     let phgObs1 = phgObsSoaCreate (if phgN1 > 256 then phgN1 else 256)
     let phgCts1 = phgCtsSoaCreate (if phgN1 > 256 then phgN1 else 256)
     if stProbe.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-        buildPhgFromAst probeAstCnt probe tok ast ex sym strBuf stProbe phgHdr1 phgNodes1 phgEdges1 phgObs1 phgCts1
+        buildPhgFromAst probeAstCnt probe tok ast ex sym strBuf stProbe phgHdr1 phgNodes1 phgObs1 phgCts1
         checkContracts probe tok ast ex sym stProbe phgHdr1 phgObs1 phgCts1
     if stProbe.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || stProbe.[(stSlotIdx StateSlot.ContractErr)] <> 0 then
         replRenderProbeError "<repl>" probe ppos.[0] tok ast sym stProbe phgHdr1 phgObs1 phgCts1 (c_isatty 2 <> 0)
@@ -378,10 +376,9 @@ let replEvalPrepareRun
         phgFreezeStated false ast ex sym st2
         let phgN2 = st2.[(stSlotIdx StateSlot.AstCnt)] + 1
         let phgNodes2 = phgNodesSoaCreate (phgN2 + 2)
-        let phgEdges2 = phgEdgesSoaCreate (phgN2 * 2 + 32)
         let phgObs2 = phgObsSoaCreate (if phgN2 > 256 then phgN2 else 256)
         let phgCts2 = phgCtsSoaCreate (if phgN2 > 256 then phgN2 else 256)
-        buildPhgFromAst userAstCnt runSrc tok ast ex sym strBuf st2 phgHdr2 phgNodes2 phgEdges2 phgObs2 phgCts2
+        buildPhgFromAst userAstCnt runSrc tok ast ex sym strBuf st2 phgHdr2 phgNodes2 phgObs2 phgCts2
         checkContractsFor true runSrc tok ast ex sym st2 phgHdr2 phgObs2 phgCts2
         if st2.[stSlotIdx StateSlot.ErrCnt] <> 0 then
             Console.ewriteln "clefx: script check failed"
@@ -462,10 +459,9 @@ let replCheckScriptSrc
         phgFreezeStated false ast ex sym st
         let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
         phgNodes <- phgNodesSoaCreate (phgN + 2)
-        let phgEdges = phgEdgesSoaCreate (phgN * 2 + 32)
         phgObs <- phgObsSoaCreate (if phgN > 1024 then phgN else 1024)
         phgCts <- phgCtsSoaCreate (if phgN > 1024 then phgN else 1024)
-        buildPhgFromAst userAstCnt src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+        buildPhgFromAst userAstCnt src tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
         checkContractsFor (not checkOnly) src tok ast ex sym st phgHdr phgObs phgCts
         runNtuAnalysis src tok ast ex sym st phgHdr phgNodes phgCts
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
@@ -640,11 +636,10 @@ let replStepInputLine
             phgFreezeStated false ast ex sym st
             let phgND = st.[(stSlotIdx StateSlot.AstCnt)] + 1
             let phgNodesD = phgNodesSoaCreate (phgND + 2)
-            let phgEdgesD = phgEdgesSoaCreate (phgND * 2 + 32)
             let phgObsD = phgObsSoaCreate (if phgND > 256 then phgND else 256)
             let phgCtsD = phgCtsSoaCreate (if phgND > 256 then phgND else 256)
             if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                buildPhgFromAst userAstCnt probe tok ast ex sym strBuf st phgHdrD phgNodesD phgEdgesD phgObsD phgCtsD
+                buildPhgFromAst userAstCnt probe tok ast ex sym strBuf st phgHdrD phgNodesD phgObsD phgCtsD
                 checkContracts probe tok ast ex sym st phgHdrD phgObsD phgCtsD
             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || st.[(stSlotIdx StateSlot.ContractErr)] <> 0 then
                 defsPos.[0] <- savedLen

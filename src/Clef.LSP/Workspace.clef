@@ -695,10 +695,9 @@ let lspCheckOneProject (reportMissing: string -> string -> unit) (fidprojPath: s
         let ctsCap = if phgN / 2 > 1024 then phgN / 2 else 1024
         let phgHdr : int array = Array.zeroCreate 32
         let phgNodes = phgNodesSoaCreate (phgN + 2)
-        let phgEdges = phgEdgesSoaCreate (phgN * 2 + 32)
         let phgObs = phgObsSoaCreate obsCap
         let phgCts = phgCtsSoaCreate ctsCap
-        buildPhgFromAst userAstCnt combined tok ast ex sym strBuf pSt phgHdr phgNodes phgEdges phgObs phgCts
+        buildPhgFromAst userAstCnt combined tok ast ex sym strBuf pSt phgHdr phgNodes phgObs phgCts
         checkContracts combined tok ast ex sym pSt phgHdr phgObs phgCts
         nodeCnt <- phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
         obCnt <- phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]

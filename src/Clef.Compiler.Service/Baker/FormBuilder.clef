@@ -721,9 +721,9 @@ let rec formLowerType (ctx: FormBuildCtx) (tyId: int) (depth: int) : int =
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 67 sc 0
             elif tyId >= (int TypeRange.CHandleBase) && tyId <= (int TypeRangeMax.CHandleMax) then
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 64 sc 0
-            elif tyId >= (int TypeRange.TvarBase) && tyId < (int TypeRange.TvarBase) + 256 then
+            elif tyId >= (int TypeRange.TvarBase) && tyId < (int TypeRange.FloatDimBase) then
                 let a = tyId - (int TypeRange.TvarBase)
-                formInternTypeFast ctx.Form ctx.Intern FTY_VAR a sc 0
+                formInternTypeFast ctx.Form ctx.Intern FTY_TVAR a sc 0
             else
                 canMemo <- false
                 formInternTypeFast ctx.Form ctx.Intern FTY_NUM_INT 0 sc 0

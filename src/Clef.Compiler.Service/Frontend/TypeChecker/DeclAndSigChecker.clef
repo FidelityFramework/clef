@@ -59,8 +59,6 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 let gCnt = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
                 if gCnt >= 0 then
                     let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
-                    if tpCnt > 45 then
-                        csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
                     symEnsureGTypeCap sym (gCnt + 1)
                     symEnsureTParamCap sym (tpStart + tpCnt)
                     let mutable ti = 0
@@ -963,11 +961,13 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 if cmFn >= 0 then
                     let cTpStart = ast.F2.[cmFn].Idx
                     let cTpCnt = ast.F3.[cmFn].Idx
-                    if cTpCnt > CS_MAX_TP then
+                    let hasCsOnFn = ast.F4.[cmFn].Idx > 0
+                    if hasCsOnFn && cTpCnt > CS_MAX_TP then
                         csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
-                    symEnsureTParamCap sym (tpStart + min cTpCnt CS_MAX_TP)
+                    let limTp = if hasCsOnFn then min cTpCnt CS_MAX_TP else cTpCnt
+                    symEnsureTParamCap sym (tpStart + limTp)
                     let mutable ciTp = 0
-                    while ciTp < cTpCnt && tpCntRef.[0] < CS_MAX_TP do
+                    while ciTp < limTp do
                         let tpt = ex.[cTpStart + ciTp]
                         let tns = tokStart tok tpt
                         let tnl = tokLen tok tpt

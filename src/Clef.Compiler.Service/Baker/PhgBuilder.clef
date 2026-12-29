@@ -3944,7 +3944,7 @@ let phgNodeRequiresHeapBox (niF: int) (astCnt: int) (fnCnt: int) (ast: AstSoA) (
 /// @spec-rule: rule.placement.general-four-point-lattice@0225
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.borrow.no-escape@0168, rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225, rule.element-assignment.partial@0062, rule.range.step-required@0183
 /// @spec-diag: CLEF7003@0235, CLEF7027@0223
-let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
     let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
     let n = astCnt + 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] <- n
@@ -4578,9 +4578,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                 elif kind = NodeKind.AssignVar && seed <> 0 then writes <- STORAGE_ALL
                 phgJoinStoreFloor storage floors src tok ast sym.Journal site site seed
             if local <> 0 then phgJoinStorage storage ast sym.Journal site site local writes
-            let _ = phgAddEdge phgHdr phgEdges ((site &&& 65535) <<< 16) parent id 1
-            if target > 0 then
-                let _ = phgAddEdge phgHdr phgEdges (1 ||| (1 <<< 8)) target id 1
+            phgHdr.[(phgHdrSlot PhgHdrSlot.EdgeCnt)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.EdgeCnt)] + (if target > 0 then 2 else 1)
             ()
         site <- site + 1
     phgCloseWrites effects writeWork
@@ -5296,16 +5294,16 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
 /// Zero rows distinguish unrepresentable column geometry from an empty
 /// source, which always has space for a sentinel.
 /// @spec-rule: rule.saturation.closure@0239, rule.width-inference.boundary-coverage@0170
-let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
-    if ast.Kind.Length = 0 || tok.Kind.Length = 0 || phgNodes.Core.Kind.Length = 0 || phgEdges.Cro.Length = 0 ||
+let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    if ast.Kind.Length = 0 || tok.Kind.Length = 0 || phgNodes.Core.Kind.Length = 0 ||
        phgObs.Site.Length = 0 || phgCts.Rows.Owner.Length = 0 || st.[stSlotIdx StateSlot.AstCnt] > PHG_INDEX_MAX then
         sym.Journal.State.[7] <- 1
         reportOblDiagAt "CCS8483 [ProofUnsettled]: PHG column storage exhausted" 0 1 (int DiagKind.ProofUnsettled) sym st
     else
-        buildPhgColumns userAstCnt isSuffix startAst startFn src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+        buildPhgColumns userAstCnt isSuffix startAst startFn src tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
 
-let buildPhgFromAst (userAstCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
-    buildPhgCore userAstCnt false 0 0 src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+let buildPhgFromAst (userAstCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    buildPhgCore userAstCnt false 0 0 src tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
 
-let buildPhgSuffix (userAstCnt: int) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
-    buildPhgCore userAstCnt true startAst startFn src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+let buildPhgSuffix (userAstCnt: int) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    buildPhgCore userAstCnt true startAst startFn src tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts

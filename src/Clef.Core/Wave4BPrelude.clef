@@ -41,14 +41,14 @@ module Neg =
 /// Value-indexed multiplicative dual combinators over `Frac<'A>` (`Set 0214`).
 /// @spec-rule: rule.negative-fractional.optional-nominal@0214, rule.fractional.tiered-discharge@0214
 module Frac =
-    /// Allocate a value-indexed multiplicative debt paired with `v`.
-    let alloc<'A> (v: 'A) : 'A * Frac<'A> =
+    /// Allocate a value-indexed multiplicative debt paired with `v` (`'A : equality`, copyable, immutable storage; `CLEF7055`).
+    let alloc<'A when 'A : equality> (v: 'A) : 'A * Frac<'A> =
         (v, FracDebt v)
 
-    /// Discharge a `Frac<'A>` debt against `w` (Tier 0 elides proved equalities; Tier 1 checks `w = v`; Tier 2 refutes `w <> v` statically with `CCS8477`).
-    let discharge<'A when 'A : equality> (w: 'A) (d: Frac<'A>) : Result<unit, int> =
+    /// Discharge a `Frac<'A>` debt against `w` (Tier 0 elides proved equalities; Tier 1 checks `w = v` returning `Ok ()` or `Error d` preserving `CCS8475` linearity; Tier 2 rejects `Never`-equal sites statically with `CCS8477`).
+    let discharge<'A when 'A : equality> (w: 'A) (d: Frac<'A>) : Result<unit, Frac<'A>> =
         match d with
-        | FracDebt expected -> if w = expected then Ok () else Error (-1)
+        | FracDebt expected -> if w = expected then Ok () else Error (FracDebt expected)
 
 /// Parallel-lane (`Tensor` / `Inet`) combinators (`Set 0175`).
 /// Callbacks are statically checked to contain no `DCont` sequential-lane anchors (`CCS8473`).
@@ -163,6 +163,9 @@ module ReplayCapture =
     let replayNext (log: ReplayLog) : Option<int * int * int> =
         let idx = log.Cursor
         if idx >= 0 && idx < log.Count && idx < log.Kinds.Length && idx < log.ActorIds.Length && idx < log.Payloads.Length then
+            let k = log.Kinds.[idx]
+            let a = log.ActorIds.[idx]
+            let p = log.Payloads.[idx]
             log.Cursor <- idx + 1
-            Some (log.Kinds.[idx], log.ActorIds.[idx], log.Payloads.[idx])
+            Some (k, a, p)
         else None

@@ -398,7 +398,7 @@ let rec tcCollectTypeVarsInNode (tyNode: int) (tpStart: int) (tpCntRef: int arra
                         let tpo = tpStart + i
                         if bytesEq src sym.Ext.TParam.Off.[tpo] sym.Ext.TParam.Len.[tpo] src ns nl then dup <- true
                         i <- i + 1
-                    if not dup && tpStart + cur >= 0 && cur < 8 then
+                    if not dup && tpStart + cur >= 0 && cur < 255 then
                         symEnsureTParamCap sym (tpStart + cur + 1)
                         let tpo = tpStart + cur
                         sym.Ext.TParam.Off.[tpo] <- ns
@@ -922,12 +922,13 @@ let rec tcUnwrapModAbsAbbrevTy (ty: int) (ownerMod: int) (src: int array) (tok: 
                 let gtId = sym.Ext.MonoType.KindAndTid.[mmo] &&& 65535
                 let mac = sym.Ext.MonoType.ArgCnt.[mmo]
                 let extraOff = if mac > 3 then sym.Ext.MonoType.A2.[mmo] else -1
-                let uArgs : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                let uCap = if mac > CS_MAX_TP then mac else CS_MAX_TP
+                let uArgs : int array = Array.create uCap (int PrimType.Unknown)
                 let mutable changed = false
                 let mutable ai = 0
-                while ai < mac && ai < CS_MAX_TP do
-                    invariant (0 <= ai && ai <= CS_MAX_TP)
-                    decreases (CS_MAX_TP - ai)
+                while ai < mac && ai < uArgs.Length do
+                    invariant (0 <= ai && ai <= uArgs.Length)
+                    decreases (uArgs.Length - ai)
                     let origA =
                         if mac <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mmo ai
                         elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Length then sym.Aux.CsMonoArg.[extraOff + ai]

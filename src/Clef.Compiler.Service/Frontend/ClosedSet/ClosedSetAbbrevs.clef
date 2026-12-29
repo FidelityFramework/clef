@@ -3798,7 +3798,8 @@ let csExpandCoupledStep (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (
 /// width-named ban (CCS8706), measures/anon/self/bare-unconstrained (CCS8511), DAG acyclicity `'A -> 'T` (CCS8511),
 /// outer-parametric invariance & non-unifiability (CCS8511), empty meet (CCS8502), and coupled row budget (CCS8514).
 let csValidateDeclConstraints (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCnt: int) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    if tpCnt > CS_MAX_TP then
+    if not (csHasAnyConstr ownerKind ownerId sym) then ()
+    elif tpCnt > CS_MAX_TP then
         csRecordDiag errOff errLen (int DiagKind.CsResourceBudget) sym st
     elif tpCnt > 0 then
         let cCnt = sym.Raw.[(symSlot SymRegion.CsConstrCnt)]

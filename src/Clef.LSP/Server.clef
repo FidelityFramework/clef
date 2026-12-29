@@ -468,7 +468,7 @@ let lspAnalyzeWorkBuf
     (workBuf: int array) (workLen: int) (fileSpans: FileSpanSoA)
     (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
     (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA)
-    (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
+    (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
     (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
     (modFEnv: FEnvStore) (modRelEnv: RelEnvStore) (modFMeta: int array)
     (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array)
@@ -541,7 +541,7 @@ let lspAnalyzeWorkBuf
                         if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                             let userAstCnt = preparePhgAst workBuf tok ast ex sym st
                             phgFreezeStated false ast ex sym st
-                            buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                            buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
                             let needFnR = st.[stSlotIdx StateSlot.FnCnt]
                             if needFnR > prefixSnap.FnRetAcc.Length then
                                 let nc = if prefixSnap.FnRetAcc.Length * 2 > needFnR then prefixSnap.FnRetAcc.Length * 2 else needFnR + 64
@@ -610,7 +610,7 @@ let lspAnalyzeWorkBuf
                     if not aborted then
                         let userAstCnt = preparePhgAst workBuf tok ast ex sym st
                         phgFreezeStated false ast ex sym st
-                        buildPhgSuffix userAstCnt prefixSnap.Meta.[6] prefixSnap.Pfx.[2] workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                        buildPhgSuffix userAstCnt prefixSnap.Meta.[6] prefixSnap.Pfx.[2] workBuf tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
                         if lspPollSuperseded pq then aborted <- true
                     if not aborted then
                         checkContractsIncremental workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
@@ -648,7 +648,7 @@ let lspAnalyzeWorkBuf
         if not aborted then
             let userAstCnt = preparePhgAst workBuf tok ast ex sym st
             phgFreezeStated false ast ex sym st
-            buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+            buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
             if lspPollSuperseded pq then aborted <- true
         if not aborted then
             checkContractsIncremental workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
@@ -927,10 +927,9 @@ let lspRecomputeDownstreamProject
             let ctsCap = if phgN / 2 > 1024 then phgN / 2 else 1024
             let pHdr : int array = Array.zeroCreate 32
             let pNodes = phgNodesSoaCreate (phgN + 2)
-            let pEdges = phgEdgesSoaCreate (phgN * 2 + 32)
             let pObs = phgObsSoaCreate obsCap
             let pCts = phgCtsSoaCreate ctsCap
-            buildPhgFromAst userAstCnt pBuf pTok pAst pEx pSym pStr pSt pHdr pNodes pEdges pObs pCts
+            buildPhgFromAst userAstCnt pBuf pTok pAst pEx pSym pStr pSt pHdr pNodes pObs pCts
             checkContracts pBuf pTok pAst pEx pSym pSt pHdr pObs pCts
             let po = projIdx
             wsProjs.NodeCnt.[po] <- nodeIndex pHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
@@ -1171,7 +1170,6 @@ let cmdLsp () : int =
     let st : int array = Array.zeroCreate 64
     let phgHdr : int array = Array.zeroCreate 32
     let mutable phgNodes = phgNodesSoaCreate 131072
-    let mutable phgEdges = phgEdgesSoaCreate 262144
     let mutable phgObs = phgObsSoaCreate 32768
     let mutable phgCts = phgCtsSoaCreate 16384
     // Persistent Incremental Proof Engine buffers (allocated ONCE per LSP session — zero 40 MB/keystroke alloc!)
@@ -1289,9 +1287,6 @@ let cmdLsp () : int =
         if phgNodes.Core.Kind.Length < needPhgN then
             phgNodes <- phgNodesSoaCreate needPhgN
             prefixSnap.Meta.[0] <- 0
-        if phgEdges.Cro.Length < needPhgE then
-            phgEdges <- phgEdgesSoaCreate needPhgE
-            prefixSnap.Meta.[0] <- 0
         if phgObs.Site.Length < needObs then
             phgObs <- phgObsSoaCreate needObs
             prefixSnap.Meta.[0] <- 0
@@ -1307,7 +1302,7 @@ let cmdLsp () : int =
         elif prefixSnap.RtTrust.Length >= 1 then
             prefixSnap.RtTrust.[0] <- hostRuntimeTrustLevel targetPath
         pq.Meta.[5] <- if allowCancel then 1 else 0
-        let ok = lspAnalyzeWorkBuf isCoreDoc pq workBuf activeMeta.[0] fileSpans tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr tokCache tokCacheMeta prefixSnap
+        let ok = lspAnalyzeWorkBuf isCoreDoc pq workBuf activeMeta.[0] fileSpans tok ast ex stk sym strBuf st phgHdr phgNodes phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr tokCache tokCacheMeta prefixSnap
         pq.Meta.[5] <- 0
         if ok then
             lspUpdateProjectStatsFromAnalysis targetUri wsProjs wsFilePaths wsCounters st phgHdr
@@ -1378,7 +1373,7 @@ let cmdLsp () : int =
                   let rpos : int array = Array.zeroCreate 1
                   bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
                   bufEmitStr resp rpos idRaw
-                  bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\" \",\"(\"],\"retriggerCharacters\":[\" \",\",\",\")\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"interface\",\"module\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"mutable\",\"defaultLibrary\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp\",\"version\":\"0.7.0.1\"}}}"
+                  bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\" \",\"(\"],\"retriggerCharacters\":[\" \",\",\",\")\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"interface\",\"module\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"mutable\",\"defaultLibrary\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp\",\"version\":\"0.7.0.2\"}}}"
                   lspSendMessage resp rpos.[0]
               elif meth = "initialized" then
                   if wsRootCnt.[0] > 0 && not wsLoaded then
@@ -1540,7 +1535,7 @@ let cmdLsp () : int =
                               lspHandleClefGutter idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgObs phgCts ccPool
                       elif meth = "clef/hypergraph" then
                           if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
-                              lspHandleClefHypergraph idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgEdges phgObs fnCacheHdr
+                              lspHandleClefHypergraph idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgObs fnCacheHdr
                       elif meth = "clef/nodeDetail" then
                           if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
                               lspHandleClefNodeDetail idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast st phgHdr phgNodes

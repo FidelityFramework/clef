@@ -800,12 +800,14 @@ let fkVerifyCertWithFormPremises
 //    Bound `ProvenCertIdx`/`CheckCertIdx`, & `emittedVerifyFull`)
 // -------------------------------------------------------------------------
 
-let fkLowerFormRangeToEmitted
+let fkLowerFormRangeToEmittedInto
     (f: FormSoA) (facts: FormFactsSoA) (cb: CertBufSoA)
     (formWidthCert: NodeIndex array) (formCheckCert: NodeIndex array)
-    (startRow: int) (endRow: int) (realOut: int array) (boundOut: int array) (errOut: int array) : EmittedSoA =
-    require (f.Counts.Length = FC_COUNTS_LEN && startRow >= 1 && endRow >= startRow && realOut.Length >= 1 && boundOut.Length >= 2 && errOut.Length >= 1)
+    (startRow: int) (endRow: int) (em: EmittedSoA) (rowMap: NodeIndex array)
+    (realOut: int array) (boundOut: int array) (errOut: int array) : EmittedSoA =
+    require (f.Counts.Length = FC_COUNTS_LEN && em.Counts.Length = EC_LEN && startRow >= 1 && endRow >= startRow && realOut.Length >= 1 && boundOut.Length >= 2 && errOut.Length >= 1)
     ensure fun r -> r.Counts.Length = EC_LEN
+    emittedReset em
     let cr = f.Core
     let kd = f.Kid
     let co = f.ConstTbl
@@ -813,28 +815,14 @@ let fkLowerFormRangeToEmitted
     let lim = if endRow <= formLim then endRow else formLim
     let span = if lim > startRow then lim - startRow else 1
     let rowCap = if span < 1 then 1 else span
-    // Compute exact intra-chunk `argCap` so children are NEVER silently dropped!
-    let mutable exactArgs = 0
-    if startRow <= lim then
-        let mutable sr = startRow
-        while sr < lim && sr - startRow < rowCap do
-            invariant (startRow <= sr && sr <= lim && 0 <= exactArgs && exactArgs <= 1000000000000)
-            decreases (lim - sr)
-            let kfs0 = cr.First.[sr].Idx
-            let kkc0 = cr.Count.[sr].Idx
-            if kkc0 > 0 && kfs0 >= 0 && kfs0 + kkc0 <= kd.Node.Length then
-                let mutable ki0 = 0
-                while ki0 < kkc0 do
-                    invariant (0 <= ki0 && ki0 <= kkc0 && 0 <= exactArgs && exactArgs <= 1000000000000)
-                    decreases (kkc0 - ki0)
-                    let kn0 = kd.Node.[kfs0 + ki0].Idx
-                    if kn0 >= startRow && kn0 < sr && exactArgs < 1000000000000 then
-                        exactArgs <- exactArgs + 1
-                    ki0 <- ki0 + 1
-            sr <- sr + 1
-    let argCap = if exactArgs < 1 then 1 else exactArgs
-    let em = emittedSoaCreate rowCap argCap
-    let rowMap : NodeIndex array = Array.create rowCap (nodeIndex (-1))
+    let _ = emittedEnsureRowCap em rowCap
+    let rmLim = if rowCap < rowMap.Length then rowCap else rowMap.Length
+    let mutable rmI = 0
+    while rmI < rmLim do
+        invariant (0 <= rmI && rmI <= rmLim)
+        decreases (rmLim - rmI)
+        rowMap.[rmI] <- nodeIndex (-1)
+        rmI <- rmI + 1
     let wI64 = widthByteMake true WCLASS_I64 WOVF_CHECKED true
     let wF64 = widthByteMake true WCLASS_F64 WOVF_CHECKED true
     let wBool = widthByteMake false WCLASS_I1 WOVF_CHECKED true
@@ -946,6 +934,22 @@ let fkLowerFormRangeToEmitted
     let errRow : int array = Array.create 1 (-1)
     errOut.[0] <- emittedVerifyFull em f cb errRow
     em
+
+let fkLowerFormRangeToEmitted
+    (f: FormSoA) (facts: FormFactsSoA) (cb: CertBufSoA)
+    (formWidthCert: NodeIndex array) (formCheckCert: NodeIndex array)
+    (startRow: int) (endRow: int) (realOut: int array) (boundOut: int array) (errOut: int array) : EmittedSoA =
+    require (f.Counts.Length = FC_COUNTS_LEN && startRow >= 1 && endRow >= startRow && realOut.Length >= 1 && boundOut.Length >= 2 && errOut.Length >= 1)
+    ensure fun r -> r.Counts.Length = EC_LEN
+    let cr = f.Core
+    let formLim = formClampLim f.Counts.[FC_FORM] cr.Con.Length
+    let lim = if endRow <= formLim then endRow else formLim
+    let span = if lim > startRow then lim - startRow else 1
+    let rowCap = if span < 1 then 1 else span
+    let argCap = if rowCap <= 1 then 1 elif rowCap <= 1000000000 then rowCap * 2 else rowCap
+    let em = emittedSoaCreate rowCap argCap
+    let rowMap : NodeIndex array = Array.create rowCap (nodeIndex (-1))
+    fkLowerFormRangeToEmittedInto f facts cb formWidthCert formCheckCert startRow endRow em rowMap realOut boundOut errOut
 
 // -------------------------------------------------------------------------
 // 5. Stage 3: `DemandHoudiniSoA` + `VersionCheck.form_ok` `form_hint` Emission
@@ -1389,13 +1393,20 @@ let fkRunWholeKernelWithSiteFilterPreMono
     let mutable lastMono = monoSummaryCompute lastEm f
     let mutable impureClauses = 0
     if totalFormRows > 0 && fCnt >= 2 then
+        let initChunkSpan = if fCnt - 1 < 65536 then fCnt - 1 else 65536
+        let initRowCap = if initChunkSpan > 0 then initChunkSpan else 1
+        let initArgCap = initRowCap * 2
+        let reusableEm = emittedSoaCreate initRowCap initArgCap
+        let reusableRowMap : NodeIndex array = Array.create initRowCap (nodeIndex (-1))
+        let mutable reusableMono = monoSummaryCompute reusableEm f
         let mutable curStart = 1
         while curStart < fCnt do
-            invariant (1 <= curStart && curStart <= fCnt)
+            invariant (1 <= curStart && curStart <= fCnt && reusableMono.Counts.Length = MS_LEN)
             decreases (fCnt - curStart)
             let curEnd = if curStart + 65536 < fCnt then curStart + 65536 else fCnt
-            let chunkEm = fkLowerFormRangeToEmitted f facts formLedger.Buf formWidthCert formCheckCert curStart curEnd realOut boundOut errOut
-            let chunkMono = monoSummaryCompute chunkEm f
+            let chunkEm = fkLowerFormRangeToEmittedInto f facts formLedger.Buf formWidthCert formCheckCert curStart curEnd reusableEm reusableRowMap realOut boundOut errOut
+            let chunkMono = monoSummaryComputeInto chunkEm f reusableMono
+            reusableMono <- chunkMono
             totalEmRows <- totalEmRows + chunkEm.Counts.[EC_CNT]
             totalRealRealized <- totalRealRealized + realOut.[0]
             totalBoundWidths <- totalBoundWidths + boundOut.[0]

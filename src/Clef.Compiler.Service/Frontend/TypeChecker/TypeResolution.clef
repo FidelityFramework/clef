@@ -334,9 +334,10 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
         let tpStart = sym.Ext.GType.TpStart.[go]
         let tpCnt = sym.Ext.GType.TpCnt.[go]
         let ownerModId = sym.Ext.GType.OwnerMod.[go]
-        let ac = if acIn < 0 then 0 elif acIn > CS_MAX_TP then CS_MAX_TP else acIn
-        let rawArgs : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
-        let args : int array = Array.create CS_MAX_TP 0
+        let ac = if acIn < 0 then 0 else acIn
+        let argBufLen = if ac > 0 then ac else 1
+        let rawArgs : int array = Array.create argBufLen (int PrimType.Unknown)
+        let args : int array = Array.create argBufLen 0
         if mode = 2 then
             let subTopM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
             let mutable aiM = 0
@@ -993,31 +994,27 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                     else
                         let effAc = if aCnt > 0 then aCnt else gTpCnt
                         if effAc > 3 then
-                            if effAc > CS_MAX_TP then
-                                csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
-                                (int PrimType.Int)
-                            else
-                                let fullArgs : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
-                                let mutable aiG = 0
-                                while aiG < effAc do
-                                    fullArgs.[aiG] <- if aiG < aCnt then resolveTypeNodeRec 0 ex.[aStart + aiG] 0 0 0 0 src tok ast ex sym st else (int PrimType.Unknown)
-                                    aiG <- aiG + 1
-                                let savedSubM2 = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-                                if savedSubM2 >= 0 then symEnsureTSubCap sym (savedSubM2 + effAc + gTpCnt)
-                                let gTpStart = sym.Ext.GType.TpStart.[gtId]
-                                let mutable tiM2 = 0
-                                while tiM2 < effAc do
-                                    let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-                                    if so >= 0 && so < sym.Ext.TSub.Off.Length then
-                                        let tpo = gTpStart + tiM2
-                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                        sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                        sym.Ext.TSub.ConcreteTy.[so] <- fullArgs.[tiM2]
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so + 1
-                                    tiM2 <- tiM2 + 1
-                                let resTyM2 = resolveTypeNodeRec 2 gtId tiM2 0 0 0 src tok ast ex sym st
-                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM2
-                                resTyM2
+                            let fullArgs : int array = Array.create effAc (int PrimType.Unknown)
+                            let mutable aiG = 0
+                            while aiG < effAc do
+                                fullArgs.[aiG] <- if aiG < aCnt then resolveTypeNodeRec 0 ex.[aStart + aiG] 0 0 0 0 src tok ast ex sym st else (int PrimType.Unknown)
+                                aiG <- aiG + 1
+                            let savedSubM2 = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                            if savedSubM2 >= 0 then symEnsureTSubCap sym (savedSubM2 + effAc + gTpCnt)
+                            let gTpStart = sym.Ext.GType.TpStart.[gtId]
+                            let mutable tiM2 = 0
+                            while tiM2 < effAc do
+                                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                if so >= 0 && so < sym.Ext.TSub.Off.Length then
+                                    let tpo = gTpStart + tiM2
+                                    sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
+                                    sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
+                                    sym.Ext.TSub.ConcreteTy.[so] <- fullArgs.[tiM2]
+                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so + 1
+                                tiM2 <- tiM2 + 1
+                            let resTyM2 = resolveTypeNodeRec 2 gtId tiM2 0 0 0 src tok ast ex sym st
+                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM2
+                            resTyM2
                         else
                             let ta0 = if aCnt >= 1 then resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st else (int PrimType.Unknown)
                             let ta1 = if aCnt >= 2 then resolveTypeNodeRec 0 ex.[aStart + 1] 0 0 0 0 src tok ast ex sym st else (int PrimType.Unknown)
@@ -1407,10 +1404,11 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                         let mo = hit
                         let mac = sym.Ext.MonoType.ArgCnt.[mo]
                         let extraOff = if mac > 3 then sym.Ext.MonoType.A2.[mo] else -1
+                        let unifyLim = if aCnt <= 0 || mac <= 0 then 0 elif aCnt < mac then aCnt else mac
                         let mutable ai = 0
-                        while ai < aCnt && ai < mac && ai < CS_MAX_TP do
-                            invariant (0 <= ai && ai <= CS_MAX_TP)
-                            decreases (CS_MAX_TP - ai)
+                        while ai < unifyLim do
+                            invariant (0 <= ai && ai <= unifyLim)
+                            decreases (unifyLim - ai)
                             let aTy =
                                 if mac <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mo ai
                                 elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Length then sym.Aux.CsMonoArg.[extraOff + ai]

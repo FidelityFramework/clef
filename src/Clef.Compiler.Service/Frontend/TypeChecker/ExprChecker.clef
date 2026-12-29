@@ -31,6 +31,84 @@ let literal TC_FLAG_PRELUDE_END_OFF = 13
 let literal TC_FLAG_ACTOR_MSG_TY = 14
 let literal TC_FLAG_MONO_SITE_TOK = 15
 
+/// True iff `fi` is `Frac.alloc` from the Wave 4B prelude (`Set 0214`).
+let tcIsFracAllocFn (fi: int) (src: int array) (sym: SymStore) : bool =
+    if fi < 0 || fi >= sym.Core.Fn.NameOff.Length || fi >= sym.Core.Fn.Flags.Length then false
+    elif not (bytesEqLit src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi] "alloc") then false
+    else
+        let omTag = (sym.Core.Fn.Flags.[fi] >>> 16) &&& 4095
+        let om = omTag - 1
+        om >= 0 && om < sym.Core.Mod.NameOff.Length && bytesEqLit src sym.Core.Mod.NameOff.[om] sym.Core.Mod.NameLen.[om] "Frac"
+
+/// True iff type `ty` cannot be allocated with `Frac.alloc` under `Set 0214` (`CLEF7055`):
+/// lacks `=` (`noEquality`, function, `Neg`, `Frac`, `Arena`), carries `noCopy`, or holds mutable storage (`mutable` fields, `array`, `View`, `ReadOnlyView`).
+let rec tcTypeDisallowsFracAlloc (ty: int) (src: int array) (sym: SymStore) (depth: int) : bool =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if depth >= 16 || ty <= 0 || ty = (int PrimType.Unknown) then false
+    elif isAnyArrTy ty || isAnyViewTy ty || ty = (int PrimType.Arena) then true
+    elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then true
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        if ri < 0 || ri >= sym.Core.Rec.Flags.Length then false
+        else
+            let fl = sym.Core.Rec.Flags.[ri]
+            if (fl &&& ((int RecFlag.NoEquality) ||| (int RecFlag.NoCopy) ||| (int RecFlag.HasMutFld))) <> 0 then true
+            else
+                let fs = sym.Core.Rec.FldStart.[ri]
+                let fc = sym.Core.Rec.FldCnt.[ri]
+                let mutable bad = false
+                let mutable i = 0
+                while i < fc && not bad do
+                    if fs + i >= 0 && fs + i < sym.Core.RecFld.Ty.Length && tcTypeDisallowsFracAlloc sym.Core.RecFld.Ty.[fs + i] src sym (depth + 1) then
+                        bad <- true
+                    i <- i + 1
+                bad
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.EnumBase) then
+        let di = ty - (int TypeRange.DuBase)
+        if di < 0 || di >= sym.Core.Du.Flags.Length then false
+        else
+            let fl = sym.Core.Du.Flags.[di]
+            if (fl &&& ((int DuFlag.NoEquality) ||| (int DuFlag.NoCopy))) <> 0 then true
+            elif bytesEqLit src sym.Core.Du.NameOff.[di] sym.Core.Du.NameLen.[di] "Neg" ||
+                 bytesEqLit src sym.Core.Du.NameOff.[di] sym.Core.Du.NameLen.[di] "Frac" then true
+            else
+                let cs = sym.Core.Du.CaseStart.[di]
+                let cc = sym.Core.Du.CaseCnt.[di]
+                let mutable bad = false
+                let mutable ci = 0
+                while ci < cc && not bad do
+                    let co = cs + ci
+                    if co >= 0 && co < sym.Core.DuCase.PayCnt.Length then
+                        let pc = sym.Core.DuCase.PayCnt.[co]
+                        let mutable pi = 0
+                        while pi < pc && not bad do
+                            let pt = phgDuCasePayloadTy sym co pi
+                            if pt > 0 && pt <> ty && tcTypeDisallowsFracAlloc pt src sym (depth + 1) then bad <- true
+                            pi <- pi + 1
+                    ci <- ci + 1
+                bad
+    elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
+        let ti = ty - (int TypeRange.TupBase)
+        if ti < 0 || ti >= sym.Core.Tup.Arity.Length then false
+        else
+            let a = sym.Core.Tup.Arity.[ti]
+            (a >= 1 && tcTypeDisallowsFracAlloc sym.Core.Tup.E0.[ti] src sym (depth + 1)) ||
+            (a >= 2 && tcTypeDisallowsFracAlloc sym.Core.Tup.E1.[ti] src sym (depth + 1)) ||
+            (a >= 3 && tcTypeDisallowsFracAlloc sym.Core.Tup.E2.[ti] src sym (depth + 1)) ||
+            (a >= 4 && tcTypeDisallowsFracAlloc sym.Core.Tup.E3.[ti] src sym (depth + 1))
+    elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
+        let oi = ty - (int TypeRange.OptBase)
+        oi >= 0 && oi < sym.Aux.Opt.Length && tcTypeDisallowsFracAlloc sym.Aux.Opt.[oi] src sym (depth + 1)
+    elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
+        let ri = ty - (int TypeRange.ResBase)
+        ri >= 0 && ri < sym.Core.Res.OkTy.Length && ri < sym.Core.Res.ErrTy.Length &&
+        (tcTypeDisallowsFracAlloc sym.Core.Res.OkTy.[ri] src sym (depth + 1) || tcTypeDisallowsFracAlloc sym.Core.Res.ErrTy.[ri] src sym (depth + 1))
+    elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
+        let li = ty - (int TypeRange.ListBase)
+        li >= 0 && li < sym.Aux.List.Length && tcTypeDisallowsFracAlloc sym.Aux.List.[li] src sym (depth + 1)
+    else false
+
 /// True iff `modId` is an internal compiler runtime module declared inside the auto-prepended `Clef.Core` prelude
 /// (`DContRuntime`, `ActorRuntime`, or `IncrementalRuntime`).
 let tcIsInternalRuntimeMod (modId: int) (src: int array) (sym: SymStore) : bool =
@@ -1495,63 +1573,60 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
         // Caller pushes `ac = expectedTy` concrete `(tp_j -> concreteTy)` entries onto `SYM_TSUB_*` and passes `nid = -1000 - tmplFi`.
         let tmplFi = -1000 - nid
         let tfo = tmplFi
-        if expectedTy > CS_MAX_TP then
+        let ac = if expectedTy < 0 then 0 else expectedTy
+        let subTop = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+        let argsCap = if ac > 0 then ac else 1
+        let args : int array = Array.zeroCreate argsCap
+        let mutable aiK = 0
+        let mutable tooDeep = false
+        while aiK < ac do
+            let at = if subTop >= ac then sym.Ext.TSub.ConcreteTy.[subTop - ac + aiK] else (int PrimType.Int)
+            args.[aiK] <- at
+            if csTypeDepth at sym 0 > 10 then tooDeep <- true
+            aiK <- aiK + 1
+        let a0 = if ac >= 1 then args.[0] else (int PrimType.Int)
+        let a1 = if ac >= 2 then args.[1] else 0
+        let a2 = if ac >= 3 then args.[2] else 0
+        let key = if ac <= 3 then packMonoFnKey tmplFi ac a0 a1 a2 else csPackArbitraryMonoKey tmplFi args ac
+        let mCnt = sym.Raw.[(symSlot SymRegion.MonoFnCnt)]
+        let mutable mi = 0
+        let mutable hit = -1
+        let mutable isPolyRec = false
+        while mi + 4 <= mCnt && hit < 0 do
+            let mutable m = Simd.matchEq4 sym.Ext.MonoFn.Key mi key
+            while m <> 0 && hit < 0 do
+                let lane = Bits.ctz m
+                m <- m &&& (m - 1)
+                let cand = mi + lane
+                let cmo = cand
+                if sym.Ext.MonoFn.TemplateFi.[cmo] = tmplFi && sym.Ext.MonoFn.ArgCnt.[cmo] = ac then
+                    if ac <= 3 then
+                        if (ac < 1 || sym.Ext.MonoFn.A0.[cmo] = a0) && (ac < 2 || sym.Ext.MonoFn.A1.[cmo] = a1) && (ac < 3 || sym.Ext.MonoFn.A2.[cmo] = a2) then hit <- cand
+                    elif sym.Ext.MonoFn.A3.[cmo] >= 0 && csMonoArgsEqual sym sym.Ext.MonoFn.A3.[cmo] ac args then hit <- cand
+            mi <- mi + 4
+        while mi < mCnt && hit < 0 do
+            if sym.Ext.MonoFn.Key.[mi] = key then
+                let cmo = mi
+                if sym.Ext.MonoFn.TemplateFi.[cmo] = tmplFi && sym.Ext.MonoFn.ArgCnt.[cmo] = ac then
+                    if ac <= 3 then
+                        if (ac < 1 || sym.Ext.MonoFn.A0.[cmo] = a0) && (ac < 2 || sym.Ext.MonoFn.A1.[cmo] = a1) && (ac < 3 || sym.Ext.MonoFn.A2.[cmo] = a2) then hit <- mi
+                    elif sym.Ext.MonoFn.A3.[cmo] >= 0 && csMonoArgsEqual sym sym.Ext.MonoFn.A3.[cmo] ac args then hit <- mi
+            mi <- mi + 1
+        if hit < 0 && tooDeep then
+            let mutable rmi = 0
+            while rmi < mCnt && not isPolyRec do
+                let cmo = rmi
+                if sym.Ext.MonoFn.TemplateFi.[cmo] = tmplFi && (sym.Ext.MonoFn.Flags.[cmo] &&& (1 <<< 30)) <> 0 then isPolyRec <- true
+                rmi <- rmi + 1
+        if hit >= 0 then
+            sym.Ext.MonoFn.ConcreteFi.[hit]
+        elif tooDeep && isPolyRec then
+            csRecordDiag sym.Core.Fn.NameOff.[tfo] sym.Core.Fn.NameLen.[tfo] (int DiagKind.CsPolyRec) sym st
+            tmplFi
+        elif subTop > 4096 then
             csRecordDiag sym.Core.Fn.NameOff.[tfo] sym.Core.Fn.NameLen.[tfo] (int DiagKind.CsResourceBudget) sym st
             tmplFi
         else
-            let ac = if expectedTy < 0 then 0 else expectedTy
-            let subTop = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-            let args : int array = Array.zeroCreate CS_MAX_TP
-            let mutable aiK = 0
-            let mutable tooDeep = false
-            while aiK < ac && aiK < CS_MAX_TP do
-                let at = if subTop >= ac then sym.Ext.TSub.ConcreteTy.[subTop - ac + aiK] else (int PrimType.Int)
-                args.[aiK] <- at
-                if csTypeDepth at sym 0 > 10 then tooDeep <- true
-                aiK <- aiK + 1
-            let a0 = if ac >= 1 then args.[0] else (int PrimType.Int)
-            let a1 = if ac >= 2 then args.[1] else 0
-            let a2 = if ac >= 3 then args.[2] else 0
-            let key = if ac <= 3 then packMonoFnKey tmplFi ac a0 a1 a2 else csPackArbitraryMonoKey tmplFi args ac
-            let mCnt = sym.Raw.[(symSlot SymRegion.MonoFnCnt)]
-            let mutable mi = 0
-            let mutable hit = -1
-            let mutable isPolyRec = false
-            while mi + 4 <= mCnt && hit < 0 do
-                let mutable m = Simd.matchEq4 sym.Ext.MonoFn.Key mi key
-                while m <> 0 && hit < 0 do
-                    let lane = Bits.ctz m
-                    m <- m &&& (m - 1)
-                    let cand = mi + lane
-                    let cmo = cand
-                    if sym.Ext.MonoFn.TemplateFi.[cmo] = tmplFi && sym.Ext.MonoFn.ArgCnt.[cmo] = ac then
-                        if ac <= 3 then
-                            if (ac < 1 || sym.Ext.MonoFn.A0.[cmo] = a0) && (ac < 2 || sym.Ext.MonoFn.A1.[cmo] = a1) && (ac < 3 || sym.Ext.MonoFn.A2.[cmo] = a2) then hit <- cand
-                        elif sym.Ext.MonoFn.A3.[cmo] >= 0 && csMonoArgsEqual sym sym.Ext.MonoFn.A3.[cmo] ac args then hit <- cand
-                mi <- mi + 4
-            while mi < mCnt && hit < 0 do
-                if sym.Ext.MonoFn.Key.[mi] = key then
-                    let cmo = mi
-                    if sym.Ext.MonoFn.TemplateFi.[cmo] = tmplFi && sym.Ext.MonoFn.ArgCnt.[cmo] = ac then
-                        if ac <= 3 then
-                            if (ac < 1 || sym.Ext.MonoFn.A0.[cmo] = a0) && (ac < 2 || sym.Ext.MonoFn.A1.[cmo] = a1) && (ac < 3 || sym.Ext.MonoFn.A2.[cmo] = a2) then hit <- mi
-                        elif sym.Ext.MonoFn.A3.[cmo] >= 0 && csMonoArgsEqual sym sym.Ext.MonoFn.A3.[cmo] ac args then hit <- mi
-                mi <- mi + 1
-            if hit < 0 && tooDeep then
-                let mutable rmi = 0
-                while rmi < mCnt && not isPolyRec do
-                    let cmo = rmi
-                    if sym.Ext.MonoFn.TemplateFi.[cmo] = tmplFi && (sym.Ext.MonoFn.Flags.[cmo] &&& (1 <<< 30)) <> 0 then isPolyRec <- true
-                    rmi <- rmi + 1
-            if hit >= 0 then
-                sym.Ext.MonoFn.ConcreteFi.[hit]
-            elif tooDeep && isPolyRec then
-                csRecordDiag sym.Core.Fn.NameOff.[tfo] sym.Core.Fn.NameLen.[tfo] (int DiagKind.CsPolyRec) sym st
-                tmplFi
-            elif subTop > 28 then
-                csRecordDiag sym.Core.Fn.NameOff.[tfo] sym.Core.Fn.NameLen.[tfo] (int DiagKind.CsResourceBudget) sym st
-                tmplFi
-            else
                 let extraArgOff = if ac > 3 then csStoreMonoArgs sym args ac else 0
                 if ac > 3 && extraArgOff < 0 then
                     csRecordDiag sym.Core.Fn.NameOff.[tfo] sym.Core.Fn.NameLen.[tfo] (int DiagKind.CsResourceBudget) sym st
@@ -5574,14 +5649,15 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             let tpCntG = sym.Core.Fn.Aux.[mFo] &&& 255
                             let pStart = sym.Core.Fn.ParamStart.[mFo]
                             let pCnt = sym.Core.Fn.ParamCnt.[mFo]
-                            let inferred : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                            let infCapM = if tpCntG > CS_MAX_TP then tpCntG else CS_MAX_TP
+                            let inferred : int array = Array.create infCapM (int PrimType.Unknown)
                             // 1. Apply any explicit call-site type arguments (`Mod.fn<int> x`) stored in `NK_FIELD` `+3`/`+7`
                             let expTaStartM = ast.F3.[callee].Idx
                             let expTaCntM = ast.Aux.[callee]
                             if expTaCntM > 0 && expTaCntM <> tpCntG then
                                 recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeAppArgCount) sym st
                             let mutable taiM = 0
-                            while taiM < expTaCntM && taiM < tpCntG && taiM < CS_MAX_TP do
+                            while taiM < expTaCntM && taiM < tpCntG && taiM < inferred.Length do
                                 inferred.[taiM] <- resolveTypeNode ex.[expTaStartM + taiM] src tok ast ex sym st
                                 taiM <- taiM + 1
                             // §6.4: When calling a sealed module externally, enforce signature `val` constraints (`CsOwnerKind.SigElem`) for BOTH head-filtering & call verification!
@@ -5824,6 +5900,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 ast.F4.[o] <- nodeIndex ((int CallKind.User))
                                 ast.F5.[o] <- modFi
                                 ty <- (int PrimType.Int)
+                            elif tcIsFracAllocFn modFi src sym && tcTypeDisallowsFracAlloc inferred.[0] src sym 0 then
+                                reportOblDiagAt "CLEF7055 [FractionalNotComparable]: Frac.alloc cannot be used with a type lacking =, carrying noCopy, or holding mutable storage" (tokStart tok memT) (tokLen tok memT) (int DiagKind.FractionalNotComparable) sym st
+                                ast.F4.[o] <- nodeIndex ((int CallKind.User))
+                                ast.F5.[o] <- modFi
+                                ty <- (int PrimType.Int)
                             else
                                 tcCheckFnMemConstrs modFi tpStart tpCntG inferred (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
                                 let savedSubG = sym.Raw.[(symSlot SymRegion.TSubCnt)]
@@ -5831,7 +5912,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 if true then
                                     let modOwnerM = if calleeScM > 0 then calleeScM - 1 else -1
                                     let mutable tiG = 0
-                                    while tiG < tpCntG && tiG < CS_MAX_TP do
+                                    while tiG < tpCntG && tiG < inferred.Length do
                                         let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                         let tpo = tpStart + tiG
                                         sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
@@ -6700,14 +6781,15 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                     let tpCntG = sym.Core.Fn.Aux.[fo] &&& 255
                                     let pStart = sym.Core.Fn.ParamStart.[fo]
                                     let pCnt = sym.Core.Fn.ParamCnt.[fo]
-                                    let inferred : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                                    let infCapU = if tpCntG > CS_MAX_TP then tpCntG else CS_MAX_TP
+                                    let inferred : int array = Array.create infCapU (int PrimType.Unknown)
                                     // 1. Apply any explicit call-site type arguments (`id<int> 42`, `pr<int, _> 1 "s"`)
                                     let expTaStart = ast.F2.[callee].Idx
                                     let expTaCnt = ast.F3.[callee].Idx
                                     if expTaCnt > 0 && expTaCnt <> tpCntG then
                                         recordTypeDiag nns nnl (int DiagKind.TypeAppArgCount) sym st
                                     let mutable tai = 0
-                                    while tai < expTaCnt && tai < tpCntG && tai < CS_MAX_TP do
+                                    while tai < expTaCnt && tai < tpCntG && tai < inferred.Length do
                                         inferred.[tai] <- resolveTypeNode ex.[expTaStart + tai] src tok ast ex sym st
                                         tai <- tai + 1
                                     // 2. Check informative non-lambda, non-nullary-generic-ctor (and for closed sets, non-None/tuple/array) arguments first
@@ -6954,13 +7036,18 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                         ast.F4.[o] <- nodeIndex ((int CallKind.User))
                                         ast.F5.[o] <- fi
                                         ty <- (int PrimType.Int)
+                                    elif tcIsFracAllocFn fi src sym && tcTypeDisallowsFracAlloc inferred.[0] src sym 0 then
+                                        reportOblDiagAt "CLEF7055 [FractionalNotComparable]: Frac.alloc cannot be used with a type lacking =, carrying noCopy, or holding mutable storage" nns nnl (int DiagKind.FractionalNotComparable) sym st
+                                        ast.F4.[o] <- nodeIndex ((int CallKind.User))
+                                        ast.F5.[o] <- fi
+                                        ty <- (int PrimType.Int)
                                     else
                                         tcCheckFnMemConstrs fi tpStart tpCntG inferred nns nnl src tok ast ex sym st
                                         let savedSubG = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                         symEnsureTSubCap sym (savedSubG + tpCntG)
                                         let modOwnerU = if calleeScU > 0 then calleeScU - 1 else -1
                                         let mutable tiG = 0
-                                        while tiG < tpCntG && tiG < CS_MAX_TP do
+                                        while tiG < tpCntG && tiG < inferred.Length do
                                             let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                             let tpo = tpStart + tiG
                                             sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]

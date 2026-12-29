@@ -3334,7 +3334,7 @@ let lspGraphOwner (ast: AstSoA) (sym: SymStore) (site: int) (fnCnt: int) : int =
     else 0
 
 /// @spec-rule: rule.proof-view.immutable-and-stale-rejected@0209, rule.interactive.utf16-and-ccs0039@0209
-let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (fnCacheHdr: int array) : unit =
+let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (fnCacheHdr: int array) : unit =
     require (phgHdr.Length >= 32 && st.Length >= 64 && fnCacheHdr.Length >= 8)
     let resp : int array = Array.zeroCreate 262144
     let rpos : int array = Array.zeroCreate 1
@@ -3353,9 +3353,10 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
             regionCount <- regionCount + 1
         mark <- mark + 1
     let mutable refs = 0
-    let mutable scan = 0
-    while scan < ec && scan < phgEdges.Cro.Length do
-        if phgEdges.Cro.[scan].Idx = 257 then refs <- refs + 1
+    let scanLim = if n <= phgNodes.Core.RefTgt.Length then n else phgNodes.Core.RefTgt.Length
+    let mutable scan = 1
+    while scan < scanLim do
+        if phgNodes.Core.RefTgt.[scan].Idx > 0 then refs <- refs + 1
         scan <- scan + 1
     let obDis = phgHdr.[(phgHdrSlot PhgHdrSlot.ObStatic)] + phgHdr.[(phgHdrSlot PhgHdrSlot.ObSolver)]
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
@@ -3538,12 +3539,12 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
                 links <- links + 1
         id <- id + 1
     // A resolved use points at a declaration. Project its actual owner, never the nearest source line.
-    let mutable e = 0
-    while e < ec && e < phgEdges.Cro.Length && rpos.[0] < 262000 do
-        if phgEdges.Cro.[e].Idx = 257 && phgEdges.SrcCount.[e].Idx = 1 then
-            let dst = phgEdges.Target.[e].Idx
-            let site = phgEdges.SrcStart.[e].Idx - 1
-            if dst > 0 && dst < visible.Length && visible.[dst] = 1 && site >= 0 && site < ast.Kind.Length then
+    let mutable idRef = 1
+    while idRef < scanLim && rpos.[0] < 262000 do
+        let dst = phgNodes.Core.RefTgt.[idRef].Idx
+        if dst > 0 then
+            let site = idRef - 1
+            if dst < visible.Length && visible.[dst] = 1 && site >= 0 && site < ast.Kind.Length then
                 let owner = lspGraphOwner ast sym site fnCnt
                 if owner > 0 && owner < visible.Length && visible.[owner] = 1 && not ast.Erased.[site] then
                     let call = ast.Kind.[site] = NodeKind.Call
@@ -3566,9 +3567,9 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
                             bufEmitInt resp rpos (1 + lspColInFile workBuf activeStart useOff)
                         bufEmitStr resp rpos "\"}"
                         links <- links + 1
-        e <- e + 1
+        idRef <- idRef + 1
     bufEmitStr resp rpos "],\"truncated\":"
-    bufEmitStr resp rpos (if i < dCnt || oi < obTot || e < ec || id < visible.Length then "true" else "false")
+    bufEmitStr resp rpos (if i < dCnt || oi < obTot || idRef < scanLim || id < visible.Length then "true" else "false")
     bufEmitStr resp rpos "}}"
     lspSendMessage resp rpos.[0]
 
