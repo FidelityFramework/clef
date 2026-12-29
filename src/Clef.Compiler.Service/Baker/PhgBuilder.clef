@@ -4948,17 +4948,21 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                             sym.Work.FnFlags.[fiR] <- sym.Work.FnFlags.[fiR] ||| (int FnFlag.ReturnsFreshOwned)
                         phgScheduleCallers freshWork ast dnR
 
-        // Closed-world higher-order function-parameter callee non-escape fixed point (`Composer#221`):
-        // For internal non-address-taken functions with function-typed parameters `pi < 8` (e.g., `wipe: int array -> unit`),
-        // unions `fnEscMask.[g]` across every concrete direct caller's callback argument (and forwarding edges), failing closed (`-1`)
-        // on CExport/Entry/Extern/Lambda/address-taken/uncalled/partial-application/shadowed/mutated/unknown callback args.
+        // Closed-world higher-order function-parameter callee non-escape fixed point (`Composer#221`, `clef#257`):
+        // Consumes Baker's settled `phgIndexUses` (`ast.FirstUse`/`ast.NextUse`/`ast.Target`/`ast.Erased`) and
+        // `phgCloseReachability` (`SYM_WORK_REACH_SETTLED` / `FnFlag.Unreachable`, including active `FnFlag.Eager` startup roots),
+        // then propagates active slots and monotone escape masks over exact-incidence CSR worklists with zero discretionary caps.
         let hoSlotCnt = fnCntAll * 8
         let hoEsc : int array = Array.create (if hoSlotCnt > 0 then hoSlotCnt else 1) 0
+        let hoSlotActive : int array = Array.zeroCreate (if hoSlotCnt > 0 then hoSlotCnt else 1)
         let hoParamHash : int array = Array.zeroCreate (if hoSlotCnt > 0 then hoSlotCnt else 1)
+        let hoHasHoParam : int array = Array.zeroCreate (if fnCntAll > 0 then fnCntAll else 1)
         let hoAddrTaken : int array = Array.zeroCreate (if fnCntAll > 0 then fnCntAll else 1)
         let hoSeenCalls : int array = Array.zeroCreate (if fnCntAll > 0 then fnCntAll else 1)
-        let hoNonEligible = (int FnFlag.Extern) ||| (int FnFlag.CExport) ||| (int FnFlag.Entry) ||| (int FnFlag.Lambda) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.Erased) ||| (int FnFlag.LocalErased) ||| (int FnFlag.JsExtern) ||| (int FnFlag.JsBridge)
-        let nodeOwnerFn : int array = Array.create (if astCnt > 0 then astCnt else 1) (-1)
+        let hoFnLive : int array = Array.zeroCreate (if fnCntAll > 0 then fnCntAll else 1)
+        let hoSkipBodyMask = (int FnFlag.Extern) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.Erased) ||| (int FnFlag.LocalErased) ||| (int FnFlag.JsExtern) ||| (int FnFlag.JsBridge)
+        let hoExplicitRootMask = (int FnFlag.CExport) ||| (int FnFlag.Entry) ||| (int FnFlag.JsExportDefault)
+        let hoNonEligible = hoSkipBodyMask ||| hoExplicitRootMask ||| (int FnFlag.Lambda) ||| (int FnFlag.Eager)
         let mutable fiH = 0
         while fiH < fnCntAll do
             let flH = symEffFnFlags sym fiH
@@ -4968,9 +4972,15 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             else
                 let bNH = ast.F5.[dnH]
                 if bNH >= 0 then
-                    phgTagNodeOwnerFn bNH fiH ast ex nodeOwnerFn 0
                     let pStartH = sym.Core.Fn.ParamStart.[fiH]
                     let pCntH = sym.Core.Fn.ParamCnt.[fiH]
+                    let mutable piAll = 0
+                    while piAll < pCntH do
+                        let pNAll = ex.[pStartH + piAll]
+                        let pTyAll = phgRepTy sym ast.Ty.[pNAll].Idx
+                        if pTyAll >= (int TypeRange.FnBase) && pTyAll < (int TypeRange.TvarBase) then
+                            hoHasHoParam.[fiH] <- 1
+                        piAll <- piAll + 1
                     let limP = if pCntH < 8 then pCntH else 8
                     let mutable piH = 0
                     while piH < limP do
@@ -5004,113 +5014,248 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                         hoEsc.[fiH * 8 + piH] <- -1
                         piH <- piH + 1
             fiH <- fiH + 1
-        let hoEdgeCap = 4096
-        let hoEdgeSrc : int array = Array.zeroCreate hoEdgeCap
-        let hoEdgeDst : int array = Array.zeroCreate hoEdgeCap
-        let mutable hoEdgeCnt = 0
-        let mutable hoEdgeOverflow = false
-        let mutable nidH = 0
-        while nidH < astCnt do
-            let kH = (int ast.Kind.[nidH])
-            if kH = (int NodeKind.Var) && toVarKind ast.F4.[nidH].Idx = VarKind.FnRef then
-                let tfi = ast.F5.[nidH]
-                if tfi >= 0 && tfi < fnCntAll then hoAddrTaken.[tfi] <- 1
-            elif kH = (int NodeKind.Call) && ast.F4.[nidH].Idx = (int CallKind.FnPtrOfFunction) then
-                let aStartP = ast.F2.[nidH].Idx
-                if ast.F3.[nidH].Idx >= 1 then
-                    let fnArg = ex.[aStartP]
-                    if fnArg >= 0 && fnArg < astCnt then
-                        let tfi = ast.F5.[fnArg]
-                        if tfi >= 0 && tfi < fnCntAll then hoAddrTaken.[tfi] <- 1
-            nidH <- nidH + 1
-        nidH <- 0
-        while nidH < astCnt do
-            if (int ast.Kind.[nidH]) = (int NodeKind.Call) && ast.F4.[nidH].Idx = (int CallKind.User) then
-                let cfi = ast.F5.[nidH]
-                if cfi >= 0 && cfi < fnCntAll && hoAddrTaken.[cfi] = 0 then
-                    hoSeenCalls.[cfi] <- hoSeenCalls.[cfi] + 1
-                    let aCnt = ast.F3.[nidH].Idx
-                    let pCntC = sym.Core.Fn.ParamCnt.[cfi]
-                    if aCnt <> pCntC then
-                        hoAddrTaken.[cfi] <- 1
-                    else
-                        let aStart = ast.F2.[nidH].Idx
-                        let limP = if pCntC < 8 then pCntC else 8
-                        let enclFi = nodeOwnerFn.[nidH]
-                        let mutable pi = 0
-                        while pi < limP do
-                            let slot = cfi * 8 + pi
-                            if hoEsc.[slot] <> -1 && hoParamHash.[slot] <> 0 then
-                                let argN = ex.[aStart + pi]
-                                if argN < 0 || argN >= astCnt then
-                                    hoEsc.[slot] <- -1
-                                else
-                                    let ak = (int ast.Kind.[argN])
-                                    if ak = (int NodeKind.Var) && toVarKind ast.F4.[argN].Idx = VarKind.FnRef then
-                                        let g = ast.F5.[argN]
-                                        if g >= 0 && g < fnCntAll && g < fnEscMask.Length then
-                                            hoEsc.[slot] <- hoEsc.[slot] ||| fnEscMask.[g]
-                                        else
-                                            hoEsc.[slot] <- -1
-                                    elif ak = (int NodeKind.Lambda) then
-                                        let lfi = ast.F5.[argN]
-                                        if lfi >= 0 && lfi < fnCntAll && lfi < fnEscMask.Length then
-                                            hoEsc.[slot] <- hoEsc.[slot] ||| fnEscMask.[lfi]
-                                        else
-                                            hoEsc.[slot] <- -1
-                                    elif ak = (int NodeKind.Var) && (toVarKind ast.F4.[argN].Idx = VarKind.Local || toVarKind ast.F4.[argN].Idx = VarKind.Unresolved) && enclFi >= 0 && enclFi < fnCntAll && hoAddrTaken.[enclFi] = 0 then
-                                        let ant = ast.F1.[argN].Idx
-                                        let avh = if ant >= 0 then hashSlice src (tokStart tok ant) (tokLen tok ant) 7 else 0
-                                        let mutable srcSlot = -1
-                                        if avh <> 0 then
-                                            let mutable pj = 0
-                                            while pj < 8 && srcSlot < 0 do
-                                                if hoParamHash.[enclFi * 8 + pj] = avh && hoEsc.[enclFi * 8 + pj] <> -1 then
-                                                    srcSlot <- enclFi * 8 + pj
-                                                pj <- pj + 1
-                                        if srcSlot >= 0 then
-                                            if hoEdgeCnt < hoEdgeCap then
-                                                hoEdgeSrc.[hoEdgeCnt] <- srcSlot
-                                                hoEdgeDst.[hoEdgeCnt] <- slot
-                                                hoEdgeCnt <- hoEdgeCnt + 1
-                                            else
-                                                hoEdgeOverflow <- true
-                                                hoEsc.[slot] <- -1
-                                        else
-                                            hoEsc.[slot] <- -1
-                                    else
-                                        hoEsc.[slot] <- -1
-                            pi <- pi + 1
-            nidH <- nidH + 1
+        // Pass 1: Establish executable function reachability (`hoFnLive`) from Baker's settled `phgCloseReachability`
+        // (when settled, covering `entryFn`, `CExport`, and active `FnFlag.Eager` startup roots) or via `ast.FirstUse` BFS
+        // from non-HO/exported library roots when compiling an unsealed library without explicit entry/CExport/startup roots.
+        let reachSettled = sym.Work.State.[SYM_WORK_REACH_SETTLED] <> 0
+        let fnQ : int array = Array.zeroCreate (if fnCntAll > 0 then fnCntAll else 1)
+        let mutable fqH = 0
+        let mutable fqT = 0
         fiH <- 0
         while fiH < fnCntAll do
-            if hoAddrTaken.[fiH] <> 0 || hoSeenCalls.[fiH] = 0 then
+            let flH = symEffFnFlags sym fiH
+            let dnH = sym.Core.Fn.DeclNode.[fiH]
+            let isSkipBody = (flH &&& hoSkipBodyMask) <> 0 || dnH < 0 || dnH >= astCnt
+            let isLiveSeed =
+                if isSkipBody then false
+                elif reachSettled then
+                    (flH &&& (int FnFlag.Unreachable)) = 0 || (flH &&& (int FnFlag.JsExportDefault)) <> 0
+                else
+                    (hoHasHoParam.[fiH] = 0 && not (hasFnFlag flH FnFlag.Lambda)) || (flH &&& (hoExplicitRootMask ||| (int FnFlag.Eager))) <> 0
+            if isLiveSeed then
+                hoFnLive.[fiH] <- 1
+                if fqT < fnQ.Length then
+                    fnQ.[fqT] <- fiH
+                    fqT <- fqT + 1
+            fiH <- fiH + 1
+        while fqH < fqT && fqH < fnQ.Length do
+            let uF = fnQ.[fqH]
+            fqH <- fqH + 1
+            if uF >= 0 && uF < fnCntAll then
+                let dnU = sym.Core.Fn.DeclNode.[uF]
+                if dnU >= 0 && dnU < astCnt then
+                    let mutable site = ast.FirstUse.[dnU]
+                    while site >= 0 && site < astCnt do
+                        if not ast.Erased.[site] then
+                            let vF = ast.Target.[site]
+                            if vF >= 0 && vF < fnCntAll && hoFnLive.[vF] = 0 then
+                                let vFl = symEffFnFlags sym vF
+                                let vDn = sym.Core.Fn.DeclNode.[vF]
+                                if (vFl &&& hoSkipBodyMask) = 0 && vDn >= 0 && vDn < astCnt then
+                                    hoFnLive.[vF] <- 1
+                                    if fqT < fnQ.Length then
+                                        fnQ.[fqT] <- vF
+                                        fqT <- fqT + 1
+                        site <- ast.NextUse.[site]
+        // Pass 2: Scan non-erased `ast.FirstUse` incidences of live functions to mark address-taken callables
+        // (`FnRef`, `ModFnRef`, `FnPtrOfFunction`, partial applications) and count exact forwarding-edge capacity.
+        let mutable hoEdgeCap = 0
+        fiH <- 0
+        while fiH < fnCntAll do
+            if hoFnLive.[fiH] <> 0 then
+                let dnH = sym.Core.Fn.DeclNode.[fiH]
+                if dnH >= 0 && dnH < astCnt then
+                    let mutable site = ast.FirstUse.[dnH]
+                    while site >= 0 && site < astCnt do
+                        if not ast.Erased.[site] then
+                            let kH = (int ast.Kind.[site])
+                            let f4H = ast.F4.[site].Idx
+                            if kH = (int NodeKind.Var) && toVarKind f4H = VarKind.FnRef then
+                                let tfi = ast.Target.[site]
+                                if tfi >= 0 && tfi < fnCntAll then hoAddrTaken.[tfi] <- 1
+                            elif kH = (int NodeKind.Field) && f4H = (int FieldKind.ModFnRef) then
+                                let tfi = ast.Target.[site]
+                                if tfi >= 0 && tfi < fnCntAll then hoAddrTaken.[tfi] <- 1
+                            elif kH = (int NodeKind.Call) && f4H = (int CallKind.FnPtrOfFunction) then
+                                let tfi0 = ast.Target.[site]
+                                if tfi0 >= 0 && tfi0 < fnCntAll then hoAddrTaken.[tfi0] <- 1
+                                let aStartP = ast.F2.[site].Idx
+                                if ast.F3.[site].Idx >= 1 && aStartP >= 0 && aStartP < ex.Length then
+                                    let fnArg = ex.[aStartP]
+                                    if fnArg >= 0 && fnArg < astCnt then
+                                        let tfi = ast.F5.[fnArg]
+                                        if tfi >= 0 && tfi < fnCntAll then hoAddrTaken.[tfi] <- 1
+                            elif kH = (int NodeKind.Call) && f4H = (int CallKind.User) then
+                                let cfi = ast.Target.[site]
+                                if cfi >= 0 && cfi < fnCntAll then
+                                    let aCnt = ast.F3.[site].Idx
+                                    let pCntC = sym.Core.Fn.ParamCnt.[cfi]
+                                    if aCnt <> pCntC then
+                                        hoAddrTaken.[cfi] <- 1
+                                    else
+                                        let limP = if pCntC < 8 then pCntC else 8
+                                        if limP > 0 then hoEdgeCap <- hoEdgeCap + limP
+                        site <- ast.NextUse.[site]
+            fiH <- fiH + 1
+        // Pass 3: Collect concrete callback supplies and exact-incidence forwarding edges from live functions' `ast.FirstUse`.
+        let hoEdgeSrc : int array = Array.zeroCreate (if hoEdgeCap > 0 then hoEdgeCap else 1)
+        let hoEdgeDst : int array = Array.zeroCreate (if hoEdgeCap > 0 then hoEdgeCap else 1)
+        let mutable hoEdgeCnt = 0
+        fiH <- 0
+        while fiH < fnCntAll do
+            if hoFnLive.[fiH] <> 0 then
+                let dnH = sym.Core.Fn.DeclNode.[fiH]
+                if dnH >= 0 && dnH < astCnt then
+                    let enclFi = fiH
+                    let mutable site = ast.FirstUse.[dnH]
+                    while site >= 0 && site < astCnt do
+                        if not ast.Erased.[site] && (int ast.Kind.[site]) = (int NodeKind.Call) && ast.F4.[site].Idx = (int CallKind.User) then
+                            let cfi = ast.Target.[site]
+                            if cfi >= 0 && cfi < fnCntAll && hoAddrTaken.[cfi] = 0 then
+                                hoSeenCalls.[cfi] <- hoSeenCalls.[cfi] + 1
+                                let aCnt = ast.F3.[site].Idx
+                                let pCntC = sym.Core.Fn.ParamCnt.[cfi]
+                                if aCnt = pCntC then
+                                    let aStart = ast.F2.[site].Idx
+                                    let limP = if pCntC < 8 then pCntC else 8
+                                    let mutable pi = 0
+                                    while pi < limP do
+                                        let slot = cfi * 8 + pi
+                                        if hoEsc.[slot] <> -1 && hoParamHash.[slot] <> 0 then
+                                            let argN = if aStart + pi >= 0 && aStart + pi < ex.Length then ex.[aStart + pi] else -1
+                                            if argN < 0 || argN >= astCnt then
+                                                hoEsc.[slot] <- -1
+                                                hoSlotActive.[slot] <- 1
+                                            else
+                                                let ak = (int ast.Kind.[argN])
+                                                let af4 = ast.F4.[argN].Idx
+                                                if (ak = (int NodeKind.Var) && toVarKind af4 = VarKind.FnRef)
+                                                   || (ak = (int NodeKind.Field) && af4 = (int FieldKind.ModFnRef)) then
+                                                    hoSlotActive.[slot] <- 1
+                                                    let g = ast.F5.[argN]
+                                                    if g >= 0 && g < fnCntAll && g < fnEscMask.Length then
+                                                        hoEsc.[slot] <- hoEsc.[slot] ||| fnEscMask.[g]
+                                                    else
+                                                        hoEsc.[slot] <- -1
+                                                elif ak = (int NodeKind.Lambda) then
+                                                    hoSlotActive.[slot] <- 1
+                                                    let lfi = ast.F5.[argN]
+                                                    if lfi >= 0 && lfi < fnCntAll && lfi < fnEscMask.Length then
+                                                        hoEsc.[slot] <- hoEsc.[slot] ||| fnEscMask.[lfi]
+                                                    else
+                                                        hoEsc.[slot] <- -1
+                                                elif ak = (int NodeKind.Var) && (toVarKind af4 = VarKind.Local || toVarKind af4 = VarKind.Unresolved) && hoAddrTaken.[enclFi] = 0 then
+                                                    let ant = ast.F1.[argN].Idx
+                                                    let avh = if ant >= 0 then hashSlice src (tokStart tok ant) (tokLen tok ant) 7 else 0
+                                                    let mutable srcSlot = -1
+                                                    if avh <> 0 then
+                                                        let mutable pj = 0
+                                                        while pj < 8 && srcSlot < 0 do
+                                                            if hoParamHash.[enclFi * 8 + pj] = avh && hoEsc.[enclFi * 8 + pj] <> -1 then
+                                                                srcSlot <- enclFi * 8 + pj
+                                                            pj <- pj + 1
+                                                    if srcSlot >= 0 && hoEdgeCnt < hoEdgeSrc.Length && hoEdgeCnt < hoEdgeDst.Length then
+                                                        hoEdgeSrc.[hoEdgeCnt] <- srcSlot
+                                                        hoEdgeDst.[hoEdgeCnt] <- slot
+                                                        hoEdgeCnt <- hoEdgeCnt + 1
+                                                    else
+                                                        hoEsc.[slot] <- -1
+                                                        hoSlotActive.[slot] <- 1
+                                                else
+                                                    hoEsc.[slot] <- -1
+                                                    hoSlotActive.[slot] <- 1
+                                        pi <- pi + 1
+                        site <- ast.NextUse.[site]
+            fiH <- fiH + 1
+        // Pass 4: Seed external / address-taken / partially-applied functions as active opaque sources (`-1`),
+        // then propagate slot activity (`hoSlotActive`) and monotone escape masks (`hoEsc`) via exact CSR worklists.
+        fiH <- 0
+        while fiH < fnCntAll do
+            if hoAddrTaken.[fiH] <> 0 then
                 let mutable pi = 0
                 while pi < 8 do
-                    hoEsc.[fiH * 8 + pi] <- -1
+                    let slA = fiH * 8 + pi
+                    hoEsc.[slA] <- -1
+                    hoSlotActive.[slA] <- 1
                     pi <- pi + 1
             fiH <- fiH + 1
-        if hoEdgeOverflow then
-            let mutable s = 0
-            while s < hoSlotCnt do hoEsc.[s] <- -1; s <- s + 1
-        elif hoEdgeCnt > 0 then
-            let mutable hoChg = true
-            let mutable hoRnd = 0
-            while hoChg && hoRnd < 16 do
-                hoChg <- false
-                let mutable ei = 0
-                while ei < hoEdgeCnt && ei < hoEdgeSrc.Length && ei < hoEdgeDst.Length do
-                    let srcS = hoEdgeSrc.[ei]
-                    let dstS = hoEdgeDst.[ei]
-                    let nextV = hoEsc.[dstS] ||| hoEsc.[srcS]
-                    if nextV <> hoEsc.[dstS] then
-                        hoEsc.[dstS] <- nextV
-                        hoChg <- true
-                    ei <- ei + 1
-                hoRnd <- hoRnd + 1
-            if hoChg then
-                let mutable s = 0
-                while s < hoSlotCnt do hoEsc.[s] <- -1; s <- s + 1
+        if hoEdgeCnt > 0 && hoSlotCnt > 0 then
+            let hoEdgeHead : int array = Array.create hoSlotCnt (-1)
+            let hoEdgeNext : int array = Array.create hoEdgeCnt (-1)
+            let mutable eiB = 0
+            while eiB < hoEdgeCnt && eiB < hoEdgeSrc.Length && eiB < hoEdgeDst.Length do
+                let srcS = hoEdgeSrc.[eiB]
+                let dstS = hoEdgeDst.[eiB]
+                if srcS >= 0 && srcS < hoSlotCnt && dstS >= 0 && dstS < hoSlotCnt then
+                    hoEdgeNext.[eiB] <- hoEdgeHead.[srcS]
+                    hoEdgeHead.[srcS] <- eiB
+                eiB <- eiB + 1
+            // Phase 4a: Exact O(V + E) BFS for `hoSlotActive` (each slot pushed at most once).
+            let actQ : int array = Array.zeroCreate hoSlotCnt
+            let mutable aqH = 0
+            let mutable aqT = 0
+            let mutable sA = 0
+            while sA < hoSlotCnt do
+                if hoSlotActive.[sA] <> 0 && aqT < actQ.Length then
+                    actQ.[aqT] <- sA
+                    aqT <- aqT + 1
+                sA <- sA + 1
+            while aqH < aqT && aqH < actQ.Length do
+                let uS = actQ.[aqH]
+                aqH <- aqH + 1
+                let mutable ei = hoEdgeHead.[uS]
+                while ei >= 0 && ei < hoEdgeCnt && ei < hoEdgeDst.Length && ei < hoEdgeNext.Length do
+                    let vS = hoEdgeDst.[ei]
+                    if vS >= 0 && vS < hoSlotCnt && hoSlotActive.[vS] = 0 then
+                        hoSlotActive.[vS] <- 1
+                        if aqT < actQ.Length then
+                            actQ.[aqT] <- vS
+                            aqT <- aqT + 1
+                    ei <- hoEdgeNext.[ei]
+            // Phase 4b: Structurally terminating monotone bitmask worklist for `hoEsc` over active slots.
+            // Each enqueue strictly increases the popcount of 64-bit `hoEsc.[vS]`, and `escInQ` keeps queue size <= `hoSlotCnt`.
+            let escQ : int array = Array.zeroCreate (max 1 (hoSlotCnt + 1))
+            let escInQ : int array = Array.zeroCreate hoSlotCnt
+            let mutable eqH = 0
+            let mutable eqT = 0
+            let mutable sE = 0
+            while sE < hoSlotCnt do
+                if hoSlotActive.[sE] <> 0 && hoEsc.[sE] <> 0 && eqT < escQ.Length then
+                    escInQ.[sE] <- 1
+                    escQ.[eqT] <- sE
+                    eqT <- eqT + 1
+                sE <- sE + 1
+            while eqH <> eqT && eqH >= 0 && eqH < escQ.Length do
+                let uS = escQ.[eqH]
+                eqH <- eqH + 1
+                if eqH >= escQ.Length then eqH <- 0
+                if uS >= 0 && uS < hoSlotCnt then
+                    escInQ.[uS] <- 0
+                    let uMask = hoEsc.[uS]
+                    let mutable ei = hoEdgeHead.[uS]
+                    while ei >= 0 && ei < hoEdgeCnt && ei < hoEdgeDst.Length && ei < hoEdgeNext.Length do
+                        let vS = hoEdgeDst.[ei]
+                        if vS >= 0 && vS < hoSlotCnt && hoSlotActive.[vS] <> 0 then
+                            let nextV = hoEsc.[vS] ||| uMask
+                            if nextV <> hoEsc.[vS] then
+                                hoEsc.[vS] <- nextV
+                                if escInQ.[vS] = 0 && eqT >= 0 && eqT < escQ.Length then
+                                    escInQ.[vS] <- 1
+                                    escQ.[eqT] <- vS
+                                    eqT <- eqT + 1
+                                    if eqT >= escQ.Length then eqT <- 0
+                        ei <- hoEdgeNext.[ei]
+        // Pass 5: Fail closed on any function/slot that is unreachable, opaque, uncalled, or never received an active supply.
+        fiH <- 0
+        while fiH < fnCntAll do
+            let isDeadOrOpaque = hoFnLive.[fiH] = 0 || hoAddrTaken.[fiH] <> 0 || hoSeenCalls.[fiH] = 0
+            let mutable pi = 0
+            while pi < 8 do
+                let slF = fiH * 8 + pi
+                if isDeadOrOpaque || hoSlotActive.[slF] = 0 then
+                    hoEsc.[slF] <- -1
+                pi <- pi + 1
+            fiH <- fiH + 1
 
         let candLets : int array = Array.zeroCreate 240
         let candRhs : int array = Array.zeroCreate 240
