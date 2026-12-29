@@ -698,6 +698,8 @@ let rec ccDischargeDeadSubtree (nid: int) (ast: AstSoA) (ex: int array) (ccPool:
             while i < count do
                 ccDischargeDeadSubtree (phgValueOperand ast ex o i) ast ex ccPool phgHdr phgObs pOut (depth + 1)
                 i <- i + 1
+        | NodeKind.Eager ->
+            ccDischargeDeadSubtree ast.F1.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
         | NodeKind.Lambda ->
             ccDischargeDeadSubtree ast.F3.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
         | NodeKind.Prove | NodeKind.Require | NodeKind.Ensure | NodeKind.Invariant | NodeKind.Decreases ->
@@ -756,6 +758,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let ownerIsProve = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
             let mutable inHeader = (depth = 0)
             let mutable oldSnapDone = false
+            let mutable wfStraight = (depth = 0 && ownerNid > 0 && not ownerIsProve)
+            let mutable wfHasReq = false
+            let mutable wfParamsDone = false
             let mutable i = 0
             let mutable splitDone = false
             // Sibling `require` order-independence (`require-needs-the-other-ok`): when a function preamble
@@ -783,7 +788,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     ccAssumePred rPredP true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                                     let preBad = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
                                     if preBad then ccPoolPop ccPool spPre fEnv relEnv fMeta
-                                    else ccPoolRewindTop ccPool spPre
+                                    else ccPoolCommitRewind ccPool spPre relEnv
                             riPre <- riPre + 1
             while i < bCnt && not splitDone do
                 let sn = ex.[bStart + i]
@@ -853,10 +858,26 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ccPoolPop ccPool spL fEnv relEnv fMeta
                     splitDone <- true
                 else
+                    if wfStraight then
+                        if sk = (int NodeKind.Require) then
+                            wfHasReq <- true
+                        elif sk <> (int NodeKind.Ensure) && sk <> (int NodeKind.Decreases) && sk <> (int NodeKind.Prove) then
+                            if not wfParamsDone then
+                                wfParamsDone <- true
+                                if wfHasReq then
+                                    ccHarvestWarmParamWidths ccPool.Raw.[ccPoolSlot CcPoolRegion.CondCurFn] (ownerNid - 1) src tok ast ex sym fEnv fMeta ccPool
                     let prefix = if sk = int NodeKind.Require then phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] else -1
                     ccCheckExpr sn ownerNid (isRetPos && lastStmt) ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts childDepth
+                    if wfStraight then
+                        if sk = (int NodeKind.Let) then
+                            ccHarvestWarmLetWidth sn src tok ast fEnv fMeta ccPool
+                            if ast.F2.[sn].Idx <> 0 then wfStraight <- false
+                        elif sk <> (int NodeKind.Require) && sk <> (int NodeKind.Ensure) && sk <> (int NodeKind.Decreases) && sk <> (int NodeKind.Prove) && sk <> (int NodeKind.RequireLet) && sk <> (int NodeKind.ProveLet) then
+                            wfStraight <- false
                     if prefix >= 0 && prefix = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] then splitDone <- true
                 i <- i + 1
+            if wfStraight && wfHasReq && not wfParamsDone then
+                ccHarvestWarmParamWidths ccPool.Raw.[ccPoolSlot CcPoolRegion.CondCurFn] (ownerNid - 1) src tok ast ex sym fEnv fMeta ccPool
         | NodeKind.Require ->
             let predN = ast.F2.[o].Idx
             if depth > 0 then
@@ -906,7 +927,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4402 nid) (predN + 1) (predN + 1) pOut
                             ()
                         ccBindLiveCertToCt ccPool.LiveCerts accepted (nid + 1) ownerNid (int ContractKind.Require) (predN + 1)
-                    if ccPublished accepted st then ccPoolRewindTop ccPool previous
+                    if ccPublished accepted st then ccPoolCommitRewind ccPool previous relEnv
                     else ccPoolPop ccPool previous fEnv relEnv fMeta
         | NodeKind.Ensure ->
             if depth > 0 then
@@ -2598,7 +2619,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let writes = paths.Effects.[armRow] >>> STORAGE_WRITE_SHIFT
                             if (writes &&& ast.StorageEffects.[scrutN] &&& STORAGE_ALL) <> 0 then stable <- false
                             if mustMatch then
-                                ccPoolRewindTop ccPool spPat
+                                ccPoolCommitRewind ccPool spPat relEnv
                             else
                                 // Pattern failure bypasses the guard. Its entry
                                 // state and the guard-false state both reach here.
@@ -2918,7 +2939,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         // BUG-088: On Unsettled inductive step, try sound silent path-sensitive `if`-splitting (up to 3 splits = 8 paths)
                         // from the exact pre-body loop state `spW` before reporting `CCS8483` (zero cost when direct proof succeeds!).
                         if st.[stSlotIdx StateSlot.ContractErr] = childErrors && stepOutc = (int ProofOutcome.Unsettled) && spW >= 0 then
-                            let spSave = ccPoolPush ccPool fEnv relEnv fMeta
+                            let spSave = ccPoolPushSnapshot ccPool fEnv relEnv fMeta
                             if spSave >= 0 then
                                 ccPoolRestore ccPool spW fEnv relEnv fMeta
                                 ccAssumePred testN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
@@ -2989,7 +3010,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ccPoolPop ccPool spW fEnv relEnv fMeta
                 if invCnt > 0 then
                     let valid = ccAcceptInduction (phgCloseInduction ast phgHdr phgCts ownerNid invList invCtIdx invCnt (invAllOk && steps = invCnt)) st
-                    if valid then ccPoolRewindTop ccPool spHyp
+                    if valid then ccPoolCommitRewind ccPool spHyp relEnv
                     elif spHyp >= 0 then
                         ccPoolPop ccPool spHyp fEnv relEnv fMeta
                         if headWrites <> 0 then ccHavocAssigned condN src tok ast ex sym fEnv relEnv fMeta ccPool 0
@@ -5131,6 +5152,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 i <- i + 1
             if ast.Kind.[o] = NodeKind.Record && tyDirectInvBlk sym ast.Ty.[o].Idx >= 0 then
                 ccDischargeRecordIntroInv nid ownerNid src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgCts
+        | NodeKind.Eager ->
+            ccCheckExpr ast.F1.[o].Idx ownerNid isRetPos ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
         | NodeKind.Var ->
             if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu && tyDirectInvBlk sym ast.Ty.[o].Idx >= 0 then
                 ccDischargeDuCtorIntroInv nid false ownerNid src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgCts

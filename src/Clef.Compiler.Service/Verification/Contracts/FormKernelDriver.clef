@@ -482,14 +482,29 @@ let fkComputeFormFacts (f: FormSoA) : FormFactsSoA =
                                 lo.[r] <- l0 - h1
                                 hi.[r] <- h0 - l1
                                 if lo.[r] > 0 || hi.[r] < 0 then nz.[r] <- byteTag 1
-                            elif op = 121 && l1 >= 0 && l1 = h1 then
-                                known.[r] <- byteTag 1
-                                lo.[r] <- 0
-                                hi.[r] <- l1
-                            elif op = 110 && l0 >= 0 && l1 > 0 && l1 = h1 then
-                                known.[r] <- byteTag 1
-                                lo.[r] <- 0
-                                hi.[r] <- l1 - 1
+                            elif op = 106 || op = 103 || op = 110 || op = 118 || op = 119 || op = 121 || op = 122 || op = 123 then
+                                let wfOp =
+                                    if op = 106 then WF_OP_MUL
+                                    elif op = 103 then WF_OP_DIV
+                                    elif op = 110 then WF_OP_REM
+                                    elif op = 118 then WF_OP_SHL
+                                    elif op = 119 then WF_OP_SHR
+                                    elif op = 121 then WF_OP_BAND
+                                    elif op = 122 then WF_OP_BOR
+                                    else WF_OP_BXOR
+                                if wholeBoundsResultIn wfOp l0 h0 l1 h1 tickOut then
+                                    known.[r] <- byteTag 1
+                                    lo.[r] <- tickOut.[0]
+                                    hi.[r] <- tickOut.[1]
+                                    if lo.[r] > 0 || hi.[r] < 0 then nz.[r] <- byteTag 1
+                                elif op = 121 && l1 >= 0 && l1 = h1 then
+                                    known.[r] <- byteTag 1
+                                    lo.[r] <- 0
+                                    hi.[r] <- l1
+                                elif op = 110 && l0 >= 0 && l1 > 0 && l1 = h1 then
+                                    known.[r] <- byteTag 1
+                                    lo.[r] <- 0
+                                    hi.[r] <- l1 - 1
                             elif op = 130 then
                                 if l0 = h0 && l1 = h1 then
                                     let eqv = if l0 = l1 then 1 else 0
@@ -1378,7 +1393,7 @@ let fkRunWholeKernelWithSiteFilterPreMono
         while curStart < fCnt do
             invariant (1 <= curStart && curStart <= fCnt)
             decreases (fCnt - curStart)
-            let curEnd = fCnt
+            let curEnd = if curStart + 65536 < fCnt then curStart + 65536 else fCnt
             let chunkEm = fkLowerFormRangeToEmitted f facts formLedger.Buf formWidthCert formCheckCert curStart curEnd realOut boundOut errOut
             let chunkMono = monoSummaryCompute chunkEm f
             totalEmRows <- totalEmRows + chunkEm.Counts.[EC_CNT]

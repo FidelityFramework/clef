@@ -157,8 +157,6 @@ let rgInternVertex (relEnv: RelEnvStore) (vCntRef: int array) (h: int) : int =
                 rgN.NodeHash.[vc] <- h
                 rgN.OutHead.[vc] <- -1
                 rgN.InHead.[vc] <- -1
-                rgN.Pi.[vc] <- 0
-                rgN.PiStrict.[vc] <- 0
                 rgW.RelaxCnt.[vc] <- 0
                 rgW.InQueue.[vc] <- 0
                 rgW.Stamp.[vc] <- 0
@@ -167,8 +165,10 @@ let rgInternVertex (relEnv: RelEnvStore) (vCntRef: int array) (h: int) : int =
                 vc
         else -1
 
-/// Lazily build dense CSR adjacency (`OutHead`/`EdgeNext`) and Johnson potentials (`Pi`, `PiStrict`) over `relEnv.Edge`.
-/// Rebuilds ONLY when `RelMutSeq`, `RelCnt`, or `RelPotDirty` changed; detects negative & strict-0 cycles in one SPFA pass.
+/// Lazily build dense CSR adjacency (`OutHead`/`EdgeNext`) and contradiction-safe Johnson potentials (`Pi`, `PiStrict`)
+/// over `relEnv.Edge` using tentative scratch (`PotTry`/`PotStrictTry`):
+/// commits `PotTry -> Pi` ONLY when SPFA finishes with `negCycle = 0 && potOvf = 0`, so an unsatisfiable branch
+/// NEVER corrupts parent/sibling potentials (`Spec 5 §3.1 C2`).
 let feEnsureRelGraph (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
@@ -183,7 +183,8 @@ let feEnsureRelGraph (relEnv: RelEnvStore) (fMeta: int array) : unit =
         let rgE = relEnv.RgEdge
         let rEdge = relEnv.Edge
         relEnv.Raw.[relSlot RelRegion.RgHtCap] <- 0
-        let vCntRef : int array = Array.zeroCreate 1
+        let vCntRef = relEnv.ExplainBox
+        if vCntRef.Length >= 1 then vCntRef.[0] <- 0
         phgResetDistances relEnv.Paths
         let mutable graphSat = 0
         let mutable edgeLimit = 0
@@ -193,7 +194,7 @@ let feEnsureRelGraph (relEnv: RelEnvStore) (fMeta: int array) : unit =
         while ei < limR do
             invariant (0 <= ei && ei <= limR && limR <= edgeCap)
             decreases (limR - ei)
-            if rEdge.Tag.[ei] <> 0 && rEdge.Lhs.[ei] <> 0 && rEdge.Rhs.[ei] <> 0 then
+            if vCntRef.Length >= 1 && rEdge.Tag.[ei] <> 0 && rEdge.Lhs.[ei] <> 0 && rEdge.Rhs.[ei] <> 0 then
                 let uV = rgInternVertex relEnv vCntRef rEdge.Lhs.[ei]
                 let vV = rgInternVertex relEnv vCntRef rEdge.Rhs.[ei]
                 if uV >= 0 && vV >= 0 && feTblEnsure relEnv.RgEdgeTbl (ei + 1) then
@@ -209,19 +210,27 @@ let feEnsureRelGraph (relEnv: RelEnvStore) (fMeta: int array) : unit =
                 else
                     graphSat <- 1
             ei <- ei + 1
-        let vCnt = vCntRef.[0]
+        let vCnt = if vCntRef.Length >= 1 && vCntRef.[0] >= 0 then vCntRef.[0] else 0
         let mutable negCycle = 0
         let mutable potOvf = 0
         if vCnt > 0 then
+            if relEnv.PotTry.Length < vCnt then
+                let nc = max vCnt (if relEnv.PotTry.Length >= 32 then relEnv.PotTry.Length * 2 else 64)
+                relEnv.PotTry <- Array.zeroCreate nc
+                relEnv.PotStrictTry <- Array.zeroCreate nc
+            let potTry = relEnv.PotTry
+            let potSTry = relEnv.PotStrictTry
             let stamp = relEnv.Raw.[(relSlot RelRegion.RelQueryStamp)] + 1
             relEnv.Raw.[(relSlot RelRegion.RelQueryStamp)] <- stamp
             let mutable qHead = 0
             let mutable qTail = 0
             let mutable qLen = 0
             let mutable vi = 0
-            while vi < vCnt do
+            while vi < vCnt && vi < potTry.Length && vi < potSTry.Length do
                 invariant (0 <= vi && vi <= vCnt)
                 decreases (vCnt - vi)
+                potTry.[vi] <- 0
+                potSTry.[vi] <- 0
                 rgW.Queue.[qTail] <- vi
                 qTail <- if qTail + 1 = vCnt then 0 else qTail + 1
                 qLen <- qLen + 1
@@ -232,17 +241,17 @@ let feEnsureRelGraph (relEnv: RelEnvStore) (fMeta: int array) : unit =
                 let u = rgW.Queue.[qHead]
                 qHead <- if qHead + 1 = vCnt then 0 else qHead + 1
                 qLen <- qLen - 1
-                if u >= 0 && u < vCnt then
+                if u >= 0 && u < vCnt && u < potTry.Length && u < potSTry.Length then
                     rgW.InQueue.[u] <- 0
-                    let piU = rgN.Pi.[u]
-                    let piSU = rgN.PiStrict.[u]
+                    let piU = potTry.[u]
+                    let piSU = potSTry.[u]
                     let depthU = rgW.RelaxCnt.[u]
                     let mutable e = rgN.OutHead.[u]
                     while e >= 0 && e < edgeLimit && negCycle = 0 do
                         let v = rgE.EdgeDstV.[e]
                         let w = rgE.EdgeW.[e]
                         let tg = rgE.EdgeTag.[e]
-                        if v >= 0 && v < vCnt then
+                        if v >= 0 && v < vCnt && v < potTry.Length && v < potSTry.Length then
                             if not (rgWeightInRange piU potLim) || not (rgWeightInRange w potLim) then
                                 potOvf <- 1
                             else
@@ -251,9 +260,9 @@ let feEnsureRelGraph (relEnv: RelEnvStore) (fMeta: int array) : unit =
                                 let candStr = piSU + isStr
                                 if not (rgWeightInRange cand potLim) then
                                     potOvf <- 1
-                                elif cand < rgN.Pi.[v] || (cand = rgN.Pi.[v] && candStr > rgN.PiStrict.[v]) then
-                                    rgN.Pi.[v] <- cand
-                                    rgN.PiStrict.[v] <- candStr
+                                elif cand < potTry.[v] || (cand = potTry.[v] && candStr > potSTry.[v]) then
+                                    potTry.[v] <- cand
+                                    potSTry.[v] <- candStr
                                     let rc = depthU + 1
                                     rgW.RelaxCnt.[v] <- rc
                                     if rc >= vCnt then
@@ -265,6 +274,15 @@ let feEnsureRelGraph (relEnv: RelEnvStore) (fMeta: int array) : unit =
                                         rgW.InQueue.[v] <- stamp
                         e <- rgE.EdgeNext.[e]
             if qLen > 0 && negCycle = 0 then potOvf <- 1
+            // Contradiction-safe commit: publish `PotTry -> Pi` ONLY on a feasible, non-overflowing graph!
+            if negCycle = 0 && potOvf = 0 then
+                let mutable ci = 0
+                while ci < vCnt && ci < potTry.Length && ci < potSTry.Length && ci < rgN.Pi.Length && ci < rgN.PiStrict.Length do
+                    invariant (0 <= ci && ci <= vCnt)
+                    decreases (vCnt - ci)
+                    rgN.Pi.[ci] <- potTry.[ci]
+                    rgN.PiStrict.[ci] <- potSTry.[ci]
+                    ci <- ci + 1
         relEnv.Raw.[relSlot RelRegion.RgECnt] <- edgeLimit
         relEnv.Raw.[(relSlot RelRegion.RelGraphEpoch)] <- curMut
         relEnv.Raw.[(relSlot RelRegion.RelGraphRCnt)] <- rCnt
@@ -1279,31 +1297,26 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
                     pkCutSatRemainder true csTry divisor tIds tPos mCnt c0 2 &&
                     ccCutSatSolveUnsatDispatch csTry (vCnt + 1) coreMask fEnv relEnv = 1
 
-/// The optional ledger records statistics. It cannot disable verification.
+/// Single-pass `ProofDagSoA` LIA UNSAT verification (Spec 5 §3.2 — ZERO double-solve!).
 /// @spec-rule: rule.premise.only-what-holds@0033, rule.saturation.evidence@0239
-let pkLiaCheckUnsatAudited (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
-    require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= scratch.Length)
-    let r = pkLiaCheckUnsatPooled inRows inRowsOff inRhs inRhsOff inCnt varCnt scratch scratchOff
-    if r && inCnt >= 0 && inCnt <= 64 && varCnt >= 0 && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length then
+let pkLiaCheckUnsatAudited (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (_scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
+    require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= _scratch.Length)
+    if inCnt > 0 && inCnt <= 64 && varCnt > 0 && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length then
         if pkAuditLiaUnsatCertificate sc inRows inRowsOff inRhs inRhsOff inCnt varCnt then
             if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[1] <- auditOut.[1] + 1
             true
-        else
-            if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[0] <- -1
-            false
+        else false
     else false
 
-/// Live-ledger variant of `pkLiaCheckUnsatAudited`: verifies AND streams the exact `CFAM_LINEAR_CUT` certificate into `ledger`.
-let pkLiaCheckUnsatAuditedLive (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
-    require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= scratch.Length)
-    let r = pkLiaCheckUnsatPooled inRows inRowsOff inRhs inRhsOff inCnt varCnt scratch scratchOff
-    if r && inCnt >= 0 && inCnt <= 64 && varCnt >= 0 && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length then
+/// Single-pass live-ledger variant: solves ONCE into `sc.LiaDag`, extracts minimal core, and streams
+/// the verified `CFAM_LINEAR_CUT` certificate directly into `ledger` -> `certVerifyBoundOne`!
+let pkLiaCheckUnsatAuditedLive (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (_scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
+    require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= _scratch.Length)
+    if inCnt > 0 && inCnt <= 64 && varCnt > 0 && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length then
         if pkAuditLiaUnsatToLedger sc ledger inRows inRowsOff inRhs inRhsOff inCnt varCnt then
             if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[1] <- auditOut.[1] + 1
             true
-        else
-            if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[0] <- -1
-            false
+        else false
     else false
 
 let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (requireLinTouch: bool) (needRefute: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (auditOn: int) (auditOut: int array) : int =
@@ -1321,7 +1334,9 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
         if fMeta.Length >= FMETA_LEN then ccCheckLiaCutSat requireLinTouch tVH tVC tMeta op needRefute fEnv relEnv fMeta
         else (int ProofOutcome.Unsettled)
     else
-        let vars : int array = Array.zeroCreate 8
+        let vars = relEnv.AuditScratch.Vars8
+        if vars.Length < 8 then (int ProofOutcome.Unsettled)
+        else
         let mutable vCnt = 0
         let mutable vMask = 0
         let mutable i = 0
@@ -1417,21 +1432,17 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                 elif op = (int TokenKind.Gt) then (if c0 > 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
                 elif op = (int TokenKind.Eq) then (if c0 = 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
                 else (if c0 <> 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
-            if res0 = (int ProofOutcome.Proved) && liveCertIsEnabled relEnv.LiveCerts then
-                let pOut : int array = Array.zeroCreate 3
+            if res0 = (int ProofOutcome.Proved) && liveCertIsEnabled relEnv.LiveCerts && relEnv.AuditScratch.PremOut.Length >= 3 then
                 let gH = certMix64 (certMix64 1101 op) c0
-                let _ = pkEmitBoundFarkasGap relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 0 1 pOut
+                let _ = pkEmitBoundFarkasGap relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 0 1 relEnv.AuditScratch.PremOut
                 ()
             res0
         elif fastDiffProved then
-            if liveCertIsEnabled relEnv.LiveCerts then
-                let pOut : int array = Array.zeroCreate 3
-                let lhsA : int array = [ 1; 2 ]
-                let rhsA : int array = [ 2; 1 ]
-                let tagA : int array = [ 1; 3 ]
-                let wA : int array = [ 0; 0 ]
+            let scA = relEnv.AuditScratch
+            if liveCertIsEnabled relEnv.LiveCerts && scA.PremOut.Length >= 3 &&
+               scA.OctLhs2.Length >= 2 && scA.OctRhs2.Length >= 2 && scA.OctTag2.Length >= 2 && scA.OctW2.Length >= 2 then
                 let gH = certMix64 (certMix64 3101 op) tMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
-                let _ = pkEmitBoundOctagonCycle relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT gH lhsA rhsA tagA wA 2 pOut
+                let _ = pkEmitBoundOctagonCycle relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT gH scA.OctLhs2 scA.OctRhs2 scA.OctTag2 scA.OctW2 2 scA.PremOut
                 ()
             (int ProofOutcome.Proved)
         elif requireLinTouch && not touchedLin then
@@ -1475,11 +1486,10 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                         if (hasExprLo && exprLo > 0) || (hasExprHi && exprHi < 0) then (int ProofOutcome.Proved)
                         elif needRefute && hasExprLo && hasExprHi && exprLo = 0 && exprHi = 0 then (int ProofOutcome.Refuted)
                         else (int ProofOutcome.Unsettled)
-                if res1 = (int ProofOutcome.Proved) && liveCertIsEnabled relEnv.LiveCerts then
-                    let pOut : int array = Array.zeroCreate 3
+                if res1 = (int ProofOutcome.Proved) && liveCertIsEnabled relEnv.LiveCerts && relEnv.AuditScratch.PremOut.Length >= 3 then
                     let hiB = if hasExprHi && certSafeMag exprHi CERT_SAFE_FAC then exprHi elif hasExprLo && certSafeMag exprLo CERT_SAFE_FAC then exprLo else 0
                     let gH = certMix64 (certMix64 1102 op) tVH.[0]
-                    let _ = pkEmitBoundFarkasGap relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 hiB 1 pOut
+                    let _ = pkEmitBoundFarkasGap relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 hiB 1 relEnv.AuditScratch.PremOut
                     ()
                 res1
         elif vCnt < 0 || vCnt > vars.Length || relEnv.Raw.Length < REL_LIA_ALLOC_LEN then

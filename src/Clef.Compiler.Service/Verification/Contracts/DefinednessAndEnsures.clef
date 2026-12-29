@@ -2500,7 +2500,7 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                         if guardN < 0 && scrutH <> 0 && ai + 1 < aCnt then
                             ccPoolRestore ccPool spNeg fEnv relEnv fMeta
                             ccNegatePriorPat patN scrutH src tok ast fEnv relEnv fMeta
-                            ccPoolRewindTop ccPool spNeg
+                            ccPoolCommitRewind ccPool spNeg relEnv
                             let _ = ccPoolPush ccPool fEnv relEnv fMeta
                             ()
                         ai <- ai + 1

@@ -3002,7 +3002,7 @@ let phgIndexUses (graph: PhgOperandGraph) (startAst: int) (startFn: int) (astCnt
                 let arm = ex.[aStart + ai]
                 phgAttach graph (aStart + ai) arm o scope fi erased ast nodes work tail
                 ai <- ai + 1
-        | NodeKind.Record | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.Unary | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield | NodeKind.EnumCast ->
+        | NodeKind.Record | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.Unary | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.Eager | NodeKind.CeYield | NodeKind.EnumCast ->
             let count = phgValueOperandCount ast o
             let mutable i = 0
             while i < count do

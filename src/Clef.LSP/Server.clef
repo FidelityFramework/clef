@@ -622,6 +622,7 @@ let lspAnalyzeWorkBuf
                             let dst : int array = Array.zeroCreate nc
                             Array.blit prefixSnap.FnRetAcc 0 dst 0 prefixSnap.FnRetAcc.Length
                             prefixSnap.FnRetAcc <- dst
+                        ccApplyWholeFitsToPhgNodes ccPool.WholeFits phgNodes
                         runNtuAnalysisForLspInc prefixSnap.Meta.[6] prefixSnap.Pfx.[2] prefixSnap.FnRetAcc workBuf tok ast ex sym st phgHdr phgNodes phgCts
                     if aborted then
                         prefixSnap.Meta.[0] <- 0
@@ -653,6 +654,7 @@ let lspAnalyzeWorkBuf
             checkContractsIncremental workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
             if lspPollSuperseded pq then aborted <- true
         if not aborted then
+            ccApplyWholeFitsToPhgNodes ccPool.WholeFits phgNodes
             runNtuAnalysisForLsp workBuf tok ast ex sym st phgHdr phgNodes phgCts
         if aborted then
             prefixSnap.Meta.[0] <- 0
@@ -1376,7 +1378,7 @@ let cmdLsp () : int =
                   let rpos : int array = Array.zeroCreate 1
                   bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
                   bufEmitStr resp rpos idRaw
-                  bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\" \",\"(\"],\"retriggerCharacters\":[\" \",\",\",\")\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"interface\",\"module\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"mutable\",\"defaultLibrary\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp\",\"version\":\"0.7.0\"}}}"
+                  bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\" \",\"(\"],\"retriggerCharacters\":[\" \",\",\",\")\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"interface\",\"module\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"mutable\",\"defaultLibrary\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp\",\"version\":\"0.7.0.1\"}}}"
                   lspSendMessage resp rpos.[0]
               elif meth = "initialized" then
                   if wsRootCnt.[0] > 0 && not wsLoaded then

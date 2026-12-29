@@ -88,6 +88,8 @@ let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array
         let mutable unsat = false
         let mutable i = 0
         while i < inCnt && curCnt < maxR && not unsat do
+            invariant (0 <= i && i <= inCnt && 0 <= curCnt && curCnt <= maxR)
+            decreases (inCnt - i)
             let dstBase = rowsAOff + curCnt * 8
             let srcO = inRowsOff + i * 8
             let mutable v = 0
@@ -116,6 +118,8 @@ let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array
         let mutable useA = true
         let mutable step = 0
         while step < varCnt && not unsat && curCnt > 0 do
+            invariant (0 <= step && step <= varCnt && 0 <= curCnt && curCnt <= maxR)
+            decreases (varCnt - step)
             let curRowsOff = if useA then rowsAOff else rowsBOff
             let curRhsOff = if useA then rhsAOff else rhsBOff
             let nxtRowsOff = if useA then rowsBOff else rowsAOff
@@ -125,12 +129,17 @@ let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array
             let mutable bestCost = 1000000
             let mutable v = 0
             while v < varCnt do
+                invariant (0 <= v && v <= varCnt && bestV < varCnt)
+                decreases (varCnt - v)
                 if scratch.[elimOff + v] = 0 then
                     let mutable pc = 0
                     let mutable nc = 0
                     let mutable r = 0
                     while r < curCnt do
-                        let c = scratch.[curRowsOff + r * 8 + v]
+                        invariant (0 <= r && r <= curCnt)
+                        decreases (curCnt - r)
+                        let idxV = curRowsOff + r * 8 + v
+                        let c = if idxV >= 0 && idxV < scratch.Length then scratch.[idxV] else 0
                         if c > 0 then pc <- pc + 1
                         elif c < 0 then nc <- nc + 1
                         r <- r + 1
@@ -139,7 +148,7 @@ let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array
                         bestV <- v
                         bestCost <- cost
                 v <- v + 1
-            if bestV < 0 then
+            if bestV < 0 || bestV >= varCnt then
                 step <- varCnt
             else
                 scratch.[elimOff + bestV] <- 1
@@ -147,11 +156,16 @@ let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array
                 // Keep all rows that do not mention `bestV`
                 let mutable r = 0
                 while r < curCnt && nxtCnt < maxR do
-                    if scratch.[curRowsOff + r * 8 + bestV] = 0 then
+                    invariant (0 <= r && r <= curCnt && 0 <= nxtCnt && nxtCnt <= maxR)
+                    decreases (curCnt - r)
+                    let idxR = curRowsOff + r * 8 + bestV
+                    if idxR >= 0 && idxR < scratch.Length && scratch.[idxR] = 0 then
                         let dstO = nxtRowsOff + nxtCnt * 8
                         let srcO = curRowsOff + r * 8
                         let mutable k = 0
                         while k < varCnt do
+                            invariant (0 <= k && k <= varCnt)
+                            decreases (varCnt - k)
                             scratch.[dstO + k] <- scratch.[srcO + k]
                             k <- k + 1
                         scratch.[nxtRhsOff + nxtCnt] <- scratch.[curRhsOff + r]
@@ -160,11 +174,17 @@ let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array
                 // Combine every (pos, neg) pair on `bestV` with exact GCD scaling
                 let mutable rp = 0
                 while rp < curCnt && not unsat && nxtCnt < maxR do
-                    let cp = scratch.[curRowsOff + rp * 8 + bestV]
+                    invariant (0 <= rp && rp <= curCnt && 0 <= nxtCnt && nxtCnt <= maxR)
+                    decreases (curCnt - rp)
+                    let idxP = curRowsOff + rp * 8 + bestV
+                    let cp = if idxP >= 0 && idxP < scratch.Length then scratch.[idxP] else 0
                     if cp > 0 then
                         let mutable rn = 0
                         while rn < curCnt && not unsat && nxtCnt < maxR do
-                            let cn = scratch.[curRowsOff + rn * 8 + bestV]
+                            invariant (0 <= rn && rn <= curCnt && 0 <= nxtCnt && nxtCnt <= maxR)
+                            decreases (curCnt - rn)
+                            let idxN = curRowsOff + rn * 8 + bestV
+                            let cn = if idxN >= 0 && idxN < scratch.Length then scratch.[idxN] else 0
                             if cn < 0 then
                                 let a = cp
                                 let b = 0 - cn
@@ -179,6 +199,8 @@ let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array
                                     let mutable gRow = 0
                                     let mutable k = 0
                                     while k < varCnt && ok do
+                                        invariant (0 <= k && k <= varCnt)
+                                        decreases (varCnt - k)
                                         if k = bestV then
                                             scratch.[dstO + k] <- 0
                                         else
@@ -211,6 +233,8 @@ let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array
                                                 if gRow > 1 then
                                                     k <- 0
                                                     while k < varCnt do
+                                                        invariant (0 <= k && k <= varCnt)
+                                                        decreases (varCnt - k)
                                                         scratch.[dstO + k] <- scratch.[dstO + k] / gRow
                                                         k <- k + 1
                                                     scratch.[nxtRhsOff + nxtCnt] <- pkFloorDiv nr gRow

@@ -1861,7 +1861,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
         ccFlushSat ccPool fEnv relEnv
     ccCondCommitModeShifts src tok ast ex sym st ccPool phgHdr phgObs
     if commit && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
-        ccRejectExtentConflicts tok ast sym st phgHdr phgObs
+        ccRejectExtentConflicts tok ast sym st phgHdr phgObs false
         ccRejectFailedBounds tok ast sym st ccPool
     if st.[(stSlotIdx StateSlot.T4Flags)] <> 0 then
         phgSetT4Flag phgHdr st.[(stSlotIdx StateSlot.T4Flags)]

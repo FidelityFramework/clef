@@ -188,6 +188,7 @@ let bridgeQueueDrainToLedger (q: BridgeQueueSoA) (ledger: LiveCertLedger) (needI
             let a2 = q.EvArg2.[i]
             let a3 = q.EvArg3.[i]
             let premCert = q.EvPremCert.[i]
+            liveCertPinCert ledger premCert
             if liveCertEnsureBuf ledger 1 12 10 4 then
                 let cb = ledger.Buf
                 let i32Off = certTopI32 cb
@@ -438,6 +439,7 @@ let pkEmitBoundEquality (ledger: LiveCertLedger) (needId: int) (site: int) (owne
 let pkEmitBoundSequentCut (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int) (goalTag: int)
                           (reqCertIdx: int) (cutHypHashRaw: int) (goalHashRaw: int) (premOut: int array) : int =
     require (premOut.Length >= 3)
+    liveCertPinCert ledger reqCertIdx
     if not (liveCertIsEnabled ledger) || not (liveCertEnsureBuf ledger 1 16 16 0) then -1
     else
         let cb = ledger.Buf
@@ -864,6 +866,7 @@ let pkEmitBoundFloatFromBounds (ledger: LiveCertLedger) (needId: int) (site: int
 /// Emit a genuine bound `CFAM_SEQUENT_DAG` 1-step child-cert / fact or 3-step `ByCut` / `ByCases` / `ByInduction` certificate.
 let pkEmitBoundSequentChild (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int) (goalTag: int) (goalHash: int) (hdrTag: int) (childCertIdx: int) (hypHash: int) (premOut: int array) : int =
     require (premOut.Length >= 3)
+    liveCertPinCert ledger childCertIdx
     if not (liveCertIsEnabled ledger) || childCertIdx < 0 || not (liveCertEnsureBuf ledger 1 8 6 0) then -1
     else
         let cb = ledger.Buf

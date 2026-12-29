@@ -455,7 +455,7 @@ let dossierEmitJson
     let isEmergencyUnverified = sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <> 0
     let vCode = dossierAdmissionCode st.[(stSlotIdx StateSlot.ErrCnt)] phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] stats.[6] stats.[7] phgHdr.[(phgHdrSlot PhgHdrSlot.ObPending)] externCnt
     let verdictStr =
-        if isEmergencyUnverified then "UNVERIFIED_EMERGENCY_BOOTSTRAP"
+        if isEmergencyUnverified then "unsafe_emergency_skip"
         else
             match vCode with
             | DossierVerdict.Admitted -> "admitted"
@@ -465,7 +465,7 @@ let dossierEmitJson
     // Emit variable-length package header and summary prefix FIRST with explicit byte limits
     // (`nameLimit = bodyLimit - 1792`, `verLimit = bodyLimit - 1664`) so even pathological metadata
     // plus 14-kind `obligationsByKind`/`pendingByKind` maps can never clip summary or admission verdict!
-    let bodyLimit = outBuf.Length - 768
+    let bodyLimit = outBuf.Length - 896
     let nameLimit = bodyLimit - 1792
     let verLimit = bodyLimit - 1664
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
@@ -730,7 +730,11 @@ let dossierEmitJson
     fdEmitStr outBuf pos ",\"condFnCapOmitted\":"
     fdEmitInt outBuf pos condCapOmit
     let (kvD, krD) = diagResolveKernelOutcome sym st phgHdr phgObs phgCts
-    fdEmitStr outBuf pos "},\"kernelVerdict\":\""
+    fdEmitStr outBuf pos "},\"emergencySkipProofs\":"
+    fdEmitStr outBuf pos (if isEmergencyUnverified then "true" else "false")
+    fdEmitStr outBuf pos ",\"pendingArrBoundsPosture\":\""
+    fdEmitStr outBuf pos (if obPendByKind.[int ObligationKind.ArrBounds] > 0 then "unchecked_open_assumption_stage3_migration" else "none")
+    fdEmitStr outBuf pos "\",\"kernelVerdict\":\""
     fdEmitStr outBuf pos (kernelVerdictName kvD)
     fdEmitStr outBuf pos "\",\"kernelReason\":\""
     fdEmitStr outBuf pos (kernelReasonName krD)

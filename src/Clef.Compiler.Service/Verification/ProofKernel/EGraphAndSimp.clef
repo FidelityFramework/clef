@@ -9,6 +9,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgCertEmitted
+open Fidelity.PHG.PhgFswStores
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -718,7 +719,17 @@ type RelEnvStore =
       CutSatSplit1: CutSatStore
       CutSatPool: CutSatSplitPool
       mutable LiveCerts: LiveCertLedger
-      AuditScratch: PkAuditScratch }
+      AuditScratch: PkAuditScratch
+      DomTrail: DomTrailSoA
+      EgEpochs: int array
+      mutable PotTry: int array
+      mutable PotStrictTry: int array
+      mutable ExplainSeen: bool array
+      mutable ExplainWlU: int array
+      mutable ExplainWlV: int array
+      mutable ExplainPathA: int array
+      mutable ExplainPathB: int array
+      ExplainBox: int array }
 
 let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
     ensure fun r -> r.Raw.Length >= REL_LIA_ALLOC_LEN
@@ -809,7 +820,17 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       CutSatSplit1 = pkCutSatStoreCreate ()
       CutSatPool = pkCutSatSplitPoolCreate ()
       LiveCerts = liveCertLedgerCreate 16 16
-      AuditScratch = pkAuditScratchCreate () }
+      AuditScratch = pkAuditScratchCreate ()
+      DomTrail = domTrailCreate ()
+      EgEpochs = Array.zeroCreate 4
+      PotTry = Array.zeroCreate 64
+      PotStrictTry = Array.zeroCreate 64
+      ExplainSeen = Array.zeroCreate 64
+      ExplainWlU = Array.zeroCreate 256
+      ExplainWlV = Array.zeroCreate 256
+      ExplainPathA = Array.zeroCreate 64
+      ExplainPathB = Array.zeroCreate 64
+      ExplainBox = Array.zeroCreate 4 }
 
 /// Independent proof witnesses have no enclosing compiler revision.
 let relEnvStoreCreate (cap: int) : RelEnvStore =
@@ -844,6 +865,7 @@ let relEnvStoreTrim (r: RelEnvStore) : unit =
     pkCutSatStoreTrim r.CutSatWork
     pkCutSatStoreTrim r.CutSatSplit0
     pkCutSatStoreTrim r.CutSatSplit1
+    domTrailReset r.DomTrail
     if r.Raw.Length >= REL_ENV_LEN then
         let mutable i = 0
         while i < REL_ENV_LEN do
@@ -1047,8 +1069,173 @@ let egClearHash (eg: RelEnvStore) (slots: int) : unit =
         i <- i + 1
     eg.Raw.[(egHdrIdx EgHeaderSlot.HashCap)] <- slots
 
+let egDomActive (eg: RelEnvStore) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    eg.DomTrail.FrameCnt.[DOM_STAT_TOP] > 0 || eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)] > 0
+
+/// Copy-on-reset E-Graph snapshot: invoked ONLY when `egReset` fires inside an active `DomTrailSoA` frame.
+let egCaptureResetSnapshot (eg: RelEnvStore) : unit =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    let dt = eg.DomTrail
+    let cnt = max 0 eg.Raw.[egHdrIdx EgHeaderSlot.Cnt]
+    let hypCnt = max 0 eg.Raw.[egHdrIdx EgHeaderSlot.HypCnt]
+    let wlCnt = max 0 eg.Raw.[egHdrIdx EgHeaderSlot.WlCnt]
+    let vgCnt = max 0 eg.Raw.[egHdrIdx EgHeaderSlot.VarGenCnt]
+    if cnt > 0 || hypCnt > 0 || wlCnt > 0 || vgCnt > 0 then
+        let needWords = cnt * 19 + hypCnt + wlCnt * 2 + vgCnt * 2 + 21
+        let snapIdx = dt.ResetSnapCnt.[0]
+        let dOff = dt.ResetSnapCnt.[1]
+        if snapIdx >= 0 && dOff >= 0 && needWords > 0 &&
+           cnt <= feTblCap eg.EgCoreTbl && cnt <= feTblCap eg.EgUTbl && cnt <= feTblCap eg.EgPfTbl &&
+           hypCnt <= feTblCap eg.EgHypTbl && wlCnt <= feTblCap eg.EgWlTbl && vgCnt <= feTblCap eg.EgVarGenTbl &&
+           domTrailEnsureResetSnap dt (snapIdx + 1) (dOff + needWords) then
+            let mOff = snapIdx * 16
+            dt.ResetSnapMeta.[mOff + 0] <- dOff
+            dt.ResetSnapMeta.[mOff + 1] <- cnt
+            dt.ResetSnapMeta.[mOff + 2] <- hypCnt
+            dt.ResetSnapMeta.[mOff + 3] <- wlCnt
+            dt.ResetSnapMeta.[mOff + 4] <- vgCnt
+            dt.ResetSnapMeta.[mOff + 5] <- eg.Raw.[egHdrIdx EgHeaderSlot.UseCnt]
+            let dst = dt.ResetSnapData
+            let mutable p = dOff
+            // Save 16 EgHeader words + 5 Conflict words
+            let mutable hi = 0
+            while hi < 16 && p < dst.Length do
+                dst.[p] <- eg.Raw.[EG_BASE + hi]
+                p <- p + 1
+                hi <- hi + 1
+            let mutable ci = 0
+            while ci < 5 && p < dst.Length do
+                dst.[p] <- eg.Raw.[relSlot RelRegion.ConflictSite + ci]
+                p <- p + 1
+                ci <- ci + 1
+            let mutable i = 0
+            while i < cnt && p + 19 <= dst.Length do
+                dst.[p + 0] <- eg.EgCore.Kind.[i]
+                dst.[p + 1] <- eg.EgCore.Sym.[i]
+                dst.[p + 2] <- eg.EgCore.Arity.[i]
+                dst.[p + 3] <- eg.EgCore.Arg0.[i]
+                dst.[p + 4] <- eg.EgCore.Arg1.[i]
+                dst.[p + 5] <- eg.EgCore.Arg2.[i]
+                dst.[p + 6] <- eg.EgCore.Arg3.[i]
+                dst.[p + 7] <- eg.EgCore.Hash.[i]
+                dst.[p + 8] <- eg.EgU.Parent.[i]
+                dst.[p + 9] <- eg.EgU.Rank.[i]
+                dst.[p + 10] <- eg.EgU.CtorTag.[i]
+                dst.[p + 11] <- eg.EgU.CtorNode.[i]
+                dst.[p + 12] <- eg.EgU.BoolVal.[i]
+                dst.[p + 13] <- eg.EgU.IntHas.[i]
+                dst.[p + 14] <- eg.EgU.IntVal.[i]
+                dst.[p + 15] <- eg.EgU.Ast.[i]
+                dst.[p + 16] <- eg.EgPf.PfSrc.[i]
+                dst.[p + 17] <- eg.EgPf.PfDst.[i]
+                dst.[p + 18] <- eg.EgPf.PfKind.[i]
+                p <- p + 19
+                i <- i + 1
+            i <- 0
+            while i < hypCnt && p < dst.Length do
+                dst.[p] <- eg.EgHyp.[i]
+                p <- p + 1
+                i <- i + 1
+            i <- 0
+            while i < wlCnt && p + 2 <= dst.Length do
+                dst.[p] <- eg.EgWl.U.[i]
+                dst.[p + 1] <- eg.EgWl.V.[i]
+                p <- p + 2
+                i <- i + 1
+            i <- 0
+            while i < vgCnt && p + 2 <= dst.Length do
+                dst.[p] <- eg.EgVarGen.Key.[i]
+                dst.[p + 1] <- eg.EgVarGen.Val.[i]
+                p <- p + 2
+                i <- i + 1
+            dt.ResetSnapCnt.[0] <- snapIdx + 1
+            dt.ResetSnapCnt.[1] <- p
+            dt.FrameCnt.[DOM_STAT_EG_RESETS] <- dt.FrameCnt.[DOM_STAT_EG_RESETS] + 1
+            if not (domTrailPushEgReset dt snapIdx) then
+                dt.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
+        else
+            dt.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
+
+let egRestoreResetSnapshot (eg: RelEnvStore) (snapIdx: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    let dt = eg.DomTrail
+    let mOff = snapIdx * 16
+    if snapIdx < 0 || mOff + 5 >= dt.ResetSnapMeta.Length then false
+    else
+        let dOff = dt.ResetSnapMeta.[mOff + 0]
+        let cnt = dt.ResetSnapMeta.[mOff + 1]
+        let hypCnt = dt.ResetSnapMeta.[mOff + 2]
+        let wlCnt = dt.ResetSnapMeta.[mOff + 3]
+        let vgCnt = dt.ResetSnapMeta.[mOff + 4]
+        let src = dt.ResetSnapData
+        if dOff < 0 || cnt < 0 || hypCnt < 0 || wlCnt < 0 || vgCnt < 0 ||
+           not (egEnsureSnapshotTables eg cnt hypCnt wlCnt 0 vgCnt) then false
+        else
+            let mutable p = dOff
+            let hashCap = eg.Raw.[egHdrIdx EgHeaderSlot.HashCap]
+            let hashDirty = eg.Raw.[egHdrIdx EgHeaderSlot.HashDirty]
+            let markDepth = eg.Raw.[egHdrIdx EgHeaderSlot.MarkDepth]
+            let mutable hi = 0
+            while hi < 16 && p < src.Length do
+                eg.Raw.[EG_BASE + hi] <- src.[p]
+                p <- p + 1
+                hi <- hi + 1
+            eg.Raw.[egHdrIdx EgHeaderSlot.HashCap] <- hashCap
+            eg.Raw.[egHdrIdx EgHeaderSlot.HashDirty] <- hashDirty
+            eg.Raw.[egHdrIdx EgHeaderSlot.MarkDepth] <- markDepth
+            let mutable ci = 0
+            while ci < 5 && p < src.Length do
+                eg.Raw.[relSlot RelRegion.ConflictSite + ci] <- src.[p]
+                p <- p + 1
+                ci <- ci + 1
+            let mutable i = 0
+            while i < cnt && p + 19 <= src.Length do
+                eg.EgCore.Kind.[i] <- src.[p + 0]
+                eg.EgCore.Sym.[i] <- src.[p + 1]
+                eg.EgCore.Arity.[i] <- src.[p + 2]
+                eg.EgCore.Arg0.[i] <- src.[p + 3]
+                eg.EgCore.Arg1.[i] <- src.[p + 4]
+                eg.EgCore.Arg2.[i] <- src.[p + 5]
+                eg.EgCore.Arg3.[i] <- src.[p + 6]
+                eg.EgCore.Hash.[i] <- src.[p + 7]
+                eg.EgU.Parent.[i] <- src.[p + 8]
+                eg.EgU.Rank.[i] <- src.[p + 9]
+                eg.EgU.CtorTag.[i] <- src.[p + 10]
+                eg.EgU.CtorNode.[i] <- src.[p + 11]
+                eg.EgU.BoolVal.[i] <- src.[p + 12]
+                eg.EgU.IntHas.[i] <- src.[p + 13]
+                eg.EgU.IntVal.[i] <- src.[p + 14]
+                eg.EgU.Ast.[i] <- src.[p + 15]
+                eg.EgPf.PfSrc.[i] <- src.[p + 16]
+                eg.EgPf.PfDst.[i] <- src.[p + 17]
+                eg.EgPf.PfKind.[i] <- src.[p + 18]
+                p <- p + 19
+                i <- i + 1
+            i <- 0
+            while i < hypCnt && p < src.Length do
+                eg.EgHyp.[i] <- src.[p]
+                p <- p + 1
+                i <- i + 1
+            i <- 0
+            while i < wlCnt && p + 2 <= src.Length do
+                eg.EgWl.U.[i] <- src.[p]
+                eg.EgWl.V.[i] <- src.[p + 1]
+                p <- p + 2
+                i <- i + 1
+            i <- 0
+            while i < vgCnt && p + 2 <= src.Length do
+                eg.EgVarGen.Key.[i] <- src.[p]
+                eg.EgVarGen.Val.[i] <- src.[p + 1]
+                p <- p + 2
+                i <- i + 1
+            true
+
 let egReset (eg: RelEnvStore) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
+    if egDomActive eg then
+        egCaptureResetSnapshot eg
+        eg.EgEpochs.[1] <- eg.EgEpochs.[1] + 1
     let words = (eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] + 63) >>> 6
     let mutable w = 0
     while w < words && w < feTblCap eg.EgDirtyTbl && w < eg.EgDirty.Length do
@@ -1074,7 +1261,8 @@ let egReset (eg: RelEnvStore) : unit =
     eg.Raw.[(egHdrIdx EgHeaderSlot.HashDirty)] <- 0
     eg.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] <- 0
     eg.Raw.[(egHdrIdx EgHeaderSlot.VarGenSeq)] <- 0
-    eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)] <- 0
+    if not (egDomActive eg) then
+        eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)] <- 0
     eg.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <- 1
     eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] + 1
 
@@ -1120,17 +1308,18 @@ let egTrailSet (eg: RelEnvStore) (col: EgTrailColumn) (row: int) (newVal: int) :
     let v = egTrailColumn eg (int col)
     if row >= 0 && row < v.Length && v.[row] <> newVal then
         let oldVal = v.[row]
-        if egTrailRoom eg 1 then
-            if eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)] > 0 then
-                let top = eg.Raw.[(egHdrIdx EgHeaderSlot.TrailTop)]
-                eg.EgTr.Slot.[top] <- (row <<< 4) ||| int col
-                eg.EgTr.OldVal.[top] <- oldVal
-                eg.Raw.[(egHdrIdx EgHeaderSlot.TrailTop)] <- top + 1
+        if egDomActive eg then
+            if domTrailPushEgScalar eg.DomTrail (int col) row oldVal then
+                v.[row] <- newVal
+                if int col = int EgTrailColumn.Header && row = (egHdrIdx EgHeaderSlot.Contradiction) then
+                    eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] + 1
+            else
+                eg.DomTrail.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
+                eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] + 1
+        else
             v.[row] <- newVal
             if int col = int EgTrailColumn.Header && row = (egHdrIdx EgHeaderSlot.Contradiction) then
                 eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] + 1
-        else
-            eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] + 1
 
 let egTrailWrite (eg: RelEnvStore) (slot: int) (newVal: int) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
@@ -1284,6 +1473,7 @@ let egRehashSwiss (eg: RelEnvStore) (slots: int) : bool =
        slots < 4096 || slots > VM_VSPACE_MAX || (slots &&& (slots - 1)) <> 0 || cnt > slots / 2 ||
        not (egEnsureHashTableSlots eg slots) || slots > eg.EgHash.HashKey.Length || slots > eg.EgHash.HashNode.Length then false
     else
+        eg.EgEpochs.[0] <- eg.EgEpochs.[0] + 1
         egClearHash eg slots
         let mutable i = 0
         while i < cnt do
@@ -1370,30 +1560,45 @@ let egInternRaw (eg: RelEnvStore) (kind: int) (symV: int) (arity: int) (a0: int)
             eg.EgPf.PfSrc.[cnt] <- -1
             eg.EgPf.PfDst.[cnt] <- -1
             eg.EgPf.PfKind.[cnt] <- 0
+            let domOn = egDomActive eg
             let mutable uCur = useCnt0
             if arity >= 1 && c0 >= 0 && c0 < cnt then
+                let prevU0 = egIdx.UseHead.[c0]
+                if domOn && not (domTrailPushUsePush eg.DomTrail c0 prevU0) then
+                    eg.DomTrail.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
                 eg.EgUseNode.[uCur] <- cnt
-                eg.EgUseNext.[uCur] <- egIdx.UseHead.[c0]
+                eg.EgUseNext.[uCur] <- prevU0
                 egIdx.UseHead.[c0] <- uCur
                 uCur <- uCur + 1
             if arity >= 2 && c1 >= 0 && c1 < cnt && c1 <> c0 then
+                let prevU1 = egIdx.UseHead.[c1]
+                if domOn && not (domTrailPushUsePush eg.DomTrail c1 prevU1) then
+                    eg.DomTrail.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
                 eg.EgUseNode.[uCur] <- cnt
-                eg.EgUseNext.[uCur] <- egIdx.UseHead.[c1]
+                eg.EgUseNext.[uCur] <- prevU1
                 egIdx.UseHead.[c1] <- uCur
                 uCur <- uCur + 1
             if arity >= 3 && c2 >= 0 && c2 < cnt && c2 <> c0 && c2 <> c1 then
+                let prevU2 = egIdx.UseHead.[c2]
+                if domOn && not (domTrailPushUsePush eg.DomTrail c2 prevU2) then
+                    eg.DomTrail.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
                 eg.EgUseNode.[uCur] <- cnt
-                eg.EgUseNext.[uCur] <- egIdx.UseHead.[c2]
+                eg.EgUseNext.[uCur] <- prevU2
                 egIdx.UseHead.[c2] <- uCur
                 uCur <- uCur + 1
             if arity >= 4 && c3 >= 0 && c3 < cnt && c3 <> c0 && c3 <> c1 && c3 <> c2 then
+                let prevU3 = egIdx.UseHead.[c3]
+                if domOn && not (domTrailPushUsePush eg.DomTrail c3 prevU3) then
+                    eg.DomTrail.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
                 eg.EgUseNode.[uCur] <- cnt
-                eg.EgUseNext.[uCur] <- egIdx.UseHead.[c3]
+                eg.EgUseNext.[uCur] <- prevU3
                 egIdx.UseHead.[c3] <- uCur
                 uCur <- uCur + 1
             if uCur <> useCnt0 then
                 eg.Raw.[(egHdrIdx EgHeaderSlot.UseCnt)] <- uCur
             egHashInsert eg cnt h
+            if domOn && not (domTrailPushIntern eg.DomTrail cnt egIdx.HashSlot.[cnt]) then
+                eg.DomTrail.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
             if kind = (int EgNodeKind.Index) || kind = (int EgNodeKind.Store) then
                 eg.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <- 1
             eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] <- cnt + 1
@@ -1552,23 +1757,15 @@ let egUnionCoreWithReason (eg: RelEnvStore) (a: int) (b: int) (reasonKind: int) 
                 elif iHW = 0 && iHL <> 0 then
                     egTrailSet eg EgTrailColumn.IntHas win 1
                     egTrailSet eg EgTrailColumn.IntVal win egU.IntVal.[lose]
-                // Perform trail-logged union + proof-forest justification edge + O(1) ClassNext circular ring splice
+                // Perform O(1) DomTrailSoA `TRAIL_EG_UNION_FULL` union + proof-forest justification edge + ClassNext circular ring splice
                 eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] + 1
-                egTrailSet eg EgTrailColumn.Parent lose win
-                egTrailSet eg EgTrailColumn.PfSrc lose pfSrcN
-                egTrailSet eg EgTrailColumn.PfDst lose pfDstN
-                egTrailSet eg EgTrailColumn.PfKind lose reasonKind
-                egIdx.ClassSize.[win] <- (szA + szB)
-                let nextW = egIdx.ClassNext.[win]
-                let nextL = egIdx.ClassNext.[lose]
-                egIdx.ClassNext.[win] <- nextL
-                egIdx.ClassNext.[lose] <- nextW
-                // Small-to-large CSR parent use-list walk & O(1) in-place tail splice onto win
                 let loseHead = egIdx.UseHead.[lose]
+                let winHead = egIdx.UseHead.[win]
                 let useCnt = eg.Raw.[(egHdrIdx EgHeaderSlot.UseCnt)]
+                let mutable tailU = -1
                 if loseHead >= 0 && loseHead < useCnt then
                     let mutable curU = loseHead
-                    let mutable tailU = loseHead
+                    tailU <- loseHead
                     let mutable steps = 0
                     while curU >= 0 && curU < useCnt && steps < useCnt do
                         invariant (0 <= steps && steps <= useCnt)
@@ -1579,7 +1776,21 @@ let egUnionCoreWithReason (eg: RelEnvStore) (a: int) (b: int) (reasonKind: int) 
                         tailU <- curU
                         curU <- eg.EgUseNext.[curU]
                         steps <- steps + 1
-                    let winHead = egIdx.UseHead.[win]
+                let szLose = if szA >= szB then szB else szA
+                if egDomActive eg then
+                    if not (domTrailPushUnionFull eg.DomTrail win lose tailU winHead loseHead szLose) then
+                        eg.DomTrail.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
+                        eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] + 1
+                egU.Parent.[lose] <- win
+                eg.EgPf.PfSrc.[lose] <- pfSrcN
+                eg.EgPf.PfDst.[lose] <- pfDstN
+                eg.EgPf.PfKind.[lose] <- reasonKind
+                egIdx.ClassSize.[win] <- (szA + szB)
+                let nextW = egIdx.ClassNext.[win]
+                let nextL = egIdx.ClassNext.[lose]
+                egIdx.ClassNext.[win] <- nextL
+                egIdx.ClassNext.[lose] <- nextW
+                if tailU >= 0 && tailU < useCnt then
                     eg.EgUseNext.[tailU] <- winHead
                     egIdx.UseHead.[win] <- loseHead
                     egIdx.UseHead.[lose] <- (-1)
@@ -1702,13 +1913,26 @@ let egExplainLca (eg: RelEnvStore) (a: int) (b: int) (outEdges: int array) (outC
     elif egFind eg a <> egFind eg b then false
     else
         let slots = max 1 (1 + 6 * cnt)
-        let seen : bool array = Array.zeroCreate cnt
-        let wlU : int array = Array.zeroCreate slots
-        let wlV : int array = Array.zeroCreate slots
-        let pathA : int array = Array.zeroCreate cnt
-        let pathB : int array = Array.zeroCreate cnt
-        let wlTopBox : int array = Array.zeroCreate 1
+        if eg.ExplainSeen.Length < cnt then eg.ExplainSeen <- Array.zeroCreate (max cnt (eg.ExplainSeen.Length * 2))
+        if eg.ExplainWlU.Length < slots then eg.ExplainWlU <- Array.zeroCreate (max slots (eg.ExplainWlU.Length * 2))
+        if eg.ExplainWlV.Length < slots then eg.ExplainWlV <- Array.zeroCreate (max slots (eg.ExplainWlV.Length * 2))
+        if eg.ExplainPathA.Length < cnt then eg.ExplainPathA <- Array.zeroCreate (max cnt (eg.ExplainPathA.Length * 2))
+        if eg.ExplainPathB.Length < cnt then eg.ExplainPathB <- Array.zeroCreate (max cnt (eg.ExplainPathB.Length * 2))
+        let seen = eg.ExplainSeen
+        let mutable zsi = 0
+        while zsi < cnt && zsi < seen.Length do
+            invariant (0 <= zsi && zsi <= cnt)
+            decreases (cnt - zsi)
+            seen.[zsi] <- false
+            zsi <- zsi + 1
+        let wlU = eg.ExplainWlU
+        let wlV = eg.ExplainWlV
+        let pathA = eg.ExplainPathA
+        let pathB = eg.ExplainPathB
+        let wlTopBox = eg.ExplainBox
         let edgeCntBox : int array = Array.zeroCreate 1
+        if seen.Length < cnt || wlU.Length < slots || wlV.Length < slots || pathA.Length < cnt || pathB.Length < cnt || wlTopBox.Length < 1 then false
+        else
         wlU.[0] <- a
         wlV.[0] <- b
         wlTopBox.[0] <- 1
@@ -1819,15 +2043,24 @@ let egRebuild (eg: RelEnvStore) : unit =
                             let c2 = if ar >= 3 then egFind eg egCore.Arg2.[i] else -1
                             let c3 = if ar >= 4 then egFind eg egCore.Arg3.[i] else -1
                             let nh = egNodeHash kindI symI ar c0 c1 c2 c3
+                            let domOnR = egDomActive eg
+                            let oldHash = egCore.Hash.[i]
+                            let oldSlot = egIdx.HashSlot.[i]
                             egHashRemove eg i
                             egCore.Hash.[i] <- nh
                             let existing = egLookupRaw eg kindI symI ar c0 c1 c2 c3 nh
                             if existing >= 0 then
+                                if domOnR && not (domTrailPushRehash eg.DomTrail i oldHash oldSlot (-1)) then
+                                    eg.DomTrail.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
                                 if egFind eg existing <> egFind eg i then
                                     egUnionCoreWithReason eg existing i 2
                                     progress <- true
                             elif existing <> -2 || egRehashWrapped eg then
                                 egHashInsert eg i nh
+                                if domOnR && not (domTrailPushRehash eg.DomTrail i oldHash oldSlot egIdx.HashSlot.[i]) then
+                                    eg.DomTrail.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
+                            elif domOnR && not (domTrailPushRehash eg.DomTrail i oldHash oldSlot (-1)) then
+                                eg.DomTrail.FrameCnt.[DOM_STAT_OVERFLOW] <- 1
                 w <- w + 1
     eg.Raw.[(egHdrIdx EgHeaderSlot.Dirty)] <- if progress then 1 else 0
 
@@ -1935,58 +2168,242 @@ let egReindex (eg: RelEnvStore) : unit =
     eg.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <- hasIdx
     eg.Raw.[(egHdrIdx EgHeaderSlot.HashDirty)] <- if cnt > 0 then 1 else 0
 
+/// Push an O(1) E-Graph + 16-table watermark frame onto `eg.DomTrail`.
+let egPushDomFrame (eg: RelEnvStore) : int =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    ensure fun r -> r >= -1
+    let dt = eg.DomTrail
+    let fIdx = dt.FrameCnt.[DOM_STAT_TOP]
+    if fIdx < 0 || not (domTrailEnsureFrames dt (fIdx + 1)) ||
+       fIdx >= dt.FrameTrailTop.Length || fIdx >= dt.FrameDataTop.Length ||
+       fIdx >= dt.FrameEgRehashEpoch.Length || fIdx >= dt.FrameEgResetEpoch.Length ||
+       fIdx >= dt.FrameEgContradiction.Length || fIdx >= dt.FrameEgDirty.Length ||
+       fIdx >= dt.FrameEgHasIndex.Length || fIdx >= dt.FrameEgSkolemSeq.Length ||
+       fIdx >= dt.FrameEgVarGenSeq.Length || (fIdx + 1) * DOM_WM_SLOTS > dt.FrameWm.Length ||
+       (fIdx + 1) * 5 > dt.FrameEgConflict.Length then
+        -1
+    else
+        let wmBase = fIdx * DOM_WM_SLOTS
+        dt.FrameWm.[wmBase + DOM_WM_EG_CNT] <- nodeIndex eg.Raw.[egHdrIdx EgHeaderSlot.Cnt]
+        dt.FrameWm.[wmBase + DOM_WM_EG_USE] <- nodeIndex eg.Raw.[egHdrIdx EgHeaderSlot.UseCnt]
+        dt.FrameWm.[wmBase + DOM_WM_EG_HYP] <- nodeIndex eg.Raw.[egHdrIdx EgHeaderSlot.HypCnt]
+        dt.FrameWm.[wmBase + DOM_WM_EG_WL] <- nodeIndex eg.Raw.[egHdrIdx EgHeaderSlot.WlCnt]
+        dt.FrameWm.[wmBase + DOM_WM_EG_VG] <- nodeIndex eg.Raw.[egHdrIdx EgHeaderSlot.VarGenCnt]
+        dt.FrameTrailTop.[fIdx] <- nodeIndex dt.TrailCnt.[0]
+        dt.FrameDataTop.[fIdx] <- nodeIndex dt.TrailCnt.[1]
+        dt.FrameEgRehashEpoch.[fIdx] <- nodeIndex eg.EgEpochs.[0]
+        dt.FrameEgResetEpoch.[fIdx] <- nodeIndex eg.EgEpochs.[1]
+        dt.FrameEgContradiction.[fIdx] <- eg.Raw.[egHdrIdx EgHeaderSlot.Contradiction]
+        dt.FrameEgDirty.[fIdx] <- byteTag (if eg.Raw.[egHdrIdx EgHeaderSlot.Dirty] <> 0 then 1 else 0)
+        dt.FrameEgHasIndex.[fIdx] <- byteTag (if eg.Raw.[egHdrIdx EgHeaderSlot.HasIndex] <> 0 then 1 else 0)
+        dt.FrameEgSkolemSeq.[fIdx] <- eg.Raw.[egHdrIdx EgHeaderSlot.SkolemSeq]
+        dt.FrameEgVarGenSeq.[fIdx] <- eg.Raw.[egHdrIdx EgHeaderSlot.VarGenSeq]
+        let cfBase = fIdx * 5
+        dt.FrameEgConflict.[cfBase + 0] <- eg.Raw.[relSlot RelRegion.ConflictSite]
+        dt.FrameEgConflict.[cfBase + 1] <- eg.Raw.[relSlot RelRegion.ConflictLeft]
+        dt.FrameEgConflict.[cfBase + 2] <- eg.Raw.[relSlot RelRegion.ConflictRight]
+        dt.FrameEgConflict.[cfBase + 3] <- eg.Raw.[relSlot RelRegion.ConflictFirst]
+        dt.FrameEgConflict.[cfBase + 4] <- eg.Raw.[relSlot RelRegion.ConflictSecond]
+        dt.FrameCnt.[DOM_STAT_TOP] <- fIdx + 1
+        dt.FrameCnt.[DOM_STAT_PUSHES] <- dt.FrameCnt.[DOM_STAT_PUSHES] + 1
+        fIdx
+
+/// Sound O(touched) E-Graph rollback to `DomTrailSoA` frame `fIdx` (exact inverse of `egInternRaw`,
+/// `egUnionCoreWithReason`, `egRebuild`, `egTrailSet`, and copy-on-reset `egReset`).
+/// Eliminates O(N) `egReindex` on all normal branch pops!
+let egRestoreDomFrame (eg: RelEnvStore) (fIdx: int) (popFrame: bool) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    let dt = eg.DomTrail
+    let fTop = dt.FrameCnt.[DOM_STAT_TOP]
+    if fIdx < 0 || fIdx >= fTop || fIdx >= dt.FrameTrailTop.Length || fIdx >= dt.FrameDataTop.Length ||
+       fIdx >= dt.FrameEgRehashEpoch.Length || fIdx >= dt.FrameEgResetEpoch.Length ||
+       fIdx >= dt.FrameEgContradiction.Length || fIdx >= dt.FrameEgDirty.Length ||
+       fIdx >= dt.FrameEgHasIndex.Length || fIdx >= dt.FrameEgSkolemSeq.Length ||
+       fIdx >= dt.FrameEgVarGenSeq.Length || (fIdx + 1) * DOM_WM_SLOTS > dt.FrameWm.Length ||
+       (fIdx + 1) * 5 > dt.FrameEgConflict.Length then
+        false
+    else
+        let targetTrail = dt.FrameTrailTop.[fIdx].Idx
+        let targetData = dt.FrameDataTop.[fIdx].Idx
+        let savedRehash = dt.FrameEgRehashEpoch.[fIdx].Idx
+        let wmBase = fIdx * DOM_WM_SLOTS
+        let savedCnt = dt.FrameWm.[wmBase + DOM_WM_EG_CNT].Idx
+        let savedUse = dt.FrameWm.[wmBase + DOM_WM_EG_USE].Idx
+        let savedHyp = dt.FrameWm.[wmBase + DOM_WM_EG_HYP].Idx
+        let savedWl = dt.FrameWm.[wmBase + DOM_WM_EG_WL].Idx
+        let savedVg = dt.FrameWm.[wmBase + DOM_WM_EG_VG].Idx
+        let curTrail = dt.TrailCnt.[0]
+        if dt.FrameCnt.[DOM_STAT_OVERFLOW] <> 0 || targetTrail < 0 || targetTrail > curTrail || curTrail > dt.TrailTag.Length || curTrail > dt.TrailOff.Length then
+            false
+        else
+            let mutable needReindex = eg.EgEpochs.[0] <> savedRehash
+            // O(1) fast path when ZERO E-Graph mutations occurred in the branch!
+            if curTrail = targetTrail && not needReindex &&
+               eg.Raw.[egHdrIdx EgHeaderSlot.Cnt] = savedCnt &&
+               eg.Raw.[egHdrIdx EgHeaderSlot.UseCnt] = savedUse &&
+               eg.Raw.[egHdrIdx EgHeaderSlot.HypCnt] = savedHyp &&
+               eg.Raw.[egHdrIdx EgHeaderSlot.WlCnt] = savedWl &&
+               eg.Raw.[egHdrIdx EgHeaderSlot.VarGenCnt] = savedVg &&
+               eg.Raw.[egHdrIdx EgHeaderSlot.Contradiction] = dt.FrameEgContradiction.[fIdx] &&
+               eg.Raw.[egHdrIdx EgHeaderSlot.Dirty] = dt.FrameEgDirty.[fIdx].Val then
+                dt.FrameCnt.[DOM_STAT_EG_FAST_ROLLBACK] <- dt.FrameCnt.[DOM_STAT_EG_FAST_ROLLBACK] + 1
+                if popFrame then
+                    dt.FrameCnt.[DOM_STAT_TOP] <- fIdx
+                    dt.FrameCnt.[DOM_STAT_POPS] <- dt.FrameCnt.[DOM_STAT_POPS] + 1
+                else
+                    dt.FrameCnt.[DOM_STAT_TOP] <- fIdx + 1
+                true
+            else
+            let mutable snapOk = true
+            let mutable cur = curTrail
+            while cur > targetTrail && snapOk do
+                invariant (targetTrail <= cur && cur <= curTrail)
+                decreases (cur - targetTrail)
+                cur <- cur - 1
+                let tag = dt.TrailTag.[cur].Val
+                let dOff = dt.TrailOff.[cur].Idx
+                let td = dt.TrailData
+                if tag = TRAIL_EG_UNION_FULL then
+                    if dOff >= 0 && dOff + 5 < td.Length then
+                        let win = td.[dOff + 0]
+                        let lose = td.[dOff + 1]
+                        let tailU = td.[dOff + 2]
+                        let oldWinHead = td.[dOff + 3]
+                        let oldLoseHead = td.[dOff + 4]
+                        let oldLoseSize = td.[dOff + 5]
+                        let egIdx = eg.EgIdx
+                        if win >= 0 && win < egIdx.ClassNext.Length && lose >= 0 && lose < egIdx.ClassNext.Length then
+                            let tmp = egIdx.ClassNext.[win]
+                            egIdx.ClassNext.[win] <- egIdx.ClassNext.[lose]
+                            egIdx.ClassNext.[lose] <- tmp
+                            egIdx.ClassSize.[win] <- egIdx.ClassSize.[win] - oldLoseSize
+                            eg.EgU.Parent.[lose] <- lose
+                            eg.EgPf.PfSrc.[lose] <- -1
+                            eg.EgPf.PfDst.[lose] <- -1
+                            eg.EgPf.PfKind.[lose] <- 0
+                            if tailU >= 0 && tailU < eg.EgUseNext.Length then
+                                eg.EgUseNext.[tailU] <- (-1)
+                            egIdx.UseHead.[win] <- oldWinHead
+                            egIdx.UseHead.[lose] <- oldLoseHead
+                elif tag = TRAIL_EG_REHASH then
+                    if dOff >= 0 && dOff + 3 < td.Length then
+                        let pNode = td.[dOff + 0]
+                        let oldHash = td.[dOff + 1]
+                        let oldSlot = td.[dOff + 2]
+                        let newSlot = td.[dOff + 3]
+                        if pNode >= 0 && pNode < eg.EgCore.Hash.Length then
+                            eg.EgCore.Hash.[pNode] <- oldHash
+                        if not needReindex then
+                            let hCap = eg.Raw.[egHdrIdx EgHeaderSlot.HashCap]
+                            if newSlot >= 0 && newSlot < hCap && newSlot < eg.EgHash.HashKey.Length then
+                                eg.EgHash.HashKey.[newSlot] <- -1
+                                eg.EgHash.HashNode.[newSlot] <- -1
+                            if oldSlot >= 0 && oldSlot < hCap && oldSlot < eg.EgHash.HashKey.Length then
+                                eg.EgHash.HashKey.[oldSlot] <- oldHash
+                                eg.EgHash.HashNode.[oldSlot] <- pNode
+                                if pNode >= 0 && pNode < eg.EgIdx.HashSlot.Length then
+                                    eg.EgIdx.HashSlot.[pNode] <- oldSlot
+                            elif pNode >= 0 && pNode < eg.EgIdx.HashSlot.Length then
+                                eg.EgIdx.HashSlot.[pNode] <- -1
+                elif tag = TRAIL_EG_INTERN then
+                    if dOff >= 0 && dOff + 1 < td.Length then
+                        let nodeId = td.[dOff + 0]
+                        let newSlot = td.[dOff + 1]
+                        if not needReindex then
+                            let hCap = eg.Raw.[egHdrIdx EgHeaderSlot.HashCap]
+                            if newSlot >= 0 && newSlot < hCap && newSlot < eg.EgHash.HashKey.Length then
+                                eg.EgHash.HashKey.[newSlot] <- -1
+                                eg.EgHash.HashNode.[newSlot] <- -1
+                        if nodeId >= 0 && nodeId < eg.EgIdx.HashSlot.Length then
+                            eg.EgIdx.HashSlot.[nodeId] <- -1
+                elif tag = TRAIL_EG_USE_PUSH then
+                    if dOff >= 0 && dOff + 1 < td.Length then
+                        let childClass = td.[dOff + 0]
+                        let oldUseHead = td.[dOff + 1]
+                        if childClass >= 0 && childClass < eg.EgIdx.UseHead.Length then
+                            eg.EgIdx.UseHead.[childClass] <- oldUseHead
+                elif tag = TRAIL_EG_SCALAR then
+                    if dOff >= 0 && dOff + 2 < td.Length then
+                        let colTag = td.[dOff + 0]
+                        let row = td.[dOff + 1]
+                        let oldVal = td.[dOff + 2]
+                        let col = egTrailColumn eg colTag
+                        if row >= 0 && row < col.Length then col.[row] <- oldVal
+                elif tag = TRAIL_EG_RESET then
+                    if dOff >= 0 && dOff < td.Length then
+                        let snapIdx = td.[dOff + 0]
+                        if not (egRestoreResetSnapshot eg snapIdx) then snapOk <- false
+                        needReindex <- true
+                    else snapOk <- false
+            if not snapOk then
+                false
+            else
+            let words = egDirtyWords eg
+            let mutable w = 0
+            while w < words do
+                invariant (0 <= w && w <= words)
+                decreases (words - w)
+                eg.EgDirty.[w] <- 0
+                w <- w + 1
+            dt.TrailCnt.[0] <- targetTrail
+            dt.TrailCnt.[1] <- if targetData >= 0 then targetData else 0
+            if targetTrail = 0 then
+                dt.ResetSnapCnt.[0] <- 0
+                dt.ResetSnapCnt.[1] <- 0
+            eg.Raw.[egHdrIdx EgHeaderSlot.Cnt] <- savedCnt
+            eg.Raw.[egHdrIdx EgHeaderSlot.UseCnt] <- savedUse
+            eg.Raw.[egHdrIdx EgHeaderSlot.HypCnt] <- savedHyp
+            eg.Raw.[egHdrIdx EgHeaderSlot.WlCnt] <- savedWl
+            eg.Raw.[egHdrIdx EgHeaderSlot.VarGenCnt] <- savedVg
+            eg.Raw.[egHdrIdx EgHeaderSlot.Contradiction] <- dt.FrameEgContradiction.[fIdx]
+            eg.Raw.[egHdrIdx EgHeaderSlot.Dirty] <- dt.FrameEgDirty.[fIdx].Val
+            eg.Raw.[egHdrIdx EgHeaderSlot.HasIndex] <- dt.FrameEgHasIndex.[fIdx].Val
+            eg.Raw.[egHdrIdx EgHeaderSlot.SkolemSeq] <- dt.FrameEgSkolemSeq.[fIdx]
+            eg.Raw.[egHdrIdx EgHeaderSlot.VarGenSeq] <- dt.FrameEgVarGenSeq.[fIdx]
+            let cfBase = fIdx * 5
+            eg.Raw.[relSlot RelRegion.ConflictSite] <- dt.FrameEgConflict.[cfBase + 0]
+            eg.Raw.[relSlot RelRegion.ConflictLeft] <- dt.FrameEgConflict.[cfBase + 1]
+            eg.Raw.[relSlot RelRegion.ConflictRight] <- dt.FrameEgConflict.[cfBase + 2]
+            eg.Raw.[relSlot RelRegion.ConflictFirst] <- dt.FrameEgConflict.[cfBase + 3]
+            eg.Raw.[relSlot RelRegion.ConflictSecond] <- dt.FrameEgConflict.[cfBase + 4]
+            eg.Raw.[egHdrIdx EgHeaderSlot.MutSeq] <- eg.Raw.[egHdrIdx EgHeaderSlot.MutSeq] + 1
+            if needReindex then
+                egReindex eg
+                if not popFrame then dt.FrameEgRehashEpoch.[fIdx] <- nodeIndex eg.EgEpochs.[0]
+                dt.FrameCnt.[DOM_STAT_EG_REINDEX_FALLBACK] <- dt.FrameCnt.[DOM_STAT_EG_REINDEX_FALLBACK] + 1
+            else
+                dt.FrameCnt.[DOM_STAT_EG_FAST_ROLLBACK] <- dt.FrameCnt.[DOM_STAT_EG_FAST_ROLLBACK] + 1
+            if popFrame then
+                dt.FrameCnt.[DOM_STAT_TOP] <- fIdx
+                dt.FrameCnt.[DOM_STAT_POPS] <- dt.FrameCnt.[DOM_STAT_POPS] + 1
+            else
+                dt.FrameCnt.[DOM_STAT_TOP] <- fIdx + 1
+            true
+
 let egMark (eg: RelEnvStore) (markOut: int array) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN && markOut.Length >= 4)
     while eg.Raw.[(egHdrIdx EgHeaderSlot.Dirty)] <> 0 || eg.Raw.[(egHdrIdx EgHeaderSlot.WlCnt)] > 0 do
         egRebuild eg
+    let fIdx = egPushDomFrame eg
     markOut.[0] <- eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
-    markOut.[1] <- eg.Raw.[(egHdrIdx EgHeaderSlot.TrailTop)]
+    markOut.[1] <- fIdx
     markOut.[2] <- eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)]
     markOut.[3] <- eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)]
     eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)] + 1
 
 let egRollbackLive (eg: RelEnvStore) (mark: int array) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN && mark.Length >= 4)
-    let words = egDirtyWords eg
-    let tr = eg.EgTr
-    let targetTop = mark.[1]
-    let mutable cur = eg.Raw.[(egHdrIdx EgHeaderSlot.TrailTop)]
-    while cur > targetTop do
-        cur <- cur - 1
-        let slot = tr.Slot.[cur]
-        let oldVal = tr.OldVal.[cur]
-        let col = egTrailColumn eg (slot &&& 15)
-        let row = slot >>> 4
-        if row >= 0 && row < col.Length then col.[row] <- oldVal
-    eg.Raw.[(egHdrIdx EgHeaderSlot.TrailTop)] <- targetTop
-    eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] <- mark.[0]
-    // The trail restores the evidence. A saved scalar cannot create it.
-    if eg.Raw.[egHdrIdx EgHeaderSlot.Contradiction] <> mark.[2] then
+    let fIdx = mark.[1]
+    let ok = egRestoreDomFrame eg fIdx true
+    if not ok then
         eg.Raw.[egHdrIdx EgHeaderSlot.Contradiction] <- 0
         eg.Raw.[egHdrIdx EgHeaderSlot.SatCnt] <- eg.Raw.[egHdrIdx EgHeaderSlot.SatCnt] + 1
-    eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] <- mark.[3]
-    eg.Raw.[(egHdrIdx EgHeaderSlot.WlCnt)] <- 0
-    eg.Raw.[(egHdrIdx EgHeaderSlot.Dirty)] <- 0
     let md0 = eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)]
     eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)] <- if md0 > 0 then md0 - 1 else 0
-    eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- eg.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] + 1
-    let mutable w = 0
-    while w < words do
-        invariant (0 <= w && w <= words)
-        decreases (words - w)
-        eg.EgDirty.[w] <- 0
-        w <- w + 1
-    egReindex eg
 
 let egRollback (eg: RelEnvStore) (mark: int array) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN && mark.Length >= 4)
-    let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
-    let top = eg.Raw.[(egHdrIdx EgHeaderSlot.TrailTop)]
-    let hyps = eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)]
-    if eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)] > 0 &&
-       mark.[0] >= 0 && mark.[0] <= cnt && cnt <= feTblCap eg.EgCoreTbl &&
-       mark.[1] >= 0 && mark.[1] <= top && top <= feTblCap eg.EgTrTbl &&
-       mark.[3] >= 0 && mark.[3] <= hyps && hyps <= feTblCap eg.EgHypTbl then
+    if eg.Raw.[(egHdrIdx EgHeaderSlot.MarkDepth)] > 0 && mark.[1] >= 0 then
         egRollbackLive eg mark
 
 let egGetCtorTag (eg: RelEnvStore) (id: int) : int =

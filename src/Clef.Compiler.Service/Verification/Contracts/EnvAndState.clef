@@ -9,6 +9,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgCertEmitted
+open Fidelity.PHG.PhgFswStores
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -829,7 +830,8 @@ type CcPoolStore : struct =
       HitFlags: int array
       FlatC: int array
       StkC: int array
-      LiveCerts: LiveCertLedger }
+      LiveCerts: LiveCertLedger
+      WholeFits: WholeFitsSoA }
 
 let ccPoolStoreCreate () : CcPoolStore =
     ensure fun r -> r.Raw.Length >= CC_POOL_LEN && r.IfScratch.Length >= CC_POOL_IF_STRIDE && r.ThmKey.Length >= 8 && r.HitFlags.Length >= 1 && r.FlatC.Length >= 64 && r.StkC.Length >= 64
@@ -860,7 +862,8 @@ let ccPoolStoreCreate () : CcPoolStore =
       HitFlags = Array.zeroCreate 1
       FlatC = Array.zeroCreate 64
       StkC = Array.zeroCreate 64
-      LiveCerts = liveCertLedgerCreate 4096 2048 }
+      LiveCerts = liveCertLedgerCreate 4096 2048
+      WholeFits = wholeFitsCreate 256 }
 
 /// Claim and bind the most recently emitted live solver certificate in `ledger.LastState` to settled obligation `obIdx`.
 /// NEVER fabricates a witness when `LastState` is empty (`LCL_LAST_CERT < 0`); resets `LastState` after claiming
@@ -883,10 +886,11 @@ let ccBindLiveCertToObs (ledger: LiveCertLedger) (obIdx: int) (site: int) (kind:
                    certVerifyBoundOne cb cb.Scratch cIdx obIdx site boundPremH goalH ledger.SitePremPool premOff premLen = CERT_VERDICT_ACCEPTED then
                     liveCertRecordObs ledger obIdx cIdx boundPremH goalH premOff premLen
             else
-                let premOut : int array = Array.zeroCreate 3
-                let wIdx = pkEmitBoundSequentChild ledger obIdx site 0 CGOAL_OBLIGATION goalH CDAG_HDR_PLAIN cIdx premH premOut
-                if wIdx >= 0 then
-                    liveCertRecordObs ledger obIdx wIdx premOut.[0] goalH premOut.[1] premOut.[2]
+                let premOut = ledger.BindPremOut
+                if premOut.Length >= 3 then
+                    let wIdx = pkEmitBoundSequentChild ledger obIdx site 0 CGOAL_OBLIGATION goalH CDAG_HDR_PLAIN cIdx premH premOut
+                    if wIdx >= 0 then
+                        liveCertRecordObs ledger obIdx wIdx premOut.[0] goalH premOut.[1] premOut.[2]
             liveCertResetLast ledger
 
 /// Claim and bind the most recently emitted live solver certificate in `ledger.LastState` to settled contract `ctIdx`.
@@ -909,11 +913,95 @@ let ccBindLiveCertToCt (ledger: LiveCertLedger) (ctIdx: int) (site: int) (owner:
                    certVerifyBoundOne cb cb.Scratch cIdx ctIdx site boundPremH goalH ledger.SitePremPool premOff premLen = CERT_VERDICT_ACCEPTED then
                     liveCertRecordCt ledger ctIdx cIdx boundPremH goalH premOff premLen
             else
-                let premOut : int array = Array.zeroCreate 3
-                let wIdx = pkEmitBoundSequentChild ledger ctIdx site owner CGOAL_CONTRACT goalH CDAG_HDR_PLAIN cIdx premH premOut
-                if wIdx >= 0 then
-                    liveCertRecordCt ledger ctIdx wIdx premOut.[0] goalH premOut.[1] premOut.[2]
+                let premOut = ledger.BindPremOut
+                if premOut.Length >= 3 then
+                    let wIdx = pkEmitBoundSequentChild ledger ctIdx site owner CGOAL_CONTRACT goalH CDAG_HDR_PLAIN cIdx premH premOut
+                    if wIdx >= 0 then
+                        liveCertRecordCt ledger ctIdx wIdx premOut.[0] goalH premOut.[1] premOut.[2]
             liveCertResetLast ledger
+
+/// Spec 5 §3.3: Harvest verified parameter ranges directly from warm `fEnv` (after leading `require` clauses
+/// and strictly BEFORE any `let` can shadow a parameter — preserving N1!) into `ccPool.WholeFits`.
+let ccHarvestWarmParamWidths (fi: int) (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                             (sym: SymStore) (fEnv: FEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    let _sFn = sym.Core.Fn
+    if fi >= 0 && fi < _sFn.DeclNode.Length && _sFn.DeclNode.[fi] = dn && fMeta.[fmSlot FMetaSlot.VarCnt] > 0 then
+        let pStart = _sFn.ParamStart.[fi]
+        let pCnt = _sFn.ParamCnt.[fi]
+        if pStart >= 0 && pCnt > 0 && pStart + pCnt <= ex.Length then
+            let fv = fEnv.Var
+            let wf = ccPool.WholeFits
+            let mutable pi = 0
+            while pi < pCnt do
+                invariant (0 <= pi && pi <= pCnt)
+                decreases (pCnt - pi)
+                let pn = ex.[pStart + pi]
+                if pn >= 0 && pn < ast.F1.Length && ast.Ty.[pn].Idx = (int PrimType.Int) then
+                    let pnt = ast.F1.[pn].Idx
+                    if pnt >= 0 then
+                        let ph = pkTokenKey src tok pnt
+                        let idx = feFind fEnv fMeta ph
+                        if idx >= 0 && idx < fv.Flags.Length && feHasLo fv idx <> 0 && feHasHi fv idx <> 0 then
+                            let pLo = fv.Lo.[idx]
+                            let pHi = fv.Hi.[idx]
+                            if pLo <= pHi then
+                                let wb = widthByteFromIntRange pLo pHi WOVF_CHECKED
+                                let _ = wholeFitsRecord wf (pn + 1) pLo pHi wb (-1) WF_FLAG_DIRECT
+                                ()
+                pi <- pi + 1
+
+/// Spec 5 §3.3: Harvest verified straight-line immutable `let` binding range directly from warm `fEnv`
+/// into `ccPool.WholeFits` (mutable `let` marks `WF_FLAG_N1_UNSAFE` so it can NEVER narrow!).
+let ccHarvestWarmLetWidth (sn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
+                          (fEnv: FEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    if sn >= 0 && sn < ast.Kind.Length && ast.Kind.[sn] = NodeKind.Let then
+        let wf = ccPool.WholeFits
+        if ast.F2.[sn].Idx <> 0 then
+            wholeFitsMarkUnsafe wf (sn + 1)
+        else
+            let rhsN = ast.F4.[sn].Idx
+            let vTok = ast.F1.[sn].Idx
+            if vTok >= 0 && rhsN >= 0 && rhsN < ast.Ty.Length && ast.Ty.[rhsN].Idx = (int PrimType.Int) then
+                let vh = pkTokenKey src tok vTok
+                let idx = feFind fEnv fMeta vh
+                let fv = fEnv.Var
+                if idx >= 0 && idx < fv.Flags.Length && feHasLo fv idx <> 0 && feHasHi fv idx <> 0 then
+                    let lo = fv.Lo.[idx]
+                    let hi = fv.Hi.[idx]
+                    if lo <= hi then
+                        let wb = widthByteFromIntRange lo hi WOVF_CHECKED
+                        let _ = wholeFitsRecord wf (sn + 1) lo hi wb (-1) WF_FLAG_DIRECT
+                        ()
+
+/// Spec 5 §3.3: Project harvested `WholeFitsSoA` verified widths into `phgNodes.Ana` & `phgNodes.Core.Selw`
+/// in O(|WholeFits|) with ZERO solver allocations (replaces legacy `runNtuAnalysisCore` width seeding!).
+let ccApplyWholeFitsToPhgNodes (wf: WholeFitsSoA) (phgNodes: PhgNodesSoA) : unit =
+    let nRaw = wf.Flags.Length
+    let nLim0 = if nRaw <= phgNodes.Core.Selw.Length then nRaw else phgNodes.Core.Selw.Length
+    let nLim = if nLim0 <= phgNodes.Ana.RValid.Length then nLim0 else phgNodes.Ana.RValid.Length
+    if nLim > 1 then
+        let mutable nid = 1
+        while nid < nLim do
+            invariant (1 <= nid && nid <= nLim)
+            decreases (nLim - nid)
+            if wholeFitsHasNarrow wf nid && nid < wf.Lo.Length && nid < wf.Hi.Length && nid < wf.Width.Length then
+                let lo = wf.Lo.[nid]
+                let hi = wf.Hi.[nid]
+                if lo <= hi then
+                    let w = wf.Width.[nid]
+                    let wBits =
+                        if w.BitClass = WCLASS_I8 then 8
+                        elif w.BitClass = WCLASS_I16 then 16
+                        elif w.BitClass = WCLASS_I32 then 32
+                        else 64
+                    let eb = phgExactBitsRange lo hi
+                    phgNodes.Ana.RValid.[nid] <- true
+                    phgNodes.Ana.RMin.[nid] <- lo
+                    phgNodes.Ana.RMax.[nid] <- hi
+                    phgNodes.Core.Selw.[nid] <- { phgSelwOfWidth wBits (not w.Signed) with ExactBits = eb }
+            nid <- nid + 1
 
 /// Decommit every VM-backed region back to its warm floor. Only legal between functions (empty frame stack):
 /// live frames above the warm floor would otherwise be unmapped, so a non-empty stack makes this a no-op.
@@ -1507,8 +1595,8 @@ let ccSnapshotTable (op: CcSnapshotOp) (src: VmSoaTable) (dst: VmSoaTable) (slab
                 col <- col + 1
             stop
 
-/// The same ordered set of live prefixes determines the frame size and executes its three transfers.
-let ccSnapshotPayload (op: CcSnapshotOp) (srcF: FEnvStore) (srcR: RelEnvStore) (dstF: FEnvStore) (dstR: RelEnvStore) (meta: View<int>) (fe: View<int>) (rel: View<int>) (slab: View<int>) (limit: int) (start: int) : int =
+/// O(1) inline payload size calculation for `ccPoolPush` (eliminates the entire 17-call `Measure` pass!).
+let ccSnapshotMeasurePush (srcF: FEnvStore) (srcR: RelEnvStore) (meta: View<int>) (fe: View<int>) (rel: View<int>) (limit: int) (start: int) : int =
     require (meta.Length >= FMETA_LEN && fe.Length >= CC_POOL_FENV_LEN && rel.Length >= REL_ENV_LEN)
     let varCnt = meta.[int FMetaSlot.VarCnt]
     let defCnt = meta.[int FMetaSlot.DefCnt]
@@ -1526,14 +1614,42 @@ let ccSnapshotPayload (op: CcSnapshotOp) (srcF: FEnvStore) (srcR: RelEnvStore) (
     let neqCnt = rel.[int RelRegion.NeqCnt]
     let disjCnt = rel.[int RelRegion.DisjCnt]
     let vpCnt = rel.[int RelRegion.VProvCnt]
-    let egCnt = rel.[egHdrIdx EgHeaderSlot.Cnt]
-    let hypCnt = rel.[egHdrIdx EgHeaderSlot.HypCnt]
-    let wlCnt = rel.[egHdrIdx EgHeaderSlot.WlCnt]
-    let trailCnt = rel.[egHdrIdx EgHeaderSlot.TrailTop]
-    let vgCnt = rel.[egHdrIdx EgHeaderSlot.VarGenCnt]
-    let dirtyWords = if egCnt > 0 then (egCnt + 63) / 64 else 0
+    if start < 0 || varCnt < 0 || defCnt < 0 || mutCnt < 0 || qCnt < 0 || linCnt < 0 || relCnt < 0 || subCnt < 0 ||
+       fldCnt < 0 || bmCnt < 0 || freshCnt < 0 || idxCnt < 0 || arrCnt < 0 || orCnt < 0 || neqCnt < 0 || disjCnt < 0 || vpCnt < 0 then -1
+    else
+        let words =
+            varCnt * srcF.VarTbl.ColCnt + defCnt * srcF.DefTbl.ColCnt + mutCnt * srcF.MutTbl.ColCnt +
+            fldCnt * srcF.FldTbl.ColCnt + bmCnt * srcF.BmEqTbl.ColCnt + freshCnt * srcF.FreshTbl.ColCnt +
+            idxCnt * srcF.IdxTbl.ColCnt + arrCnt * srcF.ArrEgTbl.ColCnt + orCnt * srcF.OrTbl.ColCnt +
+            qCnt * srcF.QBndTbl.ColCnt + relCnt * srcR.EdgeTbl.ColCnt + subCnt * srcR.SubTbl.ColCnt +
+            linCnt * LIN_STRIDE * srcR.LinTbl.ColCnt + qCnt * QF_STRIDE * srcR.QfTbl.ColCnt +
+            neqCnt * srcR.NeqTbl.ColCnt + disjCnt * srcR.DisjTbl.ColCnt + vpCnt * srcR.VProvTbl.ColCnt
+        let stop = start + words
+        if words >= 0 && stop >= start && stop <= limit then stop else -1
+
+/// The same ordered set of live prefixes determines the frame size and executes its transfers.
+/// When `includeEg = false` (Stage 3 Hybrid Watermark + `DomTrailSoA`), all 8 E-Graph tables are
+/// skipped completely (restored in O(touched) via `egRestoreDomFrame`, eliminating `egReindex`!).
+let ccSnapshotPayload (includeEg: bool) (op: CcSnapshotOp) (srcF: FEnvStore) (srcR: RelEnvStore) (dstF: FEnvStore) (dstR: RelEnvStore) (meta: View<int>) (fe: View<int>) (rel: View<int>) (slab: View<int>) (limit: int) (start: int) : int =
+    require (meta.Length >= FMETA_LEN && fe.Length >= CC_POOL_FENV_LEN && rel.Length >= REL_ENV_LEN)
+    let varCnt = meta.[int FMetaSlot.VarCnt]
+    let defCnt = meta.[int FMetaSlot.DefCnt]
+    let mutCnt = meta.[int FMetaSlot.MutCnt]
+    let qCnt = meta.[int FMetaSlot.QFactCnt]
+    let linCnt = meta.[int FMetaSlot.LinCnt]
+    let relCnt = meta.[int FMetaSlot.RelCnt]
+    let subCnt = meta.[int FMetaSlot.SubCnt]
+    let fldCnt = fe.[int FeRegion.FldCnt]
+    let bmCnt = fe.[int FeRegion.BmEqCnt]
+    let freshCnt = fe.[int FeRegion.FreshCnt]
+    let idxCnt = fe.[int FeRegion.IdxCnt]
+    let arrCnt = fe.[int FeRegion.ArrEgCnt]
+    let orCnt = fe.[int FeRegion.OrCnt]
+    let neqCnt = rel.[int RelRegion.NeqCnt]
+    let disjCnt = rel.[int RelRegion.DisjCnt]
+    let vpCnt = rel.[int RelRegion.VProvCnt]
     let relOp =
-        if op = CcSnapshotOp.Restore && dstR.Raw.[relSlot RelRegion.RelMutSeq] = rel.[relSlot RelRegion.RelMutSeq] && dstR.Raw.[relSlot RelRegion.RelPotDirty] = 0 then
+        if op = CcSnapshotOp.Restore && dstR.Raw.[relSlot RelRegion.RelMutSeq] = rel.[relSlot RelRegion.RelMutSeq] then
             CcSnapshotOp.Measure
         else op
     let linOp =
@@ -1544,40 +1660,47 @@ let ccSnapshotPayload (op: CcSnapshotOp) (srcF: FEnvStore) (srcR: RelEnvStore) (
         if op = CcSnapshotOp.Restore && dstR.Raw.[relSlot RelRegion.QfMutSeq] = rel.[relSlot RelRegion.QfMutSeq] then
             CcSnapshotOp.Measure
         else op
-    let egOp =
-        let seqSlot = egHdrIdx EgHeaderSlot.MutSeq
-        let cntSlot = egHdrIdx EgHeaderSlot.Cnt
-        if seqSlot >= 0 && seqSlot < dstR.Raw.Length && cntSlot >= 0 && cntSlot < dstR.Raw.Length && op = CcSnapshotOp.Restore && dstR.Raw.[seqSlot] = rel.[egHdrIdx EgHeaderSlot.MutSeq] && dstR.Raw.[cntSlot] = egCnt then
-            CcSnapshotOp.Measure
-        else op
     let mutable pos = start
-    pos <- ccSnapshotTable op srcF.VarTbl dstF.VarTbl slab limit pos varCnt
-    pos <- ccSnapshotTable op srcF.DefTbl dstF.DefTbl slab limit pos defCnt
-    pos <- ccSnapshotTable op srcF.MutTbl dstF.MutTbl slab limit pos mutCnt
-    pos <- ccSnapshotTable op srcF.FldTbl dstF.FldTbl slab limit pos fldCnt
-    pos <- ccSnapshotTable op srcF.BmEqTbl dstF.BmEqTbl slab limit pos bmCnt
-    pos <- ccSnapshotTable op srcF.FreshTbl dstF.FreshTbl slab limit pos freshCnt
-    pos <- ccSnapshotTable op srcF.IdxTbl dstF.IdxTbl slab limit pos idxCnt
-    pos <- ccSnapshotTable op srcF.ArrEgTbl dstF.ArrEgTbl slab limit pos arrCnt
-    pos <- ccSnapshotTable op srcF.OrTbl dstF.OrTbl slab limit pos orCnt
-    pos <- ccSnapshotTable qfOp srcF.QBndTbl dstF.QBndTbl slab limit pos qCnt
-    pos <- ccSnapshotTable relOp srcR.EdgeTbl dstR.EdgeTbl slab limit pos relCnt
-    pos <- ccSnapshotTable op srcR.SubTbl dstR.SubTbl slab limit pos subCnt
-    pos <- ccSnapshotTable linOp srcR.LinTbl dstR.LinTbl slab limit pos (linCnt * LIN_STRIDE)
-    pos <- ccSnapshotTable qfOp srcR.QfTbl dstR.QfTbl slab limit pos (qCnt * QF_STRIDE)
-    pos <- ccSnapshotTable op srcR.NeqTbl dstR.NeqTbl slab limit pos neqCnt
-    pos <- ccSnapshotTable op srcR.DisjTbl dstR.DisjTbl slab limit pos disjCnt
-    pos <- ccSnapshotTable op srcR.VProvTbl dstR.VProvTbl slab limit pos vpCnt
-    if (egOp = CcSnapshotOp.Restore || egOp = CcSnapshotOp.Copy) && pos >= 0 then
-        if dstR.Raw.Length < EG_TOTAL_LEN || not (egEnsureSnapshotTables dstR egCnt hypCnt wlCnt trailCnt vgCnt) then pos <- -1
-    pos <- ccSnapshotTable egOp srcR.EgCoreTbl dstR.EgCoreTbl slab limit pos egCnt
-    pos <- ccSnapshotTable egOp srcR.EgUTbl dstR.EgUTbl slab limit pos egCnt
-    pos <- ccSnapshotTable egOp srcR.EgPfTbl dstR.EgPfTbl slab limit pos egCnt
-    pos <- ccSnapshotTable egOp srcR.EgDirtyTbl dstR.EgDirtyTbl slab limit pos dirtyWords
-    pos <- ccSnapshotTable egOp srcR.EgHypTbl dstR.EgHypTbl slab limit pos hypCnt
-    pos <- ccSnapshotTable egOp srcR.EgWlTbl dstR.EgWlTbl slab limit pos wlCnt
-    pos <- ccSnapshotTable egOp srcR.EgTrTbl dstR.EgTrTbl slab limit pos trailCnt
-    pos <- ccSnapshotTable egOp srcR.EgVarGenTbl dstR.EgVarGenTbl slab limit pos vgCnt
+    if varCnt <> 0 then pos <- ccSnapshotTable op srcF.VarTbl dstF.VarTbl slab limit pos varCnt
+    if defCnt <> 0 then pos <- ccSnapshotTable op srcF.DefTbl dstF.DefTbl slab limit pos defCnt
+    if mutCnt <> 0 then pos <- ccSnapshotTable op srcF.MutTbl dstF.MutTbl slab limit pos mutCnt
+    if fldCnt <> 0 then pos <- ccSnapshotTable op srcF.FldTbl dstF.FldTbl slab limit pos fldCnt
+    if bmCnt <> 0 then pos <- ccSnapshotTable op srcF.BmEqTbl dstF.BmEqTbl slab limit pos bmCnt
+    if freshCnt <> 0 then pos <- ccSnapshotTable op srcF.FreshTbl dstF.FreshTbl slab limit pos freshCnt
+    if idxCnt <> 0 then pos <- ccSnapshotTable op srcF.IdxTbl dstF.IdxTbl slab limit pos idxCnt
+    if arrCnt <> 0 then pos <- ccSnapshotTable op srcF.ArrEgTbl dstF.ArrEgTbl slab limit pos arrCnt
+    if orCnt <> 0 then pos <- ccSnapshotTable op srcF.OrTbl dstF.OrTbl slab limit pos orCnt
+    if qCnt <> 0 then pos <- ccSnapshotTable qfOp srcF.QBndTbl dstF.QBndTbl slab limit pos qCnt
+    if relCnt <> 0 then pos <- ccSnapshotTable relOp srcR.EdgeTbl dstR.EdgeTbl slab limit pos relCnt
+    if subCnt <> 0 then pos <- ccSnapshotTable op srcR.SubTbl dstR.SubTbl slab limit pos subCnt
+    if linCnt <> 0 then pos <- ccSnapshotTable linOp srcR.LinTbl dstR.LinTbl slab limit pos (linCnt * LIN_STRIDE)
+    if qCnt <> 0 then pos <- ccSnapshotTable qfOp srcR.QfTbl dstR.QfTbl slab limit pos (qCnt * QF_STRIDE)
+    if neqCnt <> 0 then pos <- ccSnapshotTable op srcR.NeqTbl dstR.NeqTbl slab limit pos neqCnt
+    if disjCnt <> 0 then pos <- ccSnapshotTable op srcR.DisjTbl dstR.DisjTbl slab limit pos disjCnt
+    if vpCnt <> 0 then pos <- ccSnapshotTable op srcR.VProvTbl dstR.VProvTbl slab limit pos vpCnt
+    if includeEg then
+        let egCnt = rel.[egHdrIdx EgHeaderSlot.Cnt]
+        let hypCnt = rel.[egHdrIdx EgHeaderSlot.HypCnt]
+        let wlCnt = rel.[egHdrIdx EgHeaderSlot.WlCnt]
+        let trailCnt = rel.[egHdrIdx EgHeaderSlot.TrailTop]
+        let vgCnt = rel.[egHdrIdx EgHeaderSlot.VarGenCnt]
+        let dirtyWords = if egCnt > 0 then (egCnt + 63) / 64 else 0
+        let egOp =
+            let seqSlot = egHdrIdx EgHeaderSlot.MutSeq
+            let cntSlot = egHdrIdx EgHeaderSlot.Cnt
+            if seqSlot >= 0 && seqSlot < dstR.Raw.Length && cntSlot >= 0 && cntSlot < dstR.Raw.Length && op = CcSnapshotOp.Restore && dstR.Raw.[seqSlot] = rel.[egHdrIdx EgHeaderSlot.MutSeq] && dstR.Raw.[cntSlot] = egCnt then
+                CcSnapshotOp.Measure
+            else op
+        if (egOp = CcSnapshotOp.Restore || egOp = CcSnapshotOp.Copy) && pos >= 0 then
+            if dstR.Raw.Length < EG_TOTAL_LEN || not (egEnsureSnapshotTables dstR egCnt hypCnt wlCnt trailCnt vgCnt) then pos <- -1
+        pos <- ccSnapshotTable egOp srcR.EgCoreTbl dstR.EgCoreTbl slab limit pos egCnt
+        pos <- ccSnapshotTable egOp srcR.EgUTbl dstR.EgUTbl slab limit pos egCnt
+        pos <- ccSnapshotTable egOp srcR.EgPfTbl dstR.EgPfTbl slab limit pos egCnt
+        pos <- ccSnapshotTable egOp srcR.EgDirtyTbl dstR.EgDirtyTbl slab limit pos dirtyWords
+        pos <- ccSnapshotTable egOp srcR.EgHypTbl dstR.EgHypTbl slab limit pos hypCnt
+        pos <- ccSnapshotTable egOp srcR.EgWlTbl dstR.EgWlTbl slab limit pos wlCnt
+        pos <- ccSnapshotTable egOp srcR.EgTrTbl dstR.EgTrTbl slab limit pos trailCnt
+        pos <- ccSnapshotTable egOp srcR.EgVarGenTbl dstR.EgVarGenTbl slab limit pos vgCnt
     pos
 
 /// Publish authoritative scalars after every referenced row and the derived index storage are available.
@@ -1593,6 +1716,7 @@ let ccSnapshotPublish (sameStore: bool) (meta: View<int>) (fe: View<int>) (rel: 
     let newEgCnt = rel.[egHdrIdx EgHeaderSlot.Cnt]
     ccBlitViewToArr meta 0 dstM 0 FMETA_LEN
     ccBlitViewToArr fe 0 dstF.Raw 0 CC_POOL_FENV_LEN
+    dstF.Raw.[13] <- 0
     dstF.Raw.[feSlot FeRegion.SatCnt] <- 0
     dstF.Raw.[feSlot FeRegion.SatMask] <- 0
     dstR.Raw.[relSlot RelRegion.NeqCnt] <- rel.[relSlot RelRegion.NeqCnt]
@@ -1602,32 +1726,31 @@ let ccSnapshotPublish (sameStore: bool) (meta: View<int>) (fe: View<int>) (rel: 
     dstR.Raw.[relSlot RelRegion.RelMutSeq] <- newRelMut
     dstR.Raw.[relSlot RelRegion.LinMutSeq] <- rel.[relSlot RelRegion.LinMutSeq]
     dstR.Raw.[relSlot RelRegion.QfMutSeq] <- rel.[relSlot RelRegion.QfMutSeq]
-    // Reusing an unchanged graph also reuses its cycle verdict. Clearing
-    // just the verdict would let bound propagation run on a negative cycle.
+    // Contradiction-safe Johnson potentials: `feEnsureRelGraph` writes tentative relaxations into `PotTry`
+    // and never corrupts `RgNode.Pi` on negative cycles; clear `RelContradiction` and refresh CSR when edges changed.
     if not sameStore || oldRelMut <> newRelMut || oldRCnt <> newRCnt then
         dstR.Raw.[relSlot RelRegion.RelPotDirty] <- 1
         dstR.Raw.[relSlot RelRegion.RelContradiction] <- 0
-    let egSame = sameStore && oldEgMut = newEgMut && oldEgCnt = newEgCnt
-    // Restore the evidence even when the unchanged-node fast path skips
-    // the class tables. No child flag or operand can cross this frame.
-    let firstConflict = relSlot RelRegion.ConflictSite
-    ccBlitViewToArr rel firstConflict dstR.Raw firstConflict (EG_BASE - firstConflict)
-    dstR.Raw.[egHdrIdx EgHeaderSlot.Contradiction] <- rel.[egHdrIdx EgHeaderSlot.Contradiction]
-    if not egSame then
-        let oldNodes = ccClampCnt oldEgCnt (feTblCap dstR.EgCoreTbl)
-        let oldWords = ccClampCnt ((oldNodes + 63) / 64) (feTblCap dstR.EgDirtyTbl)
-        let mutable w = (newEgCnt + 63) / 64
-        while w >= 0 && w < oldWords do
-            decreases (oldWords - w)
-            dstR.EgDirty.[w] <- 0
-            w <- w + 1
-        let hashCap = dstR.Raw.[egHdrIdx EgHeaderSlot.HashCap]
-        let hashDirty = dstR.Raw.[egHdrIdx EgHeaderSlot.HashDirty]
-        ccBlitViewToArr rel EG_BASE dstR.Raw EG_BASE (EG_TOTAL_LEN - EG_BASE)
-        dstR.Raw.[egHdrIdx EgHeaderSlot.HashCap] <- hashCap
-        dstR.Raw.[egHdrIdx EgHeaderSlot.HashDirty] <- hashDirty
-        dstR.Raw.[egHdrIdx EgHeaderSlot.SatCnt] <- 0
-        egReindex dstR
+    if not sameStore then
+        let egSame = false
+        let firstConflict = relSlot RelRegion.ConflictSite
+        ccBlitViewToArr rel firstConflict dstR.Raw firstConflict (EG_BASE - firstConflict)
+        dstR.Raw.[egHdrIdx EgHeaderSlot.Contradiction] <- rel.[egHdrIdx EgHeaderSlot.Contradiction]
+        if not egSame then
+            let oldNodes = ccClampCnt oldEgCnt (feTblCap dstR.EgCoreTbl)
+            let oldWords = ccClampCnt ((oldNodes + 63) / 64) (feTblCap dstR.EgDirtyTbl)
+            let mutable w = (newEgCnt + 63) / 64
+            while w >= 0 && w < oldWords do
+                decreases (oldWords - w)
+                dstR.EgDirty.[w] <- 0
+                w <- w + 1
+            let hashCap = dstR.Raw.[egHdrIdx EgHeaderSlot.HashCap]
+            let hashDirty = dstR.Raw.[egHdrIdx EgHeaderSlot.HashDirty]
+            ccBlitViewToArr rel EG_BASE dstR.Raw EG_BASE (EG_TOTAL_LEN - EG_BASE)
+            dstR.Raw.[egHdrIdx EgHeaderSlot.HashCap] <- hashCap
+            dstR.Raw.[egHdrIdx EgHeaderSlot.HashDirty] <- hashDirty
+            dstR.Raw.[egHdrIdx EgHeaderSlot.SatCnt] <- 0
+            egReindex dstR
     else
         dstR.Raw.[egHdrIdx EgHeaderSlot.SatCnt] <- 0
 
@@ -1652,6 +1775,7 @@ let ccSnapshotDiscard (f: FEnvStore) (r: RelEnvStore) (m: int array) : unit =
     r.Raw.[relSlot RelRegion.VProvCnt] <- 0
     r.Raw.[relSlot RelRegion.RelContradiction] <- 0
     r.Raw.[relSlot RelRegion.RelPotDirty] <- 1
+    domTrailReset r.DomTrail
     ccResetEg f r
     relRecordSat r (int SatMaskBit.Pool)
 
@@ -1672,6 +1796,16 @@ let ccPoolRewindTop (ccPool: CcPoolStore) (sp: int) : unit =
         ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop] <- if off >= 0 && off <= ccPoolSlabCap ccPool then off else 0
         ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop] <- sp
 
+/// Commit-rewind frame `sp` on `ccPool` AND merge/release its `DomTrailSoA` frame on `relEnv`.
+let ccPoolCommitRewind (ccPool: CcPoolStore) (sp: int) (relEnv: RelEnvStore) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && relEnv.Raw.Length >= REL_ENV_LEN)
+    if sp >= 0 then
+        let off = ccPoolFrameOffAt ccPool sp
+        if off >= 0 && off + CC_FRAME_HDR_LEN <= ccPool.Slab.Length then
+            let domFrame = ccPool.Slab.[off + FMETA_LEN + 13]
+            if domFrame >= 0 then domTrailCommitRewind relEnv.DomTrail domFrame
+        ccPoolRewindTop ccPool sp
+
 let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     ensure fun r -> r >= -1
@@ -1688,9 +1822,45 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
         let fe = View.slice feOff (relOff - 1) slab
         let rel = View.slice relOff (payload - 1) slab
         if meta.Length >= FMETA_LEN && fe.Length >= CC_POOL_FENV_LEN && rel.Length >= REL_ENV_LEN && ccSnapshotHeaders fEnv relEnv fMeta meta fe rel then
-            let stop = ccSnapshotPayload CcSnapshotOp.Measure fEnv relEnv fEnv relEnv meta fe rel slab slab.Length payload
+            let domFrame = egPushDomFrame relEnv
+            if domFrame >= 0 then
+                fe.[13] <- domFrame
+                let stop = ccSnapshotMeasurePush fEnv relEnv meta fe rel slab.Length payload
+                if stop >= payload && ccVmEnsure ccPool.FrameTbl (sp + 1) && ccVmEnsure ccPool.SlabTbl stop then
+                    if ccSnapshotPayload false CcSnapshotOp.Pack fEnv relEnv fEnv relEnv meta fe rel slab stop payload = stop then
+                        ccPool.FrameOff.[sp] <- cur
+                        ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop] <- stop
+                        ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop] <- sp + 1
+                        result <- sp
+                if result < 0 then
+                    domTrailCommitRewind relEnv.DomTrail domFrame
+    if result < 0 then
+        ccPool.Raw.[ccPoolSlot CcPoolRegion.SatCnt] <- ccPool.Raw.[ccPoolSlot CcPoolRegion.SatCnt] + 1
+        ccPool.Raw.[ccPoolSlot CcPoolRegion.SatMask] <- ccPool.Raw.[ccPoolSlot CcPoolRegion.SatMask] ||| (int SatMaskBit.Pool)
+    result
+
+/// Full-E-Graph snapshot push (`fe.[13] = -1`, no `DomTrailSoA` frame): used for non-LIFO savepoints
+/// (e.g., saving post-body state `spSave` before temporarily restoring outer `spW` and later popping `spSave`).
+let ccPoolPushSnapshot (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    ensure fun r -> r >= -1
+    ccFlushSat ccPool fEnv relEnv
+    let sp = ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop]
+    let cur = ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop]
+    let slab = ccPool.Slab
+    let mutable result = -1
+    if sp >= 0 && sp < ccPool.FrameOff.Length && cur >= 0 && cur <= ccPoolSlabCap ccPool && cur + CC_FRAME_HDR_LEN <= slab.Length && ccVmEnsure ccPool.SlabTbl (cur + CC_FRAME_HDR_LEN) then
+        let feOff = cur + FMETA_LEN
+        let relOff = feOff + CC_POOL_FENV_LEN
+        let payload = cur + CC_FRAME_HDR_LEN
+        let meta = View.slice cur (feOff - 1) slab
+        let fe = View.slice feOff (relOff - 1) slab
+        let rel = View.slice relOff (payload - 1) slab
+        if meta.Length >= FMETA_LEN && fe.Length >= CC_POOL_FENV_LEN && rel.Length >= REL_ENV_LEN && ccSnapshotHeaders fEnv relEnv fMeta meta fe rel then
+            fe.[13] <- -1
+            let stop = ccSnapshotPayload true CcSnapshotOp.Measure fEnv relEnv fEnv relEnv meta fe rel slab slab.Length payload
             if stop >= payload && ccVmEnsure ccPool.FrameTbl (sp + 1) && ccVmEnsure ccPool.SlabTbl stop then
-                if ccSnapshotPayload CcSnapshotOp.Pack fEnv relEnv fEnv relEnv meta fe rel slab stop payload = stop then
+                if ccSnapshotPayload true CcSnapshotOp.Pack fEnv relEnv fEnv relEnv meta fe rel slab stop payload = stop then
                     ccPool.FrameOff.[sp] <- cur
                     ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop] <- stop
                     ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop] <- sp + 1
@@ -1700,7 +1870,7 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
         ccPool.Raw.[ccPoolSlot CcPoolRegion.SatMask] <- ccPool.Raw.[ccPoolSlot CcPoolRegion.SatMask] ||| (int SatMaskBit.Pool)
     result
 
-let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+let ccPoolRestoreCore (ccPool: CcPoolStore) (sp: int) (popFrame: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (sp >= -1 && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     ccFlushSat ccPool fEnv relEnv
     if sp >= 0 then
@@ -1719,16 +1889,30 @@ let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: Rel
             let fe = View.slice feOff (relOff - 1) slab
             let rel = View.slice relOff (payload - 1) slab
             if meta.Length >= FMETA_LEN && fe.Length >= CC_POOL_FENV_LEN && rel.Length >= REL_ENV_LEN then
-                let endPos = ccSnapshotPayload CcSnapshotOp.Restore fEnv relEnv fEnv relEnv meta fe rel slab stop payload
-                if endPos = stop && ccSnapshotIndexReady relEnv rel.[egHdrIdx EgHeaderSlot.Cnt] then
-                    ccSnapshotPublish true meta fe rel fEnv relEnv fMeta
-                    restored <- true
+                let domFrame = fe.[13]
+                if domFrame < 0 then
+                    if egDomActive relEnv then
+                        egCaptureResetSnapshot relEnv
+                        relEnv.EgEpochs.[0] <- relEnv.EgEpochs.[0] + 1
+                    let endPos = ccSnapshotPayload true CcSnapshotOp.Restore fEnv relEnv fEnv relEnv meta fe rel slab stop payload
+                    if endPos = stop && ccSnapshotIndexReady relEnv rel.[egHdrIdx EgHeaderSlot.Cnt] then
+                        ccSnapshotPublish false meta fe rel fEnv relEnv fMeta
+                        restored <- true
+                else
+                    let endPos = ccSnapshotPayload false CcSnapshotOp.Restore fEnv relEnv fEnv relEnv meta fe rel slab stop payload
+                    if endPos = stop && egRestoreDomFrame relEnv domFrame popFrame then
+                        ccSnapshotPublish true meta fe rel fEnv relEnv fMeta
+                        restored <- true
         if not restored then ccSnapshotDiscard fEnv relEnv fMeta
+
+let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (sp >= -1 && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    ccPoolRestoreCore ccPool sp false fEnv relEnv fMeta
 
 let ccPoolPop (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (sp >= -1 && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if sp >= 0 then
-        ccPoolRestore ccPool sp fEnv relEnv fMeta
+        ccPoolRestoreCore ccPool sp true fEnv relEnv fMeta
         ccPoolRewindTop ccPool sp
 
 /// Copy all authoritative live rows. Derived indexes retain their local storage and are rebuilt from those rows.
@@ -1740,8 +1924,9 @@ let ccCopyEnvSparse (srcFEnv: FEnvStore) (srcRelEnv: RelEnvStore) (srcFMeta: int
     let rel = View.slice (FMETA_LEN + CC_POOL_FENV_LEN) (CC_FRAME_HDR_LEN - 1) header
     dstRelEnv.Raw.[relSlot RelRegion.SatCnt] <- 0
     dstRelEnv.Raw.[relSlot RelRegion.SatMask] <- 0
+    domTrailReset dstRelEnv.DomTrail
     if ccSnapshotHeaders srcFEnv srcRelEnv srcFMeta meta fe rel then
-        let endPos = ccSnapshotPayload CcSnapshotOp.Copy srcFEnv srcRelEnv dstFEnv dstRelEnv meta fe rel rel 0 0
+        let endPos = ccSnapshotPayload true CcSnapshotOp.Copy srcFEnv srcRelEnv dstFEnv dstRelEnv meta fe rel rel 0 0
         if endPos >= 0 && ccSnapshotIndexReady dstRelEnv rel.[egHdrIdx EgHeaderSlot.Cnt] then
             ccSnapshotPublish false meta fe rel dstFEnv dstRelEnv dstFMeta
         else ccSnapshotDiscard dstFEnv dstRelEnv dstFMeta

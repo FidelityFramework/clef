@@ -134,7 +134,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.MissingRecField -> "CCS0764"
     | DiagKind.DuplicateDecl -> "CCS0037"
     | DiagKind.WrongArity | DiagKind.TypeMismatch | DiagKind.NonUnitIf | DiagKind.NotIndexable | DiagKind.BadTuple | DiagKind.NotCallable | DiagKind.Unknown -> "CCS0001"
-    | DiagKind.BadPattern -> if aux = 4040 then "CLEF4040" else "CCS0001"
+    | DiagKind.BadPattern -> if aux = 4040 then "CLEF4040" elif aux = 4039 then "CLEF4039" else "CCS0001"
     | DiagKind.ImmutBinding -> "CCS8020"
     | DiagKind.OblDiv0 | DiagKind.OblBounds | DiagKind.OblClamp | DiagKind.OblShift | DiagKind.SmtCounterex -> "CCS8350"
     | DiagKind.SigConform -> "CCS8460"
@@ -335,7 +335,7 @@ let diagKindToKernelOutcomeWithAux (dk: DiagKind) (aux: int) : KernelVerdict * K
     // 10..19: Name resolution, patterns, records, callability
     | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.UndefBuiltin -> (KernelVerdict.Refused, KernelReason.Names)
     | DiagKind.NotRecord | DiagKind.NotIndexable | DiagKind.BadTuple | DiagKind.NotCallable -> (KernelVerdict.Refused, KernelReason.TypeRules)
-    | DiagKind.BadPattern -> if aux = 4040 then (KernelVerdict.Refused, KernelReason.MatchesFull) else (KernelVerdict.Refused, KernelReason.Names)
+    | DiagKind.BadPattern -> if aux = 4040 then (KernelVerdict.Refused, KernelReason.MatchesFull) elif aux = 4039 then (KernelVerdict.Refused, KernelReason.Names) else (KernelVerdict.Refused, KernelReason.Names)
     // 20..22: Static safety domain obligations
     | DiagKind.OblDiv0 | DiagKind.OblBounds | DiagKind.OblShift -> (KernelVerdict.Unknown, KernelReason.Domains)
     // 23..24: Signatures & opaque types
@@ -722,6 +722,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.ModuleNotInScope -> "ModuleNotInScope"
     | DiagKind.ValueNotInScope -> "ValueNotInScope"
     | DiagKind.ScaleCycleNeedsDimension -> "ScaleCycleNeedsDimension"
+    | DiagKind.BadPattern -> if aux = 4039 then "DuplicatePatternBinding" else "TypeMismatch"
     | _ -> "TypeMismatch"
 
 let diagMessageStr (diagId: int) (aux: int) : string =
@@ -739,7 +740,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.UndefField -> "Record type does not define this field"
     | DiagKind.NotRecord -> "Dot-access or record expression target is not a known record type"
     | DiagKind.NotIndexable -> "Indexing target is not an array or string"
-    | DiagKind.BadPattern -> "Pattern does not match scrutinee type"
+    | DiagKind.BadPattern -> if aux = 4039 then "Variable bound more than once in pattern" else "Pattern does not match scrutinee type"
     | DiagKind.BadTuple -> "Tuple destructuring requires a tuple value"
     | DiagKind.NotCallable -> "Expression is not callable as a function"
     | DiagKind.UndefBuiltin -> "Unknown builtin module member"

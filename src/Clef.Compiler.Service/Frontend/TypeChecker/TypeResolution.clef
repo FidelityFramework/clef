@@ -2553,13 +2553,19 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                     reportOblDiagAt "CLEF4053 [ConstructorMissingPayload]: discriminated union case requires a payload pattern" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BadPattern) sym st
                     ast.F4.[o] <- nodeIndex (int PatVarKind.NullaryDuOrEmpty)
                     ast.F5.[o] <- sym.Core.DuCase.Tag.[ci]
-                elif ci >= 0 && sym.Core.DuCase.PayCnt.[ci] = 0 && scrutTy = (int TypeRange.DuBase) + sym.Core.DuCase.DuId.[ci] then
+                elif ci >= 0 && sym.Core.DuCase.PayCnt.[ci] = 0 &&
+                     (scrutTy = (int TypeRange.DuBase) + sym.Core.DuCase.DuId.[ci] ||
+                      (scrutTy = (int PrimType.Unknown) &&
+                       sym.Core.DuCase.DuId.[ci] >= 0 && sym.Core.DuCase.DuId.[ci] < sym.Core.Du.Flags.Length &&
+                       (sym.Core.Du.Flags.[sym.Core.DuCase.DuId.[ci]] &&& (int DuFlag.RequireQualifiedAccess)) = 0)) then
                     let pDuId = sym.Core.DuCase.DuId.[ci]
                     let pDoo = pDuId
                     if tcTypeIsHiddenOutside (csDuOwnerMod sym pDuId) sym.Core.Du.NameOff.[pDoo] sym.Core.Du.NameLen.[pDoo] src sym st then
                         reportOblDiagAt "CCS8460 [SignatureConformance]: hidden discriminated union not exposed by module signature" (tokStart tok nt) (tokLen tok nt) (int DiagKind.SigConform) sym st
                     elif csDuIsAbstract sym pDuId && csDuOwnerMod sym pDuId <> st.[(stSlotIdx StateSlot.CurMod)] then
                         reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot pattern-match on abstract discriminated union outside defining module" (tokStart tok nt) (tokLen tok nt) (int DiagKind.OpaqueType) sym st
+                    if scrutTy = (int PrimType.Unknown) then
+                        ast.Ty.[o] <- nodeIndex ((int TypeRange.DuBase) + pDuId)
                     ast.F4.[o] <- nodeIndex (int PatVarKind.NullaryDuOrEmpty)
                     ast.F5.[o] <- sym.Core.DuCase.Tag.[ci]
                 elif tokEqLit src tok nt "Empty" && isBuiltinListTy scrutTy then
@@ -2711,7 +2717,7 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
             let sStart = ast.F2.[o].Idx
             let sCnt = ast.F3.[o].Idx
             let qualPack = ast.Aux.[o]
-            let isNamedPayPat = ast.F5.[o] = 1
+            let isNamedPayPat = ast.F4.[o].Idx = 0 && ast.F5.[o] = 1
             if qualPack <> 0 then
                 ast.Aux.[o] <- 0
             if tcIsAbsAbbrevTy scrutTy sym then
@@ -3055,7 +3061,7 @@ let rec checkPatDupVars (pid: int) (seenToks: int array) (seenCnt: int array) (s
                             dup <- true
                         i <- i + 1
                     if dup then
-                        reportOblDiagAt "CLEF4039 [DuplicatePatternBinding]: variable bound more than once in pattern" ns nl (int DiagKind.BadPattern) sym st
+                        reportOblDiagAtAux "CLEF4039 [DuplicatePatternBinding]: variable bound more than once in pattern" ns nl (int DiagKind.BadPattern) 4039 sym st
                     elif cur >= 0 && cur < seenToks.Length then
                         seenToks.[cur] <- nt
                         seenCnt.[0] <- cur + 1

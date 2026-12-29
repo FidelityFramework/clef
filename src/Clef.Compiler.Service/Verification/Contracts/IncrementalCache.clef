@@ -10,6 +10,7 @@ open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgScopeDelta
 open Fidelity.PHG.PhgForm
 open Fidelity.PHG.PhgCertEmitted
+open Fidelity.PHG.PhgFswStores
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -23,6 +24,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
+open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Verification.Contracts.Tier12Folding
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
@@ -198,6 +200,288 @@ let ccIncVerifySlotCerts (cs: IncCacheCertStore) (obsWords: int array) (startOb:
                 bi <- bi + 1
             if not found then ok <- false
         ok
+
+/// Stage 3: Import verified bound certificates from a `.fnproof` cache hit (`[bStart .. bStart + bCnt)`)
+/// into the live `ccPool.LiveCerts` ledger, rebasing internal DAG child refs and rebinding each entry
+/// to its live `(NeedId, Site, GoalHash)` so default Eager `pkShadowVerifyProject` & `--shadow-kernel`
+/// verify 100% bound certificates seamlessly on warm `.fnproof` runs!
+let ccIncImportVerifiedSlotCerts
+    (cs: IncCacheCertStore) (ledger: LiveCertLedger)
+    (phgObs: PhgObsSoA) (obLo: int) (obCntFn: int)
+    (phgCts: PhgCtsSoA) (ctsStartLive: int) (ctsCntFn: int)
+    (bStart: int) (bCnt: int) : bool =
+    if not (liveCertIsEnabled ledger) || bCnt <= 0 then true
+    else
+        let totalB = if cs.BindCnt.Length >= 1 then cs.BindCnt.[0] else 0
+        let spTop = if cs.SitePremTop.Length >= 1 then cs.SitePremTop.[0] else 0
+        let srcCb = cs.Buf
+        let srcCertLim = srcCb.Hdr.[CH_CERT_CNT]
+        let b = cs.Binds
+        let bKt = b.KindTag
+        let bRel = b.RelIdx
+        let bCi = b.CertIdx
+        let bPo = b.PremOff
+        let bPl = b.PremLen
+        let bPh = b.PremHash
+        let sp = cs.SitePremPool
+        if bStart < 0 || bStart + bCnt > totalB || bStart + bCnt > bKt.Length ||
+           bStart + bCnt > bRel.Length || bStart + bCnt > bCi.Length ||
+           bStart + bCnt > bPo.Length || bStart + bCnt > bPl.Length ||
+           bStart + bCnt > bPh.Length || srcCertLim <= 0 then false
+        else
+            let mutable minC = srcCertLim
+            let mutable maxC = -1
+            let mutable bi = 0
+            while bi < bCnt do
+                invariant (0 <= bi && bi <= bCnt)
+                decreases (bCnt - bi)
+                let r = bStart + bi
+                let cI = if r >= 0 && r < bCi.Length then bCi.[r].Idx else -1
+                if cI >= 0 && cI < srcCertLim then
+                    if cI < minC then minC <- cI
+                    if cI > maxC then maxC <- cI
+                bi <- bi + 1
+            if maxC < minC || minC < 0 || maxC >= srcCertLim then false
+            else
+                // Expand `minC` downward so any `CFAM_SEQUENT_DAG`/`CFAM_STAR_HUB_BRIDGE` child is inside `[minC .. maxC]`!
+                let mutable changed = true
+                let maxGuard = maxC + 1
+                let mutable guard = 0
+                while changed && guard < maxGuard do
+                    invariant (0 <= guard && guard <= maxGuard && 0 <= minC && minC <= maxC)
+                    decreases (maxGuard - guard)
+                    changed <- false
+                    let mutable ci = minC
+                    while ci <= maxC && ci < srcCb.CertFamily.Length do
+                        invariant (0 <= ci && ci <= maxC + 1 && 0 <= minC && minC <= maxC)
+                        decreases (maxC + 1 - ci)
+                        let fam = srcCb.CertFamily.[ci].Val
+                        let o32 = srcCb.CertI32Off.[ci].Idx
+                        let l32 = srcCb.CertI32Len.[ci].Idx
+                        if fam = CFAM_STAR_HUB_BRIDGE && l32 >= 3 && o32 >= 0 && o32 + 2 < srcCb.I32Pool.Length then
+                            let pc = srcCb.I32Pool.[o32 + 2].Idx
+                            if pc >= 0 && pc < minC then
+                                minC <- pc
+                                changed <- true
+                        elif fam = CFAM_SEQUENT_DAG && l32 >= 3 && o32 >= 0 && o32 + 2 < srcCb.I32Pool.Length then
+                            let stepCnt = srcCb.I32Pool.[o32 + 0].Idx
+                            let renCnt = srcCb.I32Pool.[o32 + 1].Idx
+                            let mrenCnt = srcCb.I32Pool.[o32 + 2].Idx
+                            let stepBase = o32 + 3 + renCnt * 2 + mrenCnt * 2
+                            if stepCnt > 0 && stepBase >= o32 && stepBase + stepCnt * 3 <= srcCb.I32Pool.Length then
+                                let mutable s = 0
+                                while s < stepCnt do
+                                    invariant (0 <= s && s <= stepCnt && 0 <= minC && minC <= maxC)
+                                    decreases (stepCnt - s)
+                                    if srcCb.I32Pool.[stepBase + s * 3].Idx = CDAG_STEP_CHILD_CERT then
+                                        let ch = srcCb.I32Pool.[stepBase + s * 3 + 1].Idx
+                                        if ch >= 0 && ch < minC then
+                                            minC <- ch
+                                            changed <- true
+                                    s <- s + 1
+                        ci <- ci + 1
+                    guard <- guard + 1
+                let span = maxC - minC + 1
+                let cbBox : CertBufSoA array = Array.create 1 ledger.Buf
+                let dstBase = certBufImportSliceRebased cbBox srcCb minC (maxC + 1)
+                ledger.Buf <- cbBox.[0]
+                if dstBase < 0 || span <= 0 then false
+                else
+                    let dCb = ledger.Buf
+                    let isChild : int array = Array.zeroCreate span
+                    let used : int array = Array.zeroCreate span
+                    let mutable si = 0
+                    while si < span do
+                        invariant (0 <= si && si <= span)
+                        decreases (span - si)
+                        let dc = dstBase + si
+                        let _ = certCheckOneWithScratch dCb dCb.Scratch dc
+                        if dc >= 0 && dc < dCb.CertFamily.Length then
+                            let fam = dCb.CertFamily.[dc].Val
+                            let o32 = dCb.CertI32Off.[dc].Idx
+                            let l32 = dCb.CertI32Len.[dc].Idx
+                            if fam = CFAM_STAR_HUB_BRIDGE && l32 >= 3 && o32 >= 0 && o32 + 2 < dCb.I32Pool.Length then
+                                let pc = dCb.I32Pool.[o32 + 2].Idx - dstBase
+                                if pc >= 0 && pc < span then isChild.[pc] <- 1
+                            elif fam = CFAM_SEQUENT_DAG && l32 >= 3 && o32 >= 0 && o32 + 2 < dCb.I32Pool.Length then
+                                let stepCnt = dCb.I32Pool.[o32 + 0].Idx
+                                let renCnt = dCb.I32Pool.[o32 + 1].Idx
+                                let mrenCnt = dCb.I32Pool.[o32 + 2].Idx
+                                let stepBase = o32 + 3 + renCnt * 2 + mrenCnt * 2
+                                if stepCnt > 0 && stepBase >= o32 && stepBase + stepCnt * 3 <= dCb.I32Pool.Length then
+                                    let mutable s = 0
+                                    while s < stepCnt do
+                                        invariant (0 <= s && s <= stepCnt)
+                                        decreases (stepCnt - s)
+                                        if dCb.I32Pool.[stepBase + s * 3].Idx = CDAG_STEP_CHILD_CERT then
+                                            let ch = dCb.I32Pool.[stepBase + s * 3 + 1].Idx - dstBase
+                                            if ch >= 0 && ch < span then isChild.[ch] <- 1
+                                        s <- s + 1
+                        si <- si + 1
+                    let premOut : int array = Array.zeroCreate 3
+                    let mutable allOk = true
+                    bi <- 0
+                    while bi < bCnt && allOk do
+                        invariant (0 <= bi && bi <= bCnt)
+                        decreases (bCnt - bi)
+                        let r = bStart + bi
+                        if r >= 0 && r < bKt.Length && r < bRel.Length && r < bCi.Length && r < bPo.Length && r < bPl.Length && r < bPh.Length then
+                            let kt = bKt.[r].Val
+                            let rel = bRel.[r].Idx
+                            let origC = bCi.[r].Idx
+                            let pOff = bPo.[r].Idx
+                            let pLen = bPl.[r].Idx
+                            let cachedPremH = bPh.[r]
+                            let relC = origC - minC
+                            if relC < 0 || relC >= span || pOff < 0 || pLen < 0 || pOff + pLen > spTop || pOff + pLen > sp.Length then
+                                allOk <- false
+                            else
+                                let dstC = dstBase + relC
+                                if kt = 0 && rel >= 0 && rel < obCntFn then
+                                    let liveOb = obLo + rel
+                                    if liveOb >= 0 && liveOb < phgObs.Site.Length && liveOb < phgObs.Kind.Length then
+                                        let liveSite = phgObs.Site.[liveOb].Idx
+                                        let liveGoalH = certComputeGoalHash CGOAL_OBLIGATION liveOb liveSite (int phgObs.Kind.[liveOb]) 0
+                                        let fam = if dstC < ledger.Buf.CertFamily.Length then ledger.Buf.CertFamily.[dstC].Val else 0
+                                        if used.[relC] = 0 && isChild.[relC] = 0 && fam <> CFAM_SEQUENT_DAG then
+                                            let dstPOff = if ledger.SitePremTop.Length >= 1 then ledger.SitePremTop.[0] else 0
+                                            let mutable pi = 0
+                                            while pi < pLen do
+                                                invariant (0 <= pi && pi <= pLen)
+                                                decreases (pLen - pi)
+                                                let _ = liveCertPushSitePrem ledger sp.[pOff + pi]
+                                                pi <- pi + 1
+                                            let cPremOff = ledger.Buf.CertPremiseOff.[dstC].Idx
+                                            let cPremLen = ledger.Buf.CertPremiseLen.[dstC].Idx
+                                            let boundPremH = if pLen > 0 then pkHashPremSlice liveSite ledger.SitePremPool dstPOff pLen else cachedPremH
+                                            if certBindRow ledger.Buf dstC liveOb liveSite 0 CGOAL_OBLIGATION boundPremH liveGoalH cPremOff cPremLen &&
+                                               certVerifyBoundOne ledger.Buf ledger.Buf.Scratch dstC liveOb liveSite boundPremH liveGoalH ledger.SitePremPool dstPOff pLen = CERT_VERDICT_ACCEPTED then
+                                                liveCertRecordObs ledger liveOb dstC boundPremH liveGoalH dstPOff pLen
+                                                used.[relC] <- 1
+                                            else
+                                                allOk <- false
+                                        else
+                                            let wIdx = pkEmitBoundSequentChild ledger liveOb liveSite 0 CGOAL_OBLIGATION liveGoalH CDAG_HDR_PLAIN dstC cachedPremH premOut
+                                            if wIdx >= 0 then liveCertRecordObs ledger liveOb wIdx premOut.[0] liveGoalH premOut.[1] premOut.[2]
+                                            else allOk <- false
+                                elif kt = 1 && rel >= 0 && rel < ctsCntFn then
+                                    let liveCt = ctsStartLive + rel
+                                    if liveCt >= 0 && liveCt < phgCts.Rows.Owner.Length then
+                                        let liveSite = phgContractSite phgCts liveCt
+                                        let liveOwner = phgContractOwner phgCts liveCt
+                                        let liveGoalH = certComputeGoalHash CGOAL_CONTRACT liveCt liveSite (phgContractKind phgCts liveCt) phgCts.Rows.Pred.[liveCt].Idx
+                                        let fam = if dstC < ledger.Buf.CertFamily.Length then ledger.Buf.CertFamily.[dstC].Val else 0
+                                        if used.[relC] = 0 && isChild.[relC] = 0 && fam <> CFAM_SEQUENT_DAG then
+                                            let dstPOff = if ledger.SitePremTop.Length >= 1 then ledger.SitePremTop.[0] else 0
+                                            let mutable pi = 0
+                                            while pi < pLen do
+                                                invariant (0 <= pi && pi <= pLen)
+                                                decreases (pLen - pi)
+                                                let _ = liveCertPushSitePrem ledger sp.[pOff + pi]
+                                                pi <- pi + 1
+                                            let cPremOff = ledger.Buf.CertPremiseOff.[dstC].Idx
+                                            let cPremLen = ledger.Buf.CertPremiseLen.[dstC].Idx
+                                            let boundPremH = if pLen > 0 then pkHashPremSlice liveSite ledger.SitePremPool dstPOff pLen else cachedPremH
+                                            if certBindRow ledger.Buf dstC liveCt liveSite liveOwner CGOAL_CONTRACT boundPremH liveGoalH cPremOff cPremLen &&
+                                               certVerifyBoundOne ledger.Buf ledger.Buf.Scratch dstC liveCt liveSite boundPremH liveGoalH ledger.SitePremPool dstPOff pLen = CERT_VERDICT_ACCEPTED then
+                                                liveCertRecordCt ledger liveCt dstC boundPremH liveGoalH dstPOff pLen
+                                                used.[relC] <- 1
+                                            else
+                                                allOk <- false
+                                        else
+                                            let wIdx = pkEmitBoundSequentChild ledger liveCt liveSite liveOwner CGOAL_CONTRACT liveGoalH CDAG_HDR_PLAIN dstC cachedPremH premOut
+                                            if wIdx >= 0 then liveCertRecordCt ledger liveCt wIdx premOut.[0] liveGoalH premOut.[1] premOut.[2]
+                                            else allOk <- false
+                        else
+                            allOk <- false
+                        bi <- bi + 1
+                    liveCertResetLast ledger
+                    allOk
+
+/// Spec 5 §3.3: Lightweight zero-table-alloc warm-cache width harvester for `.fnproof` cache hits.
+/// Reuses the caller's already-allocated `(fEnv, relEnv, fMeta)` ONLY when `bodyN` is a `Block`
+/// starting with `Require`/`Let`, preserving strict N1 safety (mutable/loop/shadowing un-narrowed).
+let ccHarvestCachedFnWholeFits
+    (fi: int) (dn: int) (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
+    (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore)
+    (emptyP: int array) (emptyA: int array) (resB: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_LIA_ALLOC_LEN && fMeta.Length >= FMETA_LEN && resB.Length >= 8)
+    if bodyN >= 0 && bodyN < ast.Kind.Length && ast.Kind.[bodyN] = NodeKind.Block then
+        let bStart = ast.F1.[bodyN].Idx
+        let bCnt = ast.F2.[bodyN].Idx
+        if bStart >= 0 && bCnt > 0 && bStart + bCnt <= ex.Length then
+            let k0 = int ast.Kind.[ex.[bStart]]
+            if k0 = (int NodeKind.Require) || k0 = (int NodeKind.Let) || k0 = (int NodeKind.RequireLet) || k0 = (int NodeKind.ProveLet) then
+                fMeta.[fmSlot FMetaSlot.VarCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.RelCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.SubCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.LinCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.QFactCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.ArrBitMask] <- 0
+                fMeta.[fmSlot FMetaSlot.MutCnt] <- 0
+                fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.FldCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.Ovf)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.FreshCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.IdxCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.SatCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.SatMask)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <- 0
+                relEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- 0
+                relEnv.Raw.[(relSlot RelRegion.SatCnt)] <- 0
+                relEnv.Raw.[(relSlot RelRegion.SatMask)] <- 0
+                let mutable hasReq = false
+                let mutable reqApplied = false
+                let mutable straightOk = true
+                let mutable bi = 0
+                while bi < bCnt && straightOk do
+                    invariant (0 <= bi && bi <= bCnt)
+                    decreases (bCnt - bi)
+                    let sn = ex.[bStart + bi]
+                    let sk = int ast.Kind.[sn]
+                    if sk = (int NodeKind.Require) then
+                        hasReq <- true
+                        ccAssumePred ast.F2.[sn].Idx true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                    elif sk = (int NodeKind.Let) || sk = (int NodeKind.RequireLet) || sk = (int NodeKind.ProveLet) then
+                        if not reqApplied then
+                            reqApplied <- true
+                            if hasReq then ccHarvestWarmParamWidths fi dn src tok ast ex sym fEnv fMeta ccPool
+                        let isMutLet = sk = (int NodeKind.Let) && ast.F2.[sn].Idx <> 0
+                        let vTok = ast.F1.[sn].Idx
+                        if isMutLet then
+                            wholeFitsMarkUnsafe ccPool.WholeFits (sn + 1)
+                            if vTok <> -1 then feDropVar fEnv relEnv fMeta (tokHashSynth src tok vTok)
+                            straightOk <- false
+                        else
+                            let rhsN = if sk = (int NodeKind.Let) then ast.F4.[sn].Idx else ast.F3.[sn].Idx
+                            let mutable hasRng = false
+                            let mutable lower = 0
+                            let mutable upper = 0
+                            if rhsN >= 0 && rhsN < ast.Ty.Length && ast.Ty.[rhsN].Idx = (int PrimType.Int) then
+                                ccEvalArith rhsN src tok ast fEnv fMeta emptyP emptyA 0 resB 0
+                                lower <- resB.[1]
+                                upper <- resB.[3]
+                                if resB.[0] <> 0 && resB.[2] <> 0 && lower <= upper then
+                                    hasRng <- true
+                                    if sk = (int NodeKind.Let) then
+                                        let wb = widthByteFromIntRange lower upper WOVF_CHECKED
+                                        let _ = wholeFitsRecord ccPool.WholeFits (sn + 1) lower upper wb (-1) WF_FLAG_DIRECT
+                                        ()
+                            if vTok <> -1 then
+                                let vh = tokHashSynth src tok vTok
+                                if feFind fEnv fMeta vh >= 0 then feDropVar fEnv relEnv fMeta vh
+                                if hasRng then
+                                    feAddLo fEnv fMeta vh lower
+                                    feAddHi fEnv fMeta vh upper
+                    elif sk = (int NodeKind.Ensure) || sk = (int NodeKind.Decreases) || sk = (int NodeKind.Prove) then
+                        ()
+                    else
+                        straightOk <- false
+                    bi <- bi + 1
+                if hasReq && not reqApplied then
+                    ccHarvestWarmParamWidths fi dn src tok ast ex sym fEnv fMeta ccPool
 
 /// Save a function's live bound certificates (`[certBefore .. certAfter)` + any Baker leaf certs) into `cs`
 /// and return `(bindStart, bindCnt)` for the function's cache metadata row.
@@ -1324,8 +1608,22 @@ let checkContractsIncrementalSharded
         let foldMaskVal = sym.Raw.[tcFlagIdx TcFlagSlot.FoldMask]
         if fEnv.FoldMask.Length >= 1 then fEnv.FoldMask.[0] <- foldMaskVal
         if modFEnv.FoldMask.Length >= 1 then modFEnv.FoldMask.[0] <- foldMaskVal
+        if ccPool.WholeFits.Counts.[1] + ccPool.WholeFits.Counts.[2] + ccPool.WholeFits.Counts.[3] > 0 then
+            let wfR = ccPool.WholeFits
+            let mutable wfi = 0
+            while wfi < wfR.Flags.Length do
+                invariant (0 <= wfi && wfi <= wfR.Flags.Length)
+                decreases (wfR.Flags.Length - wfi)
+                wfR.Flags.[wfi] <- byteTag 0
+                wfi <- wfi + 1
+            wfR.Counts.[1] <- 0
+            wfR.Counts.[2] <- 0
+            wfR.Counts.[3] <- 0
         // Reset per-revision pool stack & module rewrite/auto tables while PRESERVING sound `PhgTheoremStore`!
         ccPoolResetStack ccPool
+        domTrailReset relEnv.DomTrail
+        domTrailReset modRelEnv.DomTrail
+        let wfResB : int array = Array.zeroCreate 8
         ccPool.Raw.[(ccPoolSlot CcPoolRegion.RwCnt)] <- 0
         ccPool.Raw.[(ccPoolSlot CcPoolRegion.AutoCnt)] <- 0
         ccPool.Raw.[(ccPoolSlot CcPoolRegion.AutoDepth)] <- 0
@@ -1490,8 +1788,10 @@ let checkContractsIncrementalSharded
         // Build O(1) incremental summary hash index up front so bare `prove (P)` assertions ALSO reuse cached proofs!
         let fcmInit = fnCacheMeta.R
         let initFnCnt0 = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]
+        let saveCache = initFnCnt0 <> -1
         let initFnCnt = if initFnCnt0 < 0 then 0 elif initFnCnt0 > fcmInit.FnKey.Length then fcmInit.FnKey.Length else initFnCnt0
         if initFnCnt0 <> initFnCnt then fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- initFnCnt
+        let trackInputs = saveCache || initFnCnt > 0
         let mutable fnKeyHash : int array = Array.create (ccIncHashSizeFor initFnCnt) (-1)
         let mutable hiInit = 0
         while hiInit < initFnCnt do
@@ -1502,7 +1802,7 @@ let checkContractsIncrementalSharded
         // 1b. Precompute `CallableInterfaceDigest` for every function (`0 .. fnCnt - 1`)
         let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
         let fnIface : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
-        let inputs = phgProofInputs fnCnt
+        let inputs = phgProofInputs (if trackInputs then fnCnt else 0)
         let reqStart : int array = Array.zeroCreate (fnIface.Length + 1)
         let reqPred : int array = Array.zeroCreate reqList.Length
         let reqOrd : int array = Array.zeroCreate reqList.Length
@@ -1515,9 +1815,11 @@ let checkContractsIncrementalSharded
             let pCnt = _sFn.ParamCnt.[fo]
             let retTy = _sFn.RetTy.[fo]
             let flags = _sFn.Flags.[fo]
-            ccIncInputName inputs fi0 fi0 src sym
-            phgInputWord inputs fi0 st.[stSlotIdx StateSlot.WordSize]
-            phgInputWord inputs fi0 (if dn < 0 then -1 else int ast.Kind.[dn])
+            let inpFi0 = if trackInputs then fi0 else -1
+            if trackInputs then
+                ccIncInputName inputs fi0 fi0 src sym
+                phgInputWord inputs fi0 st.[stSlotIdx StateSlot.WordSize]
+                phgInputWord inputs fi0 (if dn < 0 then -1 else int ast.Kind.[dn])
             let mutable ih = 1469598103934665603
             if _sFn.NameLen.[fo] > 0 then
                 ih <- (ih ^^^ ccHashSlice src _sFn.NameOff.[fo] _sFn.NameLen.[fo]) * 1099511628211
@@ -1529,21 +1831,21 @@ let checkContractsIncrementalSharded
             while pi < pCnt do
                 let pn = ex.[pStart + pi]
                 let pnt = ast.F1.[pn].Idx
-                let ph = if pnt >= 0 then ccIncInputToken inputs fi0 src tok pnt else pi + 1
-                phgInputWord inputs fi0 ast.Ty.[pn].Idx
+                let ph = if pnt >= 0 then ccIncInputToken inputs inpFi0 src tok pnt else pi + 1
+                if trackInputs then phgInputWord inputs fi0 ast.Ty.[pn].Idx
                 let pTyH = ccIncTypeDigest ast.Ty.[pn].Idx tyDig sym 0
                 hAcc.[0] <- (hAcc.[0] ^^^ (ph + pTyH * 41)) * 1099511628211
                 let rfnId = ccParamRfnId pn ast
                 if rfnId >= 0 then
                     hAcc.[0] <- (hAcc.[0] ^^^ (_sRfn.FnTyId.[rfnId] * 31 + 1)) * 1099511628211
                     if _sRfn.PNameTok0.[rfnId] >= 0 then
-                        hAcc.[0] <- (hAcc.[0] ^^^ ccIncInputToken inputs fi0 src tok _sRfn.PNameTok0.[rfnId]) * 1099511628211
+                        hAcc.[0] <- (hAcc.[0] ^^^ ccIncInputToken inputs inpFi0 src tok _sRfn.PNameTok0.[rfnId]) * 1099511628211
                     if _sRfn.PNameTok1.[rfnId] >= 0 then
-                        hAcc.[0] <- (hAcc.[0] ^^^ ccIncInputToken inputs fi0 src tok _sRfn.PNameTok1.[rfnId]) * 1099511628211
+                        hAcc.[0] <- (hAcc.[0] ^^^ ccIncInputToken inputs inpFi0 src tok _sRfn.PNameTok1.[rfnId]) * 1099511628211
                     if _sRfn.EnsRetTok.[rfnId] >= 0 then
-                        hAcc.[0] <- (hAcc.[0] ^^^ ccIncInputToken inputs fi0 src tok _sRfn.EnsRetTok.[rfnId]) * 1099511628211
-                    ccIncWalk inputs fi0 _sRfn.ReqPredN.[rfnId] false emptyP 0 tyDig src tok ast ex sym hAcc 0
-                    ccIncWalk inputs fi0 _sRfn.EnsPredN.[rfnId] false emptyP 0 tyDig src tok ast ex sym hAcc 0
+                        hAcc.[0] <- (hAcc.[0] ^^^ ccIncInputToken inputs inpFi0 src tok _sRfn.EnsRetTok.[rfnId]) * 1099511628211
+                    ccIncWalk inputs inpFi0 _sRfn.ReqPredN.[rfnId] false emptyP 0 tyDig src tok ast ex sym hAcc 0
+                    ccIncWalk inputs inpFi0 _sRfn.EnsPredN.[rfnId] false emptyP 0 tyDig src tok ast ex sym hAcc 0
                 pi <- pi + 1
             ih <- hAcc.[0]
             if dn >= 0 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) then
@@ -1568,8 +1870,9 @@ let checkContractsIncrementalSharded
                     ccIncHashAst ensList.[ei] false emptyP 0 tyDig src tok ast ex sym hAcc 0
                     ei <- ei + 1
                 let digestBeforeBody = hAcc.[0]
-                ccIncWalk inputs fi0 bN false emptyP 0 tyDig src tok ast ex sym hAcc 0
                 let unfold = isErasedIface || cCnts.[ccntSlot ClauseCntSlot.Ens] = 0 || ccCanArithUnfoldDeclBody bN ast ex
+                if trackInputs || unfold then
+                    ccIncWalk inputs inpFi0 bN false emptyP 0 tyDig src tok ast ex sym hAcc 0
                 if not unfold then hAcc.[0] <- digestBeforeBody
                 if not unfold && dKind0 = (int NodeKind.DeclFn) && bN >= 0 && (int ast.Kind.[bN]) = (int NodeKind.Block) then
                     // Hash leading preamble `require let` / `prove let` statements for `DeclFn` with `ensure`.
@@ -1599,19 +1902,19 @@ let checkContractsIncrementalSharded
         let mutable efi = 0
         while efi < fnCnt && efi < summary.Bits.Length do
             let effVal = summary.Bits.[efi]
-            phgInputWord inputs efi effVal
+            if trackInputs then phgInputWord inputs efi effVal
             let mutable ihE = (fnIface.[efi] ^^^ (effVal + 0x9E3779B9)) * 1099511628211
             let mutable param = 0
             while param < sym.Core.Fn.ParamCnt.[efi] do
                 let written = phgParamWritten sym.Writes.Current sym ex efi param
-                phgInputWord inputs efi (if written then 1 else 0)
+                if trackInputs then phgInputWord inputs efi (if written then 1 else 0)
                 if written then ihE <- (ihE ^^^ (param + 1)) * 1099511628211
                 param <- param + 1
-            phgInputWord inputs efi summary.Count.[efi]
+            if trackInputs then phgInputWord inputs efi summary.Count.[efi]
             let mutable fk = 0
             while fk < summary.Count.[efi] do
                 let fieldKey = summary.Fields.[efi].Words.[fk]
-                phgInputWord inputs efi fieldKey
+                if trackInputs then phgInputWord inputs efi fieldKey
                 ihE <- (ihE ^^^ fieldKey) * 1099511628211
                 fk <- fk + 1
             fnIface.[efi] <- if ihE = 0 then 1 else ihE
@@ -1876,7 +2179,7 @@ let checkContractsIncrementalSharded
         while di < dirty.Length && not changedInputs do
             if dirty.[di] <> 0 then changedInputs <- true
             di <- di + 1
-        let bareInputs = phgProofInputs bpCnt
+        let bareInputs = phgProofInputs (if trackInputs then bpCnt else 0)
         let mutable changedPremises = false
         // 3. Per-function incremental verification loop
         let mutable incHits = 0
@@ -1913,8 +2216,9 @@ let checkContractsIncrementalSharded
                         hAcc5.[2] <- -1
                         hAcc5.[3] <- -1
                         hAcc5.[4] <- 0
-                        phgInputWord bareInputs bpIdx (-2)
-                        ccIncWalk bareInputs bpIdx predN true fnIface fnCntSafePre tyDig src tok ast ex sym hAcc5 0
+                        let bpInIdx = if trackInputs then bpIdx else -1
+                        if trackInputs then phgInputWord bareInputs bpIdx (-2)
+                        ccIncWalk bareInputs bpInIdx predN true fnIface fnCntSafePre tyDig src tok ast ex sym hAcc5 0
                         let predH = if hAcc5.[0] = 0 then 1 else hAcc5.[0]
                         let provDigest = ((digBox.[0] ^^^ predH) * 1099511628211)
                         let effProvDigest = if provDigest = 0 then 1 else provDigest
@@ -1922,7 +2226,7 @@ let checkContractsIncrementalSharded
                         let provKey = if provKeyRaw = 0 then 1 else provKeyRaw
                         let obLoP = if hAcc5.[2] >= 0 && obTotPre > 0 then ccIncFindFirstObl (hAcc5.[2] + 1) obTotPre phgObs else obTotPre
                         let hasObsP = hAcc5.[3] >= 0 && obLoP < obTotPre && obLoP < phgObs.Site.Length && phgObs.Site.[obLoP].Idx <= hAcc5.[3] + 1
-                        let canCacheProv = hAcc5.[1] = 0 && not hasObsP
+                        let canCacheProv = saveCache && hAcc5.[1] = 0 && not hasObsP
                         let fcmP = fnCacheMeta.R
                         let cFnNowP = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]
                         let cFnClampedP = if cFnNowP < 0 then 0 elif cFnNowP > fcmP.FnKey.Length then fcmP.FnKey.Length else cFnNowP
@@ -1948,6 +2252,9 @@ let checkContractsIncrementalSharded
                         if pHitValid then
                             let accepted = phgPublishContract ast PhgInference.ContractReplay phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
                             if ccPublished accepted st then
+                                if liveCertIsEnabled ccPool.LiveCerts && fcmP.BindCnt.[pHitSlot].Idx > 0 then
+                                    if not (ccIncImportVerifiedSlotCerts fnCacheMeta.Certs ccPool.LiveCerts phgObs 0 0 phgCts accepted 1 fcmP.BindStart.[pHitSlot].Idx fcmP.BindCnt.[pHitSlot].Idx) then
+                                        ccReportDiag "CCS8488 [KernelProofRejected]: cached bound-certificate import failed verification" st
                                 ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
                                 pDidHit <- true
                             else changedPremises <- true
@@ -2064,7 +2371,7 @@ let checkContractsIncrementalSharded
                     fnHasCheck.[fi] <- 1
                 let bodyHasContract = (hAcc5.[4] &&& 4) <> 0
                 let bodyDigest = if hAcc5.[0] = 0 then 1 else hAcc5.[0]
-                let canCache = hAcc5.[1] = 0 && not isMonoSpec && (flags &&& (int FnFlag.CsLaw)) = 0
+                let canCache = saveCache && hAcc5.[1] = 0 && not isMonoSpec && (flags &&& (int FnFlag.CsLaw)) = 0
                 // Compute obligation slice `[obLo .. obHi)` owned by this function's AST span (already collected in hAcc5.[2..3]!)
                 let spanLo = hAcc5.[2]
                 let spanHi = hAcc5.[3]
@@ -2169,6 +2476,7 @@ let checkContractsIncrementalSharded
                             // Admit every contract before restoring any conditional
                             // edge, static obligation, rule export or tier flag.
                             let mutable admitted = true
+                            let ctsStartLive = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
                             let baseNid = if spanLo >= 0 then spanLo + 1 else dn + 1
                             let ctsStart = fcmHit.CtsStart.[hitSlot].Idx
                             let ctsCntFn = fcmHit.CtsCnt.[hitSlot].Idx
@@ -2257,6 +2565,10 @@ let checkContractsIncrementalSharded
                                 if (fcmHit.ExpFlags.[hitSlot].N &&& 6) <> 0 || dkHit = (int NodeKind.DeclRequire) || dkHit = (int NodeKind.DeclRequireLet) || dkHit = (int NodeKind.DeclProveLet) then
                                     digBox.[0] <- (digBox.[0] ^^^ fnIface.[fi]) * 1099511628211
                                 ccIncFoldCondPremsIntoIface fi fnIface ccPool
+                                if liveCertIsEnabled ccPool.LiveCerts && fcmHit.BindCnt.[hitSlot].Idx > 0 then
+                                    if not (ccIncImportVerifiedSlotCerts fnCacheMeta.Certs ccPool.LiveCerts phgObs obLo obCntFn phgCts ctsStartLive ctsCntFn fcmHit.BindStart.[hitSlot].Idx fcmHit.BindCnt.[hitSlot].Idx) then
+                                        ccReportDiag "CCS8488 [KernelProofRejected]: cached bound-certificate import failed verification" st
+                                ccHarvestCachedFnWholeFits fi dn bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA wfResB
                                 incHits <- incHits + 1
                             didReplay <- true
                 if not didReplay then
@@ -2571,8 +2883,9 @@ let checkContractsIncrementalSharded
             hAcc5.[2] <- -1
             hAcc5.[3] <- -1
             hAcc5.[4] <- 0
-            phgInputWord bareInputs bpIdx (-2)
-            ccIncWalk bareInputs bpIdx predN true fnIface fnCntSafePre tyDig src tok ast ex sym hAcc5 0
+            let bpInIdx2 = if trackInputs then bpIdx else -1
+            if trackInputs then phgInputWord bareInputs bpIdx (-2)
+            ccIncWalk bareInputs bpInIdx2 predN true fnIface fnCntSafePre tyDig src tok ast ex sym hAcc5 0
             let predH = if hAcc5.[0] = 0 then 1 else hAcc5.[0]
             let provDigest = ((digBox.[0] ^^^ predH) * 1099511628211)
             let effProvDigest = if provDigest = 0 then 1 else provDigest
@@ -2580,7 +2893,7 @@ let checkContractsIncrementalSharded
             let provKey = if provKeyRaw = 0 then 1 else provKeyRaw
             let obLoP = if hAcc5.[2] >= 0 && obTotPre > 0 then ccIncFindFirstObl (hAcc5.[2] + 1) obTotPre phgObs else obTotPre
             let hasObsP = hAcc5.[3] >= 0 && obLoP < obTotPre && obLoP < phgObs.Site.Length && phgObs.Site.[obLoP].Idx <= hAcc5.[3] + 1
-            let canCacheProv = hAcc5.[1] = 0 && not hasObsP
+            let canCacheProv = saveCache && hAcc5.[1] = 0 && not hasObsP
             let fcmB = fnCacheMeta.R
             let cFnNowP = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]
             let cFnClampedP = if cFnNowP < 0 then 0 elif cFnNowP > fcmB.FnKey.Length then fcmB.FnKey.Length else cFnNowP
@@ -2604,7 +2917,11 @@ let checkContractsIncrementalSharded
                 (not pRequireCert || ccIncVerifySlotCerts fnCacheMeta.Certs fnCacheObs.Words 0 0 fnCacheCts.R 0 0 fcmB.BindStart.[pHitSlot].Idx fcmB.BindCnt.[pHitSlot].Idx true)
             if pHitValid then
                 let accepted = phgPublishContract ast PhgInference.ContractReplay phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
-                if ccPublished accepted st then ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
+                if ccPublished accepted st then
+                    if liveCertIsEnabled ccPool.LiveCerts && fcmB.BindCnt.[pHitSlot].Idx > 0 then
+                        if not (ccIncImportVerifiedSlotCerts fnCacheMeta.Certs ccPool.LiveCerts phgObs 0 0 phgCts accepted 1 fcmB.BindStart.[pHitSlot].Idx fcmB.BindCnt.[pHitSlot].Idx) then
+                            ccReportDiag "CCS8488 [KernelProofRejected]: cached bound-certificate import failed verification" st
+                    ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
                 else changedPremises <- true
             else
                 let ctsBeforeP = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]

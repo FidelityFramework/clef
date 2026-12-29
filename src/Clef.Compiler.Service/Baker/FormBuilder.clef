@@ -799,8 +799,12 @@ let rec formLowerPat (ctx: FormBuildCtx) (nid: int) (depth: int) : int =
                 let ctor1 = formInternCtorFast ctx.Form ctx.Intern FCTOR_CASE 1 0
                 formEmit ctx FCON_QCON 0 tyRow ctor1 0 0 nid false
             elif vk = 2 then
-                let tag = ctx.Ast.F2.[o].Idx
-                let ctor1 = formInternCtorFast ctx.Form ctx.Intern FCTOR_CASE 0 (if tag >= 0 then tag else 0)
+                let tag = ctx.Ast.F5.[o]
+                let caseTid =
+                    if tyRow >= 0 && tyRow < ctx.Form.Counts.[FC_TYPE] && tyRow < ctx.Form.TypeTbl.Kind.Length && ctx.Form.TypeTbl.Kind.[tyRow].Val = FTY_DATA then
+                        ctx.Form.TypeTbl.DataId.[tyRow].Idx
+                    elif tyRow >= 0 then tyRow else 0
+                let ctor1 = formInternCtorFast ctx.Form ctx.Intern FCTOR_CASE caseTid (if tag >= 0 then tag else 0)
                 formEmit ctx FCON_QCON 0 tyRow ctor1 0 0 nid false
             elif vk = 3 then
                 let cVal = ctx.Ast.F5.[o]
@@ -943,7 +947,15 @@ let rec formLowerPat (ctx: FormBuildCtx) (nid: int) (depth: int) : int =
         | NodeKind.PatCtor ->
             let s = ctx.Ast.F2.[o].Idx
             let c = ctx.Ast.F3.[o].Idx
-            let tag = ctx.Ast.F5.[o]
+            let pck = ctx.Ast.F4.[o].Idx
+            let ntP = ctx.Ast.F1.[o].Idx
+            let isUncheckedOk = pck = 0 && ntP >= 0 && ntP < ctx.Tok.Start.Length && tokEqLit ctx.Src ctx.Tok ntP "Ok"
+            let isUncheckedErr = pck = 0 && ntP >= 0 && ntP < ctx.Tok.Start.Length && tokEqLit ctx.Src ctx.Tok ntP "Error"
+            let isUncheckedSome = pck = 0 && ntP >= 0 && ntP < ctx.Tok.Start.Length && tokEqLit ctx.Src ctx.Tok ntP "Some"
+            let tag =
+                if isUncheckedErr || isUncheckedSome then 1
+                elif isUncheckedOk then 0
+                else ctx.Ast.F5.[o]
             let n = if c <= 0 then 0 elif s >= 0 && s + c <= ctx.Ex.Length then c else 0
             let kids : int array = Array.zeroCreate (if n > 0 then n else 1)
             let mutable i = 0
@@ -964,7 +976,9 @@ let rec formLowerPat (ctx: FormBuildCtx) (nid: int) (depth: int) : int =
                         kCnt <- kCnt + 1
                     i <- i + 1
                 let caseTid =
-                    if tyRow >= 0 && tyRow < ctx.Form.Counts.[FC_TYPE] && tyRow < ctx.Form.TypeTbl.Kind.Length && ctx.Form.TypeTbl.Kind.[tyRow].Val = FTY_DATA then
+                    if isUncheckedOk || isUncheckedErr then 2
+                    elif isUncheckedSome then 1
+                    elif tyRow >= 0 && tyRow < ctx.Form.Counts.[FC_TYPE] && tyRow < ctx.Form.TypeTbl.Kind.Length && ctx.Form.TypeTbl.Kind.[tyRow].Val = FTY_DATA then
                         ctx.Form.TypeTbl.DataId.[tyRow].Idx
                     elif tyRow >= 0 then tyRow else 0
                 let ctor1 = formInternCtorFast ctx.Form ctx.Intern FCTOR_CASE caseTid (if tag >= 0 then tag else 0)
@@ -2867,6 +2881,21 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int
             let isStruct = (duFl &&& (int DuFlag.Struct)) <> 0
             let isNoCopy = (duFl &&& (int DuFlag.NoCopy)) <> 0
             let isRqa = (duFl &&& (int DuFlag.RequireQualifiedAccess)) <> 0
+            let duPartStart = ctx.Form.Counts.[FC_DECL_PART]
+            let cStart0 = if di < ctx.Sym.Core.Du.CaseStart.Length then ctx.Sym.Core.Du.CaseStart.[di] else 0
+            let cCnt0 = if di < ctx.Sym.Core.Du.CaseCnt.Length then ctx.Sym.Core.Du.CaseCnt.[di] else 0
+            let safeC = if cCnt0 <= 0 then 0 elif cStart0 >= 0 && cStart0 + cCnt0 <= ctx.Sym.Core.DuCase.PayCnt.Length then cCnt0 else 0
+            let mutable ciD = 0
+            while ciD < safeC do
+                invariant (0 <= ciD && ciD <= safeC)
+                decreases (safeC - ciD)
+                let coD = cStart0 + ciD
+                let pcD = ctx.Sym.Core.DuCase.PayCnt.[coD]
+                let cTyD =
+                    if pcD >= 1 then formLowerType ctx (phgDuCasePayloadTy ctx.Sym coD 0) 4
+                    else formLowerType ctx (int PrimType.Unit) 2
+                let _ = formAppendDeclPart ctx.Form FSTATED_FALSE FSTATED_FALSE cTyD 0 0
+                ciD <- ciD + 1
             let duOrd = ctx.Form.Counts.[FC_DECL]
             let dr =
                 formAppendDecl ctx.Form FDECL_CASES nOff nLen unitId
@@ -2874,7 +2903,7 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int
                     FLAID_AS_CHOSEN FALIGN_NONE
                     FEQORD_BY_PARTS FEQORD_BY_PARTS (-1) (-1) (-1)
                     FSTATED_TRUE
-                    0 0 0 0 0 0 0 duOrd
+                    duPartStart safeC 0 0 0 0 0 duOrd
             if dr >= 0 then ctx.DuToDecl.[di] <- dr
         di <- di + 1
 
