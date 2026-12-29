@@ -1037,7 +1037,9 @@ let rec ccVerifyWhileInvPathSplit (predN: int) (stmts: int array) (sIdx: int) (s
             let tN = ast.F2.[sn].Idx
             let eN = ast.F3.[sn].Idx
             let spB = ccPoolPush ccPool fEnv relEnv fMeta
-            if spB < 0 then false
+            if spB < 0 then
+                phgRecordIncompleteStop sym.Journal PHG_INC_WHILE_PATH
+                false
             else
                 // Branch 1: `cN = true`
                 ccAssumePred cN true src tok ast ex sym st fEnv relEnv fMeta emptyV emptyV 0 0

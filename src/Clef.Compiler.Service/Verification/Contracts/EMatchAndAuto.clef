@@ -2635,6 +2635,7 @@ let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN
                 if mRes = 1 then
                     res <- 1
                 elif mRes = -1 then
+                    phgRecordIncompleteStop sym.Journal PHG_INC_CDCL
                     res <- -1
                 else
                     // Propositional model in `cdcl.VarVal.[1 .. ac]`: collect all assigned theory atoms
@@ -2702,7 +2703,9 @@ let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN
                             if preInjCl < isOrig.Length then isOrig.[preInjCl] <- 1
                         if inj = 1 then res <- 1
                         elif inj = -1 then res <- -1
-            if res = -2 then res <- -1
+            if res = -2 then
+                phgRecordIncompleteStop sym.Journal PHG_INC_CDCL
+                res <- -1
             if res = 1 then
                 // Gate 2 (`F5`/`I5.4`/`N7`): Stream & verify monotonic `ClLogicalId` LRAT proof (works with `pkCdclReduceDb` active!).
                 let okLrat =

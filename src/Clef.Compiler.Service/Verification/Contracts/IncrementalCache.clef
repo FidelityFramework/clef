@@ -58,6 +58,7 @@ let ccIncPremOffset (slot: int) (prem: int) : int =
 let literal CLEF_FNC6_MAGIC = 0x36434E4646454C43 // "CLEFFNC6"
 let literal CLEF_FNC6_HDR_WORDS = 14
 let literal CLEF_FNC6_META_WORDS = 10
+let literal EXP_FLAG_FROM_DISK = 16
 
 /// Validate every slice before the CLI or language service imports any row (unbounded; zero fixed caps!).
 /// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.revision@0239, rule.saturation.incomplete@0239
@@ -91,18 +92,14 @@ let ccIncValidSlices (words: int array) (fnCnt: int) (obsCnt: int) (ctsCnt: int)
     valid
 
 /// Compute full 256-bit cryptographic cache key (`outDig.[0..3]`) for a function/prove entry,
-/// combining `UnitDigest0..3`, canonical `fnKey`, structural `bodyDigest`, `obCntFn`, and exact `PhgProofInput` words.
+/// combining canonical `fnKey`, structural `bodyDigest`, `obCntFn`, and exact `PhgProofInput` words
+/// (invariant across edits to unrelated files and across multi-dependency `warmDepFnProofCaches` merges!).
 /// 64-bit `fnKey` is treated strictly as an untrusted lookup index verified against all 4 x 64-bit words!
 /// @spec-rule: rule.saturation.identity@0239, rule.saturation.revision@0239
-let ccIncComputeEntryDigest256 (unitD: int array) (fnKey: int) (bodyDigest: int) (obCntFn: int) (inp: PhgProofInput) (outDig: int array) : unit =
+let ccIncComputeEntryDigest256 (fnKey: int) (bodyDigest: int) (obCntFn: int) (inp: PhgProofInput) (outDig: int array) : unit =
     require (outDig.Length >= FREEZE_DIGEST_WORDS)
     phgDigest256Init outDig 0
     phgFreezeMix outDig 0x36434E4645594B // "KEYFNC6"
-    if unitD.Length >= FREEZE_DIGEST_WORDS then
-        phgFreezeMix outDig unitD.[0]
-        phgFreezeMix outDig unitD.[1]
-        phgFreezeMix outDig unitD.[2]
-        phgFreezeMix outDig unitD.[3]
     phgFreezeMix outDig fnKey
     phgFreezeMix outDig bodyDigest
     phgFreezeMix outDig obCntFn
@@ -1895,6 +1892,8 @@ let checkContractsIncrementalSharded
         let digBox : int array = Array.zeroCreate 2
         digBox.[0] <- 1469598103934665603
         digBox.[1] <- modDigest
+        let entryDig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+        let bindRange : int array = Array.zeroCreate 2
         let mutable bpIdx = 0
         let mutable fi = 0
         while fi < fnCnt do
@@ -1932,17 +1931,32 @@ let checkContractsIncrementalSharded
                             modFMeta.[fmSlot FMetaSlot.VarCnt] + modFMeta.[fmSlot FMetaSlot.RelCnt] + modFMeta.[fmSlot FMetaSlot.LinCnt] +
                             modFMeta.[fmSlot FMetaSlot.QFactCnt] + modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] +
                             modRelEnv.Raw.[(relSlot RelRegion.NeqCnt)] + modFEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
-                        if not changedInputs && not changedPremises && pHitSlot >= 0 && pHitSlot < fcmP.FnKey.Length && bpIdx < bareInputs.Length && phgSameInput fcmP.Inputs.[pHitSlot] bareInputs.[bpIdx] &&
-                           (fcmP.ExpFlags.[pHitSlot].N &&& 1) <> 0 && fcmP.BodyDigest.[pHitSlot] = effProvDigest && fcmP.ObCnt.[pHitSlot].Idx = 0 then
+                        if bpIdx < bareInputs.Length then
+                            ccIncComputeEntryDigest256 provKey effProvDigest 0 bareInputs.[bpIdx] entryDig
+                        let pRequireCert =
+                            (pHitSlot >= 0 && pHitSlot < fcmP.ExpFlags.Length && (fcmP.ExpFlags.[pHitSlot].N &&& EXP_FLAG_FROM_DISK) <> 0) ||
+                            (pHitSlot >= 0 && pHitSlot < fcmP.BindCnt.Length && fcmP.BindCnt.[pHitSlot].Idx > 0) ||
+                            liveCertIsEnabled ccPool.LiveCerts
+                        let pHitValid =
+                            not changedInputs && not changedPremises && pHitSlot >= 0 && pHitSlot < fcmP.FnKey.Length && bpIdx < bareInputs.Length &&
+                            fcmP.Digest0.[pHitSlot] = entryDig.[0] && fcmP.Digest1.[pHitSlot] = entryDig.[1] &&
+                            fcmP.Digest2.[pHitSlot] = entryDig.[2] && fcmP.Digest3.[pHitSlot] = entryDig.[3] &&
+                            phgSameInput fcmP.Inputs.[pHitSlot] bareInputs.[bpIdx] &&
+                            (fcmP.ExpFlags.[pHitSlot].N &&& 1) <> 0 && fcmP.BodyDigest.[pHitSlot] = effProvDigest && fcmP.ObCnt.[pHitSlot].Idx = 0 &&
+                            (not pRequireCert || ccIncVerifySlotCerts fnCacheMeta.Certs fnCacheObs.Words 0 0 fnCacheCts.R 0 0 fcmP.BindStart.[pHitSlot].Idx fcmP.BindCnt.[pHitSlot].Idx true)
+                        let mutable pDidHit = false
+                        if pHitValid then
                             let accepted = phgPublishContract ast PhgInference.ContractReplay phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
-                            if ccPublished accepted st then ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
+                            if ccPublished accepted st then
+                                ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
+                                pDidHit <- true
                             else changedPremises <- true
                         else
-                            changedPremises <- true
                             if (foldMaskVal &&& FOLD_BIT_ARITH_STK) <> 0 then
                                 Arena.reset ccPool.FnScratch
                             let ctsBeforeP = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
                             let obsBeforeP = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+                            let certBeforeP = ccPool.LiveCerts.Buf.Hdr.[CH_CERT_CNT]
                             let errBeforeP = st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]
                             ccCheckDefinedness predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool phgHdr phgObs emptyP emptyA 0 0
                             ccCheckExpr predN (mdnP + 1) false ensList 0 src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool phgHdr phgObs phgCts 0
@@ -1963,15 +1977,22 @@ let checkContractsIncrementalSharded
                                             ccIncKeyHashInsert fnKeyHash pDst provKey
                                     let fcmPW = fnCacheMeta.R
                                     if pDst >= 0 && pDst < fcmPW.FnKey.Length then
+                                        let pCertOk = ccIncSaveFnCerts fnCacheMeta.Certs ccPool.LiveCerts certBeforeP phgObs 0 0 phgCts ctsBeforeP 1 bindRange
                                         fcmPW.FnKey.[pDst] <- provKey
                                         fcmPW.BodyDigest.[pDst] <- effProvDigest
+                                        fcmPW.Digest0.[pDst] <- entryDig.[0]
+                                        fcmPW.Digest1.[pDst] <- entryDig.[1]
+                                        fcmPW.Digest2.[pDst] <- entryDig.[2]
+                                        fcmPW.Digest3.[pDst] <- entryDig.[3]
                                         fcmPW.Inputs.[pDst] <- bareInputs.[bpIdx]
                                         fcmPW.ObsStart.[pDst] <- nodeIndex 0
                                         fcmPW.ObCnt.[pDst] <- nodeIndex 0
                                         fcmPW.CtsStart.[pDst] <- nodeIndex 0
                                         fcmPW.CtsCnt.[pDst] <- nodeIndex 0
+                                        fcmPW.BindStart.[pDst] <- nodeIndex bindRange.[0]
+                                        fcmPW.BindCnt.[pDst] <- nodeIndex bindRange.[1]
                                         fcmPW.T4Flags.[pDst] <- smallCount 0
-                                        fcmPW.ExpFlags.[pDst] <- smallCount 1
+                                        fcmPW.ExpFlags.[pDst] <- smallCount (if pCertOk then 1 else 0)
                             elif outc = (int ProofOutcome.Refuted) then
                                 let _ = phgAddContract ast phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
                                 ccReportDiag "CCS8482 [ContractRefuted]: top-level prove assertion refuted" st
@@ -1983,6 +2004,7 @@ let checkContractsIncrementalSharded
                             modFMeta.[fmSlot FMetaSlot.QFactCnt] + modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] +
                             modRelEnv.Raw.[(relSlot RelRegion.NeqCnt)] + modFEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
                         if envSigAfter <> envSigBefore then
+                            if not pDidHit then changedPremises <- true
                             digBox.[0] <- effProvDigest
                         digBox.[1] <- (digBox.[1] ^^^ effProvDigest) * 1099511628211
                         bpIdx <- bpIdx + 1
@@ -2055,9 +2077,8 @@ let checkContractsIncrementalSharded
                 let obCntFn = obHi - obLo
                 // Probe function summary cache via O(1) open-addressing hash index (64-bit key is strictly an untrusted lookup index; verified against all 4 x 64-bit `Digest0..3` words + `phgSameInput` + trusted `certVerifyBoundOne` replay!)
                 let fcmHit = fnCacheMeta.R
-                let entryDig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
                 if fi < inputs.Length then
-                    ccIncComputeEntryDigest256 fnCacheMeta.Certs.UnitDigest fnKey bodyDigest obCntFn inputs.[fi] entryDig
+                    ccIncComputeEntryDigest256 fnKey bodyDigest obCntFn inputs.[fi] entryDig
                 let cFnCntRaw = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]
                 let cFnCnt = if cFnCntRaw < 0 then 0 elif cFnCntRaw > fcmHit.FnKey.Length then fcmHit.FnKey.Length else cFnCntRaw
                 let hitSlot = if canCache && cFnCnt > 0 then ccIncKeyHashFind fnKeyHash fcmHit.FnKey cFnCnt fnKey else -1
@@ -2139,7 +2160,7 @@ let checkContractsIncrementalSharded
                                 elif spanLo + (pp &&& 0x7FFFFFFF) > spanHi || (pp >>> 32) < 0 || (pp >>> 32) > spanHi - spanLo + 1 then edgesValid <- false
                             ciCheck <- ciCheck + 1
                         // Gate 5 mandatory trusted `certVerifyBoundOne` replay on EVERY `.fnproof` disk hit (and whenever certs are attached)!
-                        let requireCertReplay = (fnCacheMeta.Certs.FromDisk.Length >= 1 && fnCacheMeta.Certs.FromDisk.[0] <> 0) || fcmHit.BindCnt.[hitSlot].Idx > 0 || liveCertIsEnabled ccPool.LiveCerts
+                        let requireCertReplay = ((fcmHit.ExpFlags.[hitSlot].N &&& EXP_FLAG_FROM_DISK) <> 0) || fcmHit.BindCnt.[hitSlot].Idx > 0 || liveCertIsEnabled ccPool.LiveCerts
                         if edgesValid && requireCertReplay then
                             if not (ccIncVerifySlotCerts fnCacheMeta.Certs obsWordsHit startOb obCntFn ctsRowsHit startCt lenCt fcmHit.BindStart.[hitSlot].Idx fcmHit.BindCnt.[hitSlot].Idx false) then
                                 edgesValid <- false
@@ -2520,7 +2541,6 @@ let checkContractsIncrementalSharded
                                 ci <- ci + 1
                             if not reuseCtsNow then
                                 fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] <- ctsStart + ctsCntFn
-                            let bindRange : int array = Array.zeroCreate 2
                             let certSavedOk = ccIncSaveFnCerts fnCacheMeta.Certs ccPool.LiveCerts certBeforeFn phgObs obLo obCntFn phgCts ctsBefore ctsCntFn bindRange
                             if not certSavedOk then replayable <- false
                             fcmW.FnKey.[dstSlot] <- fnKey
@@ -2537,7 +2557,7 @@ let checkContractsIncrementalSharded
                             fcmW.BindStart.[dstSlot] <- nodeIndex bindRange.[0]
                             fcmW.BindCnt.[dstSlot] <- nodeIndex bindRange.[1]
                             fcmW.T4Flags.[dstSlot] <- smallCount (st.[(stSlotIdx StateSlot.T4Flags)] &&& (~~~t4Before))
-                            fcmW.ExpFlags.[dstSlot] <- smallCount ((if replayable then 1 else 0) ||| expFlags)
+                            fcmW.ExpFlags.[dstSlot] <- smallCount ((if replayable then 1 else 0) ||| (expFlags &&& (~~~EXP_FLAG_FROM_DISK)))
             if (fi &&& 127) = 127 then
                 ccPoolStoreTrim ccPool
                 fEnvStoreTrim fEnv
@@ -2569,14 +2589,16 @@ let checkContractsIncrementalSharded
                 modFMeta.[fmSlot FMetaSlot.VarCnt] + modFMeta.[fmSlot FMetaSlot.RelCnt] + modFMeta.[fmSlot FMetaSlot.LinCnt] +
                 modFMeta.[fmSlot FMetaSlot.QFactCnt] + modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] +
                 modRelEnv.Raw.[(relSlot RelRegion.NeqCnt)] + modFEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
-            let pDig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
             if bpIdx < bareInputs.Length then
-                ccIncComputeEntryDigest256 fnCacheMeta.Certs.UnitDigest provKey effProvDigest 0 bareInputs.[bpIdx] pDig
-            let pRequireCert = (fnCacheMeta.Certs.FromDisk.Length >= 1 && fnCacheMeta.Certs.FromDisk.[0] <> 0) || (pHitSlot >= 0 && pHitSlot < fcmB.BindCnt.Length && fcmB.BindCnt.[pHitSlot].Idx > 0) || liveCertIsEnabled ccPool.LiveCerts
+                ccIncComputeEntryDigest256 provKey effProvDigest 0 bareInputs.[bpIdx] entryDig
+            let pRequireCert =
+                (pHitSlot >= 0 && pHitSlot < fcmB.ExpFlags.Length && (fcmB.ExpFlags.[pHitSlot].N &&& EXP_FLAG_FROM_DISK) <> 0) ||
+                (pHitSlot >= 0 && pHitSlot < fcmB.BindCnt.Length && fcmB.BindCnt.[pHitSlot].Idx > 0) ||
+                liveCertIsEnabled ccPool.LiveCerts
             let pHitValid =
                 not changedInputs && not changedPremises && pHitSlot >= 0 && pHitSlot < fcmB.FnKey.Length && bpIdx < bareInputs.Length &&
-                fcmB.Digest0.[pHitSlot] = pDig.[0] && fcmB.Digest1.[pHitSlot] = pDig.[1] &&
-                fcmB.Digest2.[pHitSlot] = pDig.[2] && fcmB.Digest3.[pHitSlot] = pDig.[3] &&
+                fcmB.Digest0.[pHitSlot] = entryDig.[0] && fcmB.Digest1.[pHitSlot] = entryDig.[1] &&
+                fcmB.Digest2.[pHitSlot] = entryDig.[2] && fcmB.Digest3.[pHitSlot] = entryDig.[3] &&
                 phgSameInput fcmB.Inputs.[pHitSlot] bareInputs.[bpIdx] &&
                 (fcmB.ExpFlags.[pHitSlot].N &&& 1) <> 0 && fcmB.BodyDigest.[pHitSlot] = effProvDigest && fcmB.ObCnt.[pHitSlot].Idx = 0 &&
                 (not pRequireCert || ccIncVerifySlotCerts fnCacheMeta.Certs fnCacheObs.Words 0 0 fnCacheCts.R 0 0 fcmB.BindStart.[pHitSlot].Idx fcmB.BindCnt.[pHitSlot].Idx true)
@@ -2608,21 +2630,20 @@ let checkContractsIncrementalSharded
                                 ccIncKeyHashInsert fnKeyHash pDst provKey
                         let fcmBW = fnCacheMeta.R
                         if pDst >= 0 && pDst < fcmBW.FnKey.Length then
-                            let pBindRange : int array = Array.zeroCreate 2
-                            let pCertOk = ccIncSaveFnCerts fnCacheMeta.Certs ccPool.LiveCerts certBeforeP phgObs 0 0 phgCts ctsBeforeP 1 pBindRange
+                            let pCertOk = ccIncSaveFnCerts fnCacheMeta.Certs ccPool.LiveCerts certBeforeP phgObs 0 0 phgCts ctsBeforeP 1 bindRange
                             fcmBW.FnKey.[pDst] <- provKey
                             fcmBW.BodyDigest.[pDst] <- effProvDigest
-                            fcmBW.Digest0.[pDst] <- pDig.[0]
-                            fcmBW.Digest1.[pDst] <- pDig.[1]
-                            fcmBW.Digest2.[pDst] <- pDig.[2]
-                            fcmBW.Digest3.[pDst] <- pDig.[3]
+                            fcmBW.Digest0.[pDst] <- entryDig.[0]
+                            fcmBW.Digest1.[pDst] <- entryDig.[1]
+                            fcmBW.Digest2.[pDst] <- entryDig.[2]
+                            fcmBW.Digest3.[pDst] <- entryDig.[3]
                             fcmBW.Inputs.[pDst] <- bareInputs.[bpIdx]
                             fcmBW.ObsStart.[pDst] <- nodeIndex 0
                             fcmBW.ObCnt.[pDst] <- nodeIndex 0
                             fcmBW.CtsStart.[pDst] <- nodeIndex 0
                             fcmBW.CtsCnt.[pDst] <- nodeIndex 0
-                            fcmBW.BindStart.[pDst] <- nodeIndex pBindRange.[0]
-                            fcmBW.BindCnt.[pDst] <- nodeIndex pBindRange.[1]
+                            fcmBW.BindStart.[pDst] <- nodeIndex bindRange.[0]
+                            fcmBW.BindCnt.[pDst] <- nodeIndex bindRange.[1]
                             fcmBW.T4Flags.[pDst] <- smallCount 0
                             fcmBW.ExpFlags.[pDst] <- smallCount (if pCertOk then 1 else 0)
                 elif outc = (int ProofOutcome.Refuted) then
@@ -2776,7 +2797,7 @@ let ccIncEncodeFnProofWords
                 words.[w + 6] <- (fcm.ObsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fcm.ObCnt.[i].Idx <<< 32)
                 words.[w + 7] <- (fcm.CtsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fcm.CtsCnt.[i].Idx <<< 32)
                 words.[w + 8] <- (fcm.BindStart.[i].Idx &&& 0xFFFFFFFF) ||| (fcm.BindCnt.[i].Idx <<< 32)
-                words.[w + 9] <- (fcm.T4Flags.[i].N &&& 0xFFFFFFFF) ||| (fcm.ExpFlags.[i].N <<< 32)
+                words.[w + 9] <- (fcm.T4Flags.[i].N &&& 0xFFFFFFFF) ||| ((fcm.ExpFlags.[i].N &&& (~~~EXP_FLAG_FROM_DISK)) <<< 32)
                 w <- w + CLEF_FNC6_META_WORDS
                 i <- i + 1
             if obsCnt > 0 then
@@ -2958,7 +2979,7 @@ let ccIncLoadFnProofWords
                                                     fcmL.BindStart.[i] <- nodeIndex ((pB <<< 32) >>> 32)
                                                     fcmL.BindCnt.[i] <- nodeIndex (pB >>> 32)
                                                     fcmL.T4Flags.[i] <- smallCount ((p2 <<< 32) >>> 32)
-                                                    fcmL.ExpFlags.[i] <- smallCount (p2 >>> 32)
+                                                    fcmL.ExpFlags.[i] <- smallCount ((p2 >>> 32) ||| EXP_FLAG_FROM_DISK)
                                                     w <- w + CLEF_FNC6_META_WORDS
                                                     i <- i + 1
                                                 if obsCnt > 0 then
@@ -3005,7 +3026,8 @@ let ccIncLoadFnProofWords
                                                         bL.PremLen.[i] <- nodeIndex words.[bo + 8]
                                                     i <- i + 1
                                                 if cs.BindCnt.Length >= 1 then cs.BindCnt.[0] <- bindCnt
-                                                if cs.UnitDigest.Length >= FREEZE_DIGEST_WORDS then
+                                                if cs.UnitDigest.Length >= FREEZE_DIGEST_WORDS &&
+                                                   cs.UnitDigest.[0] = 0 && cs.UnitDigest.[1] = 0 && cs.UnitDigest.[2] = 0 && cs.UnitDigest.[3] = 0 then
                                                     cs.UnitDigest.[0] <- words.[10]
                                                     cs.UnitDigest.[1] <- words.[11]
                                                     cs.UnitDigest.[2] <- words.[12]
@@ -3108,7 +3130,7 @@ let ccIncLoadFnProofWords
                                                             fcmW.BindStart.[slot] <- nodeIndex dstBindStart
                                                             fcmW.BindCnt.[slot] <- nodeIndex sBindCnt
                                                             fcmW.T4Flags.[slot] <- smallCount ((p2 <<< 32) >>> 32)
-                                                            fcmW.ExpFlags.[slot] <- smallCount (p2 >>> 32)
+                                                            fcmW.ExpFlags.[slot] <- smallCount ((p2 >>> 32) ||| EXP_FLAG_FROM_DISK)
                                                             if sObCnt > 0 && 2 * (dstObs + sObCnt) <= fnCacheObs.Words.Length then
                                                                 Array.blit words (obsBase + 2 * sObsStart) fnCacheObs.Words (2 * dstObs) (2 * sObCnt)
                                                                 dstObs <- dstObs + sObCnt
