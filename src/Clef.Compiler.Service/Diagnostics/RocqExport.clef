@@ -104,7 +104,8 @@ let rocqIsReservedSlice (src: int array) (off: int) (len: int) : bool =
         rocqSliceEqStr src off len "clef_lia" || rocqSliceEqStr src off len "Admitted" ||
         rocqSliceEqStr src off len "Fixpoint" || rocqSliceEqStr src off len "Variable"
     elif len = 9 then
-        rocqSliceEqStr src off len "Inductive" || rocqSliceEqStr src off len "Parameter"
+        rocqSliceEqStr src off len "Inductive" || rocqSliceEqStr src off len "Parameter" ||
+        rocqSliceEqStr src off len "Datatypes"
     elif len = 10 then
         rocqSliceEqStr src off len "Definition" || rocqSliceEqStr src off len "Hypothesis"
     else
@@ -493,7 +494,7 @@ let rec rocqEmitExpr
                     else fdEmitStr dst pos (if bVal then "true" else "false")
                 | NodeKind.Unary ->
                     if isProp then fdEmitStr dst pos "(~ ("
-                    else fdEmitStr dst pos "(Bool.negb ("
+                    else fdEmitStr dst pos "(Datatypes.negb ("
                     rocqEmitExpr dst pos ast.F2.[n].Idx true isProp src tok ast ex (depth + 1)
                     fdEmitStr dst pos "))"
                 | NodeKind.Binop ->
@@ -508,7 +509,7 @@ let rec rocqEmitExpr
                             rocqEmitExpr dst pos rN true true src tok ast ex (depth + 1)
                             fdEmitByte dst pos 41
                         else
-                            fdEmitStr dst pos "(Bool.andb "
+                            fdEmitStr dst pos "(Datatypes.andb "
                             rocqEmitExpr dst pos lN true false src tok ast ex (depth + 1)
                             fdEmitByte dst pos 32
                             rocqEmitExpr dst pos rN true false src tok ast ex (depth + 1)
@@ -521,7 +522,7 @@ let rec rocqEmitExpr
                             rocqEmitExpr dst pos rN true true src tok ast ex (depth + 1)
                             fdEmitByte dst pos 41
                         else
-                            fdEmitStr dst pos "(Bool.orb "
+                            fdEmitStr dst pos "(Datatypes.orb "
                             rocqEmitExpr dst pos lN true false src tok ast ex (depth + 1)
                             fdEmitByte dst pos 32
                             rocqEmitExpr dst pos rN true false src tok ast ex (depth + 1)
@@ -540,7 +541,7 @@ let rec rocqEmitExpr
                             rocqEmitExpr dst pos rN false true src tok ast ex (depth + 1)
                             fdEmitByte dst pos 41
                         else
-                            fdEmitStr dst pos "(Bool.negb ("
+                            fdEmitStr dst pos "(Datatypes.negb ("
                             rocqEmitExpr dst pos lN false false src tok ast ex (depth + 1)
                             fdEmitStr dst pos " =? "
                             rocqEmitExpr dst pos rN false false src tok ast ex (depth + 1)
@@ -780,6 +781,7 @@ let rocqEmitTier2Bridge
         fdEmitStr outBuf pos "Ltac clef_lia :=\n"
         fdEmitStr outBuf pos "  intros;\n"
         fdEmitStr outBuf pos "  repeat (\n"
+        fdEmitStr outBuf pos "    repeat match goal with | x := _ : Z |- _ => subst x end;\n"
         fdEmitStr outBuf pos "    cbv zeta in *;\n"
         fdEmitStr outBuf pos "    repeat match goal with\n"
         fdEmitStr outBuf pos "    | |- context[if ?c then _ else _] => destruct c eqn:?\n"
