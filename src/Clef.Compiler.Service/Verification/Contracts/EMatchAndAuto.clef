@@ -2171,7 +2171,9 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                                     curV <- curV + stride
                                     more <- if stride < 0 then curV >= loB.[abSlot ArithBoundSlot.Lo] else curV <= hiB.[abSlot ArithBoundSlot.Lo]
                                     uIters <- uIters + 1
-                                if more && allRes = (int ProofOutcome.Proved) then (int ProofOutcome.Unsettled)
+                                if more && allRes = (int ProofOutcome.Proved) then
+                                    phgRecordIncompleteStop sym.Journal PHG_INC_FORALL_UNROLL
+                                    (int ProofOutcome.Unsettled)
                                 else allRes
                             else
                                 (int ProofOutcome.Unsettled)
@@ -3097,7 +3099,11 @@ let ccFlattenOrDisjuncts (nid: int) (ast: AstSoA) (outD: int array) : int =
 let rec ccEvalPredSearch (memo: AutoSearchMemo) (budget: int array) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (memo.Counts.Length >= 2 && budget.Length >= 1 && subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let aLem = ccPool.Auto.[0]
-    if nid < 0 || depth > ast.Kind.Length || budget.[0] <= 0 then (int ProofOutcome.Unsettled)
+    if nid < 0 || depth > ast.Kind.Length || budget.[0] <= 0 then
+        if budget.[0] = 0 then
+            budget.[0] <- -1
+            phgRecordIncompleteStop sym.Journal PHG_INC_AUTO_SEARCH
+        (int ProofOutcome.Unsettled)
     else
     budget.[0] <- budget.[0] - 1
     if ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || ccHasOctagonNegCycleAudited relEnv fMeta sym st then

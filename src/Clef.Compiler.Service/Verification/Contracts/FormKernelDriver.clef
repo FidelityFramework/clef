@@ -1148,14 +1148,13 @@ let fkRunDemandHoudini (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) :
 ///   - Stage 2 & 8: Real `elaborate` -> bound `EmittedSoA` (`ProvenCertIdx`/`CheckCertIdx` audited via
 ///     `emittedVerifyFull` against `formLedger.Buf`), `MonoSummarySoA`, and cross-chunk purity propagation
 ///   - Stage 9-11: Value-cycle guard, non-vacuity, final `YES`/`NO`/`BROKEN` verdict.
-let fkRunWholeKernelWithSiteFilter
-    (f: FormSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
+let fkRunWholeKernelWithSiteFilterPreMono
+    (f: FormSoA) (pm: FormPreMonoSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
     (ledger: LiveCertLedger) (userMinSite: int) (skipPendingSite: int array) (outStats: int array) : FormKernelResult =
     require (f.Counts.Length = FC_COUNTS_LEN && f.TargetInfo.Length = FT_TARGET_LEN && f.FrontChecksMask.Length = 1 && f.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 && outStats.Length >= 16)
     // Stage 0-1: Structural `Unanswered` 0-is-`Broken`, 23/23 `FrontChecks`, `FormPreMonoSoA`
     let verErrRow : int array = Array.create 1 (-1)
     let st01Code = formVerifyStructure f verErrRow
-    let pm = formPreMonoCompute f
     let facts = fkComputeFormFacts f
 
     // Stage 3: Local SCC `DemandHoudiniSoA` + `VersionCheck.form_ok` `form_hint`s
@@ -1601,6 +1600,13 @@ let fkRunWholeKernelWithSiteFilter
       IncompleteMatches = incMatchCnt
       HintsValid = dh.Counts.[DH_VALID_HINTS]
       HintsRejected = dh.Counts.[DH_REJECTED_HINTS] }
+
+let fkRunWholeKernelWithSiteFilter
+    (f: FormSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
+    (ledger: LiveCertLedger) (userMinSite: int) (skipPendingSite: int array) (outStats: int array) : FormKernelResult =
+    require (f.Counts.Length = FC_COUNTS_LEN && f.TargetInfo.Length = FT_TARGET_LEN && f.FrontChecksMask.Length = 1 && f.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 && outStats.Length >= 16)
+    let pm = formPreMonoCompute f
+    fkRunWholeKernelWithSiteFilterPreMono f pm phgHdr phgObs phgCts ledger userMinSite skipPendingSite outStats
 
 let fkRunWholeKernel
     (f: FormSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)

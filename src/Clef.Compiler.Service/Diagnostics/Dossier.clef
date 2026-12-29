@@ -729,7 +729,12 @@ let dossierEmitJson
     fdEmitInt outBuf pos lOmit
     fdEmitStr outBuf pos ",\"condFnCapOmitted\":"
     fdEmitInt outBuf pos condCapOmit
-    fdEmitStr outBuf pos "},\"admissionVerdict\":\""
+    let (kvD, krD) = diagResolveKernelOutcome sym st phgHdr phgObs phgCts
+    fdEmitStr outBuf pos "},\"kernelVerdict\":\""
+    fdEmitStr outBuf pos (kernelVerdictName kvD)
+    fdEmitStr outBuf pos "\",\"kernelReason\":\""
+    fdEmitStr outBuf pos (kernelReasonName krD)
+    fdEmitStr outBuf pos "\",\"admissionVerdict\":\""
     fdEmitStr outBuf pos verdictStr
     fdEmitStr outBuf pos "\"}\n"
     pos.[0]

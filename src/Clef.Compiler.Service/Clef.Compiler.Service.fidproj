@@ -1,6 +1,6 @@
 [package]
 name = "Clef.Compiler.Service"
-version = "0.6.1"
+version = "0.7.0"
 
 [compilation]
 target = "library"

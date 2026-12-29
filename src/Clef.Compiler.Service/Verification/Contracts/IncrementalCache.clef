@@ -7,6 +7,9 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgScopeDelta
+open Fidelity.PHG.PhgForm
+open Fidelity.PHG.PhgCertEmitted
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -46,51 +49,239 @@ open Clef.Compiler.Service.Verification.Contracts.AnfUnfold
 // =========================================================================
 
 let literal CC_INC_META_STRIDE = 8
-let literal CC_INC_OBS_CAP = 262144
-let literal CC_INC_CTS_CAP = 131072
-
-/// The last word of each complete entry stays in the pool region for that entry.
-let ccIncEdgeOffset (edge: int) : int =
-    require (edge >= 0 && edge < COND_EDGE_CACHE_CAP)
-    ensure fun off -> off >= 0 && off <= CC_POOL_LEN - COND_EDGE_CACHE_STRIDE && off + COND_EDGE_CACHE_STRIDE <= int CcPoolRegion.OwnerStackCnt
-    int CcPoolRegion.CondEdgeCache + edge * COND_EDGE_CACHE_STRIDE
 
 let ccIncPremOffset (slot: int) (prem: int) : int =
     require (slot >= 0 && slot < 10000000 && prem >= 0 && prem < COND_PREM_PER_FN)
     ensure fun off -> off >= 0
     slot * COND_CACHE_STRIDE + 2 + prem * COND_PREM_STRIDE
 
-let ccIncObsOffset (obs: int) : int =
-    require (obs >= 0 && obs < CC_INC_OBS_CAP)
-    ensure fun off -> off >= 0 && off <= 2 * CC_INC_OBS_CAP - 2
-    2 * obs
+let literal CLEF_FNC6_MAGIC = 0x36434E4646454C43 // "CLEFFNC6"
+let literal CLEF_FNC6_HDR_WORDS = 14
+let literal CLEF_FNC6_META_WORDS = 10
 
-let literal CLEF_FNC5_MAGIC = 0x35434E4646454C43 // "CLEFFNC5"
-let literal CLEF_FNC5_HDR_WORDS = 8
-
-/// Validate every slice before the CLI or language service imports any row.
-/// @spec-rule: rule.saturation.revision@0239, rule.saturation.incomplete@0239
-let ccIncValidSlices (words: int array) (fnCnt: int) (obsCnt: int) (ctsCnt: int) (edgeCnt: int) : bool =
-    let keys = CLEF_FNC5_HDR_WORDS
+/// Validate every slice before the CLI or language service imports any row (unbounded; zero fixed caps!).
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.revision@0239, rule.saturation.incomplete@0239
+let ccIncValidSlices (words: int array) (fnCnt: int) (obsCnt: int) (ctsCnt: int) (edgeCnt: int) (bindCnt: int) : bool =
+    let keys = CLEF_FNC6_HDR_WORDS
     let meta = keys + fnCnt
-    let cond = meta + 5 * fnCnt + 2 * obsCnt + 2 * ctsCnt
-    let mutable valid = fnCnt >= 0 && fnCnt <= 10000000 && obsCnt >= 0 && obsCnt <= CC_INC_OBS_CAP &&
-                        ctsCnt >= 0 && ctsCnt <= CC_INC_CTS_CAP && edgeCnt >= 0 && edgeCnt <= COND_EDGE_CACHE_CAP &&
-                        cond + fnCnt * COND_CACHE_STRIDE < words.Length
-    let mutable i = 0
-    while valid && i < fnCnt do
-        let m = meta + i * 5
-        let c = cond + i * COND_CACHE_STRIDE
-        let obs = words.[m + 2]
-        let cts = words.[m + 3]
-        let firstEdge = words.[c + 22]
-        let edges = words.[c + 23]
-        valid <- words.[keys + i] = words.[m] && obs >= 0 && cts >= 0 &&
-                 (obs &&& 0xFFFFFFFF) <= obsCnt - (obs >>> 32) && (cts &&& 0xFFFFFFFF) <= ctsCnt - (cts >>> 32) &&
-                 words.[c] >= 0 && words.[c] <= COND_PREM_PER_FN && edges >= 0 && edges <= edgeCnt &&
-                 (edges = 0 || (firstEdge >= 0 && firstEdge <= edgeCnt - edges))
-        i <- i + 1
+    let cond = meta + CLEF_FNC6_META_WORDS * fnCnt + 2 * obsCnt + 2 * ctsCnt
+    let mutable valid = fnCnt >= 0 && fnCnt <= 10000000 && obsCnt >= 0 && obsCnt <= 50000000 &&
+                        ctsCnt >= 0 && ctsCnt <= 50000000 && edgeCnt >= 0 && edgeCnt <= 10000000 &&
+                        bindCnt >= 0 && bindCnt <= 10000000 &&
+                        cond >= CLEF_FNC6_HDR_WORDS && cond + fnCnt * COND_CACHE_STRIDE < words.Length
+    if valid && fnCnt >= 0 then
+        let mutable i = 0
+        while valid && i < fnCnt do
+            invariant (0 <= i && i <= fnCnt)
+            decreases (fnCnt - i)
+            let m = meta + i * CLEF_FNC6_META_WORDS
+            let c = cond + i * COND_CACHE_STRIDE
+            let obs = words.[m + 6]
+            let cts = words.[m + 7]
+            let bnd = words.[m + 8]
+            let firstEdge = words.[c + 22]
+            let edges = words.[c + 23]
+            valid <- words.[keys + i] = words.[m] && obs >= 0 && cts >= 0 && bnd >= 0 &&
+                     (obs &&& 0xFFFFFFFF) <= obsCnt - (obs >>> 32) &&
+                     (cts &&& 0xFFFFFFFF) <= ctsCnt - (cts >>> 32) &&
+                     (bnd &&& 0xFFFFFFFF) <= bindCnt - (bnd >>> 32) &&
+                     words.[c] >= 0 && words.[c] <= COND_PREM_PER_FN && edges >= 0 && edges <= edgeCnt &&
+                     (edges = 0 || (firstEdge >= 0 && firstEdge <= edgeCnt - edges))
+            i <- i + 1
     valid
+
+/// Compute full 256-bit cryptographic cache key (`outDig.[0..3]`) for a function/prove entry,
+/// combining `UnitDigest0..3`, canonical `fnKey`, structural `bodyDigest`, `obCntFn`, and exact `PhgProofInput` words.
+/// 64-bit `fnKey` is treated strictly as an untrusted lookup index verified against all 4 x 64-bit words!
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.revision@0239
+let ccIncComputeEntryDigest256 (unitD: int array) (fnKey: int) (bodyDigest: int) (obCntFn: int) (inp: PhgProofInput) (outDig: int array) : unit =
+    require (outDig.Length >= FREEZE_DIGEST_WORDS)
+    phgDigest256Init outDig 0
+    phgFreezeMix outDig 0x36434E4645594B // "KEYFNC6"
+    if unitD.Length >= FREEZE_DIGEST_WORDS then
+        phgFreezeMix outDig unitD.[0]
+        phgFreezeMix outDig unitD.[1]
+        phgFreezeMix outDig unitD.[2]
+        phgFreezeMix outDig unitD.[3]
+    phgFreezeMix outDig fnKey
+    phgFreezeMix outDig bodyDigest
+    phgFreezeMix outDig obCntFn
+    let n = phgInputLength inp
+    phgFreezeMix outDig n
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n)
+        decreases (n - i)
+        phgFreezeMix outDig inp.ProofWords.[i]
+        i <- i + 1
+    phgFreezeFinalize outDig
+
+/// Verify every claimed `Static`/`Solver` obligation and `Proved`/`Kernel`/`Product` contract in cached slot `hitSlot`
+/// via trusted `certVerifyBoundOne` BEFORE admitting ANY cached verdict (fail-closed!).
+let ccIncVerifySlotCerts (cs: IncCacheCertStore) (obsWords: int array) (startOb: int) (obCntFn: int)
+                         (ctsRows: IncCacheCtsRows) (startCt: int) (lenCt: int)
+                         (bStart: int) (bCnt: int) (isBareProve: bool) : bool =
+    let totalB = if cs.BindCnt.Length >= 1 then cs.BindCnt.[0] else 0
+    let spTop = if cs.SitePremTop.Length >= 1 then cs.SitePremTop.[0] else 0
+    let b = cs.Binds
+    if obCntFn < 0 || lenCt < 0 || bStart < 0 || bCnt < 0 || bStart + bCnt > totalB || bStart + bCnt > b.KindTag.Length then false
+    else
+        let cb = cs.Buf
+        let sp = cs.SitePremPool
+        let mutable ok = true
+        // 1. Verify every cached Static/Solver obligation has an accepted bound certificate
+        let mutable oi = 0
+        while ok && oi < obCntFn do
+            invariant (0 <= oi && oi <= obCntFn)
+            decreases (obCntFn - oi)
+            let cell = 2 * (startOb + oi)
+            if cell < 0 || cell >= obsWords.Length then ok <- false
+            else
+                let stRaw = obsWords.[cell] &&& 15
+                if stRaw = int ObligationStatus.Static || stRaw = int ObligationStatus.Solver then
+                    let mutable found = false
+                    let mutable bi = 0
+                    while bi < bCnt && not found do
+                        invariant (0 <= bi && bi <= bCnt)
+                        decreases (bCnt - bi)
+                        let r = bStart + bi
+                        if r >= 0 && r < b.KindTag.Length && b.KindTag.[r].Val = 0 && b.RelIdx.[r].Idx = oi then
+                            let cIdx = b.CertIdx.[r].Idx
+                            let pOff = b.PremOff.[r].Idx
+                            let pLen = b.PremLen.[r].Idx
+                            if pOff >= 0 && pLen >= 0 && pOff + pLen <= spTop && pOff + pLen <= sp.Length then
+                                let obKind = (obsWords.[cell] >>> 8) &&& 255
+                                let expectGoalH = certComputeGoalHash CGOAL_OBLIGATION b.NeedId.[r].Idx b.Site.[r].Idx obKind 0
+                                if certVerifyBoundOne cb cb.Scratch cIdx b.NeedId.[r].Idx b.Site.[r].Idx b.PremHash.[r] expectGoalH sp pOff pLen = CERT_VERDICT_ACCEPTED then
+                                    found <- true
+                        bi <- bi + 1
+                    if not found then ok <- false
+            oi <- oi + 1
+        // 2. Verify every cached Proved/Kernel/Product contract has an accepted bound certificate
+        let mutable ci = 0
+        while ok && ci < lenCt do
+            invariant (0 <= ci && ci <= lenCt)
+            decreases (lenCt - ci)
+            let idx = startCt + ci
+            if idx < 0 || idx >= ctsRows.Packed.Length then ok <- false
+            else
+                let dis = ctsRows.Packed.[idx].Discharge
+                if dis = int ContractDischarge.Proved || dis = int ContractDischarge.Kernel || dis = int ContractDischarge.Product then
+                    let mutable found = false
+                    let mutable bi = 0
+                    while bi < bCnt && not found do
+                        invariant (0 <= bi && bi <= bCnt)
+                        decreases (bCnt - bi)
+                        let r = bStart + bi
+                        if r >= 0 && r < b.KindTag.Length && b.KindTag.[r].Val = 1 && b.RelIdx.[r].Idx = ci then
+                            let cIdx = b.CertIdx.[r].Idx
+                            let pOff = b.PremOff.[r].Idx
+                            let pLen = b.PremLen.[r].Idx
+                            if pOff >= 0 && pLen >= 0 && pOff + pLen <= spTop && pOff + pLen <= sp.Length then
+                                if certVerifyBoundOne cb cb.Scratch cIdx b.NeedId.[r].Idx b.Site.[r].Idx b.PremHash.[r] b.GoalHash.[r] sp pOff pLen = CERT_VERDICT_ACCEPTED then
+                                    found <- true
+                        bi <- bi + 1
+                    if not found then ok <- false
+            ci <- ci + 1
+        // 3. Bare top-level `prove` entry: verify its single bound contract certificate (`KindTag = 1, RelIdx = 0`)
+        if ok && isBareProve then
+            let mutable found = false
+            let mutable bi = 0
+            while bi < bCnt && not found do
+                invariant (0 <= bi && bi <= bCnt)
+                decreases (bCnt - bi)
+                let r = bStart + bi
+                if r >= 0 && r < b.KindTag.Length && b.KindTag.[r].Val = 1 && b.RelIdx.[r].Idx = 0 then
+                    let cIdx = b.CertIdx.[r].Idx
+                    let pOff = b.PremOff.[r].Idx
+                    let pLen = b.PremLen.[r].Idx
+                    if pOff >= 0 && pLen >= 0 && pOff + pLen <= spTop && pOff + pLen <= sp.Length then
+                        if certVerifyBoundOne cb cb.Scratch cIdx b.NeedId.[r].Idx b.Site.[r].Idx b.PremHash.[r] b.GoalHash.[r] sp pOff pLen = CERT_VERDICT_ACCEPTED then
+                            found <- true
+                bi <- bi + 1
+            if not found then ok <- false
+        ok
+
+/// Save a function's live bound certificates (`[certBefore .. certAfter)` + any Baker leaf certs) into `cs`
+/// and return `(bindStart, bindCnt)` for the function's cache metadata row.
+let ccIncSaveFnCerts (cs: IncCacheCertStore) (ledger: LiveCertLedger) (certBefore: int)
+                     (phgObs: PhgObsSoA) (obLo: int) (obCntFn: int)
+                     (phgCts: PhgCtsSoA) (ctsBefore: int) (ctsCntFn: int) (outRange: int array) : bool =
+    require (outRange.Length >= 2)
+    outRange.[0] <- 0
+    outRange.[1] <- 0
+    if not (liveCertIsEnabled ledger) then true
+    else
+        let bindStart = if cs.BindCnt.Length >= 1 && cs.BindCnt.[0] >= 0 then cs.BindCnt.[0] else 0
+        let srcCb = ledger.Buf
+        let certAfter = srcCb.Hdr.[CH_CERT_CNT]
+        let cbBox : CertBufSoA array = Array.create 1 cs.Buf
+        let dstCertBase =
+            if certAfter > certBefore && certBefore >= 0 then
+                certBufImportSliceRebased cbBox srcCb certBefore certAfter
+            else cs.Buf.Hdr.[CH_CERT_CNT]
+        cs.Buf <- cbBox.[0]
+        if dstCertBase < 0 || obCntFn < 0 || ctsCntFn < 0 then false
+        else
+            let mutable allOk = true
+            let mutable oi = 0
+            while oi < obCntFn && allOk do
+                invariant (0 <= oi && oi <= obCntFn)
+                decreases (obCntFn - oi)
+                let live = obLo + oi
+                if live >= 0 && live < phgObs.Status.Length then
+                    let stOb = phgObs.Status.[live]
+                    if stOb = ObligationStatus.Static || stOb = ObligationStatus.Solver then
+                        let origC = if live < ledger.ObsCertIdx.Length then ledger.ObsCertIdx.[live].Idx else -1
+                        if origC >= 0 && origC < certAfter then
+                            let mappedC =
+                                if origC >= certBefore then dstCertBase + (origC - certBefore)
+                                else
+                                    cbBox.[0] <- cs.Buf
+                                    let copied = certBufImportSliceRebased cbBox srcCb origC (origC + 1)
+                                    cs.Buf <- cbBox.[0]
+                                    copied
+                            if mappedC >= 0 then
+                                let pOff0 = if live < ledger.ObsPremOff.Length then ledger.ObsPremOff.[live].Idx else 0
+                                let pLen0 = if live < ledger.ObsPremLen.Length then ledger.ObsPremLen.[live].Idx else 0
+                                let dstPOff = incCacheCertStorePushSitePrems cs ledger.SitePremPool pOff0 pLen0
+                                let premH = if live < ledger.ObsPremHash.Length then ledger.ObsPremHash.[live] else 0
+                                let goalH = if live < ledger.ObsGoalHash.Length then ledger.ObsGoalHash.[live] else 0
+                                let site = if live < phgObs.Site.Length then phgObs.Site.[live].Idx else 0
+                                if not (incCacheCertStoreAppendBind cs 0 oi mappedC live site premH goalH dstPOff pLen0) then
+                                    allOk <- false
+                oi <- oi + 1
+            let mutable ci = 0
+            while ci < ctsCntFn && allOk do
+                invariant (0 <= ci && ci <= ctsCntFn)
+                decreases (ctsCntFn - ci)
+                let liveCt = ctsBefore + ci
+                if liveCt >= 0 && liveCt < phgCts.Rows.Packed.Length then
+                    let dis = phgContractDischarge phgCts liveCt
+                    if dis = int ContractDischarge.Proved || dis = int ContractDischarge.Kernel || dis = int ContractDischarge.Product then
+                        let origC = if liveCt < ledger.CtCertIdx.Length then ledger.CtCertIdx.[liveCt].Idx else -1
+                        if origC >= 0 && origC < certAfter then
+                            let mappedC =
+                                if origC >= certBefore then dstCertBase + (origC - certBefore)
+                                else
+                                    cbBox.[0] <- cs.Buf
+                                    let copied = certBufImportSliceRebased cbBox srcCb origC (origC + 1)
+                                    cs.Buf <- cbBox.[0]
+                                    copied
+                            if mappedC >= 0 then
+                                let pOff0 = if liveCt < ledger.CtPremOff.Length then ledger.CtPremOff.[liveCt].Idx else 0
+                                let pLen0 = if liveCt < ledger.CtPremLen.Length then ledger.CtPremLen.[liveCt].Idx else 0
+                                let dstPOff = incCacheCertStorePushSitePrems cs ledger.SitePremPool pOff0 pLen0
+                                let premH = if liveCt < ledger.CtPremHash.Length then ledger.CtPremHash.[liveCt] else 0
+                                let goalH = if liveCt < ledger.CtGoalHash.Length then ledger.CtGoalHash.[liveCt] else 0
+                                let site = phgContractSite phgCts liveCt
+                                if not (incCacheCertStoreAppendBind cs 1 ci mappedC liveCt site premH goalH dstPOff pLen0) then
+                                    allOk <- false
+                ci <- ci + 1
+            let bindEnd = if cs.BindCnt.Length >= 1 then cs.BindCnt.[0] else bindStart
+            outRange.[0] <- bindStart
+            outRange.[1] <- if bindEnd >= bindStart then bindEnd - bindStart else 0
+            allOk
 
 type CcIncTyDig =
     { Rec: SymIntMap
@@ -1110,10 +1301,10 @@ let checkContractsIncrementalSharded
     (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
     (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
     (modFEnv: FEnvStore) (modRelEnv: RelEnvStore) (modFMeta: int array)
-    (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array)
+    (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array)
     (shardIdx: int) (shardCnt: int) (fnHasCheckOut: int array) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_LIA_ALLOC_LEN && fMeta.Length >= FMETA_LEN && modFEnv.Raw.Length >= CC_POOL_FENV_LEN && modRelEnv.Raw.Length >= REL_LIA_ALLOC_LEN && modFMeta.Length >= FMETA_LEN)
-    require (fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8)
+    require (fnCacheHdr.Length >= 8)
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
@@ -1862,14 +2053,19 @@ let checkContractsIncrementalSharded
                     while obHi < obTot && obHi < phgObs.Site.Length && phgObs.Site.[obHi].Idx <= maxSite do
                         obHi <- obHi + 1
                 let obCntFn = obHi - obLo
-                // Probe function summary cache via O(1) open-addressing hash index
+                // Probe function summary cache via O(1) open-addressing hash index (64-bit key is strictly an untrusted lookup index; verified against all 4 x 64-bit `Digest0..3` words + `phgSameInput` + trusted `certVerifyBoundOne` replay!)
                 let fcmHit = fnCacheMeta.R
+                let entryDig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+                if fi < inputs.Length then
+                    ccIncComputeEntryDigest256 fnCacheMeta.Certs.UnitDigest fnKey bodyDigest obCntFn inputs.[fi] entryDig
                 let cFnCntRaw = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]
                 let cFnCnt = if cFnCntRaw < 0 then 0 elif cFnCntRaw > fcmHit.FnKey.Length then fcmHit.FnKey.Length else cFnCntRaw
                 let hitSlot = if canCache && cFnCnt > 0 then ccIncKeyHashFind fnKeyHash fcmHit.FnKey cFnCnt fnKey else -1
                 let mutable didReplay = false
                 if initFnCnt > 0 && not changedPremises && fi < dirty.Length && dirty.[fi] = 0 && fi < inputs.Length &&
                    hitSlot >= 0 && hitSlot < fcmHit.FnKey.Length &&
+                   fcmHit.Digest0.[hitSlot] = entryDig.[0] && fcmHit.Digest1.[hitSlot] = entryDig.[1] &&
+                   fcmHit.Digest2.[hitSlot] = entryDig.[2] && fcmHit.Digest3.[hitSlot] = entryDig.[3] &&
                    phgSameInput fcmHit.Inputs.[hitSlot] inputs.[fi] then
                     if (fcmHit.ExpFlags.[hitSlot].N &&& 1) <> 0 && (fcmHit.ExpFlags.[hitSlot].N &&& 8) = 0 && fcmHit.BodyDigest.[hitSlot] = bodyDigest && fcmHit.ObCnt.[hitSlot].Idx = obCntFn then
                         // Pre-validate cached `CondEdge` callee keys before committing replay (fail-closed!)
@@ -1877,18 +2073,23 @@ let checkContractsIncrementalSharded
                         let ceStart = fcmHit.CondCache.[cBaseHit + 22]
                         let ceCnt = fcmHit.CondCache.[cBaseHit + 23]
                         let ceTotNow = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)]
+                        let ceWords = ccPool.CondEdgeCache.Words
+                        let ceWordCap = ceWords.Length / COND_EDGE_CACHE_STRIDE
                         let mutable edgesValid = ceCnt = 0
-                        if ceCnt > 0 && ceStart >= 0 && ceTotNow >= ceCnt && ceTotNow <= COND_EDGE_CACHE_CAP && ceStart <= ceTotNow - ceCnt && curFnLim > 0 then
+                        if ceCnt > 0 && ceStart >= 0 && ceTotNow >= ceCnt && ceTotNow <= ceWordCap && ceStart <= ceTotNow - ceCnt && curFnLim > 0 then
                             edgesValid <- true
                             let mutable evi = 0
-                            while evi < ceCnt && edgesValid && ceStart + evi >= 0 && ceStart + evi < COND_EDGE_CACHE_CAP do
-                                let ceOff = ccIncEdgeOffset (ceStart + evi)
-                                let ck = ccPool.Raw.[ceOff]
-                                let relSite = ccPool.Raw.[ceOff + 1]
-                                let site = spanLo + relSite
-                                let target = ccIncCallTarget ast site reqStart
-                                let curFnFindLim = if curFnLim <= curFnKeys.Length then curFnLim else curFnKeys.Length
-                                if ck = 0 || relSite < 0 || site > spanHi || target < 0 || ccBoundOwner ast site <> fi || ccIncKeyHashFind curFnKeyHash curFnKeys curFnFindLim ck <> target then
+                            while evi < ceCnt && edgesValid && (ceStart + evi) * COND_EDGE_CACHE_STRIDE >= 0 && (ceStart + evi) * COND_EDGE_CACHE_STRIDE + 2 < ceWords.Length do
+                                let ceOff = (ceStart + evi) * COND_EDGE_CACHE_STRIDE
+                                if ceOff >= 0 && ceOff + 2 < ceWords.Length then
+                                    let ck = ceWords.[ceOff]
+                                    let relSite = ceWords.[ceOff + 1]
+                                    let site = spanLo + relSite
+                                    let target = ccIncCallTarget ast site reqStart
+                                    let curFnFindLim = if curFnLim <= curFnKeys.Length then curFnLim else curFnKeys.Length
+                                    if ck = 0 || relSite < 0 || site > spanHi || target < 0 || ccBoundOwner ast site <> fi || ccIncKeyHashFind curFnKeyHash curFnKeys curFnFindLim ck <> target then
+                                        edgesValid <- false
+                                else
                                     edgesValid <- false
                                 evi <- evi + 1
                             if evi <> ceCnt then edgesValid <- false
@@ -1898,9 +2099,11 @@ let checkContractsIncrementalSharded
                         let totalCt = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt]
                         let startOb = fcmHit.ObsStart.[hitSlot].Idx
                         let totalOb = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt]
-                        if startCt < 0 || lenCt < 0 || totalCt < lenCt || totalCt > CC_INC_CTS_CAP ||
-                           startCt > totalCt - lenCt || totalCt > fnCacheCts.Packed.Length ||
-                           obCntFn < 0 || totalOb < obCntFn || totalOb > CC_INC_OBS_CAP || startOb < 0 || startOb > totalOb - obCntFn || totalOb > fnCacheObs.Length / 2 then edgesValid <- false
+                        let obsWordsHit = fnCacheObs.Words
+                        let ctsRowsHit = fnCacheCts.R
+                        if startCt < 0 || lenCt < 0 || totalCt < lenCt ||
+                           startCt > totalCt - lenCt || totalCt > ctsRowsHit.Packed.Length ||
+                           obCntFn < 0 || totalOb < obCntFn || startOb < 0 || startOb > totalOb - obCntFn || totalOb > obsWordsHit.Length / 2 then edgesValid <- false
                         // Validate the complete incidence before mutating any
                         // row. A matching count alone cannot align obligations.
                         // @spec-rule: rule.saturation.identity@0239, rule.saturation.revision@0239
@@ -1908,7 +2111,7 @@ let checkContractsIncrementalSharded
                         while edgesValid && oiCheck < obCntFn do
                             let live = obLo + oiCheck
                             let slot = startOb + oiCheck
-                            let word = if slot >= 0 && slot < CC_INC_OBS_CAP then fnCacheObs.[ccIncObsOffset slot] else -1
+                            let word = if slot >= 0 && 2 * slot < obsWordsHit.Length then obsWordsHit.[2 * slot] else -1
                             if live < 0 || live >= phgObs.Site.Length || spanLo < 0 ||
                                (word &&& 15) > int ObligationStatus.Violated || (word &&& 128) <> 0 || ((word &&& 16) <> 0 && ccBoundOwner ast (phgObs.Site.[live].Idx - 1) <> fi) ||
                                (word >>> 16) <> phgObs.Site.[live].Idx - spanLo ||
@@ -1917,22 +2120,29 @@ let checkContractsIncrementalSharded
                         let mutable ciCheck = 0
                         while edgesValid && ciCheck < lenCt do
                             let idx = startCt + ciCheck
-                            let rel = fnCacheCts.RelCl.[idx].Idx
-                            let pp = fnCacheCts.PredPath.[idx]
-                            let site = spanLo + rel
-                            // Check adds a fresh obligation and carries an alternate
-                            // branch. Neither is present in a cached contract row.
-                            // @spec-rule: rule.saturation.revision@0239, rule.check.backstopped@0034
-                            let tag = fnCacheCts.Packed.[idx]
-                            if tag.Kind = int ContractKind.Check || tag.Kind > int ContractKind.TypeInvariant ||
-                               tag.Discharge > int ContractDischarge.Vacuous then edgesValid <- false
-                            elif rel < 0 || spanLo < 0 || (site > spanHi && site <> dn) || site >= ast.Kind.Length then edgesValid <- false
-                            elif (pp &&& 0x80000000) <> 0 then
-                                let t = ccIncCallTarget ast site reqStart
-                                if fnCacheCts.Packed.[idx].Kind <> int ContractKind.Require ||
-                                   ccIncCallPred reqStart reqPred t (pp &&& 0x7FFFFFFF) < 0 then edgesValid <- false
-                            elif spanLo + (pp &&& 0x7FFFFFFF) > spanHi || (pp >>> 32) < 0 || (pp >>> 32) > spanHi - spanLo + 1 then edgesValid <- false
+                            if idx < 0 || idx >= ctsRowsHit.Packed.Length then edgesValid <- false
+                            else
+                                let rel = ctsRowsHit.RelCl.[idx].Idx
+                                let pp = ctsRowsHit.PredPath.[idx]
+                                let site = spanLo + rel
+                                // Check adds a fresh obligation and carries an alternate
+                                // branch. Neither is present in a cached contract row.
+                                // @spec-rule: rule.saturation.revision@0239, rule.check.backstopped@0034
+                                let tag = ctsRowsHit.Packed.[idx]
+                                if tag.Kind = int ContractKind.Check || tag.Kind > int ContractKind.TypeInvariant ||
+                                   tag.Discharge > int ContractDischarge.Vacuous then edgesValid <- false
+                                elif rel < 0 || spanLo < 0 || (site > spanHi && site <> dn) || site >= ast.Kind.Length then edgesValid <- false
+                                elif (pp &&& 0x80000000) <> 0 then
+                                    let t = ccIncCallTarget ast site reqStart
+                                    if ctsRowsHit.Packed.[idx].Kind <> int ContractKind.Require ||
+                                       ccIncCallPred reqStart reqPred t (pp &&& 0x7FFFFFFF) < 0 then edgesValid <- false
+                                elif spanLo + (pp &&& 0x7FFFFFFF) > spanHi || (pp >>> 32) < 0 || (pp >>> 32) > spanHi - spanLo + 1 then edgesValid <- false
                             ciCheck <- ciCheck + 1
+                        // Gate 5 mandatory trusted `certVerifyBoundOne` replay on EVERY `.fnproof` disk hit (and whenever certs are attached)!
+                        let requireCertReplay = (fnCacheMeta.Certs.FromDisk.Length >= 1 && fnCacheMeta.Certs.FromDisk.[0] <> 0) || fcmHit.BindCnt.[hitSlot].Idx > 0 || liveCertIsEnabled ccPool.LiveCerts
+                        if edgesValid && requireCertReplay then
+                            if not (ccIncVerifySlotCerts fnCacheMeta.Certs obsWordsHit startOb obCntFn ctsRowsHit startCt lenCt fcmHit.BindStart.[hitSlot].Idx fcmHit.BindCnt.[hitSlot].Idx false) then
+                                edgesValid <- false
                         if edgesValid && fcmHit.CondCache.[cBaseHit] >= 0 && fcmHit.CondCache.[cBaseHit] <= COND_PREM_PER_FN then
                             // @spec-rule: rule.saturation.dependencies@0239, rule.saturation.revision@0239
                             // Admit every contract before restoring any conditional
@@ -1942,11 +2152,11 @@ let checkContractsIncrementalSharded
                             let ctsStart = fcmHit.CtsStart.[hitSlot].Idx
                             let ctsCntFn = fcmHit.CtsCnt.[hitSlot].Idx
                             let mutable ci = 0
-                            while admitted && ci < ctsCntFn && ctsStart + ci < CC_INC_CTS_CAP && ctsStart + ci < fnCacheCts.Packed.Length do
+                            while admitted && ci < ctsCntFn && ctsStart + ci >= 0 && ctsStart + ci < ctsRowsHit.Packed.Length do
                                 let cIdx = ctsStart + ci
-                                let packed = fnCacheCts.Packed.[cIdx]
-                                let relCl = fnCacheCts.RelCl.[cIdx].Idx
-                                let predPath = fnCacheCts.PredPath.[cIdx]
+                                let packed = ctsRowsHit.Packed.[cIdx]
+                                let relCl = ctsRowsHit.RelCl.[cIdx].Idx
+                                let predPath = ctsRowsHit.PredPath.[cIdx]
                                 let relPr = predPath &&& 0x7FFFFFFF
                                 let pathOff = predPath >>> 32
                                 let clId = baseNid + relCl
@@ -1968,14 +2178,15 @@ let checkContractsIncrementalSharded
                             else
                                 let obsStart = startOb
                                 let mutable oi = 0
-                                while oi < obCntFn && obsStart + oi >= 0 && obsStart + oi < CC_INC_OBS_CAP do
-                                    let cell = ccIncObsOffset (obsStart + oi)
-                                    let packedOb = fnCacheObs.[cell]
-                                    if obLo + oi < phgObs.Status.Length then
-                                        phgSetObligationStatus phgHdr phgObs (obLo + oi) (spanLo + (packedOb >>> 16)) (toObligationKind ((packedOb >>> 8) &&& 255)) (toObligationStatus (packedOb &&& 15))
-                                        phgJoinIndexRange phgObs (obLo + oi) ((packedOb >>> 5) &&& 3) fnCacheObs.[cell + 1]
-                                    if (packedOb &&& 16) <> 0 && obLo + oi < ccPool.Conditions.[0].Links.Length && fi < ccPool.Conditions.[0].Meta.PremCnt.Length then
-                                        ccPool.Conditions.[0].Links.[obLo + oi] <- fi + 1
+                                while oi < obCntFn && obsStart + oi >= 0 && 2 * (obsStart + oi) >= 0 && 2 * (obsStart + oi) + 1 < obsWordsHit.Length do
+                                    let cell = 2 * (obsStart + oi)
+                                    if cell >= 0 && cell + 1 < obsWordsHit.Length then
+                                        let packedOb = obsWordsHit.[cell]
+                                        if obLo + oi < phgObs.Status.Length then
+                                            phgSetObligationStatus phgHdr phgObs (obLo + oi) (spanLo + (packedOb >>> 16)) (toObligationKind ((packedOb >>> 8) &&& 255)) (toObligationStatus (packedOb &&& 15))
+                                            phgJoinIndexRange phgObs (obLo + oi) ((packedOb >>> 5) &&& 3) obsWordsHit.[cell + 1]
+                                        if (packedOb &&& 16) <> 0 && obLo + oi < ccPool.Conditions.[0].Links.Length && fi < ccPool.Conditions.[0].Meta.PremCnt.Length then
+                                            ccPool.Conditions.[0].Links.[obLo + oi] <- fi + 1
                                     oi <- oi + 1
                                 if fi < ccPool.Conditions.[0].Meta.PremCnt.Length then
                                     cMeta.PremCnt.[fi] <- fcmHit.CondCache.[cBaseHit]
@@ -1994,16 +2205,17 @@ let checkContractsIncrementalSharded
                                         pki <- pki + 1
                                 if ceCnt > 0 && curFnLim > 0 then
                                     let mutable eri = 0
-                                    while eri < ceCnt && ceStart + eri >= 0 && ceStart + eri < COND_EDGE_CACHE_CAP do
-                                        let ceOff = ccIncEdgeOffset (ceStart + eri)
-                                        let ck = ccPool.Raw.[ceOff]
-                                        let relSite = ccPool.Raw.[ceOff + 1]
-                                        let stE = ccPool.Raw.[ceOff + 2]
-                                        let curFnFindLim2 = if curFnLim <= curFnKeys.Length then curFnLim else curFnKeys.Length
-                                        let resolvedCallee = ccIncKeyHashFind curFnKeyHash curFnKeys curFnFindLim2 ck
-                                        if resolvedCallee >= 0 then
-                                            let siteNid = if relSite >= 0 then baseNid + relSite else dn + 1
-                                            ccCondRecordEdge ccPool fi resolvedCallee siteNid stE
+                                    while eri < ceCnt && (ceStart + eri) * COND_EDGE_CACHE_STRIDE >= 0 && (ceStart + eri) * COND_EDGE_CACHE_STRIDE + 2 < ceWords.Length do
+                                        let ceOff = (ceStart + eri) * COND_EDGE_CACHE_STRIDE
+                                        if ceOff >= 0 && ceOff + 2 < ceWords.Length then
+                                            let ck = ceWords.[ceOff]
+                                            let relSite = ceWords.[ceOff + 1]
+                                            let stE = ceWords.[ceOff + 2]
+                                            let curFnFindLim2 = if curFnLim <= curFnKeys.Length then curFnLim else curFnKeys.Length
+                                            let resolvedCallee = ccIncKeyHashFind curFnKeyHash curFnKeys curFnFindLim2 ck
+                                            if resolvedCallee >= 0 then
+                                                let siteNid = if relSite >= 0 then baseNid + relSite else dn + 1
+                                                ccCondRecordEdge ccPool fi resolvedCallee siteNid stE
                                         eri <- eri + 1
                                 if fcmHit.T4Flags.[hitSlot].N <> 0 then
                                     st.[(stSlotIdx StateSlot.T4Flags)] <- st.[(stSlotIdx StateSlot.T4Flags)] ||| fcmHit.T4Flags.[hitSlot].N
@@ -2035,6 +2247,7 @@ let checkContractsIncrementalSharded
                     incMisses <- incMisses + 1
                     let ctsBefore = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
                     let obsBefore = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+                    let certBeforeFn = ccPool.LiveCerts.Buf.Hdr.[CH_CERT_CNT]
                     let t4Before = st.[(stSlotIdx StateSlot.T4Flags)]
                     let condEdgeBefore = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)]
                     let isErasedInc = (int ast.Kind.[dn]) = (int NodeKind.DeclProve) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet) || (int ast.Kind.[dn]) = (int NodeKind.DeclProveLet)
@@ -2158,7 +2371,7 @@ let checkContractsIncrementalSharded
                         digBox.[0] <- (digBox.[0] ^^^ fnIface.[fi]) * 1099511628211
                     ccIncFoldCondPremsIntoIface fi fnIface ccPool
                     ccFlushSat ccPool fEnv relEnv
-                    // Cache verified (zero-error) function summary for O(1) cross-edit reuse (with in-place slab reuse)!
+                    // Cache verified (zero-error) function summary for O(1) cross-edit reuse (unbounded demand-grown slabs; ZERO fixed caps!)
                     let errAfterFn = st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]
                     // A wide summary stays live in full. Never persist a truncated row.
                     if canCache && cMeta.PremCnt.[fi] >= 0 && cMeta.PremCnt.[fi] <= COND_PREM_PER_FN && errAfterFn = errBeforeFn then
@@ -2167,111 +2380,12 @@ let checkContractsIncrementalSharded
                         let cFn0 = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]
                         let curFnCntCheck = if cFn0 < 0 then 0 elif cFn0 > fcmS.FnKey.Length then fcmS.FnKey.Length else cFn0
                         let existingSlot = if curFnCntCheck > 0 then ccIncKeyHashFind fnKeyHash fcmS.FnKey curFnCntCheck fnKey else -1
-                        let canReuseObs = existingSlot >= 0 && existingSlot < fcmS.FnKey.Length && obCntFn >= 0 && obCntFn <= fcmS.ObCnt.[existingSlot].Idx && fcmS.ObsStart.[existingSlot].Idx >= 0 && fcmS.ObsStart.[existingSlot].Idx + obCntFn <= CC_INC_OBS_CAP
-                        let canReuseCts = existingSlot >= 0 && existingSlot < fcmS.FnKey.Length && ctsCntFn >= 0 && ctsCntFn <= fcmS.CtsCnt.[existingSlot].Idx && fcmS.CtsStart.[existingSlot].Idx >= 0 && fcmS.CtsStart.[existingSlot].Idx + ctsCntFn <= CC_INC_CTS_CAP
-                        let needObs = if canReuseObs then 0 else obCntFn
-                        let needCts = if canReuseCts then 0 else ctsCntFn
-                        let mutable didResetSlab = false
-                        // Wave 5 (Opt 7c): Generational live-function slab compaction before fail-closed reset!
-                        if fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt] + needObs > CC_INC_OBS_CAP || fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] + needCts > CC_INC_CTS_CAP then
-                            let tmpObs : int array = Array.zeroCreate (2 * CC_INC_OBS_CAP)
-                            let tmpCtsP : PhgCtPacked array = Array.zeroCreate CC_INC_CTS_CAP
-                            let tmpCtsCl : int array = Array.zeroCreate CC_INC_CTS_CAP
-                            let tmpCtsPr : int array = Array.zeroCreate CC_INC_CTS_CAP
-                            let mutable wFn = 0
-                            let mutable wObs = 0
-                            let mutable wCts = 0
-                            let mutable cs = 0
-                            let limCs = ccClampCnt curFnCntCheck fcmS.FnKey.Length
-                            while cs < limCs do
-                                invariant (0 <= cs && cs <= limCs && 0 <= wFn && wFn <= cs && 0 <= wObs && wObs <= CC_INC_OBS_CAP && 0 <= wCts && wCts <= CC_INC_CTS_CAP)
-                                decreases (limCs - cs)
-                                let sk = fcmS.FnKey.[cs]
-                                let mutable isLive = cs <> existingSlot && sk <> 0
-                                if isLive then
-                                    let mutable liK = 0
-                                    let mutable hitLive = false
-                                    while liK < curFnLim && not hitLive do
-                                        if curFnKeys.[liK] = sk then hitLive <- true
-                                        liK <- liK + 1
-                                    isLive <- hitLive
-                                if isLive then
-                                    let oS = fcmS.ObsStart.[cs].Idx
-                                    let oC = fcmS.ObCnt.[cs].Idx
-                                    let cS = fcmS.CtsStart.[cs].Idx
-                                    let cC = fcmS.CtsCnt.[cs].Idx
-                                    let nextObs = wObs + oC
-                                    let nextCts = wCts + cC
-                                    if oS >= 0 && oC >= 0 && oS + oC <= CC_INC_OBS_CAP && nextObs >= 0 && nextObs <= CC_INC_OBS_CAP &&
-                                       cS >= 0 && cC >= 0 && cS + cC <= CC_INC_CTS_CAP && nextCts >= 0 && nextCts <= CC_INC_CTS_CAP &&
-                                       cS + cC <= fnCacheCts.Packed.Length then
-                                        if oC > 0 then Array.blit fnCacheObs (2 * oS) tmpObs (2 * wObs) (2 * oC)
-                                        let mutable ciM = 0
-                                        while ciM < cC do
-                                            invariant (0 <= ciM && ciM <= cC)
-                                            decreases (cC - ciM)
-                                            tmpCtsP.[wCts + ciM] <- fnCacheCts.Packed.[cS + ciM]
-                                            tmpCtsCl.[wCts + ciM] <- fnCacheCts.RelCl.[cS + ciM].Idx
-                                            tmpCtsPr.[wCts + ciM] <- fnCacheCts.PredPath.[cS + ciM]
-                                            ciM <- ciM + 1
-                                        if wFn <> cs then
-                                            fcmS.Inputs.[wFn] <- fcmS.Inputs.[cs]
-                                            fcmS.FnKey.[wFn] <- fcmS.FnKey.[cs]
-                                            fcmS.BodyDigest.[wFn] <- fcmS.BodyDigest.[cs]
-                                            fcmS.T4Flags.[wFn] <- fcmS.T4Flags.[cs]
-                                            fcmS.ExpFlags.[wFn] <- fcmS.ExpFlags.[cs]
-                                            let srcCb = cs * COND_CACHE_STRIDE
-                                            let dstCb = wFn * COND_CACHE_STRIDE
-                                            Array.blit fcmS.CondCache srcCb fcmS.CondCache dstCb COND_CACHE_STRIDE
-                                        fcmS.ObsStart.[wFn] <- nodeIndex wObs
-                                        fcmS.ObCnt.[wFn] <- nodeIndex oC
-                                        fcmS.CtsStart.[wFn] <- nodeIndex wCts
-                                        fcmS.CtsCnt.[wFn] <- nodeIndex cC
-                                        wObs <- nextObs
-                                        wCts <- nextCts
-                                        wFn <- wFn + 1
-                                cs <- cs + 1
-                            if wObs > 0 then Array.blit tmpObs 0 fnCacheObs 0 (2 * wObs)
-                            let mutable ciB = 0
-                            while ciB < wCts && ciB < fnCacheCts.Packed.Length do
-                                invariant (0 <= ciB && ciB <= wCts)
-                                decreases (wCts - ciB)
-                                fnCacheCts.Packed.[ciB] <- tmpCtsP.[ciB]
-                                fnCacheCts.RelCl.[ciB] <- nodeIndex tmpCtsCl.[ciB]
-                                fnCacheCts.PredPath.[ciB] <- tmpCtsPr.[ciB]
-                                ciB <- ciB + 1
-                            fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- wFn
-                            fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt] <- wObs
-                            fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] <- wCts
-                            didResetSlab <- true
-                            let hLenNow = fnKeyHash.Length
-                            let mutable rk = 0
-                            while rk < hLenNow do
-                                invariant (0 <= rk && rk <= hLenNow)
-                                decreases (hLenNow - rk)
-                                fnKeyHash.[rk] <- -1
-                                rk <- rk + 1
-                            let mutable riH = 0
-                            while riH < wFn do
-                                invariant (0 <= riH && riH <= wFn)
-                                decreases (wFn - riH)
-                                ccIncKeyHashInsert fnKeyHash riH fcmS.FnKey.[riH]
-                                riH <- riH + 1
-                            // Fail-closed: if compacted live slabs STILL cannot fit this function, reset cleanly to 0
-                            if wObs + obCntFn > CC_INC_OBS_CAP || wCts + ctsCntFn > CC_INC_CTS_CAP then
-                                fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- 0
-                                fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt] <- 0
-                                fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] <- 0
-                                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- 0
-                                let mutable rk2 = 0
-                                while rk2 < hLenNow do
-                                    invariant (0 <= rk2 && rk2 <= hLenNow)
-                                    decreases (hLenNow - rk2)
-                                    fnKeyHash.[rk2] <- -1
-                                    rk2 <- rk2 + 1
-                        let curFnCntRaw = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]
-                        let curFnCnt = if curFnCntRaw < 0 then 0 elif curFnCntRaw > fcmS.FnKey.Length then fcmS.FnKey.Length else curFnCntRaw
-                        let mutable dstSlot = if curFnCnt > 0 then ccIncKeyHashFind fnKeyHash fcmS.FnKey curFnCnt fnKey else -1
+                        let curObsTot = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt]
+                        let curCtsTot = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt]
+                        let canReuseObs = existingSlot >= 0 && existingSlot < fcmS.FnKey.Length && obCntFn >= 0 && obCntFn <= fcmS.ObCnt.[existingSlot].Idx && fcmS.ObsStart.[existingSlot].Idx >= 0 && 2 * (fcmS.ObsStart.[existingSlot].Idx + obCntFn) <= fnCacheObs.Words.Length
+                        let canReuseCts = existingSlot >= 0 && existingSlot < fcmS.FnKey.Length && ctsCntFn >= 0 && ctsCntFn <= fcmS.CtsCnt.[existingSlot].Idx && fcmS.CtsStart.[existingSlot].Idx >= 0 && fcmS.CtsStart.[existingSlot].Idx + ctsCntFn <= fnCacheCts.R.Packed.Length
+                        let curFnCnt = curFnCntCheck
+                        let mutable dstSlot = existingSlot
                         if dstSlot < 0 && incCacheMetaEnsureCap fnCacheMeta curFnCnt (curFnCnt + 1) then
                             let fcmG = fnCacheMeta.R
                             if curFnCnt >= 0 && curFnCnt < fcmG.FnKey.Length then
@@ -2281,22 +2395,26 @@ let checkContractsIncrementalSharded
                                 fnKeyHash <- ccIncKeyHashGrow fnKeyHash fcmG.FnKey (curFnCnt + 1) (curFnCnt + 1)
                                 ccIncKeyHashInsert fnKeyHash dstSlot fnKey
                         let fcmW = fnCacheMeta.R
-                        let reuseObsNow = not didResetSlab && existingSlot >= 0 && existingSlot = dstSlot && canReuseObs
-                        let reuseCtsNow = not didResetSlab && existingSlot >= 0 && existingSlot = dstSlot && canReuseCts
+                        let reuseObsNow = existingSlot >= 0 && existingSlot = dstSlot && canReuseObs
+                        let reuseCtsNow = existingSlot >= 0 && existingSlot = dstSlot && canReuseCts
                         let obsAddNow = if reuseObsNow then 0 else obCntFn
                         let ctsAddNow = if reuseCtsNow then 0 else ctsCntFn
-                        if dstSlot >= 0 && dstSlot < fcmW.FnKey.Length && fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt] + obsAddNow <= CC_INC_OBS_CAP && fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] + ctsAddNow <= CC_INC_CTS_CAP then
-                            let obsStart = if reuseObsNow then fcmW.ObsStart.[dstSlot].Idx else fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt]
+                        let obsCapOk = incCacheObsEnsureCap fnCacheObs curObsTot (curObsTot + obsAddNow)
+                        let ctsCapOk = incCacheCtsEnsureCap fnCacheCts curCtsTot (curCtsTot + ctsAddNow)
+                        if dstSlot >= 0 && dstSlot < fcmW.FnKey.Length && obsCapOk && ctsCapOk then
+                            let obsWordsW = fnCacheObs.Words
+                            let obsStart = if reuseObsNow then fcmW.ObsStart.[dstSlot].Idx else curObsTot
                             let mutable oi = 0
-                            while oi < obCntFn && obsStart + oi >= 0 && obsStart + oi < CC_INC_OBS_CAP do
+                            while oi < obCntFn && obsStart + oi >= 0 && 2 * (obsStart + oi) >= 0 && 2 * (obsStart + oi) + 1 < obsWordsW.Length do
                                 let isLinked = if obLo + oi < ccPool.Conditions.[0].Links.Length && ccPool.Conditions.[0].Links.[obLo + oi] > 0 then 16 else 0
-                                let cell = ccIncObsOffset (obsStart + oi)
+                                let cell = 2 * (obsStart + oi)
                                 let live = obLo + oi
-                                if live >= 0 && live < phgObs.Site.Length then
-                                    let relative = phgObs.Site.[live].Idx - spanLo
-                                    fnCacheObs.[cell] <- (relative <<< 16) ||| (int phgObs.Kind.[live] <<< 8) ||| (phgObs.IndexSign.[live] <<< 5) ||| isLinked ||| int phgObs.Status.[live]
-                                    fnCacheObs.[cell + 1] <- phgObs.IndexUpper.[live]
-                                else fnCacheObs.[cell] <- -1
+                                if cell >= 0 && cell + 1 < obsWordsW.Length then
+                                    if live >= 0 && live < phgObs.Site.Length then
+                                        let relative = phgObs.Site.[live].Idx - spanLo
+                                        obsWordsW.[cell] <- (relative <<< 16) ||| (int phgObs.Kind.[live] <<< 8) ||| (phgObs.IndexSign.[live] <<< 5) ||| isLinked ||| int phgObs.Status.[live]
+                                        obsWordsW.[cell + 1] <- phgObs.IndexUpper.[live]
+                                    else obsWordsW.[cell] <- -1
                                 oi <- oi + 1
                             if not reuseObsNow then
                                 fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt] <- obsStart + obCntFn
@@ -2320,7 +2438,7 @@ let checkContractsIncrementalSharded
                             else
                                 fcmW.CondCache.[cBase] <- 0
                                 fcmW.CondCache.[cBase + 1] <- 0
-                            // Cache conditional mode-shift call edges `(calleeKey, relSite, status)` with in-place reuse!
+                            // Cache conditional mode-shift call edges `(calleeKey, relSite, status)` with unbounded demand growth!
                             if edgeCntFn = 0 then
                                 fcmW.CondCache.[cBase + 22] <- 0
                                 fcmW.CondCache.[cBase + 23] <- 0
@@ -2328,13 +2446,15 @@ let checkContractsIncrementalSharded
                                 let prevEdgeStart = fcmW.CondCache.[cBase + 22]
                                 let prevEdgeCnt = fcmW.CondCache.[cBase + 23]
                                 let curEdgeTot = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)]
-                                let reuseEdgeNow = not didResetSlab && existingSlot >= 0 && existingSlot = dstSlot && prevEdgeStart >= 0 && prevEdgeCnt >= edgeCntFn && prevEdgeStart + edgeCntFn <= curEdgeTot && prevEdgeStart + edgeCntFn <= COND_EDGE_CACHE_CAP
+                                let reuseEdgeNow = existingSlot >= 0 && existingSlot = dstSlot && prevEdgeStart >= 0 && prevEdgeCnt >= edgeCntFn && prevEdgeStart + edgeCntFn <= curEdgeTot
                                 let edgeStart = if reuseEdgeNow then prevEdgeStart else curEdgeTot
-                                if edgeStart >= 0 && edgeCntFn >= 0 && edgeCntFn <= COND_EDGE_CACHE_CAP && edgeStart <= COND_EDGE_CACHE_CAP - edgeCntFn then
+                                let needEdgeEnd = edgeStart + edgeCntFn
+                                if edgeStart >= 0 && edgeCntFn >= 0 && ccPoolEnsureCondEdgeCacheCap ccPool.CondEdgeCache curEdgeTot needEdgeEnd then
+                                    let ceWordsW = ccPool.CondEdgeCache.Words
                                     let cEdgeSrc = ccPool.Conditions.[0].Edges
                                     let mutable allKeysOk = true
                                     let mutable eiC = 0
-                                    while eiC < edgeCntFn && allKeysOk && edgeStart + eiC >= 0 && edgeStart + eiC < COND_EDGE_CACHE_CAP do
+                                    while eiC < edgeCntFn && allKeysOk && (edgeStart + eiC) * COND_EDGE_CACHE_STRIDE >= 0 && (edgeStart + eiC) * COND_EDGE_CACHE_STRIDE + 2 < ceWordsW.Length do
                                         let srcE = condEdgeBefore + eiC
                                         if srcE >= 0 && srcE < ccPool.Conditions.[0].Edges.CallerFi.Length then
                                             let calleeFiE = cEdgeSrc.CalleeFi.[srcE]
@@ -2342,11 +2462,14 @@ let checkContractsIncrementalSharded
                                             if calleeKeyE = 0 || cEdgeSrc.CallerFi.[srcE] <> fi then
                                                 allKeysOk <- false
                                             else
-                                                let ceOff = ccIncEdgeOffset (edgeStart + eiC)
+                                                let ceOff = (edgeStart + eiC) * COND_EDGE_CACHE_STRIDE
                                                 let relSiteE = cEdgeSrc.CallSiteNid.[srcE] - baseNid
-                                                ccPool.Raw.[ceOff] <- calleeKeyE
-                                                ccPool.Raw.[ceOff + 1] <- if relSiteE >= 0 then relSiteE else -1
-                                                ccPool.Raw.[ceOff + 2] <- cEdgeSrc.Status.[srcE]
+                                                if ceOff >= 0 && ceOff + 2 < ceWordsW.Length then
+                                                    ceWordsW.[ceOff] <- calleeKeyE
+                                                    ceWordsW.[ceOff + 1] <- if relSiteE >= 0 then relSiteE else -1
+                                                    ceWordsW.[ceOff + 2] <- cEdgeSrc.Status.[srcE]
+                                                else
+                                                    allKeysOk <- false
                                         else
                                             allKeysOk <- false
                                         eiC <- eiC + 1
@@ -2363,18 +2486,19 @@ let checkContractsIncrementalSharded
                                     fcmW.CondCache.[cBase + 22] <- 0
                                     fcmW.CondCache.[cBase + 23] <- 0
                                     expFlags <- expFlags ||| 8
-                            let ctsStart = if reuseCtsNow then fcmW.CtsStart.[dstSlot].Idx else fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt]
+                            let ctsRowsW = fnCacheCts.R
+                            let ctsStart = if reuseCtsNow then fcmW.CtsStart.[dstSlot].Idx else curCtsTot
                             let mutable ci = 0
                             // Additional obligations outside the indexed slice require a fresh check.
                             let mutable replayable = oi = obCntFn && phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] = obsBefore
                             while ci < ctsCntFn do
                                 let srcCi = ctsBefore + ci
                                 let dstCi = ctsStart + ci
-                                if srcCi < phgCts.Rows.Owner.Length && dstCi < fnCacheCts.Packed.Length then
-                                    fnCacheCts.Packed.[dstCi] <- phgCts.Rows.Packed.[srcCi]
+                                if srcCi >= 0 && srcCi < phgCts.Rows.Owner.Length && dstCi >= 0 && dstCi < ctsRowsW.Packed.Length then
+                                    ctsRowsW.Packed.[dstCi] <- phgCts.Rows.Packed.[srcCi]
                                     let clOff = phgCts.Rows.Clause.[srcCi].Idx - baseNid
                                     let prOff = phgCts.Rows.Pred.[srcCi].Idx - baseNid
-                                    fnCacheCts.RelCl.[dstCi] <- nodeIndex (if clOff >= 0 then clOff else -1)
+                                    ctsRowsW.RelCl.[dstCi] <- nodeIndex (if clOff >= 0 then clOff else -1)
                                     // Two signed 32-bit PHG offsets fit the existing cache word.
                                     // Store local path offsets plus one, reserving zero for no path.
                                     let site = phgCts.Rows.Clause.[srcCi].Idx - 1
@@ -2392,17 +2516,26 @@ let checkContractsIncrementalSharded
                                          (aux >= 0 && (not localPath || aux < baseNid || aux > spanHi + 1)))) then
                                         replayable <- false
                                     let pathOff = if localPath && aux >= baseNid then aux - baseNid + 1 else 0
-                                    fnCacheCts.PredPath.[dstCi] <- if fromCall then 0x80000000 ||| ordinal else (pathOff <<< 32) ||| (prOff &&& 0x7FFFFFFF)
+                                    ctsRowsW.PredPath.[dstCi] <- if fromCall then 0x80000000 ||| ordinal else (pathOff <<< 32) ||| (prOff &&& 0x7FFFFFFF)
                                 ci <- ci + 1
                             if not reuseCtsNow then
                                 fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] <- ctsStart + ctsCntFn
+                            let bindRange : int array = Array.zeroCreate 2
+                            let certSavedOk = ccIncSaveFnCerts fnCacheMeta.Certs ccPool.LiveCerts certBeforeFn phgObs obLo obCntFn phgCts ctsBefore ctsCntFn bindRange
+                            if not certSavedOk then replayable <- false
                             fcmW.FnKey.[dstSlot] <- fnKey
                             fcmW.Inputs.[dstSlot] <- inputs.[fi]
                             fcmW.BodyDigest.[dstSlot] <- bodyDigest
+                            fcmW.Digest0.[dstSlot] <- entryDig.[0]
+                            fcmW.Digest1.[dstSlot] <- entryDig.[1]
+                            fcmW.Digest2.[dstSlot] <- entryDig.[2]
+                            fcmW.Digest3.[dstSlot] <- entryDig.[3]
                             fcmW.ObsStart.[dstSlot] <- nodeIndex obsStart
                             fcmW.ObCnt.[dstSlot] <- nodeIndex obCntFn
                             fcmW.CtsStart.[dstSlot] <- nodeIndex ctsStart
                             fcmW.CtsCnt.[dstSlot] <- nodeIndex ctsCntFn
+                            fcmW.BindStart.[dstSlot] <- nodeIndex bindRange.[0]
+                            fcmW.BindCnt.[dstSlot] <- nodeIndex bindRange.[1]
                             fcmW.T4Flags.[dstSlot] <- smallCount (st.[(stSlotIdx StateSlot.T4Flags)] &&& (~~~t4Before))
                             fcmW.ExpFlags.[dstSlot] <- smallCount ((if replayable then 1 else 0) ||| expFlags)
             if (fi &&& 127) = 127 then
@@ -2436,14 +2569,25 @@ let checkContractsIncrementalSharded
                 modFMeta.[fmSlot FMetaSlot.VarCnt] + modFMeta.[fmSlot FMetaSlot.RelCnt] + modFMeta.[fmSlot FMetaSlot.LinCnt] +
                 modFMeta.[fmSlot FMetaSlot.QFactCnt] + modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] +
                 modRelEnv.Raw.[(relSlot RelRegion.NeqCnt)] + modFEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
-            if not changedInputs && not changedPremises && pHitSlot >= 0 && pHitSlot < fcmB.FnKey.Length && bpIdx < bareInputs.Length && phgSameInput fcmB.Inputs.[pHitSlot] bareInputs.[bpIdx] &&
-               (fcmB.ExpFlags.[pHitSlot].N &&& 1) <> 0 && fcmB.BodyDigest.[pHitSlot] = effProvDigest && fcmB.ObCnt.[pHitSlot].Idx = 0 then
+            let pDig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+            if bpIdx < bareInputs.Length then
+                ccIncComputeEntryDigest256 fnCacheMeta.Certs.UnitDigest provKey effProvDigest 0 bareInputs.[bpIdx] pDig
+            let pRequireCert = (fnCacheMeta.Certs.FromDisk.Length >= 1 && fnCacheMeta.Certs.FromDisk.[0] <> 0) || (pHitSlot >= 0 && pHitSlot < fcmB.BindCnt.Length && fcmB.BindCnt.[pHitSlot].Idx > 0) || liveCertIsEnabled ccPool.LiveCerts
+            let pHitValid =
+                not changedInputs && not changedPremises && pHitSlot >= 0 && pHitSlot < fcmB.FnKey.Length && bpIdx < bareInputs.Length &&
+                fcmB.Digest0.[pHitSlot] = pDig.[0] && fcmB.Digest1.[pHitSlot] = pDig.[1] &&
+                fcmB.Digest2.[pHitSlot] = pDig.[2] && fcmB.Digest3.[pHitSlot] = pDig.[3] &&
+                phgSameInput fcmB.Inputs.[pHitSlot] bareInputs.[bpIdx] &&
+                (fcmB.ExpFlags.[pHitSlot].N &&& 1) <> 0 && fcmB.BodyDigest.[pHitSlot] = effProvDigest && fcmB.ObCnt.[pHitSlot].Idx = 0 &&
+                (not pRequireCert || ccIncVerifySlotCerts fnCacheMeta.Certs fnCacheObs.Words 0 0 fnCacheCts.R 0 0 fcmB.BindStart.[pHitSlot].Idx fcmB.BindCnt.[pHitSlot].Idx true)
+            if pHitValid then
                 let accepted = phgPublishContract ast PhgInference.ContractReplay phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
                 if ccPublished accepted st then ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
                 else changedPremises <- true
             else
                 let ctsBeforeP = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
                 let obsBeforeP = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+                let certBeforeP = ccPool.LiveCerts.Buf.Hdr.[CH_CERT_CNT]
                 let errBeforeP = st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]
                 ccCheckDefinedness predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool phgHdr phgObs emptyP emptyA 0 0
                 ccCheckExpr predN (mdnP + 1) false ensList 0 src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool phgHdr phgObs phgCts 0
@@ -2464,15 +2608,23 @@ let checkContractsIncrementalSharded
                                 ccIncKeyHashInsert fnKeyHash pDst provKey
                         let fcmBW = fnCacheMeta.R
                         if pDst >= 0 && pDst < fcmBW.FnKey.Length then
+                            let pBindRange : int array = Array.zeroCreate 2
+                            let pCertOk = ccIncSaveFnCerts fnCacheMeta.Certs ccPool.LiveCerts certBeforeP phgObs 0 0 phgCts ctsBeforeP 1 pBindRange
                             fcmBW.FnKey.[pDst] <- provKey
                             fcmBW.BodyDigest.[pDst] <- effProvDigest
+                            fcmBW.Digest0.[pDst] <- pDig.[0]
+                            fcmBW.Digest1.[pDst] <- pDig.[1]
+                            fcmBW.Digest2.[pDst] <- pDig.[2]
+                            fcmBW.Digest3.[pDst] <- pDig.[3]
                             fcmBW.Inputs.[pDst] <- bareInputs.[bpIdx]
                             fcmBW.ObsStart.[pDst] <- nodeIndex 0
                             fcmBW.ObCnt.[pDst] <- nodeIndex 0
                             fcmBW.CtsStart.[pDst] <- nodeIndex 0
                             fcmBW.CtsCnt.[pDst] <- nodeIndex 0
+                            fcmBW.BindStart.[pDst] <- nodeIndex pBindRange.[0]
+                            fcmBW.BindCnt.[pDst] <- nodeIndex pBindRange.[1]
                             fcmBW.T4Flags.[pDst] <- smallCount 0
-                            fcmBW.ExpFlags.[pDst] <- smallCount 1
+                            fcmBW.ExpFlags.[pDst] <- smallCount (if pCertOk then 1 else 0)
                 elif outc = (int ProofOutcome.Refuted) then
                     let _ = phgAddContract ast phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
                     ccReportDiag "CCS8482 [ContractRefuted]: top-level prove assertion refuted" st
@@ -2525,9 +2677,9 @@ let checkContractsIncremental
     (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
     (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
     (modFEnv: FEnvStore) (modRelEnv: RelEnvStore) (modFMeta: int array)
-    (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) : unit =
+    (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_LIA_ALLOC_LEN && fMeta.Length >= FMETA_LEN && modFEnv.Raw.Length >= CC_POOL_FENV_LEN && modRelEnv.Raw.Length >= REL_LIA_ALLOC_LEN && modFMeta.Length >= FMETA_LEN)
-    require (fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8)
+    require (fnCacheHdr.Length >= 8)
     let emptyCheck : int array = Array.zeroCreate 1
     checkContractsIncrementalSharded src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr 0 1 emptyCheck
 
@@ -2544,3 +2696,454 @@ let ccSettleStructuralWithoutProofs
     let emptyMask : int array = Array.zeroCreate 0
     ccRunPostContractCheckValidationAndAnf src tok ast ex sym st fEnv fMeta emptyMask
     phgRecountObligations phgHdr phgObs
+
+// =========================================================================
+// Gate 5: Unbounded, Versioned, 256-Bit Checksummed `.fnproof` (`CLEFFNC6`)
+// Wire Codec with Embedded Bound `CertBufSoA` + `SitePremPool` Replay
+// Shared single source of truth for Composer CLI & Clef.LSP (ZERO fixed caps!).
+// =========================================================================
+
+/// Encode `(fnCacheMeta, fnCacheObs, fnCacheCts, fnCacheHdr, ccPool.CondEdgeCache, fnCacheMeta.Certs)`
+/// into an unbounded, versioned `CLEFFNC6` word array sealed with a full 256-bit cryptographic trailer digest.
+/// Returns `words` (length 0 on error) and writes total word count into `outLen.[0]`.
+let ccIncEncodeFnProofWords
+    (compilerHash: int) (useSmtFlag: int)
+    (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA)
+    (fnCacheHdr: int array) (ccPool: CcPoolStore) (outLen: int array) : int array =
+    require (fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN && outLen.Length >= 1)
+    outLen.[0] <- 0
+    let fcm = fnCacheMeta.R
+    let cs = fnCacheMeta.Certs
+    let ctsR = fnCacheCts.R
+    let fnCnt = fnCacheHdr.[0]
+    let obsCnt = fnCacheHdr.[1]
+    let ctsCnt = fnCacheHdr.[2]
+    let ceCntRaw = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)]
+    let ceWordCap = ccPool.CondEdgeCache.Words.Length / COND_EDGE_CACHE_STRIDE
+    let ceCnt = if ceCntRaw <= 0 then 0 elif ceCntRaw <= ceWordCap then ceCntRaw else ceWordCap
+    let bindCnt = if cs.BindCnt.Length >= 1 && cs.BindCnt.[0] > 0 && cs.BindCnt.[0] <= cs.Binds.KindTag.Length then cs.BindCnt.[0] else 0
+    let spCnt = if cs.SitePremTop.Length >= 1 && cs.SitePremTop.[0] > 0 && cs.SitePremTop.[0] <= cs.SitePremPool.Length then cs.SitePremTop.[0] else 0
+    if fnCnt < 0 || fnCnt > fcm.FnKey.Length || obsCnt < 0 || 2 * obsCnt > fnCacheObs.Words.Length || ctsCnt < 0 || ctsCnt > ctsR.Packed.Length then
+        Array.zeroCreate 0
+    else
+        let mutable inputWords = 0
+        let mutable entry = 0
+        while entry < fnCnt do
+            invariant (0 <= entry && entry <= fnCnt)
+            decreases (fnCnt - entry)
+            inputWords <- inputWords + max 1 (phgInputLength fcm.Inputs.[entry])
+            entry <- entry + 1
+        let certWireWords = phgCertWireRequiredWords cs.Buf spCnt
+        let bindWords = bindCnt * INC_CERT_BIND_STRIDE
+        let payloadWords =
+            fnCnt + fnCnt * CLEF_FNC6_META_WORDS + 2 * obsCnt + ctsCnt * 2 +
+            fnCnt * COND_CACHE_STRIDE + 1 + ceCnt * COND_EDGE_CACHE_STRIDE +
+            inputWords + bindWords + certWireWords
+        let totalWords = CLEF_FNC6_HDR_WORDS + payloadWords + FREEZE_DIGEST_WORDS
+        if inputWords < fnCnt || payloadWords < inputWords || totalWords < CLEF_FNC6_HDR_WORDS + FREEZE_DIGEST_WORDS then
+            Array.zeroCreate 0
+        else
+            let words : int array = Array.zeroCreate totalWords
+            words.[0] <- CLEF_FNC6_MAGIC
+            words.[1] <- compilerHash
+            words.[2] <- useSmtFlag
+            words.[3] <- fnCnt
+            words.[4] <- obsCnt
+            words.[5] <- ctsCnt
+            words.[6] <- fnCacheHdr.[6]
+            words.[7] <- payloadWords
+            words.[8] <- bindCnt
+            words.[9] <- certWireWords
+            if cs.UnitDigest.Length >= FREEZE_DIGEST_WORDS then
+                words.[10] <- cs.UnitDigest.[0]
+                words.[11] <- cs.UnitDigest.[1]
+                words.[12] <- cs.UnitDigest.[2]
+                words.[13] <- cs.UnitDigest.[3]
+            let mutable w = CLEF_FNC6_HDR_WORDS
+            if fnCnt > 0 then
+                Array.blit fcm.FnKey 0 words w fnCnt
+                w <- w + fnCnt
+            let mutable i = 0
+            while i < fnCnt do
+                invariant (0 <= i && i <= fnCnt)
+                decreases (fnCnt - i)
+                words.[w + 0] <- fcm.FnKey.[i]
+                words.[w + 1] <- fcm.BodyDigest.[i]
+                words.[w + 2] <- fcm.Digest0.[i]
+                words.[w + 3] <- fcm.Digest1.[i]
+                words.[w + 4] <- fcm.Digest2.[i]
+                words.[w + 5] <- fcm.Digest3.[i]
+                words.[w + 6] <- (fcm.ObsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fcm.ObCnt.[i].Idx <<< 32)
+                words.[w + 7] <- (fcm.CtsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fcm.CtsCnt.[i].Idx <<< 32)
+                words.[w + 8] <- (fcm.BindStart.[i].Idx &&& 0xFFFFFFFF) ||| (fcm.BindCnt.[i].Idx <<< 32)
+                words.[w + 9] <- (fcm.T4Flags.[i].N &&& 0xFFFFFFFF) ||| (fcm.ExpFlags.[i].N <<< 32)
+                w <- w + CLEF_FNC6_META_WORDS
+                i <- i + 1
+            if obsCnt > 0 then
+                Array.blit fnCacheObs.Words 0 words w (2 * obsCnt)
+                w <- w + 2 * obsCnt
+            i <- 0
+            while i < ctsCnt do
+                invariant (0 <= i && i <= ctsCnt)
+                decreases (ctsCnt - i)
+                words.[w] <- ((phgCtPackI32 ctsR.Packed.[i]) &&& 0xFFFFFFFF) ||| (ctsR.RelCl.[i].Idx <<< 32)
+                words.[w + 1] <- ctsR.PredPath.[i]
+                w <- w + 2
+                i <- i + 1
+            let condTot = fnCnt * COND_CACHE_STRIDE
+            if condTot > 0 then
+                Array.blit fcm.CondCache 0 words w condTot
+                w <- w + condTot
+            words.[w] <- ceCnt; w <- w + 1
+            let ceTotWords = ceCnt * COND_EDGE_CACHE_STRIDE
+            if ceTotWords > 0 then
+                Array.blit ccPool.CondEdgeCache.Words 0 words w ceTotWords
+                w <- w + ceTotWords
+            entry <- 0
+            while entry < fnCnt do
+                invariant (0 <= entry && entry <= fnCnt)
+                decreases (fnCnt - entry)
+                let row = fcm.Inputs.[entry]
+                let count = phgInputLength row
+                if count > 0 then Array.blit row.ProofWords 0 words w count
+                w <- w + max 1 count
+                entry <- entry + 1
+            let b = cs.Binds
+            i <- 0
+            while i < bindCnt && i < b.KindTag.Length && w >= 0 && w + INC_CERT_BIND_STRIDE <= words.Length do
+                invariant (0 <= i && i <= bindCnt)
+                decreases (bindCnt - i)
+                words.[w + 0] <- b.KindTag.[i].Val
+                words.[w + 1] <- b.RelIdx.[i].Idx
+                words.[w + 2] <- b.CertIdx.[i].Idx
+                words.[w + 3] <- b.NeedId.[i].Idx
+                words.[w + 4] <- b.Site.[i].Idx
+                words.[w + 5] <- b.PremHash.[i]
+                words.[w + 6] <- b.GoalHash.[i]
+                words.[w + 7] <- b.PremOff.[i].Idx
+                words.[w + 8] <- b.PremLen.[i].Idx
+                w <- w + INC_CERT_BIND_STRIDE
+                i <- i + 1
+            let wAfterCert = phgCertWireWrite cs.Buf cs.SitePremPool spCnt words w
+            if wAfterCert <> CLEF_FNC6_HDR_WORDS + payloadWords then
+                Array.zeroCreate 0
+            else
+                let dig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+                phgDigest256Words words 0 wAfterCert dig
+                words.[wAfterCert + 0] <- dig.[0]
+                words.[wAfterCert + 1] <- dig.[1]
+                words.[wAfterCert + 2] <- dig.[2]
+                words.[wAfterCert + 3] <- dig.[3]
+                outLen.[0] <- totalWords
+                words
+
+/// Decode & verify an unbounded `CLEFFNC6` word buffer into `(fnCacheMeta, fnCacheObs, fnCacheCts, fnCacheHdr, ccPool)`:
+///   1. Checks magic, `compilerHash`, `useSmtFlag`, exact framing, AND ALL 4 x 64-bit words of the 256-bit outer digest FIRST!
+///   2. Decodes & cryptographically re-verifies EVERY embedded certificate via `phgCertWireDecodeAndVerify` (`certCheckOneWithScratch`).
+///   3. Demand-grows ALL tables (`fnCacheMeta`, `fnCacheObs`, `fnCacheCts`, `ccPool.CondEdgeCache`, `fnCacheMeta.Certs`) with ZERO fixed caps!
+///   4. Marks `fnCacheMeta.Certs.FromDisk.[0] <- 1` so every subsequent cache hit runs `certVerifyBoundOne`!
+/// Returns number of loaded/added functions (`> 0`) on success, or `0` on any tamper/validation failure (fail-closed!).
+let ccIncLoadFnProofWords
+    (words: int array) (wLen: int) (compilerHash: int) (useSmtFlag: int) (appendMode: bool) (overwriteOnMatch: bool)
+    (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA)
+    (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
+    require (fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+    if not appendMode then
+        fnCacheHdr.[0] <- 0
+        fnCacheHdr.[1] <- 0
+        fnCacheHdr.[2] <- 0
+        fnCacheHdr.[6] <- 0
+        fnCacheHdr.[7] <- 0
+        ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- 0
+        incCacheCertStoreReset fnCacheMeta.Certs
+    if wLen < CLEF_FNC6_HDR_WORDS + FREEZE_DIGEST_WORDS || wLen > words.Length then 0
+    elif words.[0] <> CLEF_FNC6_MAGIC || words.[1] <> compilerHash || words.[2] <> useSmtFlag then 0
+    else
+        let fnCnt = words.[3]
+        let obsCnt = words.[4]
+        let ctsCnt = words.[5]
+        let allIfaceDigest = words.[6]
+        let payloadWords = words.[7]
+        let bindCnt = words.[8]
+        let certWireWords = words.[9]
+        if fnCnt <= 0 || fnCnt > 10000000 || obsCnt < 0 || obsCnt > 50000000 || ctsCnt < 0 || ctsCnt > 50000000 ||
+           bindCnt < 0 || bindCnt > 10000000 || certWireWords < WIRE_CERT_HDR_WORDS + FREEZE_DIGEST_WORDS ||
+           payloadWords < certWireWords || CLEF_FNC6_HDR_WORDS + payloadWords + FREEZE_DIGEST_WORDS <> wLen then 0
+        else
+            let digOff = CLEF_FNC6_HDR_WORDS + payloadWords
+            // 1. Verify full 256-bit cryptographic trailer digest FIRST!
+            let expectDig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+            phgDigest256Words words 0 digOff expectDig
+            if not (phgDigest256Eq words digOff expectDig 0) then 0
+            else
+                let baseWords = fnCnt + fnCnt * CLEF_FNC6_META_WORDS + 2 * obsCnt + ctsCnt * 2 + fnCnt * COND_CACHE_STRIDE
+                let ceCntIdx = CLEF_FNC6_HDR_WORDS + baseWords
+                if baseWords < fnCnt || ceCntIdx + 1 > digOff then 0
+                else
+                    let ceCnt = words.[ceCntIdx]
+                    let bindWords = bindCnt * INC_CERT_BIND_STRIDE
+                    let certOff = digOff - certWireWords
+                    let bindOff = certOff - bindWords
+                    let firstInput = ceCntIdx + 1 + ceCnt * COND_EDGE_CACHE_STRIDE
+                    if ceCnt < 0 || ceCnt > 10000000 || firstInput < ceCntIdx + 1 || firstInput + fnCnt > bindOff || bindOff < firstInput then 0
+                    elif not (ccIncValidSlices words fnCnt obsCnt ctsCnt ceCnt bindCnt) then 0
+                    else
+                        let batch = fnCacheMeta.ImportSeq.[0] + 1
+                        let rows = phgDecodeInputs words firstInput bindOff fnCnt batch
+                        if rows.Length <> fnCnt then 0
+                        else
+                            // 2. Decode & cryptographically verify ALL embedded certificates BEFORE touching live cache!
+                            let tmpCbBox : CertBufSoA array = Array.create 1 (certBufCreate 32 256 256 64)
+                            let tmpSpBox : int array array = Array.create 1 (Array.zeroCreate 64)
+                            let tmpSpCnt : int array = Array.zeroCreate 1
+                            let wAfterCert = phgCertWireDecodeAndVerify words certOff digOff tmpCbBox tmpSpBox tmpSpCnt true
+                            if wAfterCert <> digOff then 0
+                            else
+                                let decCb = tmpCbBox.[0]
+                                let decSp = tmpSpBox.[0]
+                                let decSpCnt = tmpSpCnt.[0]
+                                let decCertCnt = decCb.Hdr.[CH_CERT_CNT]
+                                // Validate every binding row points inside decoded CertBuf & SitePremPool
+                                let mutable bindsValid = true
+                                let mutable biV = 0
+                                while biV < bindCnt && bindsValid do
+                                    invariant (0 <= biV && biV <= bindCnt)
+                                    decreases (bindCnt - biV)
+                                    let bo = bindOff + biV * INC_CERT_BIND_STRIDE
+                                    let kt = words.[bo + 0]
+                                    let cIdx = words.[bo + 2]
+                                    let pOff = words.[bo + 7]
+                                    let pLen = words.[bo + 8]
+                                    if (kt <> 0 && kt <> 1) || cIdx < 0 || cIdx >= decCertCnt || pOff < 0 || pLen < 0 || pOff + pLen > decSpCnt then
+                                        bindsValid <- false
+                                    biV <- biV + 1
+                                if not bindsValid then 0
+                                else
+                                    fnCacheMeta.ImportSeq.[0] <- batch
+                                    let curFn0 = fnCacheHdr.[0]
+                                    let cs = fnCacheMeta.Certs
+                                    if not appendMode || curFn0 <= 0 then
+                                        if not (incCacheMetaEnsureCap fnCacheMeta 0 fnCnt) ||
+                                           not (incCacheObsEnsureCap fnCacheObs 0 obsCnt) ||
+                                           not (incCacheCtsEnsureCap fnCacheCts 0 ctsCnt) ||
+                                           not (ccPoolEnsureCondEdgeCacheCap ccPool.CondEdgeCache 0 ceCnt) ||
+                                           not (incCacheCertStoreEnsureBindCap cs bindCnt) then 0
+                                        else
+                                            let fcmL = fnCacheMeta.R
+                                            let ctsL = fnCacheCts.R
+                                            let obsWL = fnCacheObs.Words
+                                            let ceWL = ccPool.CondEdgeCache.Words
+                                            if fnCnt > fcmL.FnKey.Length || 2 * obsCnt > obsWL.Length || ctsCnt > ctsL.Packed.Length || ceCnt * COND_EDGE_CACHE_STRIDE > ceWL.Length then 0
+                                            else
+                                                let mutable w = CLEF_FNC6_HDR_WORDS + fnCnt
+                                                let mutable i = 0
+                                                while i < fnCnt do
+                                                    invariant (0 <= i && i <= fnCnt)
+                                                    decreases (fnCnt - i)
+                                                    fcmL.Inputs.[i] <- rows.[i]
+                                                    fcmL.FnKey.[i] <- words.[w + 0]
+                                                    fcmL.BodyDigest.[i] <- words.[w + 1]
+                                                    fcmL.Digest0.[i] <- words.[w + 2]
+                                                    fcmL.Digest1.[i] <- words.[w + 3]
+                                                    fcmL.Digest2.[i] <- words.[w + 4]
+                                                    fcmL.Digest3.[i] <- words.[w + 5]
+                                                    let p0 = words.[w + 6]
+                                                    let p1 = words.[w + 7]
+                                                    let pB = words.[w + 8]
+                                                    let p2 = words.[w + 9]
+                                                    fcmL.ObsStart.[i] <- nodeIndex ((p0 <<< 32) >>> 32)
+                                                    fcmL.ObCnt.[i] <- nodeIndex (p0 >>> 32)
+                                                    fcmL.CtsStart.[i] <- nodeIndex ((p1 <<< 32) >>> 32)
+                                                    fcmL.CtsCnt.[i] <- nodeIndex (p1 >>> 32)
+                                                    fcmL.BindStart.[i] <- nodeIndex ((pB <<< 32) >>> 32)
+                                                    fcmL.BindCnt.[i] <- nodeIndex (pB >>> 32)
+                                                    fcmL.T4Flags.[i] <- smallCount ((p2 <<< 32) >>> 32)
+                                                    fcmL.ExpFlags.[i] <- smallCount (p2 >>> 32)
+                                                    w <- w + CLEF_FNC6_META_WORDS
+                                                    i <- i + 1
+                                                if obsCnt > 0 then
+                                                    Array.blit words w obsWL 0 (2 * obsCnt)
+                                                    w <- w + 2 * obsCnt
+                                                i <- 0
+                                                while i < ctsCnt do
+                                                    invariant (0 <= i && i <= ctsCnt)
+                                                    decreases (ctsCnt - i)
+                                                    let c0 = words.[w]
+                                                    let c1 = words.[w + 1]
+                                                    ctsL.Packed.[i] <- phgCtUnpackI32 ((c0 <<< 32) >>> 32)
+                                                    ctsL.RelCl.[i] <- nodeIndex (c0 >>> 32)
+                                                    ctsL.PredPath.[i] <- c1
+                                                    w <- w + 2
+                                                    i <- i + 1
+                                                let condTot = fnCnt * COND_CACHE_STRIDE
+                                                if condTot > 0 then
+                                                    Array.blit words w fcmL.CondCache 0 condTot
+                                                    w <- w + condTot
+                                                w <- w + 1
+                                                let ceTotWords = ceCnt * COND_EDGE_CACHE_STRIDE
+                                                if ceTotWords > 0 then
+                                                    Array.blit words w ceWL 0 ceTotWords
+                                                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- ceCnt
+                                                cs.Buf <- decCb
+                                                cs.SitePremPool <- decSp
+                                                if cs.SitePremTop.Length >= 1 then cs.SitePremTop.[0] <- decSpCnt
+                                                let bL = cs.Binds
+                                                i <- 0
+                                                while i < bindCnt && i < bL.KindTag.Length do
+                                                    invariant (0 <= i && i <= bindCnt)
+                                                    decreases (bindCnt - i)
+                                                    let bo = bindOff + i * INC_CERT_BIND_STRIDE
+                                                    if bo >= 0 && bo + INC_CERT_BIND_STRIDE <= words.Length then
+                                                        bL.KindTag.[i] <- byteTag words.[bo + 0]
+                                                        bL.RelIdx.[i] <- nodeIndex words.[bo + 1]
+                                                        bL.CertIdx.[i] <- nodeIndex words.[bo + 2]
+                                                        bL.NeedId.[i] <- nodeIndex words.[bo + 3]
+                                                        bL.Site.[i] <- nodeIndex words.[bo + 4]
+                                                        bL.PremHash.[i] <- words.[bo + 5]
+                                                        bL.GoalHash.[i] <- words.[bo + 6]
+                                                        bL.PremOff.[i] <- nodeIndex words.[bo + 7]
+                                                        bL.PremLen.[i] <- nodeIndex words.[bo + 8]
+                                                    i <- i + 1
+                                                if cs.BindCnt.Length >= 1 then cs.BindCnt.[0] <- bindCnt
+                                                if cs.UnitDigest.Length >= FREEZE_DIGEST_WORDS then
+                                                    cs.UnitDigest.[0] <- words.[10]
+                                                    cs.UnitDigest.[1] <- words.[11]
+                                                    cs.UnitDigest.[2] <- words.[12]
+                                                    cs.UnitDigest.[3] <- words.[13]
+                                                if cs.FromDisk.Length >= 1 then cs.FromDisk.[0] <- 1
+                                                fnCacheHdr.[0] <- fnCnt
+                                                fnCacheHdr.[1] <- obsCnt
+                                                fnCacheHdr.[2] <- ctsCnt
+                                                fnCacheHdr.[6] <- allIfaceDigest
+                                                fnCnt
+                                    else
+                                        // Unbounded append/merge mode (rebases obs/cts/condEdge/certs/sitePrems/binds cleanly!)
+                                        let cbBoxM : CertBufSoA array = Array.create 1 cs.Buf
+                                        let certBaseM = certBufImportSliceRebased cbBoxM decCb 0 decCertCnt
+                                        cs.Buf <- cbBoxM.[0]
+                                        if certBaseM < 0 then 0
+                                        else
+                                            let spBaseM = incCacheCertStorePushSitePrems cs decSp 0 decSpCnt
+                                            let fcmM0 = fnCacheMeta.R
+                                            let curFn = if curFn0 > fcmM0.FnKey.Length then fcmM0.FnKey.Length else curFn0
+                                            let mutable existHash : int array = Array.create (ccIncHashSizeFor (curFn + fnCnt)) (-1)
+                                            let mutable ei = 0
+                                            while ei < curFn do
+                                                invariant (0 <= ei && ei <= curFn)
+                                                decreases (curFn - ei)
+                                                ccIncKeyHashInsert existHash ei fcmM0.FnKey.[ei]
+                                                ei <- ei + 1
+                                            let keysBase = CLEF_FNC6_HDR_WORDS
+                                            let metaBase = keysBase + fnCnt
+                                            let obsBase = metaBase + fnCnt * CLEF_FNC6_META_WORDS
+                                            let ctsBase = obsBase + 2 * obsCnt
+                                            let condBase = ctsBase + ctsCnt * 2
+                                            let ceBase = ceCntIdx + 1
+                                            let mutable dstFn = curFn
+                                            let mutable dstObs = fnCacheHdr.[1]
+                                            let mutable dstCts = fnCacheHdr.[2]
+                                            let mutable dstCe = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)]
+                                            if dstObs < 0 then dstObs <- 0
+                                            if dstCts < 0 then dstCts <- 0
+                                            if dstCe < 0 then dstCe <- 0
+                                            let mutable added = 0
+                                            let mutable i = 0
+                                            while i < fnCnt && i < rows.Length do
+                                                invariant (0 <= i && i <= fnCnt)
+                                                decreases (fnCnt - i)
+                                                let fcmCur = fnCacheMeta.R
+                                                let fk = words.[keysBase + i]
+                                                let dstFnLim = if dstFn < 0 then 0 elif dstFn > fcmCur.FnKey.Length then fcmCur.FnKey.Length else dstFn
+                                                let existingIdx = if fk <> 0 then ccIncKeyHashFind existHash fcmCur.FnKey dstFnLim fk else -1
+                                                let mw = metaBase + i * CLEF_FNC6_META_WORDS
+                                                let newBd = words.[mw + 1]
+                                                let shouldWrite =
+                                                    if fk = 0 then false
+                                                    elif existingIdx < 0 then true
+                                                    else overwriteOnMatch && existingIdx < fcmCur.FnKey.Length && fcmCur.BodyDigest.[existingIdx] <> newBd
+                                                if shouldWrite then
+                                                    let p0 = words.[mw + 6]
+                                                    let p1 = words.[mw + 7]
+                                                    let pB = words.[mw + 8]
+                                                    let p2 = words.[mw + 9]
+                                                    let sObsStart = (p0 <<< 32) >>> 32
+                                                    let sObCnt = p0 >>> 32
+                                                    let sCtsStart = (p1 <<< 32) >>> 32
+                                                    let sCtsCnt = p1 >>> 32
+                                                    let sBindStart = (pB <<< 32) >>> 32
+                                                    let sBindCnt = pB >>> 32
+                                                    let cSrc = condBase + i * COND_CACHE_STRIDE
+                                                    let sCeStart = words.[cSrc + 22]
+                                                    let sCeCnt = words.[cSrc + 23]
+                                                    let obsOk = sObCnt >= 0 && sObsStart >= 0 && sObsStart + sObCnt <= obsCnt && incCacheObsEnsureCap fnCacheObs dstObs (dstObs + sObCnt)
+                                                    let ctsOk = sCtsCnt >= 0 && sCtsStart >= 0 && sCtsStart + sCtsCnt <= ctsCnt && incCacheCtsEnsureCap fnCacheCts dstCts (dstCts + sCtsCnt)
+                                                    let ceOk = sCeCnt >= 0 && (sCeCnt = 0 || (sCeStart >= 0 && sCeStart + sCeCnt <= ceCnt && ccPoolEnsureCondEdgeCacheCap ccPool.CondEdgeCache dstCe (dstCe + sCeCnt)))
+                                                    let bOk = sBindCnt >= 0 && sBindStart >= 0 && sBindStart + sBindCnt <= bindCnt
+                                                    let slot = if existingIdx >= 0 then existingIdx else dstFn
+                                                    let capOk = existingIdx >= 0 || incCacheMetaEnsureCap fnCacheMeta dstFn (dstFn + 1)
+                                                    let fcmW = fnCacheMeta.R
+                                                    if capOk && slot >= 0 && slot < fcmW.FnKey.Length && obsOk && ctsOk && ceOk && bOk then
+                                                        let dstBindStart = if cs.BindCnt.Length >= 1 && cs.BindCnt.[0] >= 0 then cs.BindCnt.[0] else 0
+                                                        let mutable biM = 0
+                                                        let mutable bAppOk = true
+                                                        while biM < sBindCnt && bAppOk do
+                                                            invariant (0 <= biM && biM <= sBindCnt)
+                                                            decreases (sBindCnt - biM)
+                                                            let bo = bindOff + (sBindStart + biM) * INC_CERT_BIND_STRIDE
+                                                            if not (incCacheCertStoreAppendBind cs words.[bo + 0] words.[bo + 1] (certBaseM + words.[bo + 2]) words.[bo + 3] words.[bo + 4] words.[bo + 5] words.[bo + 6] (spBaseM + words.[bo + 7]) words.[bo + 8]) then
+                                                                bAppOk <- false
+                                                            biM <- biM + 1
+                                                        if bAppOk then
+                                                            fcmW.Inputs.[slot] <- rows.[i]
+                                                            fcmW.FnKey.[slot] <- words.[mw + 0]
+                                                            fcmW.BodyDigest.[slot] <- newBd
+                                                            fcmW.Digest0.[slot] <- words.[mw + 2]
+                                                            fcmW.Digest1.[slot] <- words.[mw + 3]
+                                                            fcmW.Digest2.[slot] <- words.[mw + 4]
+                                                            fcmW.Digest3.[slot] <- words.[mw + 5]
+                                                            fcmW.ObsStart.[slot] <- nodeIndex dstObs
+                                                            fcmW.ObCnt.[slot] <- nodeIndex sObCnt
+                                                            fcmW.CtsStart.[slot] <- nodeIndex dstCts
+                                                            fcmW.CtsCnt.[slot] <- nodeIndex sCtsCnt
+                                                            fcmW.BindStart.[slot] <- nodeIndex dstBindStart
+                                                            fcmW.BindCnt.[slot] <- nodeIndex sBindCnt
+                                                            fcmW.T4Flags.[slot] <- smallCount ((p2 <<< 32) >>> 32)
+                                                            fcmW.ExpFlags.[slot] <- smallCount (p2 >>> 32)
+                                                            if sObCnt > 0 && 2 * (dstObs + sObCnt) <= fnCacheObs.Words.Length then
+                                                                Array.blit words (obsBase + 2 * sObsStart) fnCacheObs.Words (2 * dstObs) (2 * sObCnt)
+                                                                dstObs <- dstObs + sObCnt
+                                                            let ctsW = fnCacheCts.R
+                                                            let sCtsLim = if sCtsCnt > 0 then sCtsCnt else 0
+                                                            let mutable ci = 0
+                                                            while ci < sCtsLim && dstCts >= 0 && dstCts < ctsW.Packed.Length do
+                                                                invariant (0 <= ci && ci <= sCtsLim && dstCts >= 0)
+                                                                decreases (sCtsLim - ci)
+                                                                let cw = ctsBase + (sCtsStart + ci) * 2
+                                                                if cw >= 0 && cw + 1 < words.Length then
+                                                                    let c0 = words.[cw]
+                                                                    let c1 = words.[cw + 1]
+                                                                    ctsW.Packed.[dstCts] <- phgCtUnpackI32 ((c0 <<< 32) >>> 32)
+                                                                    ctsW.RelCl.[dstCts] <- nodeIndex (c0 >>> 32)
+                                                                    ctsW.PredPath.[dstCts] <- c1
+                                                                    dstCts <- dstCts + 1
+                                                                ci <- ci + 1
+                                                            let cDst = slot * COND_CACHE_STRIDE
+                                                            Array.blit words cSrc fcmW.CondCache cDst COND_CACHE_STRIDE
+                                                            if sCeCnt > 0 && (dstCe + sCeCnt) * COND_EDGE_CACHE_STRIDE <= ccPool.CondEdgeCache.Words.Length then
+                                                                fcmW.CondCache.[cDst + 22] <- dstCe
+                                                                Array.blit words (ceBase + sCeStart * COND_EDGE_CACHE_STRIDE) ccPool.CondEdgeCache.Words (dstCe * COND_EDGE_CACHE_STRIDE) (sCeCnt * COND_EDGE_CACHE_STRIDE)
+                                                                dstCe <- dstCe + sCeCnt
+                                                            else
+                                                                fcmW.CondCache.[cDst + 22] <- 0
+                                                            if existingIdx < 0 && dstFn >= 0 then
+                                                                existHash <- ccIncKeyHashGrow existHash fcmW.FnKey (dstFn + 1) (dstFn + 1)
+                                                                ccIncKeyHashInsert existHash dstFn fk
+                                                                dstFn <- dstFn + 1
+                                                            added <- added + 1
+                                                i <- i + 1
+                                            if cs.FromDisk.Length >= 1 then cs.FromDisk.[0] <- 1
+                                            fnCacheHdr.[0] <- dstFn
+                                            fnCacheHdr.[1] <- dstObs
+                                            fnCacheHdr.[2] <- dstCts
+                                            ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- dstCe
+                                            added

@@ -741,6 +741,9 @@ let rec pkAccumLinearRec (nid: int) (scale: int) (src: int array) (tok: TokenSoA
     elif budget.[0] <= 0 || subCnt < 0 || subCnt > subParamH.Length || subCnt > subArgNode.Length || defCnt < 0 || defCnt > defHash.Length || defCnt > defNode.Length ||
          nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || meta.[0] = 0 ||
        isFloatTy ast.Ty.[nid].Idx || not (pkMagnitudeWithin scale PK_SAFE_LIM) then
+        if budget.[0] = 0 then
+            budget.[0] <- -1
+            phgRecordIncompleteStop sym.Journal PHG_INC_LINEAR_ACCUM
         meta.[0] <- 0
     elif scale = 0 then
         ()
@@ -1366,6 +1369,7 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
                         iters <- iters + 1
                     if ((step > 0 && cur <= hiV) || (step < 0 && cur >= hiV)) && allOk then
                         // Fail closed (`rule.saturation.incomplete@0239`) rather than hanging on `10^9` concrete ranges.
+                        phgRecordIncompleteStop sym.Journal PHG_INC_FORALL_UNROLL
                         okOut.[0] <- 0
                         false
                     else
@@ -1441,6 +1445,7 @@ let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (sr
             iters <- iters + 1
         if cur <= hiVal && verdict = (int ProofOutcome.Proved) then
             // Fail closed (`rule.saturation.incomplete@0239`) rather than looping 10^9 times on huge concrete ranges.
+            phgRecordIncompleteStop sym.Journal PHG_INC_FORALL_UNROLL
             (int ProofOutcome.Unsettled)
         else
             verdict

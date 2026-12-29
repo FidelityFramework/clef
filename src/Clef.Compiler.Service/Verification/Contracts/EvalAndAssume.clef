@@ -1067,12 +1067,15 @@ let ccPopulateCutSat (requireLinTouch: bool) (cs: CutSatStore) (seeds: int array
 
 let ccCutSatSolveUnsatDispatch (cs: CutSatStore) (vCnt: int) (coreMask: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) : int =
     require (cs.Hdr.Length = PK_CS_HDR_LEN && coreMask.Length >= 1 && vCnt >= 0)
+    let csBudget : int array = Array.zeroCreate 2
     let res =
         if fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 &&
            relEnv.CutSatSplit0.Hdr.Length = PK_CS_HDR_LEN && relEnv.CutSatSplit1.Hdr.Length = PK_CS_HDR_LEN then
-            pkCutSatSolveUnsatPooled cs vCnt coreMask relEnv.CutSatSplit0 relEnv.CutSatSplit1 relEnv.CutSatPool
+            pkCutSatSolveUnsatPooledBudget cs vCnt coreMask relEnv.CutSatSplit0 relEnv.CutSatSplit1 relEnv.CutSatPool csBudget
         else
             pkCutSatSolveUnsat cs vCnt coreMask
+    if res = 0 && csBudget.[1] <> 0 then
+        phgRecordIncompleteStop relEnv.Paths.Journal PHG_INC_CUTSAT
     if res = 1 && cs.Hdr.[PK_CS_HDR_HAS_NEQ_PROOF] = 0 then
         // Gate 2 (`I4.3`/`N7`): Verify every pure-`Le` CutSAT UNSAT proof fail-closed via `certVerifyBoundOne`!
         // Missing `PK_CS_HDR_UNSAT_STEP` fails closed (returns `0`, NEVER accepting an unverified CutSAT refutation!).

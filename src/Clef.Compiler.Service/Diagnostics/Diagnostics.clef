@@ -133,7 +133,8 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.NonUnitDiscarded -> "CCS0020"
     | DiagKind.MissingRecField -> "CCS0764"
     | DiagKind.DuplicateDecl -> "CCS0037"
-    | DiagKind.WrongArity | DiagKind.TypeMismatch | DiagKind.NonUnitIf -> "CCS0001"
+    | DiagKind.WrongArity | DiagKind.TypeMismatch | DiagKind.NonUnitIf | DiagKind.NotIndexable | DiagKind.BadTuple | DiagKind.NotCallable | DiagKind.Unknown -> "CCS0001"
+    | DiagKind.BadPattern -> if aux = 4040 then "CLEF4040" else "CCS0001"
     | DiagKind.ImmutBinding -> "CCS8020"
     | DiagKind.OblDiv0 | DiagKind.OblBounds | DiagKind.OblClamp | DiagKind.OblShift | DiagKind.SmtCounterex -> "CCS8350"
     | DiagKind.SigConform -> "CCS8460"
@@ -320,6 +321,177 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.ModuleNotInScope | DiagKind.ValueNotInScope -> "CLEF4050"
     | DiagKind.ScaleCycleNeedsDimension -> "CLEF3061"
     | _ -> "CCS0001"
+
+/// Gate 5 Exhaustive Total Mapping of EVERY `DiagKind` (all 222 constructors, `0..6` & `10..224`)
+/// to `(KernelVerdict, KernelReason)` with ZERO silent wildcard fall-through hiding unmapped diagnostics!
+/// Undefined integer ordinals (`7, 8, 9`, or outside `0..224`) map to `(KernelVerdict.Broken, KernelReason.Broken)`.
+/// @spec-rule: rule.standing.exactly-one@0009, rule.severity.requirement-is-error@0004
+let diagKindToKernelOutcomeWithAux (dk: DiagKind) (aux: int) : KernelVerdict * KernelReason =
+    match dk with
+    // 0: Unknown fallback error
+    | DiagKind.Unknown -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    // 1..6: Syntax / lexer errors
+    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    // 10..19: Name resolution, patterns, records, callability
+    | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.UndefBuiltin -> (KernelVerdict.Refused, KernelReason.Names)
+    | DiagKind.NotRecord | DiagKind.NotIndexable | DiagKind.BadTuple | DiagKind.NotCallable -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.BadPattern -> if aux = 4040 then (KernelVerdict.Refused, KernelReason.MatchesFull) else (KernelVerdict.Refused, KernelReason.Names)
+    // 20..22: Static safety domain obligations
+    | DiagKind.OblDiv0 | DiagKind.OblBounds | DiagKind.OblShift -> (KernelVerdict.Unknown, KernelReason.Domains)
+    // 23..24: Signatures & opaque types
+    | DiagKind.SigConform | DiagKind.OpaqueType -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    // 25..26: Contract placement & purity rules
+    | DiagKind.ContractPure | DiagKind.ContractRuntime -> (KernelVerdict.Refused, KernelReason.ClausePlaces)
+    // 27..29: Length, width, unit
+    | DiagKind.BadLength | DiagKind.WidthNamedType | DiagKind.UnitMismatch -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    // 30..31: Foreign operations
+    | DiagKind.ForeignOp | DiagKind.ForeignSubsumption -> (KernelVerdict.Refused, KernelReason.OtherOperations)
+    // 32..37: Access, grade, linearity
+    | DiagKind.AccessImmut | DiagKind.AccessWiden | DiagKind.AccessWriteOnly | DiagKind.GradeZero -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.LinearLeak | DiagKind.FracLeak -> (KernelVerdict.Refused, KernelReason.Disposal)
+    // 38: Core type mismatch
+    | DiagKind.TypeMismatch -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    // 39..47: ProofKernel verdicts, totality, measures, purity, domains, escape
+    | DiagKind.SmtCounterex -> (KernelVerdict.Unknown, KernelReason.Domains)
+    | DiagKind.ProofRefuted | DiagKind.ProofUnsettled -> (KernelVerdict.Unknown, KernelReason.Clauses)
+    | DiagKind.LemmaTotal -> (KernelVerdict.Unknown, KernelReason.ClausesEnd)
+    | DiagKind.DecreasesWf -> (KernelVerdict.Unknown, KernelReason.Measures)
+    | DiagKind.ContractImpure -> (KernelVerdict.Refused, KernelReason.ClausesPure)
+    | DiagKind.ContractUndef | DiagKind.RangeOverflow -> (KernelVerdict.Unknown, KernelReason.Domains)
+    | DiagKind.StructEscape -> (KernelVerdict.Refused, KernelReason.Disposal)
+    // 48..52: Computation expressions & no-exceptions
+    | DiagKind.CeNoOverload | DiagKind.CeCustomOpCtx | DiagKind.CeBadBuilder | DiagKind.CeAmbigOverload | DiagKind.NoExceptions -> (KernelVerdict.Refused, KernelReason.OtherOperations)
+    // 53..55: Warnings (admitted unless --warnaserror)
+    | DiagKind.MustUse | DiagKind.ExperimentalApi | DiagKind.ObsoleteApi -> (KernelVerdict.Yes, KernelReason.Ok)
+    // 56..70: Closed sets
+    | DiagKind.CsLegacyTypeTest | DiagKind.CsNotAType | DiagKind.CsEmptyMeet | DiagKind.CsCoeffectGuard | DiagKind.CsRelMustDeclare | DiagKind.CsUntouchableVar | DiagKind.CsNeedsExpected | DiagKind.CsUnreachableArm | DiagKind.CsAmbigOverlap | DiagKind.CsInvalidMember | DiagKind.CsBadScrutinee | DiagKind.CsPolyRec -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.CsNonExhaustive -> (KernelVerdict.Unknown, KernelReason.MatchesFull)
+    | DiagKind.CsLawFailed -> (KernelVerdict.Unknown, KernelReason.Clauses)
+    | DiagKind.CsResourceBudget -> (KernelVerdict.Stopped, KernelReason.OtherOperations)
+    // 71..75: Array pipe warning, match exhaustiveness, type invariants, kernel rejection
+    | DiagKind.DeprecatedArrayPipe -> (KernelVerdict.Yes, KernelReason.Ok)
+    | DiagKind.NonExhaustiveMatch -> (KernelVerdict.Unknown, KernelReason.MatchesFull)
+    | DiagKind.AmbiguousConsPat -> (KernelVerdict.Refused, KernelReason.Names)
+    | DiagKind.TypeInvInvalid -> (KernelVerdict.Refused, KernelReason.TypeInvariants)
+    | DiagKind.KernelRejected -> (KernelVerdict.Unknown, KernelReason.Clauses)
+    // 76..81: BitPacked & struct layout rules
+    | DiagKind.NonZeroInhabited | DiagKind.BitPackedFieldUnbounded | DiagKind.BitPackedWidthOverflow | DiagKind.BitPackedInvalidTarget | DiagKind.ArenaAlignmentInsufficient | DiagKind.StructLayoutInvalidArg -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    // 82..96: Warnings, attributes, arity, records, lexical & traits
+    | DiagKind.NonUnitDiscarded -> (KernelVerdict.Yes, KernelReason.Ok)
+    | DiagKind.UnknownAttr | DiagKind.ForbiddenAttr | DiagKind.DuplicateDecl -> (KernelVerdict.Refused, KernelReason.Names)
+    | DiagKind.WrongArity | DiagKind.MissingRecField | DiagKind.ImmutBinding | DiagKind.NonUnitIf | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape | DiagKind.CoreRestrictedAttr | DiagKind.RemovedAttr | DiagKind.UnknownTrait -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    // 97..102: Units of measure & scales
+    | DiagKind.MeasureSortMismatch | DiagKind.MeasureScaleDimMismatch | DiagKind.InconsistentScaleCycle | DiagKind.DisconnectedMeasureScale | DiagKind.NonIntegerMeasureConvert | DiagKind.NonRationalMeasureScale -> (KernelVerdict.Refused, KernelReason.TupleMeasures)
+    // 103..115: Geometric frames, bases, packed tensors
+    | DiagKind.FrameMismatch | DiagKind.DuplicateBasisInDecl | DiagKind.FramesNotReorientable | DiagKind.ImproperFrameReorient | DiagKind.BladeDimMismatch | DiagKind.MissingBasisMetric | DiagKind.BasisSortMismatch | DiagKind.SymmetryNotEstablished | DiagKind.UnresolvableTensorSupport | DiagKind.AsymmetricPackedMutation | DiagKind.StaticBasisCardExceeded | DiagKind.IncompatibleBasisTensorDim -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.TighterTensorSupport -> (KernelVerdict.Yes, KernelReason.Ok)
+    // 116..125: Named axes, linear inverse, externs
+    | DiagKind.AxisMismatch | DiagKind.DuplicateBareAxis | DiagKind.ImplicitBroadcastDisallowed | DiagKind.NonlinearAxisReshape | DiagKind.InvalidHardwareAxisPin | DiagKind.ImplicitLayoutCopyDisallowed | DiagKind.BareWireAxisStrideMismatch | DiagKind.LinearInverseMultiplicity | DiagKind.ReservedRuntimeExtern -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.AxisExtentProofFailed -> (KernelVerdict.Unknown, KernelReason.Domains)
+    // 126..132: Lexical, borrow, directives, arena lifetime
+    | DiagKind.LexTabChar | DiagKind.BorrowAliasingWrite | DiagKind.DirectiveNotAlone | DiagKind.CompSymbolUndeclared | DiagKind.DirectiveUnbalanced | DiagKind.InvalidNoWarn -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.ArenaUseAfterReset -> (KernelVerdict.Refused, KernelReason.Disposal)
+    // 133..150: Power measure, RQA, structs, inline, use/dispose, NoCopy, equality, accessibility, extensions
+    | DiagKind.PowerMeasureNonConst -> (KernelVerdict.Refused, KernelReason.TupleMeasures)
+    | DiagKind.OpenRequireQualified | DiagKind.RqaCaseAlone | DiagKind.AccessLeak | DiagKind.AccessNotAccessible | DiagKind.MemberClashFieldOrCase | DiagKind.MemberDuplicate -> (KernelVerdict.Refused, KernelReason.Names)
+    | DiagKind.StructCyclic -> (KernelVerdict.Refused, KernelReason.StructsFinite)
+    | DiagKind.StructWrongKind | DiagKind.InlineNonParam | DiagKind.TypeExtAbbrev | DiagKind.TypeExtFieldsNotAllowed -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.UseEscapesScope | DiagKind.UseNotDisposable | DiagKind.UseManualDispose -> (KernelVerdict.Refused, KernelReason.Disposal)
+    | DiagKind.NoCopyRequiresStruct | DiagKind.NoCopyImplicitCopy -> (KernelVerdict.Refused, KernelReason.NoCopy)
+    | DiagKind.NotComparable -> (KernelVerdict.Refused, KernelReason.OwnEquality)
+    // 151..166: Vacuity, falsifiability, duplicate fields, members, type apps, operators
+    | DiagKind.ProofVacuous -> (KernelVerdict.Refused, KernelReason.Contracts)
+    | DiagKind.ContractFalsifiable -> (KernelVerdict.Unknown, KernelReason.Clauses)
+    | DiagKind.RecFieldTwice | DiagKind.UnionFieldTwice -> (KernelVerdict.Refused, KernelReason.FieldsTwice)
+    | DiagKind.UnionNoSuchField | DiagKind.AnonUpdateUnknownSource -> (KernelVerdict.Refused, KernelReason.Names)
+    | DiagKind.MemberConstraintNotMet | DiagKind.TypeAppArgCount | DiagKind.TypeAppNoList | DiagKind.InlineRecursive | DiagKind.OpDefFirstChar | DiagKind.OpDefLanguageOp | DiagKind.OpMemberAmbiguous | DiagKind.OpMemberExcluded -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.InvalidComparisonTraitCombo | DiagKind.MissingCustomComparisonMember -> (KernelVerdict.Refused, KernelReason.OwnEquality)
+    // 167..171: Active patterns, octet, while!, yield
+    | DiagKind.ActivePatMultiPartial | DiagKind.ActivePatNotPure -> (KernelVerdict.Refused, KernelReason.ActivePatterns)
+    | DiagKind.OctetAbove127 | DiagKind.WhileBangOutsideCe -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.YieldOutsideSeq -> (KernelVerdict.Refused, KernelReason.Sequences)
+    // 172..183: Fractional/linear/real/measure semantics
+    | DiagKind.WriteOnlySplit | DiagKind.ParallelLaneViolation | DiagKind.UncancelledNegativeResidual | DiagKind.NumericalReversalUnwitnessed -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.FractionalValueDischargeUnsat -> (KernelVerdict.Unknown, KernelReason.Clauses)
+    | DiagKind.MeasureExponentZeroDenominator | DiagKind.PowerMeasureExponentNoValue -> (KernelVerdict.Refused, KernelReason.TupleMeasures)
+    | DiagKind.RealConstantNoValue -> (KernelVerdict.Refused, KernelReason.Domains)
+    | DiagKind.SuboptimalRealBoundary -> (KernelVerdict.Yes, KernelReason.Ok)
+    | DiagKind.UnobservableRealRange | DiagKind.RoundingUnavailable | DiagKind.TransferFidelityLossy -> (KernelVerdict.Unknown, KernelReason.Domains)
+    // 184..203: RPC, Prospero, DCont, ReplyToken, PAT protocols, Reactor, Duration
+    | DiagKind.RpcDeadlockCycle -> (KernelVerdict.Refused, KernelReason.StorageCircles)
+    | DiagKind.RpcUnresolvedWait -> (KernelVerdict.Yes, KernelReason.Ok)
+    | DiagKind.ProsperoHandleEscape -> (KernelVerdict.Refused, KernelReason.Disposal)
+    | DiagKind.ReactorCombineNotAssoc -> (KernelVerdict.Unknown, KernelReason.Clauses)
+    | DiagKind.DurabilityCapMissing | DiagKind.ProsperoGenWrapUnbounded | DiagKind.ProsperoOpaqueFfiNoWatchdog | DiagKind.PlatformAsyncPostQuiesce | DiagKind.ProsperoStaleIncarnation | DiagKind.ProsperoDataPlaneContention | DiagKind.DContVcState | DiagKind.DContVcOne | DiagKind.DContVcMulti | DiagKind.DContVcAbortDrop | DiagKind.ReplyTokenUnconsumed | DiagKind.ReplyTokenDoubleUse | DiagKind.PatUnboundedStar | DiagKind.PatMultisetViolation | DiagKind.PatDuplicateTag | DiagKind.DurationNotPositive -> (KernelVerdict.Refused, KernelReason.OtherOperations)
+    // 204..224: Enums, entry points, measures, uncovered cases, ABI ranges, scope, keywords, clamps, suffixes
+    | DiagKind.EnumConstantTwice -> (KernelVerdict.Refused, KernelReason.FieldsTwice)
+    | DiagKind.EnumConstantValue | DiagKind.InvalidEntryPoint | DiagKind.ReservedKeyword | DiagKind.ModuleAssignmentType | DiagKind.ModuleAssignmentImmutable | DiagKind.EntryModeConflict | DiagKind.LiteralNotConstant | DiagKind.NumericSuffix -> (KernelVerdict.Refused, KernelReason.TypeRules)
+    | DiagKind.EnumConstantUndefined | DiagKind.ModuleNotInScope | DiagKind.ValueNotInScope -> (KernelVerdict.Refused, KernelReason.Names)
+    | DiagKind.CyclicMeasureAbbreviation | DiagKind.MeasureNotInScope | DiagKind.ScaleCycleNeedsDimension -> (KernelVerdict.Refused, KernelReason.TupleMeasures)
+    | DiagKind.UncoveredUnionCase | DiagKind.UncoveredEnumCase -> (KernelVerdict.Unknown, KernelReason.MatchesFull)
+    | DiagKind.AbiRangeOverflow | DiagKind.AbiRangeUnbounded | DiagKind.OblClamp -> (KernelVerdict.Unknown, KernelReason.Domains)
+    | DiagKind.CeStatementOutside -> (KernelVerdict.Refused, KernelReason.OtherOperations)
+    // Only unreachable for valid `DiagKind`; invalid raw ordinals outside the 222 defined constructors return Broken.
+    | _ -> (KernelVerdict.Broken, KernelReason.Broken)
+
+let diagKindToKernelOutcome (dk: DiagKind) : KernelVerdict * KernelReason =
+    diagKindToKernelOutcomeWithAux dk 0
+
+/// Resolve the authoritative `(KernelVerdict, KernelReason)` for a compilation state using
+/// `diagKindToKernelOutcomeWithAux` refined with live PHG failed contract / violated obligation evidence.
+/// Shared single source of truth between `Dossier.clef` and `CompilationOrchestrator.clef`.
+let diagResolveKernelOutcome (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : KernelVerdict * KernelReason =
+    require (phgHdr.Length >= 32)
+    let errCnt = if st.Length >= 64 then st.[stSlotIdx StateSlot.ErrCnt] else 0
+    let ctErr = if st.Length >= 64 then st.[stSlotIdx StateSlot.ContractErr] else 0
+    let satCnt = phgHdr.[phgHdrSlot PhgHdrSlot.SatCnt]
+    let obViol = phgHdr.[phgHdrSlot PhgHdrSlot.ObViolated]
+    let dCnt = if st.Length >= 64 then st.[stSlotIdx StateSlot.DiagCnt] else 0
+    // Find first non-warning recorded diagnostic (if any)
+    let mutable firstKind = 0
+    let mutable firstAux = 0
+    let mutable di = 0
+    while di < dCnt && di < sym.Ext.Diag.CodeId.Length && firstKind = 0 do
+        let dkRaw = sym.Ext.Diag.CodeId.[di] &&& 255
+        if dkRaw <> 0 && not (diagIsWarning dkRaw) then
+            firstKind <- dkRaw
+            firstAux <- if di < sym.Ext.Diag.Aux.Length then sym.Ext.Diag.Aux.[di] else 0
+        di <- di + 1
+    // Scan first failed contract & first violated obligation from PHG
+    let mutable ctFailKind = -1
+    let mutable ctFailDis = -1
+    let ctCntE = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
+    let mutable cei = 0
+    while cei < ctCntE && cei < phgCts.Rows.Packed.Length && ctFailDis < 0 do
+        let dsE = phgContractDischarge phgCts cei
+        if dsE = int ContractDischarge.Vacuous || dsE = int ContractDischarge.Refuted || dsE = int ContractDischarge.Falsifiable || dsE = int ContractDischarge.Unsettled then
+            ctFailDis <- dsE
+            ctFailKind <- phgContractKind phgCts cei
+        cei <- cei + 1
+    let mutable obViolKind = -1
+    let obCntE = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+    let mutable oei = 0
+    while oei < obCntE && oei < phgObs.Status.Length && oei < phgObs.Kind.Length && obViolKind < 0 do
+        if phgObs.Status.[oei] = ObligationStatus.Violated then
+            obViolKind <- int phgObs.Kind.[oei]
+        oei <- oei + 1
+    if errCnt = 0 && ctErr = 0 && satCnt = 0 && obViol = 0 && ctFailDis < 0 && obViolKind < 0 then
+        (KernelVerdict.Yes, KernelReason.Ok)
+    elif firstKind = int DiagKind.ProofRefuted || firstKind = int DiagKind.ProofUnsettled || firstKind = int DiagKind.ContractFalsifiable || (firstKind = 0 && ctFailDis >= 0) then
+        if ctFailDis = int ContractDischarge.Vacuous then (KernelVerdict.Refused, KernelReason.Contracts)
+        elif ctFailKind = int ContractKind.Decreases then (KernelVerdict.Unknown, KernelReason.Measures)
+        elif ctFailKind = int ContractKind.Require then (KernelVerdict.Unknown, KernelReason.Calls)
+        elif ctFailKind = int ContractKind.Check then (KernelVerdict.Refused, KernelReason.Clauses)
+        else (KernelVerdict.Unknown, KernelReason.Clauses)
+    elif firstKind = 0 && obViolKind >= 0 then
+        if obViolKind = int ObligationKind.MatchExhaustive then (KernelVerdict.Unknown, KernelReason.MatchesFull)
+        else (KernelVerdict.Unknown, KernelReason.Domains)
+    elif firstKind <> 0 then
+        diagKindToKernelOutcomeWithAux (toDiagKind firstKind) firstAux
+    elif satCnt > 0 then
+        (KernelVerdict.Stopped, KernelReason.OtherOperations)
+    else
+        (KernelVerdict.Refused, KernelReason.TypeRules)
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with

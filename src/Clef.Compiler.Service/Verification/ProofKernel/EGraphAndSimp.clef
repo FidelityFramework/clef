@@ -3060,7 +3060,11 @@ let rec egMatchPatBudget (patN: int) (eNode: int) (eg: RelEnvStore) (src: int ar
     let _sConst = sym.Core.Const
     let egCore = eg.EgCore
     let egU = eg.EgU
-    if patN < 0 || eNode < 0 || depth = ast.Kind.Length || budget.[0] <= 0 then false
+    if patN < 0 || eNode < 0 || depth = ast.Kind.Length || budget.[0] <= 0 then
+        if budget.[0] = 0 then
+            budget.[0] <- -1
+            phgRecordIncompleteStop sym.Journal PHG_INC_EGRAPH_SIMP
+        false
     else
         budget.[0] <- budget.[0] - 1
         let cntE = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]

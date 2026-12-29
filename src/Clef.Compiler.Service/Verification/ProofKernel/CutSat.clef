@@ -1472,14 +1472,19 @@ let rec pkCutSatSolveDepthPooled (level: int) (cs: CutSatStore) (numVars: int) (
     require (cs.Hdr.Length = PK_CS_HDR_LEN && numVars >= 0 && outCoreMask.Length >= 1 && splitDepth >= 0 && budget.Length >= 1)
     ensure fun r -> r = 0 || r = 1
     decreases splitDepth
-    if budget.[0] <= 0 then 0
+    if budget.[0] <= 0 then
+        if budget.Length >= 2 then budget.[1] <- 1
+        0
     else
     budget.[0] <- budget.[0] - 1
     let model = pkCutSatZeroModel cs
     let finished : int array = Array.zeroCreate 1
     let r0 = if model then 0 else pkCutSatSolveCore cs numVars outCoreMask finished
     if r0 = 1 then 1
-    elif model || finished.[0] <> 0 || splitDepth = 0 || cs.Hdr.[PK_CS_HDR_NNEQ] <= 0 || budget.[0] <= 0 then 0
+    elif model || finished.[0] <> 0 || splitDepth = 0 || cs.Hdr.[PK_CS_HDR_NNEQ] <= 0 || budget.[0] <= 0 then
+        if budget.[0] <= 0 && cs.Hdr.[PK_CS_HDR_NNEQ] > 0 && splitDepth > 0 && not model && finished.[0] = 0 && budget.Length >= 2 then
+            budget.[1] <- 1
+        0
     else
         let nNeq = cs.Hdr.[PK_CS_HDR_NNEQ]
         let mutable splitIdx = -1
@@ -1531,12 +1536,19 @@ let rec pkCutSatSolveDepthPooled (level: int) (cs: CutSatStore) (numVars: int) (
                                     1
                     if result = 1 then 1 else 0
 
+let pkCutSatSolveUnsatPooledBudget (cs: CutSatStore) (numVars: int) (outCoreMask: int array) (split0: CutSatStore) (split1: CutSatStore) (pool: CutSatSplitPool) (budget: int array) : int =
+    require (cs.Hdr.Length = PK_CS_HDR_LEN && numVars >= 0 && outCoreMask.Length >= 1 && budget.Length >= 2)
+    ensure fun r -> r = 0 || r = 1
+    let rows = max 0 cs.Hdr.[PK_CS_HDR_NNEQ]
+    budget.[0] <- 256
+    budget.[1] <- 0
+    pkCutSatSolveDepthPooled 0 cs numVars outCoreMask rows split0 split1 pool budget
+
 let pkCutSatSolveUnsatPooled (cs: CutSatStore) (numVars: int) (outCoreMask: int array) (split0: CutSatStore) (split1: CutSatStore) (pool: CutSatSplitPool) : int =
     require (cs.Hdr.Length = PK_CS_HDR_LEN && numVars >= 0 && outCoreMask.Length >= 1)
     ensure fun r -> r = 0 || r = 1
-    let rows = max 0 cs.Hdr.[PK_CS_HDR_NNEQ]
-    let budget : int array = Array.create 1 256
-    pkCutSatSolveDepthPooled 0 cs numVars outCoreMask rows split0 split1 pool budget
+    let budget : int array = Array.zeroCreate 2
+    pkCutSatSolveUnsatPooledBudget cs numVars outCoreMask split0 split1 pool budget
 
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.standing.exactly-one@0009
 let pkCutSatSolveUnsat (cs: CutSatStore) (numVars: int) (outCoreMask: int array) : int =

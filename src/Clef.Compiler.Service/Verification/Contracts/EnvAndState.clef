@@ -46,10 +46,10 @@ let literal CC_POOL_IF_STRIDE = 1184
 let literal COND_EDGE_INIT = 8192
 let literal COND_EDGE_STRIDE = 4
 let literal COND_CACHE_STRIDE = 24
-let literal COND_EDGE_CACHE_CAP = 8192
+let literal COND_EDGE_CACHE_INIT = 256
 let literal COND_EDGE_CACHE_STRIDE = 3
 let literal CC_OWNER_STACK_CAP = 32
-let literal CC_POOL_LEN = 270908
+let literal CC_POOL_LEN = 246332
 // VM-backed (`VmSoaTable`) variable-size regions of `CcPoolStore`: frame-offset stack, If-join table, frame snapshot slab.
 let literal CC_FRAME_WARM = 512
 let literal CC_IF_WARM_FRAMES = 512
@@ -319,12 +319,11 @@ type CcPoolRegion =
     | CondObLink = 147988
     | CondEdges = 213524
     | CondEdgeCacheCnt = 246292
-    | CondEdgeCache = 246296
-    | OwnerStackCnt = 270872
-    | SuppressInvTy = 270873
-    | SplitSite = 270874
-    | SplitPath = 270875
-    | OwnerStackBase = 270876
+    | OwnerStackCnt = 246296
+    | SuppressInvTy = 246297
+    | SplitSite = 246298
+    | SplitPath = 246299
+    | OwnerStackBase = 246300
 
 let ccPoolSlot (r: CcPoolRegion) : int =
     require (int r >= 0 && int r < CC_POOL_LEN)
@@ -352,8 +351,7 @@ prove cc_pool_cond_layout_slots =
         && int CcPoolRegion.CondPrems + COND_FN_INIT * COND_PREM_PER_FN * COND_PREM_STRIDE = int CcPoolRegion.CondObLink
         && int CcPoolRegion.CondObLink + COND_OB_INIT = int CcPoolRegion.CondEdges
         && int CcPoolRegion.CondEdges + COND_EDGE_INIT * COND_EDGE_STRIDE = int CcPoolRegion.CondEdgeCacheCnt
-        && int CcPoolRegion.CondEdgeCacheCnt + 4 = int CcPoolRegion.CondEdgeCache
-        && int CcPoolRegion.CondEdgeCache + COND_EDGE_CACHE_CAP * COND_EDGE_CACHE_STRIDE = int CcPoolRegion.OwnerStackCnt
+        && int CcPoolRegion.CondEdgeCacheCnt + 4 = int CcPoolRegion.OwnerStackCnt
         && int CcPoolRegion.OwnerStackCnt + 4 = int CcPoolRegion.OwnerStackBase
         && int CcPoolRegion.OwnerStackBase + CC_OWNER_STACK_CAP <= CC_POOL_LEN
     )
@@ -784,12 +782,37 @@ let ccCreateThmFrontier (slots: int) : ThmFrontier =
 /// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.identity@0239
 type ThmStore = { mutable Pages: PhgTheoremSoA array }
 
+/// Unbounded demand-grown conditional-edge cache buffer (`rule.saturation.unbounded@0239`).
+type CondEdgeCacheBuf = { mutable Words: int array }
+
+let condEdgeCacheCreate (initEdges: int) : CondEdgeCacheBuf =
+    let cap = if initEdges >= 16 then initEdges else COND_EDGE_CACHE_INIT
+    { Words = Array.zeroCreate (cap * COND_EDGE_CACHE_STRIDE) }
+
+let ccPoolEnsureCondEdgeCacheCap (buf: CondEdgeCacheBuf) (liveEdges: int) (needEdges: int) : bool =
+    if needEdges <= 0 then true
+    elif needEdges > 10000000 then false
+    else
+        let needW = needEdges * COND_EDGE_CACHE_STRIDE
+        if needW <= buf.Words.Length then true
+        else
+            let curW = buf.Words.Length
+            let dblW = if curW >= COND_EDGE_CACHE_STRIDE && curW <= 15000000 then curW * 2 else needW
+            let newW = if dblW >= needW then dblW else needW
+            let dst : int array = Array.zeroCreate newW
+            let keepW0 = if liveEdges <= 0 then 0 else liveEdges * COND_EDGE_CACHE_STRIDE
+            let keepW = if keepW0 <= curW && keepW0 <= newW then keepW0 elif curW <= newW then curW else newW
+            if keepW > 0 then Array.blit buf.Words 0 dst 0 keepW
+            buf.Words <- dst
+            needW <= buf.Words.Length
+
 type CcPoolStore : struct =
     { Raw: int array
       Thm: ThmStore
       Rw: EgRewriteIndex array
       Auto: AutoLemmaSoA array
       Conditions: CondIndex array
+      CondEdgeCache: CondEdgeCacheBuf
       OwnerTbl: VmSoaTable
       Owners: View<int>
       FrameTbl: VmSoaTable
@@ -820,6 +843,7 @@ let ccPoolStoreCreate () : CcPoolStore =
       Rw = Array.create 1 { Head = (ccRwSoaOfPool raw).Head; Keys = Array.create EG_RW_CAP { Hashes = Array.zeroCreate 0 } }
       Auto = Array.create 1 (ccAutoSoaOfPool raw)
       Conditions = Array.create 1 { Meta = ccCondFnMetaSoaOfPool raw; Rows = Array.create COND_FN_INIT (ccCondPremSoaOfPool raw); Edges = ccCondEdgeSoaOfPool raw; Links = Array.zeroCreate COND_OB_INIT }
+      CondEdgeCache = condEdgeCacheCreate COND_EDGE_CACHE_INIT
       FrameTbl = frameTbl
       OwnerTbl = ownerTbl
       Owners = ccVmSoleCol ownerTbl VM_VSPACE_STD
@@ -1029,27 +1053,48 @@ let rlTrackSoaCreate (slots: int) : ReqLetTrackSoA =
     }
 
 let literal CC_INC_FN_INIT = 1024
+let literal CC_INC_OBS_INIT = 4096
+let literal CC_INC_CTS_INIT = 2048
+let literal INC_CERT_BIND_STRIDE = 9
 
-/// Immutable SoA column slab with verified uniform column lengths (`rule.saturation.unbounded@0239`).
-type IncCacheMetaRows = {
-    Inputs     : PhgProofInput array
-    FnKey      : int array
-    BodyDigest : int array
-    ObsStart   : NodeIndex array
-    ObCnt      : NodeIndex array
-    CtsStart   : NodeIndex array
-    CtsCnt     : NodeIndex array
-    T4Flags    : SmallCount array
-    ExpFlags   : SmallCount array
-    CondCache  : int array
-}
-    invariant (Inputs.Length = FnKey.Length && BodyDigest.Length = FnKey.Length && ObsStart.Length = FnKey.Length && ObCnt.Length = FnKey.Length && CtsStart.Length = FnKey.Length && CtsCnt.Length = FnKey.Length && T4Flags.Length = FnKey.Length && ExpFlags.Length = FnKey.Length && CondCache.Length = FnKey.Length * COND_CACHE_STRIDE)
+/// Per-entry bound certificate bindings stored in `IncCacheCertStore` for trusted `.fnproof` disk replay (`certVerifyBoundOne`).
+type IncCacheBindRows =
+    { KindTag  : ByteTag array
+      RelIdx   : NodeIndex array
+      CertIdx  : NodeIndex array
+      NeedId   : NodeIndex array
+      Site     : NodeIndex array
+      PremHash : int array
+      GoalHash : int array
+      PremOff  : NodeIndex array
+      PremLen  : NodeIndex array }
+    invariant (RelIdx.Length = KindTag.Length && CertIdx.Length = KindTag.Length && NeedId.Length = KindTag.Length && Site.Length = KindTag.Length && PremHash.Length = KindTag.Length && GoalHash.Length = KindTag.Length && PremOff.Length = KindTag.Length && PremLen.Length = KindTag.Length)
 
-/// Unbounded demand-grown per-function incremental proof summary metadata + conditional cache (`rule.saturation.unbounded@0239`).
-type IncCacheMetaSoA = {
-    ImportSeq : int array
-    mutable R : IncCacheMetaRows
-}
+/// Unbounded demand-grown cached certificate & site-premise store attached to `IncCacheMetaSoA`.
+type IncCacheCertStore =
+    { mutable Buf          : CertBufSoA
+      mutable SitePremPool : int array
+      SitePremTop          : int array
+      mutable Binds        : IncCacheBindRows
+      BindCnt              : int array
+      UnitDigest           : int array
+      FromDisk             : int array }
+
+let incGrowByteTag (src: ByteTag array) (keep: int) (newCap: int) : ByteTag array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : ByteTag array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
+
+let incGrowCtPacked (src: PhgCtPacked array) (keep: int) (newCap: int) : PhgCtPacked array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : PhgCtPacked array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
 
 let incGrowInt (src: int array) (keep: int) (newCap: int) : int array =
     require (newCap >= 1)
@@ -1088,6 +1133,131 @@ let incGrowInputs (src: PhgProofInput array) (keep: int) (newCap: int) : PhgProo
         i <- i + 1
     dst
 
+let incCacheBindRowsCreate (cap: int) : IncCacheBindRows =
+    let n = if cap >= 16 then cap else 16
+    { KindTag = Array.zeroCreate n
+      RelIdx = Array.zeroCreate n
+      CertIdx = Array.create n (nodeIndex (-1))
+      NeedId = Array.create n (nodeIndex (-1))
+      Site = Array.zeroCreate n
+      PremHash = Array.zeroCreate n
+      GoalHash = Array.zeroCreate n
+      PremOff = Array.zeroCreate n
+      PremLen = Array.zeroCreate n }
+
+let incCacheCertStoreCreate () : IncCacheCertStore =
+    { Buf = certBufCreate 64 512 512 128
+      SitePremPool = Array.zeroCreate 256
+      SitePremTop = Array.zeroCreate 1
+      Binds = incCacheBindRowsCreate 64
+      BindCnt = Array.zeroCreate 1
+      UnitDigest = Array.zeroCreate FREEZE_DIGEST_WORDS
+      FromDisk = Array.zeroCreate 1 }
+
+let incCacheCertStoreReset (cs: IncCacheCertStore) : unit =
+    certBufReset cs.Buf
+    if cs.SitePremTop.Length >= 1 then cs.SitePremTop.[0] <- 0
+    if cs.BindCnt.Length >= 1 then cs.BindCnt.[0] <- 0
+    if cs.FromDisk.Length >= 1 then cs.FromDisk.[0] <- 0
+
+let incCacheCertStoreEnsureBindCap (cs: IncCacheCertStore) (need: int) : bool =
+    if need <= 0 then true
+    elif need > 10000000 then false
+    elif need <= cs.Binds.KindTag.Length then true
+    else
+        let cur = cs.Binds.KindTag.Length
+        let dbl = if cur >= 16 && cur <= 5000000 then cur * 2 else need
+        let nc = if dbl >= need then dbl else need
+        let live = if cs.BindCnt.Length >= 1 && cs.BindCnt.[0] >= 0 then cs.BindCnt.[0] else 0
+        let b = cs.Binds
+        let nKt = incGrowByteTag b.KindTag live nc
+        let nRi = incGrowNodeIdx b.RelIdx live nc
+        let nCi = incGrowNodeIdx b.CertIdx live nc
+        let nNi = incGrowNodeIdx b.NeedId live nc
+        let nSi = incGrowNodeIdx b.Site live nc
+        let nPh = incGrowInt b.PremHash live nc
+        let nGh = incGrowInt b.GoalHash live nc
+        let nPo = incGrowNodeIdx b.PremOff live nc
+        let nPl = incGrowNodeIdx b.PremLen live nc
+        cs.Binds <-
+            { KindTag = nKt
+              RelIdx = nRi
+              CertIdx = nCi
+              NeedId = nNi
+              Site = nSi
+              PremHash = nPh
+              GoalHash = nGh
+              PremOff = nPo
+              PremLen = nPl }
+        need <= cs.Binds.KindTag.Length
+
+let incCacheCertStorePushSitePrems (cs: IncCacheCertStore) (srcPrems: int array) (srcOff: int) (srcLen: int) : int =
+    if srcLen <= 0 || srcOff < 0 || srcOff + srcLen > srcPrems.Length then 0
+    else
+        let top = if cs.SitePremTop.Length >= 1 && cs.SitePremTop.[0] >= 0 then cs.SitePremTop.[0] else 0
+        let need = top + srcLen
+        if need > cs.SitePremPool.Length then
+            let cur = cs.SitePremPool.Length
+            let dbl = if cur >= 64 && cur <= 50000000 then cur * 2 else need
+            let nc = if dbl >= need then dbl else need
+            cs.SitePremPool <- incGrowInt cs.SitePremPool top nc
+        if top + srcLen <= cs.SitePremPool.Length then
+            Array.blit srcPrems srcOff cs.SitePremPool top srcLen
+            if cs.SitePremTop.Length >= 1 then cs.SitePremTop.[0] <- top + srcLen
+            top
+        else 0
+
+let incCacheCertStoreAppendBind (cs: IncCacheCertStore) (kindTag: int) (relIdx: int) (certIdx: int) (needId: int) (site: int)
+                                (premHash: int) (goalHash: int) (premOff: int) (premLen: int) : bool =
+    if cs.BindCnt.Length < 1 || kindTag < 0 || kindTag > 255 then false
+    else
+        let idx = cs.BindCnt.[0]
+        if idx < 0 || not (incCacheCertStoreEnsureBindCap cs (idx + 1)) then false
+        else
+            let b = cs.Binds
+            if idx < b.KindTag.Length then
+                b.KindTag.[idx] <- byteTag kindTag
+                b.RelIdx.[idx] <- nodeIndex relIdx
+                b.CertIdx.[idx] <- nodeIndex certIdx
+                b.NeedId.[idx] <- nodeIndex needId
+                b.Site.[idx] <- nodeIndex site
+                b.PremHash.[idx] <- premHash
+                b.GoalHash.[idx] <- goalHash
+                b.PremOff.[idx] <- nodeIndex premOff
+                b.PremLen.[idx] <- nodeIndex premLen
+                cs.BindCnt.[0] <- idx + 1
+                true
+            else false
+
+/// Immutable SoA column slab with verified uniform column lengths (`rule.saturation.unbounded@0239`).
+/// Keyed on full 256-bit cryptographic digests (`Digest0..3`); 64-bit `FnKey` is strictly an untrusted lookup index.
+type IncCacheMetaRows = {
+    Inputs     : PhgProofInput array
+    FnKey      : int array
+    BodyDigest : int array
+    Digest0    : int array
+    Digest1    : int array
+    Digest2    : int array
+    Digest3    : int array
+    ObsStart   : NodeIndex array
+    ObCnt      : NodeIndex array
+    CtsStart   : NodeIndex array
+    CtsCnt     : NodeIndex array
+    BindStart  : NodeIndex array
+    BindCnt    : NodeIndex array
+    T4Flags    : SmallCount array
+    ExpFlags   : SmallCount array
+    CondCache  : int array
+}
+    invariant (Inputs.Length = FnKey.Length && BodyDigest.Length = FnKey.Length && Digest0.Length = FnKey.Length && Digest1.Length = FnKey.Length && Digest2.Length = FnKey.Length && Digest3.Length = FnKey.Length && ObsStart.Length = FnKey.Length && ObCnt.Length = FnKey.Length && CtsStart.Length = FnKey.Length && CtsCnt.Length = FnKey.Length && BindStart.Length = FnKey.Length && BindCnt.Length = FnKey.Length && T4Flags.Length = FnKey.Length && ExpFlags.Length = FnKey.Length && CondCache.Length = FnKey.Length * COND_CACHE_STRIDE)
+
+/// Unbounded demand-grown per-function incremental proof summary metadata + conditional cache + bound certs (`rule.saturation.unbounded@0239`).
+type IncCacheMetaSoA = {
+    ImportSeq : int array
+    mutable R : IncCacheMetaRows
+    Certs     : IncCacheCertStore
+}
+
 let incCacheMetaEnsureCap (m: IncCacheMetaSoA) (live: int) (need: int) : bool =
     let r = m.R
     if need < 1 || need > 10000000 then need = 0
@@ -1100,10 +1270,16 @@ let incCacheMetaEnsureCap (m: IncCacheMetaSoA) (live: int) (need: int) : bool =
         let nInputs = incGrowInputs r.Inputs k nc
         let nFnKey = incGrowInt r.FnKey k nc
         let nBodyDigest = incGrowInt r.BodyDigest k nc
+        let nD0 = incGrowInt r.Digest0 k nc
+        let nD1 = incGrowInt r.Digest1 k nc
+        let nD2 = incGrowInt r.Digest2 k nc
+        let nD3 = incGrowInt r.Digest3 k nc
         let nObsStart = incGrowNodeIdx r.ObsStart k nc
         let nObCnt = incGrowNodeIdx r.ObCnt k nc
         let nCtsStart = incGrowNodeIdx r.CtsStart k nc
         let nCtsCnt = incGrowNodeIdx r.CtsCnt k nc
+        let nBindStart = incGrowNodeIdx r.BindStart k nc
+        let nBindCnt = incGrowNodeIdx r.BindCnt k nc
         let nT4Flags = incGrowSmallCnt r.T4Flags k nc
         let nExpFlags = incGrowSmallCnt r.ExpFlags k nc
         let nCondCache = incGrowInt r.CondCache (k * COND_CACHE_STRIDE) (nc * COND_CACHE_STRIDE)
@@ -1111,10 +1287,16 @@ let incCacheMetaEnsureCap (m: IncCacheMetaSoA) (live: int) (need: int) : bool =
             { Inputs = nInputs
               FnKey = nFnKey
               BodyDigest = nBodyDigest
+              Digest0 = nD0
+              Digest1 = nD1
+              Digest2 = nD2
+              Digest3 = nD3
               ObsStart = nObsStart
               ObCnt = nObCnt
               CtsStart = nCtsStart
               CtsCnt = nCtsCnt
+              BindStart = nBindStart
+              BindCnt = nBindCnt
               T4Flags = nT4Flags
               ExpFlags = nExpFlags
               CondCache = nCondCache }
@@ -1130,10 +1312,16 @@ let incCacheMetaSoaCreateWithCap (fnCap: int) : IncCacheMetaSoA =
     let nInputs = incGrowInputs emptyIn 0 n
     let nFnKey = incGrowInt emptyInt 0 n
     let nBodyDigest = incGrowInt emptyInt 0 n
+    let nD0 = incGrowInt emptyInt 0 n
+    let nD1 = incGrowInt emptyInt 0 n
+    let nD2 = incGrowInt emptyInt 0 n
+    let nD3 = incGrowInt emptyInt 0 n
     let nObsStart = incGrowNodeIdx emptyNi 0 n
     let nObCnt = incGrowNodeIdx emptyNi 0 n
     let nCtsStart = incGrowNodeIdx emptyNi 0 n
     let nCtsCnt = incGrowNodeIdx emptyNi 0 n
+    let nBindStart = incGrowNodeIdx emptyNi 0 n
+    let nBindCnt = incGrowNodeIdx emptyNi 0 n
     let nT4Flags = incGrowSmallCnt emptySc 0 n
     let nExpFlags = incGrowSmallCnt emptySc 0 n
     let nCondCache = incGrowInt emptyInt 0 (n * COND_CACHE_STRIDE)
@@ -1141,41 +1329,88 @@ let incCacheMetaSoaCreateWithCap (fnCap: int) : IncCacheMetaSoA =
         { Inputs = nInputs
           FnKey = nFnKey
           BodyDigest = nBodyDigest
+          Digest0 = nD0
+          Digest1 = nD1
+          Digest2 = nD2
+          Digest3 = nD3
           ObsStart = nObsStart
           ObCnt = nObCnt
           CtsStart = nCtsStart
           CtsCnt = nCtsCnt
+          BindStart = nBindStart
+          BindCnt = nBindCnt
           T4Flags = nT4Flags
           ExpFlags = nExpFlags
           CondCache = nCondCache }
     { ImportSeq = seqNo
-      R = rows }
+      R = rows
+      Certs = incCacheCertStoreCreate () }
 
 let incCacheMetaSoaCreate () : IncCacheMetaSoA =
     incCacheMetaSoaCreateWithCap CC_INC_FN_INIT
 
-type IncCacheCtsSoA : struct(alignment = CacheLine) = {
-    Packed : View<PhgCtPacked>
-    RelCl  : View<NodeIndex>
-    PredPath: View<int>
+/// Unbounded demand-grown cached-obligation buffer (2 words per cached obligation; `rule.saturation.unbounded@0239`).
+type IncCacheObsBuf = { mutable Words: int array }
+
+let incCacheObsBufCreateWithCap (obsCap: int) : IncCacheObsBuf =
+    let n = if obsCap >= 64 then obsCap else CC_INC_OBS_INIT
+    { Words = Array.zeroCreate (2 * n) }
+
+let incCacheObsBufCreate () : IncCacheObsBuf =
+    incCacheObsBufCreateWithCap CC_INC_OBS_INIT
+
+let incCacheObsEnsureCap (buf: IncCacheObsBuf) (liveObs: int) (needObs: int) : bool =
+    if needObs <= 0 then true
+    elif needObs > 50000000 then false
+    else
+        let needW = 2 * needObs
+        if needW <= buf.Words.Length then true
+        else
+            let curW = buf.Words.Length
+            let dblW = if curW >= 64 && curW <= 50000000 then curW * 2 else needW
+            let newW = if dblW >= needW then dblW else needW
+            let keepW = if liveObs <= 0 then 0 else 2 * liveObs
+            buf.Words <- incGrowInt buf.Words keepW newW
+            needW <= buf.Words.Length
+
+/// Unbounded demand-grown cached-constraint SoA (`rule.saturation.unbounded@0239`).
+type IncCacheCtsRows = {
+    Packed  : PhgCtPacked array
+    RelCl   : NodeIndex array
+    PredPath: int array
 } invariant (
-    RelCl.Length = Packed.Length && PredPath.Length = Packed.Length &&
-    View.disjoint Packed RelCl && View.disjoint Packed PredPath && View.disjoint RelCl PredPath
+    RelCl.Length = Packed.Length && PredPath.Length = Packed.Length
 )
 
-/// Cached-constraint SoA with `ctsCap` rows per column (callers bound every slot by `Packed.Length`).
-let literal INC_CTS_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 2 - 8
+type IncCacheCtsSoA = {
+    mutable R : IncCacheCtsRows
+}
 
 let incCacheCtsSoaCreateWithCap (ctsCap: int) : IncCacheCtsSoA =
-    require (ctsCap >= 1 && ctsCap <= INC_CTS_MAX_ROWS)
-    let ar = Arena.create ((ctsCap + 8) * 2 + 32)
-    let c0 : View<PhgCtPacked> = Arena.alloc ar ctsCap
-    let c1 : View<NodeIndex> = Arena.alloc ar ctsCap
-    let c2 : View<int> = Arena.alloc ar ctsCap
-    { Packed = c0; RelCl = c1; PredPath = c2 }
+    let n = if ctsCap >= 64 then ctsCap else CC_INC_CTS_INIT
+    { R = { Packed = Array.zeroCreate n; RelCl = Array.zeroCreate n; PredPath = Array.zeroCreate n } }
 
 let incCacheCtsSoaCreate () : IncCacheCtsSoA =
-    incCacheCtsSoaCreateWithCap CC_INC_CTS_CAP
+    incCacheCtsSoaCreateWithCap CC_INC_CTS_INIT
+
+let incCacheCtsEnsureCap (cts: IncCacheCtsSoA) (liveCts: int) (needCts: int) : bool =
+    if needCts <= 0 then true
+    elif needCts > 50000000 then false
+    elif needCts <= cts.R.Packed.Length then true
+    else
+        let cur = cts.R.Packed.Length
+        let dbl = if cur >= 64 && cur <= 25000000 then cur * 2 else needCts
+        let nc = if dbl >= needCts then dbl else needCts
+        let k = if liveCts <= 0 then 0 else liveCts
+        let r = cts.R
+        let nPk = incGrowCtPacked r.Packed k nc
+        let nRc = incGrowNodeIdx r.RelCl k nc
+        let nPp = incGrowInt r.PredPath k nc
+        cts.R <-
+            { Packed = nPk
+              RelCl = nRc
+              PredPath = nPp }
+        needCts <= cts.R.Packed.Length
 
 /// Bounds-checked 4-wide SIMD copy `src.[srcOff ..] -> dst.[dstOff ..]`; out-of-range is a no-op.
 let ccBlitArrToView (src: int array) (srcOff: int) (dst: View<int>) (dstOff: int) (cnt: int) : unit =

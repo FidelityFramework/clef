@@ -1010,7 +1010,11 @@ let ccSynthForLoopInvariants (forIdxH: int) (elementH: int) (stride: int) (loN: 
 let rec ccVerifyWhileInvPathSplit (predN: int) (stmts: int array) (sIdx: int) (sEnd: int) (loopLetList: int array) (loopLetCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (budget: int array) : bool =
     require (0 <= sIdx && sIdx <= sEnd && sEnd <= stmts.Length && 0 <= loopLetCnt && loopLetCnt <= loopLetList.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN && budget.Length >= 1)
     decreases (sEnd - sIdx)
-    if budget.[0] <= 0 then false
+    if budget.[0] <= 0 then
+        if budget.[0] = 0 then
+            budget.[0] <- -1
+            phgRecordIncompleteStop sym.Journal PHG_INC_WHILE_PATH
+        false
     else
     budget.[0] <- budget.[0] - 1
     let emptyV = fMeta
