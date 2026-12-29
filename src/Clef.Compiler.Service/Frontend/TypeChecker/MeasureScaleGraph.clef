@@ -34,11 +34,11 @@ let literal MS_SAFE_LIM = 1000000000000
 let literal MS_EXP_LIM = 100000
 let literal MS_FLOAT_EXACT_LIM = 9007199254740992
 
-// ---- Store geometry (physical capacities, not compute budgets) ----------
+// ---- Store geometry (vector stride; dim/meas/term tables grow on demand) ----
 let literal MS_VEC_STRIDE = 64
-let literal MG_DIM_CAP = 256
-let literal MG_MEAS_CAP = 512
-let literal MG_TERM_CAP = 2048
+let literal MG_INIT_DIM = 32
+let literal MG_INIT_MEAS = 64
+let literal MG_INIT_TERM = 128
 
 // ---- Meta slots ----------------------------------------------------------
 let literal MG_META_DIM_CNT = 0
@@ -279,23 +279,24 @@ prove ms_ker_dim_distinct =
 // =========================================================================
 
 /// Flat columnar SoA store for dimensions (D), measures (M), dim : M -> D, and the path-compressed scale graph G_S.
-type MeasureGraphStore : struct = {
+/// Dim/Measure/Term columns grow on demand (`rule.saturation.unbounded@0239`).
+type MeasureGraphStore = {
     Meta         : int array
-    DimNameOff   : int array
-    DimNameLen   : int array
-    DimState     : int array
-    DimImplicit  : int array
-    DimBaseSlot  : int array
-    DimTermStart : int array
-    DimTermCnt   : int array
-    DimVec       : int array
-    TermDim      : int array
-    TermExp      : int array
-    MeasNameOff  : int array
-    MeasNameLen  : int array
-    MeasGen      : int array
-    MeasDimId    : int array
-    MeasVec      : int array
+    mutable DimNameOff   : int array
+    mutable DimNameLen   : int array
+    mutable DimState     : int array
+    mutable DimImplicit  : int array
+    mutable DimBaseSlot  : int array
+    mutable DimTermStart : int array
+    mutable DimTermCnt   : int array
+    mutable DimVec       : int array
+    mutable TermDim      : int array
+    mutable TermExp      : int array
+    mutable MeasNameOff  : int array
+    mutable MeasNameLen  : int array
+    mutable MeasGen      : int array
+    mutable MeasDimId    : int array
+    mutable MeasVec      : int array
     GenMeas      : int array
     GenDimVec    : int array
     GenDimKnown  : int array
@@ -312,28 +313,115 @@ type MeasureGraphStore : struct = {
 }
 
 require let mgStoreShape (g: MeasureGraphStore) : bool =
-    g.Meta.Length >= MG_META_LEN && g.DimNameOff.Length >= MG_DIM_CAP && g.DimNameLen.Length >= MG_DIM_CAP && g.DimState.Length >= MG_DIM_CAP && g.DimImplicit.Length >= MG_DIM_CAP && g.DimBaseSlot.Length >= MG_DIM_CAP && g.DimTermStart.Length >= MG_DIM_CAP && g.DimTermCnt.Length >= MG_DIM_CAP && g.DimVec.Length >= (MG_DIM_CAP * MS_VEC_STRIDE) && g.TermDim.Length >= MG_TERM_CAP && g.TermExp.Length >= MG_TERM_CAP && g.MeasNameOff.Length >= MG_MEAS_CAP && g.MeasNameLen.Length >= MG_MEAS_CAP && g.MeasGen.Length >= MG_MEAS_CAP && g.MeasDimId.Length >= MG_MEAS_CAP && g.MeasVec.Length >= (MG_MEAS_CAP * MS_VEC_STRIDE) && g.GenMeas.Length >= MS_VEC_STRIDE && g.GenDimVec.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) && g.GenDimKnown.Length >= MS_VEC_STRIDE && g.GenRhs.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) && g.GenScaled.Length >= MS_VEC_STRIDE && g.GenScaleNum.Length >= MS_VEC_STRIDE && g.GenScaleDen.Length >= MS_VEC_STRIDE && g.GenScaleTgt.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) && g.ScrA.Length >= MS_VEC_STRIDE && g.ScrB.Length >= MS_VEC_STRIDE && g.ScrD1.Length >= MS_VEC_STRIDE && g.ScrD2.Length >= MS_VEC_STRIDE && g.ScrRat.Length >= 4
+    g.Meta.Length >= MG_META_LEN &&
+    g.GenMeas.Length >= MS_VEC_STRIDE && g.GenDimVec.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) &&
+    g.GenDimKnown.Length >= MS_VEC_STRIDE && g.GenRhs.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) &&
+    g.GenScaled.Length >= MS_VEC_STRIDE && g.GenScaleNum.Length >= MS_VEC_STRIDE &&
+    g.GenScaleDen.Length >= MS_VEC_STRIDE && g.GenScaleTgt.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) &&
+    g.ScrA.Length >= MS_VEC_STRIDE && g.ScrB.Length >= MS_VEC_STRIDE &&
+    g.ScrD1.Length >= MS_VEC_STRIDE && g.ScrD2.Length >= MS_VEC_STRIDE && g.ScrRat.Length >= 4
+
+let mgGrowInt (src: int array) (keep: int) (newCap: int) : int array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : int array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
+
+let mgCheckStoreShape (g: MeasureGraphStore) : bool =
+    g.Meta.Length >= MG_META_LEN &&
+    g.DimNameOff.Length >= 1 && g.DimNameLen.Length = g.DimNameOff.Length && g.DimState.Length = g.DimNameOff.Length &&
+    g.DimImplicit.Length = g.DimNameOff.Length && g.DimBaseSlot.Length = g.DimNameOff.Length &&
+    g.DimTermStart.Length = g.DimNameOff.Length && g.DimTermCnt.Length = g.DimNameOff.Length &&
+    g.DimVec.Length = (g.DimNameOff.Length * MS_VEC_STRIDE) &&
+    g.TermDim.Length >= 1 && g.TermExp.Length = g.TermDim.Length &&
+    g.MeasNameOff.Length >= 1 && g.MeasNameLen.Length = g.MeasNameOff.Length &&
+    g.MeasGen.Length = g.MeasNameOff.Length && g.MeasDimId.Length = g.MeasNameOff.Length &&
+    g.MeasVec.Length = (g.MeasNameOff.Length * MS_VEC_STRIDE)
+
+let mgEnsureDimCap (g: MeasureGraphStore) (need: int) : bool =
+    require (mgStoreShape g)
+    ensure (fun _ -> mgStoreShape g)
+    if need < 0 || need > 10000000 then false
+    elif need <= g.DimNameOff.Length && need <= g.DimNameLen.Length && need <= g.DimState.Length &&
+         need <= g.DimImplicit.Length && need <= g.DimBaseSlot.Length &&
+         need <= g.DimTermStart.Length && need <= g.DimTermCnt.Length &&
+         need * MS_VEC_STRIDE <= g.DimVec.Length then true
+    else
+        let cur = g.DimNameOff.Length
+        let dbl = if cur <= 5000000 then cur * 2 else need
+        let nc = if dbl >= need then dbl else need
+        if nc < 1 then false
+        else
+            let live = g.Meta.[MG_META_DIM_CNT]
+            g.DimNameOff <- mgGrowInt g.DimNameOff live nc
+            g.DimNameLen <- mgGrowInt g.DimNameLen live nc
+            g.DimState <- mgGrowInt g.DimState live nc
+            g.DimImplicit <- mgGrowInt g.DimImplicit live nc
+            g.DimBaseSlot <- mgGrowInt g.DimBaseSlot live nc
+            g.DimTermStart <- mgGrowInt g.DimTermStart live nc
+            g.DimTermCnt <- mgGrowInt g.DimTermCnt live nc
+            g.DimVec <- mgGrowInt g.DimVec (live * MS_VEC_STRIDE) (nc * MS_VEC_STRIDE)
+            need <= g.DimNameOff.Length && need * MS_VEC_STRIDE <= g.DimVec.Length
+
+let mgEnsureTermCap (g: MeasureGraphStore) (need: int) : bool =
+    require (mgStoreShape g)
+    ensure (fun _ -> mgStoreShape g)
+    if need < 0 || need > 10000000 then false
+    elif need <= g.TermDim.Length && need <= g.TermExp.Length then true
+    else
+        let cur = g.TermDim.Length
+        let dbl = if cur <= 5000000 then cur * 2 else need
+        let nc = if dbl >= need then dbl else need
+        if nc < 1 then false
+        else
+            let live = g.Meta.[MG_META_TERM_CNT]
+            g.TermDim <- mgGrowInt g.TermDim live nc
+            g.TermExp <- mgGrowInt g.TermExp live nc
+            need <= g.TermDim.Length && need <= g.TermExp.Length
+
+let mgEnsureMeasCap (g: MeasureGraphStore) (need: int) : bool =
+    require (mgStoreShape g)
+    ensure (fun _ -> mgStoreShape g)
+    if need < 0 || need > 10000000 then false
+    elif need <= g.MeasNameOff.Length && need <= g.MeasNameLen.Length &&
+         need <= g.MeasGen.Length && need <= g.MeasDimId.Length &&
+         need * MS_VEC_STRIDE <= g.MeasVec.Length then true
+    else
+        let cur = g.MeasNameOff.Length
+        let dbl = if cur <= 5000000 then cur * 2 else need
+        let nc = if dbl >= need then dbl else need
+        if nc < 1 then false
+        else
+            let live = g.Meta.[MG_META_MEAS_CNT]
+            g.MeasNameOff <- mgGrowInt g.MeasNameOff live nc
+            g.MeasNameLen <- mgGrowInt g.MeasNameLen live nc
+            g.MeasGen <- mgGrowInt g.MeasGen live nc
+            g.MeasDimId <- mgGrowInt g.MeasDimId live nc
+            g.MeasVec <- mgGrowInt g.MeasVec (live * MS_VEC_STRIDE) (nc * MS_VEC_STRIDE)
+            need <= g.MeasNameOff.Length && need * MS_VEC_STRIDE <= g.MeasVec.Length
 
 /// Allocates an empty store once per compile (all scratch vectors pooled inside).
 let mgCreate () : MeasureGraphStore =
     ensure (fun r -> mgStoreShape r)
     {
         Meta = Array.zeroCreate MG_META_LEN
-        DimNameOff = Array.zeroCreate MG_DIM_CAP
-        DimNameLen = Array.zeroCreate MG_DIM_CAP
-        DimState = Array.zeroCreate MG_DIM_CAP
-        DimImplicit = Array.zeroCreate MG_DIM_CAP
-        DimBaseSlot = Array.zeroCreate MG_DIM_CAP
-        DimTermStart = Array.zeroCreate MG_DIM_CAP
-        DimTermCnt = Array.zeroCreate MG_DIM_CAP
-        DimVec = Array.zeroCreate (MG_DIM_CAP * MS_VEC_STRIDE)
-        TermDim = Array.zeroCreate MG_TERM_CAP
-        TermExp = Array.zeroCreate MG_TERM_CAP
-        MeasNameOff = Array.zeroCreate MG_MEAS_CAP
-        MeasNameLen = Array.zeroCreate MG_MEAS_CAP
-        MeasGen = Array.zeroCreate MG_MEAS_CAP
-        MeasDimId = Array.zeroCreate MG_MEAS_CAP
-        MeasVec = Array.zeroCreate (MG_MEAS_CAP * MS_VEC_STRIDE)
+        DimNameOff = Array.zeroCreate MG_INIT_DIM
+        DimNameLen = Array.zeroCreate MG_INIT_DIM
+        DimState = Array.zeroCreate MG_INIT_DIM
+        DimImplicit = Array.zeroCreate MG_INIT_DIM
+        DimBaseSlot = Array.zeroCreate MG_INIT_DIM
+        DimTermStart = Array.zeroCreate MG_INIT_DIM
+        DimTermCnt = Array.zeroCreate MG_INIT_DIM
+        DimVec = Array.zeroCreate (MG_INIT_DIM * MS_VEC_STRIDE)
+        TermDim = Array.zeroCreate MG_INIT_TERM
+        TermExp = Array.zeroCreate MG_INIT_TERM
+        MeasNameOff = Array.zeroCreate MG_INIT_MEAS
+        MeasNameLen = Array.zeroCreate MG_INIT_MEAS
+        MeasGen = Array.zeroCreate MG_INIT_MEAS
+        MeasDimId = Array.zeroCreate MG_INIT_MEAS
+        MeasVec = Array.zeroCreate (MG_INIT_MEAS * MS_VEC_STRIDE)
         GenMeas = Array.zeroCreate MS_VEC_STRIDE
         GenDimVec = Array.zeroCreate (MS_VEC_STRIDE * MS_VEC_STRIDE)
         GenDimKnown = Array.zeroCreate MS_VEC_STRIDE
@@ -453,12 +541,13 @@ let mgSpanEq (src: int array) (aOff: int) (aLen: int) (bOff: int) (bLen: int) : 
 /// Finds a user-visible (non-implicit) dimension by name span into `src`; `-1` if absent.
 let mgFindDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) : int =
     require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length)
-    ensure (fun r -> r >= -1 && r < MG_DIM_CAP)
-    let cnt = mgClampCount g.Meta.[MG_META_DIM_CNT] MG_DIM_CAP
+    ensure (fun r -> mgStoreShape g && r >= -1 && r < g.DimNameOff.Length)
+    let cap = g.DimNameOff.Length
+    let cnt = mgClampCount g.Meta.[MG_META_DIM_CNT] cap
     let mutable found = -1
     let mutable i = 0
     while found < 0 && i < cnt do
-        invariant (0 <= i && i <= cnt && cnt <= MG_DIM_CAP && -1 <= found && found < MG_DIM_CAP)
+        invariant (0 <= i && i <= cnt && cnt <= cap && -1 <= found && found < cap)
         decreases (cnt - i)
         let o = g.DimNameOff.[i]
         let l = g.DimNameLen.[i]
@@ -469,12 +558,13 @@ let mgFindDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (name
 /// Finds a measure by name span into `src`; `-1` if absent.
 let mgFindMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) : int =
     require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length)
-    ensure (fun r -> r >= -1 && r < MG_MEAS_CAP)
-    let cnt = mgClampCount g.Meta.[MG_META_MEAS_CNT] MG_MEAS_CAP
+    ensure (fun r -> mgStoreShape g && r >= -1 && r < g.MeasNameOff.Length)
+    let cap = g.MeasNameOff.Length
+    let cnt = mgClampCount g.Meta.[MG_META_MEAS_CNT] cap
     let mutable found = -1
     let mutable i = 0
     while found < 0 && i < cnt do
-        invariant (0 <= i && i <= cnt && cnt <= MG_MEAS_CAP && -1 <= found && found < MG_MEAS_CAP)
+        invariant (0 <= i && i <= cnt && cnt <= cap && -1 <= found && found < cap)
         decreases (cnt - i)
         let o = g.MeasNameOff.[i]
         let l = g.MeasNameLen.[i]
@@ -488,23 +578,27 @@ let mgFindMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLe
 
 /// Allocates a fresh base-dimension slot for entry `id` (unit D-vector); `MG_ERR_CAPACITY` when all slots are used.
 let mgAllocBaseDim (g: MeasureGraphStore) (id: int) : int =
-    require (mgStoreShape g && 0 <= id && id < MG_DIM_CAP)
+    require (mgStoreShape g && 0 <= id && id < g.DimNameOff.Length)
+    ensure (fun _ -> mgStoreShape g)
     let slot = g.Meta.[MG_META_BASE_DIM_CNT]
-    if slot < 0 || slot >= MS_VEC_STRIDE then MG_ERR_CAPACITY
+    let dRow = id * MS_VEC_STRIDE
+    if slot < 0 || slot >= MS_VEC_STRIDE || dRow < 0 || dRow + MS_VEC_STRIDE > g.DimVec.Length || id >= g.DimBaseSlot.Length || id >= g.DimState.Length then MG_ERR_CAPACITY
     else
         g.Meta.[MG_META_BASE_DIM_CNT] <- slot + 1
-        mgVecClear g.DimVec (id * MS_VEC_STRIDE)
-        g.DimVec.[id * MS_VEC_STRIDE + slot] <- 1
+        mgVecClear g.DimVec dRow
+        g.DimVec.[dRow + slot] <- 1
         g.DimBaseSlot.[id] <- slot
         g.DimState.[id] <- MG_DIM_ST_RESOLVED
         MG_OK
 
-/// Appends a new dimension entry with the given name span and state; `-1` on store exhaustion.
+/// Appends a new dimension entry with the given name span and state; demand-grows if needed.
 let mgNewDimEntry (g: MeasureGraphStore) (nameOff: int) (nameLen: int) (implicitDim: int) (state: int) : int =
     require (mgStoreShape g)
-    ensure (fun r -> r >= -1 && r < MG_DIM_CAP)
+    ensure (fun r -> mgStoreShape g && r >= -1 && r < g.DimNameOff.Length)
     let id = g.Meta.[MG_META_DIM_CNT]
-    if id < 0 || id >= MG_DIM_CAP then -1
+    if id < 0 then -1
+    elif not (mgEnsureDimCap g (id + 1)) then -1
+    elif id >= g.DimNameOff.Length || id >= g.DimNameLen.Length || id >= g.DimImplicit.Length || id >= g.DimState.Length || id >= g.DimBaseSlot.Length || id >= g.DimTermStart.Length || id >= g.DimTermCnt.Length then -1
     else
         g.Meta.[MG_META_DIM_CNT] <- id + 1
         g.DimNameOff.[id] <- nameOff
@@ -519,7 +613,7 @@ let mgNewDimEntry (g: MeasureGraphStore) (nameOff: int) (nameLen: int) (implicit
 /// Finds or reserves (forward reference) a dimension by name; returns its id, or `-1` on store exhaustion.
 let mgReserveDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) : int =
     require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length)
-    ensure (fun r -> r >= -1)
+    ensure (fun r -> mgStoreShape g && r >= -1)
     let existing = mgFindDimension g src nameOff nameLen
     if existing >= 0 then existing
     else mgNewDimEntry g nameOff nameLen 0 MG_DIM_ST_RESERVED
@@ -529,7 +623,8 @@ let mgReserveDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (n
 /// @spec-rule: rule.dimension-definition.not-cyclic@0165
 /// @spec-diag: CLEF3063@0165
 let rec mgResolveDimRec (g: MeasureGraphStore) (id: int) (depth: int) (dimCnt: int) : int =
-    require (mgStoreShape g && 0 <= depth && depth <= dimCnt && dimCnt <= MG_DIM_CAP && 0 <= id && id < dimCnt)
+    require (mgStoreShape g && 0 <= depth && depth <= dimCnt && dimCnt <= g.DimNameOff.Length && 0 <= id && id < dimCnt)
+    ensure (fun _ -> mgStoreShape g)
     decreases (dimCnt - depth)
     let st = g.DimState.[id]
     if st = MG_DIM_ST_RESOLVED then MG_OK
@@ -540,34 +635,36 @@ let rec mgResolveDimRec (g: MeasureGraphStore) (id: int) (depth: int) (dimCnt: i
         g.DimState.[id] <- MG_DIM_ST_RESOLVING
         let tStart = g.DimTermStart.[id]
         let tCnt = g.DimTermCnt.[id]
-        // Establish 0 <= tStart and tStart + tCnt <= MG_TERM_CAP before either loop.
-        if tStart < 0 || tCnt < 0 || tStart > MG_TERM_CAP || tCnt > MG_TERM_CAP - tStart then
+        let tCap = g.TermDim.Length
+        if tStart < 0 || tCnt < 0 || tStart > tCap || tCnt > tCap - tStart then
             g.DimState.[id] <- MG_DIM_ST_UNRESOLVED
             MG_ERR_BAD_ID
         else
             let mutable res = MG_OK
             let mutable t = 0
             while res = MG_OK && t < tCnt do
-                invariant (0 <= t && t <= tCnt && 0 <= tStart && tStart + tCnt <= MG_TERM_CAP)
+                invariant (0 <= t && t <= tCnt && 0 <= tStart && tStart + tCnt <= tCap)
                 decreases (tCnt - t)
                 let dep = g.TermDim.[tStart + t]
-                if dep < 0 || dep >= dimCnt || dimCnt > MG_DIM_CAP then res <- MG_ERR_BAD_ID
+                if dep < 0 || dep >= dimCnt || dimCnt > g.DimNameOff.Length then res <- MG_ERR_BAD_ID
                 else res <- mgResolveDimRec g dep (depth + 1) dimCnt
                 t <- t + 1
             if res = MG_OK then
                 let row = id * MS_VEC_STRIDE
-                mgVecClear g.DimVec row
-                let mutable u = 0
-                while res = MG_OK && u < tCnt do
-                    invariant (0 <= u && u <= tCnt && 0 <= tStart && tStart + tCnt <= MG_TERM_CAP)
-                    decreases (tCnt - u)
-                    let dep = g.TermDim.[tStart + u]
-                    let e = g.TermExp.[tStart + u]
-                    if e < 0 - MS_EXP_LIM || e > MS_EXP_LIM then res <- MG_ERR_OVERFLOW
-                    elif dep < 0 || dep >= dimCnt then res <- MG_ERR_BAD_ID
-                    elif dep * MS_VEC_STRIDE < 0 || dep * MS_VEC_STRIDE + MS_VEC_STRIDE > g.DimVec.Length || row < 0 || row + MS_VEC_STRIDE > g.DimVec.Length then res <- MG_ERR_BAD_ID
-                    elif not (mgVecAxpy e g.DimVec (dep * MS_VEC_STRIDE) g.DimVec row) then res <- MG_ERR_OVERFLOW
-                    u <- u + 1
+                if row < 0 || row + MS_VEC_STRIDE > g.DimVec.Length then res <- MG_ERR_BAD_ID
+                else
+                    mgVecClear g.DimVec row
+                    let mutable u = 0
+                    while res = MG_OK && u < tCnt do
+                        invariant (0 <= u && u <= tCnt && 0 <= tStart && tStart + tCnt <= tCap)
+                        decreases (tCnt - u)
+                        let dep = g.TermDim.[tStart + u]
+                        let e = g.TermExp.[tStart + u]
+                        if e < 0 - MS_EXP_LIM || e > MS_EXP_LIM then res <- MG_ERR_OVERFLOW
+                        elif dep < 0 || dep >= dimCnt then res <- MG_ERR_BAD_ID
+                        elif dep * MS_VEC_STRIDE < 0 || dep * MS_VEC_STRIDE + MS_VEC_STRIDE > g.DimVec.Length || row < 0 || row + MS_VEC_STRIDE > g.DimVec.Length then res <- MG_ERR_BAD_ID
+                        elif not (mgVecAxpy e g.DimVec (dep * MS_VEC_STRIDE) g.DimVec row) then res <- MG_ERR_OVERFLOW
+                        u <- u + 1
             if res = MG_OK then g.DimState.[id] <- MG_DIM_ST_RESOLVED
             else g.DimState.[id] <- MG_DIM_ST_UNRESOLVED
             res
@@ -587,7 +684,7 @@ let mgRegisterDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (
         elif g.DimBaseSlot.[found] >= 0 then MG_ERR_DIM_MISMATCH
         else
             let dimCnt = g.Meta.[MG_META_DIM_CNT]
-            let r0 = if dimCnt > MG_DIM_CAP || found >= dimCnt then MG_ERR_BAD_ID else mgResolveDimRec g found 0 dimCnt
+            let r0 = if dimCnt > g.DimNameOff.Length || found >= dimCnt then MG_ERR_BAD_ID else mgResolveDimRec g found 0 dimCnt
             if r0 <> MG_OK then r0
             else
                 mgVecClear g.ScrD1 0
@@ -598,23 +695,25 @@ let mgRegisterDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (
                     decreases (termCnt - t)
                     let dep = termIds.[termStart + t]
                     let e = termExps.[termStart + t]
-                    if dep < 0 || dep >= dimCnt || dimCnt > MG_DIM_CAP then res <- MG_ERR_BAD_ID
+                    if dep < 0 || dep >= dimCnt || dimCnt > g.DimNameOff.Length then res <- MG_ERR_BAD_ID
                     elif e < 0 - MS_EXP_LIM || e > MS_EXP_LIM then res <- MG_ERR_OVERFLOW
                     else
                         let rd = mgResolveDimRec g dep 0 dimCnt
                         if rd <> MG_OK then res <- rd
+                        elif dep * MS_VEC_STRIDE < 0 || dep * MS_VEC_STRIDE + MS_VEC_STRIDE > g.DimVec.Length then res <- MG_ERR_BAD_ID
                         elif not (mgVecAxpy e g.DimVec (dep * MS_VEC_STRIDE) g.ScrD1 0) then res <- MG_ERR_OVERFLOW
                     t <- t + 1
                 if res <> MG_OK then res
+                elif found * MS_VEC_STRIDE < 0 || found * MS_VEC_STRIDE + MS_VEC_STRIDE > g.DimVec.Length then MG_ERR_BAD_ID
                 elif mgVecEq g.ScrD1 0 g.DimVec (found * MS_VEC_STRIDE) then MG_OK
                 else MG_ERR_DIM_MISMATCH
     else
         let id = if found >= 0 then found else mgNewDimEntry g nameOff nameLen 0 MG_DIM_ST_RESERVED
-        if id < 0 || id >= MG_DIM_CAP then MG_ERR_CAPACITY
+        if id < 0 || id >= g.DimNameOff.Length then MG_ERR_CAPACITY
         elif not isDerived then mgAllocBaseDim g id
         else
             let tBase = g.Meta.[MG_META_TERM_CNT]
-            if tBase < 0 || tBase + termCnt > MG_TERM_CAP then MG_ERR_CAPACITY
+            if tBase < 0 || not (mgEnsureTermCap g (tBase + termCnt)) || tBase + termCnt > g.TermDim.Length then MG_ERR_CAPACITY
             else
                 let mutable t = 0
                 while t < termCnt do
@@ -628,21 +727,24 @@ let mgRegisterDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (
                 g.DimTermCnt.[id] <- termCnt
                 g.DimState.[id] <- MG_DIM_ST_UNRESOLVED
                 let dimCnt = g.Meta.[MG_META_DIM_CNT]
-                if dimCnt <= id || dimCnt > MG_DIM_CAP then MG_ERR_BAD_ID else mgResolveDimRec g id 0 dimCnt
+                if not (mgCheckStoreShape g) then MG_ERR_BAD_ID
+                elif dimCnt <= id || dimCnt > g.DimNameOff.Length then MG_ERR_BAD_ID
+                else mgResolveDimRec g id 0 dimCnt
 
 /// Settles every deferred derived dimension at end of scope; first failure wins (`MG_ERR_DIM_UNDEFINED` for a still-reserved forward reference).
 /// @spec-rule: rule.dimension.name-defined@0128
 /// @spec-diag: CLEF3055@0128
 let mgSealDimensions (g: MeasureGraphStore) : int =
     require (mgStoreShape g)
+    let dCap = if g.DimNameOff.Length <= g.DimState.Length then g.DimNameOff.Length else g.DimState.Length
     let dimCntRaw = g.Meta.[MG_META_DIM_CNT]
-    let mutable res = if dimCntRaw < 0 || dimCntRaw > MG_DIM_CAP then MG_ERR_BAD_ID else MG_OK
-    let dimCnt = mgClampCount dimCntRaw MG_DIM_CAP
+    let mutable res = if dimCntRaw < 0 || dimCntRaw > dCap then MG_ERR_BAD_ID else MG_OK
+    let dimCnt = mgClampCount dimCntRaw dCap
     let mutable i = 0
     while res = MG_OK && i < dimCnt do
-        invariant (0 <= i && i <= dimCnt && dimCnt <= MG_DIM_CAP)
+        invariant (0 <= i && i <= dimCnt && dimCnt <= dCap)
         decreases (dimCnt - i)
-        let st = g.DimState.[i]
+        let st = if i < g.DimState.Length then g.DimState.[i] else MG_DIM_ST_RESOLVED
         if st = MG_DIM_ST_RESERVED then res <- MG_ERR_DIM_UNDEFINED
         elif st <> MG_DIM_ST_RESOLVED then
             let r = mgResolveDimRec g i 0 dimCnt
@@ -653,9 +755,10 @@ let mgSealDimensions (g: MeasureGraphStore) : int =
 /// Accumulates `out.[oOff ..] += exp * DimVec(dimId)` (building a `dimension-expr`); `false` if unresolved, invalid, or overflowing.
 let mgAccumDimension (g: MeasureGraphStore) (dimId: int) (exp: int) (out: int array) (oOff: int) : bool =
     require (mgStoreShape g && 0 <= oOff && oOff + MS_VEC_STRIDE <= out.Length)
-    if dimId < 0 || dimId >= MG_DIM_CAP || dimId >= g.Meta.[MG_META_DIM_CNT] then false
+    if dimId < 0 || dimId >= g.DimNameOff.Length || dimId >= g.Meta.[MG_META_DIM_CNT] || dimId >= g.DimState.Length then false
     elif g.DimState.[dimId] <> MG_DIM_ST_RESOLVED then false
     elif exp < 0 - MS_EXP_LIM || exp > MS_EXP_LIM then false
+    elif dimId * MS_VEC_STRIDE < 0 || dimId * MS_VEC_STRIDE + MS_VEC_STRIDE > g.DimVec.Length then false
     else mgVecAxpy exp g.DimVec (dimId * MS_VEC_STRIDE) out oOff
 
 // =========================================================================
@@ -666,6 +769,7 @@ let mgAccumDimension (g: MeasureGraphStore) (dimId: int) (exp: int) (out: int ar
 /// @spec-rule: rule.measure.dimension@0128
 let mgEvalDimOfMeasVec (g: MeasureGraphStore) (u: int array) (uOff: int) (outD: int array) (dOff: int) : bool =
     require (mgStoreShape g && 0 <= uOff && uOff + MS_VEC_STRIDE <= u.Length && 0 <= dOff && dOff + MS_VEC_STRIDE <= outD.Length)
+    ensure (fun _ -> mgStoreShape g)
     mgVecClear outD dOff
     let genCnt = g.Meta.[MG_META_GEN_CNT]
     let mutable ok = true
@@ -715,14 +819,16 @@ let mgResolveGeneratorDims (g: MeasureGraphStore) : unit =
 /// Accumulates `out.[oOff ..] += exp * MeasVec(measId)` (building a `measure-expr`; scale-1 abbreviations arrive pre-expanded).
 let mgAccumMeasure (g: MeasureGraphStore) (measId: int) (exp: int) (out: int array) (oOff: int) : bool =
     require (mgStoreShape g && 0 <= oOff && oOff + MS_VEC_STRIDE <= out.Length)
-    if measId < 0 || measId >= MG_MEAS_CAP || measId >= g.Meta.[MG_META_MEAS_CNT] then false
+    if measId < 0 || measId >= g.MeasNameOff.Length || measId >= g.Meta.[MG_META_MEAS_CNT] then false
     elif exp < 0 - MS_EXP_LIM || exp > MS_EXP_LIM then false
+    elif measId * MS_VEC_STRIDE < 0 || measId * MS_VEC_STRIDE + MS_VEC_STRIDE > g.MeasVec.Length then false
     else mgVecAxpy exp g.MeasVec (measId * MS_VEC_STRIDE) out oOff
 
 /// Copies `dim(measId)` into `outD.[dOff ..]`; `false` for an invalid id.
 let mgDimOfMeasure (g: MeasureGraphStore) (measId: int) (outD: int array) (dOff: int) : bool =
     require (mgStoreShape g && 0 <= dOff && dOff + MS_VEC_STRIDE <= outD.Length)
-    if measId < 0 || measId >= MG_MEAS_CAP || measId >= g.Meta.[MG_META_MEAS_CNT] then false
+    if measId < 0 || measId >= g.MeasNameOff.Length || measId >= g.Meta.[MG_META_MEAS_CNT] then false
+    elif measId * MS_VEC_STRIDE < 0 || measId * MS_VEC_STRIDE + MS_VEC_STRIDE > g.MeasVec.Length then false
     else mgEvalDimOfMeasVec g g.MeasVec (measId * MS_VEC_STRIDE) outD dOff
 
 /// Rewrites `q.[qOff ..]` in place to its root normal form, accumulating the exact scale into `outRat.[0..1]` so that `q_in = outRat * q_out`.
@@ -840,7 +946,7 @@ let mgRelate (g: MeasureGraphStore) (lhs: int array) (lOff: int) (num: int) (den
 /// Allocates a fresh root generator slot owned by `measId` with dimension `dimVec.[dOff ..]`; `-1` on exhaustion.
 let mgNewGenerator (g: MeasureGraphStore) (measId: int) (dimVec: int array) (dOff: int) : int =
     require (mgStoreShape g && 0 <= dOff && dOff + MS_VEC_STRIDE <= dimVec.Length)
-    ensure (fun r -> r >= -1 && r < MS_VEC_STRIDE)
+    ensure (fun r -> mgStoreShape g && r >= -1 && r < MS_VEC_STRIDE)
     let k = g.Meta.[MG_META_GEN_CNT]
     if k < 0 || k >= MS_VEC_STRIDE then -1
     else
@@ -874,16 +980,19 @@ let mgRegisterMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (na
         let sn = if hasRhs then g.ScrRat.[0] else 1
         let sd = if hasRhs then g.ScrRat.[1] else 1
         let existing = mgFindMeasure g src nameOff nameLen
-        if existing >= MG_MEAS_CAP then MG_ERR_BAD_ID
+        if existing >= g.MeasNameOff.Length then MG_ERR_BAD_ID
         elif existing >= 0 then
             let eRow = existing * MS_VEC_STRIDE
-            if not (mgEvalDimOfMeasVec g g.MeasVec eRow g.ScrD1 0) then MG_ERR_OVERFLOW
+            if eRow < 0 || eRow + MS_VEC_STRIDE > g.MeasVec.Length then MG_ERR_BAD_ID
+            elif not (mgEvalDimOfMeasVec g g.MeasVec eRow g.ScrD1 0) then MG_ERR_OVERFLOW
             elif hasDim && not (mgVecEq g.ScrD1 0 dimVec dOff) then MG_ERR_DIM_MISMATCH
             elif hasRhs then mgRelate g g.MeasVec eRow sn sd rhs rOff
             else MG_OK
         else
             let measId = g.Meta.[MG_META_MEAS_CNT]
-            if measId < 0 || measId >= MG_MEAS_CAP then MG_ERR_CAPACITY
+            if measId < 0 then MG_ERR_CAPACITY
+            elif not (mgEnsureMeasCap g (measId + 1)) then MG_ERR_CAPACITY
+            elif measId >= g.MeasNameOff.Length then MG_ERR_CAPACITY
             elif hasRhs && not (mgEvalDimOfMeasVec g rhs rOff g.ScrD2 0) then MG_ERR_OVERFLOW
             elif hasRhs && hasDim && not (mgVecEq g.ScrD2 0 dimVec dOff) then MG_ERR_DIM_MISMATCH
             else
@@ -900,29 +1009,36 @@ let mgRegisterMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (na
                         if ra <> MG_OK then res <- ra
                         else
                             dimId <- nid
-                            mgVecCopy g.DimVec (nid * MS_VEC_STRIDE) g.ScrD1 0
+                            let dRow = nid * MS_VEC_STRIDE
+                            if dRow >= 0 && dRow + MS_VEC_STRIDE <= g.DimVec.Length then
+                                mgVecCopy g.DimVec dRow g.ScrD1 0
+                            else res <- MG_ERR_BAD_ID
                 if res <> MG_OK then res
+                elif not (mgCheckStoreShape g) then MG_ERR_CAPACITY
+                elif measId >= g.MeasNameOff.Length then MG_ERR_CAPACITY
                 else
                     let mRow = measId * MS_VEC_STRIDE
-                    g.MeasNameOff.[measId] <- nameOff
-                    g.MeasNameLen.[measId] <- nameLen
-                    g.MeasDimId.[measId] <- dimId
-                    mgVecClear g.MeasVec mRow
-                    if hasRhs && msRatIsOne sn sd then
-                        // Scale-1 abbreviation: expands directly to its RHS measure vector (not a generator).
-                        g.MeasGen.[measId] <- -1
-                        mgVecCopy rhs rOff g.MeasVec mRow
-                        g.Meta.[MG_META_MEAS_CNT] <- measId + 1
-                        MG_OK
+                    if mRow < 0 || mRow + MS_VEC_STRIDE > g.MeasVec.Length then MG_ERR_BAD_ID
                     else
-                        let gen = mgNewGenerator g measId g.ScrD1 0
-                        if gen < 0 then MG_ERR_CAPACITY
-                        else
-                            g.MeasGen.[measId] <- gen
-                            g.MeasVec.[mRow + gen] <- 1
+                        g.MeasNameOff.[measId] <- nameOff
+                        g.MeasNameLen.[measId] <- nameLen
+                        g.MeasDimId.[measId] <- dimId
+                        mgVecClear g.MeasVec mRow
+                        if hasRhs && msRatIsOne sn sd then
+                            // Scale-1 abbreviation: expands directly to its RHS measure vector (not a generator).
+                            g.MeasGen.[measId] <- -1
+                            mgVecCopy rhs rOff g.MeasVec mRow
                             g.Meta.[MG_META_MEAS_CNT] <- measId + 1
-                            if hasRhs then mgRelate g g.MeasVec mRow sn sd rhs rOff
-                            else MG_OK
+                            MG_OK
+                        else
+                            let gen = mgNewGenerator g measId g.ScrD1 0
+                            if gen < 0 then MG_ERR_CAPACITY
+                            else
+                                g.MeasGen.[measId] <- gen
+                                g.MeasVec.[mRow + gen] <- 1
+                                g.Meta.[MG_META_MEAS_CNT] <- measId + 1
+                                if hasRhs then mgRelate g g.MeasVec mRow sn sd rhs rOff
+                                else MG_OK
 
 /// Resolves the exact scale `r = scale(u -> v)` with `1 u = r v` (a value `x : float<u>` converts to `r * x : float<v>`), RFC 0011 §3.5:
 ///   1. `dim(u) <> dim(v)` -> `MG_ERR_DIM_MISMATCH` (CCS8040).

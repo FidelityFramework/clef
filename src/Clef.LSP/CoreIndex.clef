@@ -23,7 +23,15 @@ open Clef.LSP.Protocol
 //     and compiler [<Attributes>] directly from installed Clef.Core files.
 // =========================================================================
 
-let literal CORE_IDX_CAP = 2048
+let literal CORE_IDX_INIT = 256
+
+let lspCoreGrowInt (src: int array) (keep: int) (newCap: int) : int array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : int array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
 
 type CoreSymKind =
     | Fn = 0
@@ -187,40 +195,58 @@ let lspCoreIndexLoad () : LspCoreIndex =
                 let docText : int array = Array.zeroCreate (max 0 (if cLen * 2 > 65536 then cLen * 2 else 65536))
                 let docTextPos : int array = Array.zeroCreate 1
                 let docCnt = docScanFileDocs src cLen docEntries docText docTextPos
-                let symKind : int array = Array.zeroCreate CORE_IDX_CAP
-                let fnIdx : int array = Array.zeroCreate CORE_IDX_CAP
-                let modOff : int array = Array.zeroCreate CORE_IDX_CAP
-                let modLen : int array = Array.zeroCreate CORE_IDX_CAP
-                let nameOff : int array = Array.zeroCreate CORE_IDX_CAP
-                let nameLen : int array = Array.zeroCreate CORE_IDX_CAP
-                let fileIdx : int array = Array.zeroCreate CORE_IDX_CAP
-                let declLine : int array = Array.zeroCreate CORE_IDX_CAP
-                let declCol : int array = Array.zeroCreate CORE_IDX_CAP
-                let declU16Len : int array = Array.zeroCreate CORE_IDX_CAP
-                let sigOff : int array = Array.zeroCreate CORE_IDX_CAP
-                let sigLen : int array = Array.zeroCreate CORE_IDX_CAP
-                let docIdx : int array = Array.zeroCreate CORE_IDX_CAP
+                let mutable cap = CORE_IDX_INIT
+                let mutable symKind : int array = Array.zeroCreate cap
+                let mutable fnIdx : int array = Array.zeroCreate cap
+                let mutable modOff : int array = Array.zeroCreate cap
+                let mutable modLen : int array = Array.zeroCreate cap
+                let mutable nameOff : int array = Array.zeroCreate cap
+                let mutable nameLen : int array = Array.zeroCreate cap
+                let mutable fileIdx : int array = Array.zeroCreate cap
+                let mutable declLine : int array = Array.zeroCreate cap
+                let mutable declCol : int array = Array.zeroCreate cap
+                let mutable declU16Len : int array = Array.zeroCreate cap
+                let mutable sigOff : int array = Array.zeroCreate cap
+                let mutable sigLen : int array = Array.zeroCreate cap
+                let mutable docIdx : int array = Array.zeroCreate cap
                 let lineSpan : int array = Array.zeroCreate 2
                 let mutable count = 0
                 let addEntry (kind: CoreSymKind) (fId: int) (mo: int) (ml: int) (no: int) (nl: int) : unit =
-                    if count >= 0 && count < CORE_IDX_CAP && no >= 0 && nl > 0 && no + nl <= cLen then
-                        let fIdx = lspCoreFindFileIdx fileSpans fileCnt no
-                        let fStart = if fIdx >= 0 && fIdx < fileSpans.Start.Length then fileSpans.Start.[fIdx].Pos else 0
-                        lspCoreLineTrimSpan src cLen no lineSpan
-                        symKind.[count] <- int kind
-                        fnIdx.[count] <- fId
-                        modOff.[count] <- mo
-                        modLen.[count] <- ml
-                        nameOff.[count] <- no
-                        nameLen.[count] <- nl
-                        fileIdx.[count] <- fIdx
-                        declLine.[count] <- lspLineInFile src fStart no
-                        declCol.[count] <- lspColInFile src fStart no
-                        declU16Len.[count] <- lspUtf16Len src no nl
-                        sigOff.[count] <- lineSpan.[0]
-                        sigLen.[count] <- lineSpan.[1]
-                        docIdx.[count] <- docFindEntryForDecl src no docEntries docCnt
-                        count <- count + 1
+                    if count >= 0 && no >= 0 && nl > 0 && no + nl <= cLen then
+                        if count >= cap && cap >= 1 && cap <= 5000000 then
+                            let nc = cap * 2
+                            symKind <- lspCoreGrowInt symKind count nc
+                            fnIdx <- lspCoreGrowInt fnIdx count nc
+                            modOff <- lspCoreGrowInt modOff count nc
+                            modLen <- lspCoreGrowInt modLen count nc
+                            nameOff <- lspCoreGrowInt nameOff count nc
+                            nameLen <- lspCoreGrowInt nameLen count nc
+                            fileIdx <- lspCoreGrowInt fileIdx count nc
+                            declLine <- lspCoreGrowInt declLine count nc
+                            declCol <- lspCoreGrowInt declCol count nc
+                            declU16Len <- lspCoreGrowInt declU16Len count nc
+                            sigOff <- lspCoreGrowInt sigOff count nc
+                            sigLen <- lspCoreGrowInt sigLen count nc
+                            docIdx <- lspCoreGrowInt docIdx count nc
+                            cap <- nc
+                        if count < symKind.Length && count < fnIdx.Length && count < modOff.Length && count < modLen.Length && count < nameOff.Length && count < nameLen.Length && count < fileIdx.Length && count < declLine.Length && count < declCol.Length && count < declU16Len.Length && count < sigOff.Length && count < sigLen.Length && count < docIdx.Length then
+                            let fIdx = lspCoreFindFileIdx fileSpans fileCnt no
+                            let fStart = if fIdx >= 0 && fIdx < fileSpans.Start.Length then fileSpans.Start.[fIdx].Pos else 0
+                            lspCoreLineTrimSpan src cLen no lineSpan
+                            symKind.[count] <- int kind
+                            fnIdx.[count] <- fId
+                            modOff.[count] <- mo
+                            modLen.[count] <- ml
+                            nameOff.[count] <- no
+                            nameLen.[count] <- nl
+                            fileIdx.[count] <- fIdx
+                            declLine.[count] <- lspLineInFile src fStart no
+                            declCol.[count] <- lspColInFile src fStart no
+                            declU16Len.[count] <- lspUtf16Len src no nl
+                            sigOff.[count] <- lineSpan.[0]
+                            sigLen.[count] <- lineSpan.[1]
+                            docIdx.[count] <- docFindEntryForDecl src no docEntries docCnt
+                            count <- count + 1
                 // 1. Index all functions, intrinsics, pure-Clef helpers, and compiler attributes
                 let _sFn = sym.Core.Fn
                 let _sMod = sym.Core.Mod
@@ -247,7 +273,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                         let mnl = _sMod.NameLen.[iMod]
                         let mutable dupMod = false
                         let mutable ck = 0
-                        while ck < count && ck < CORE_IDX_CAP && not dupMod do
+                        while ck < count && ck < symKind.Length && ck < nameOff.Length && ck < nameLen.Length && not dupMod do
                             if symKind.[ck] = (int CoreSymKind.Mod) && bytesEq src nameOff.[ck] nameLen.[ck] src mno mnl then
                                 dupMod <- true
                             ck <- ck + 1
@@ -410,9 +436,10 @@ let lspCoreDocTable (coreIdx: LspCoreIndex) (idx: int) : DocTagTable =
     let mutable dLen = 0
     if idx >= 0 && idx < coreIdx.Count then
         let di = coreIdx.DocIdx.[idx]
-        if di >= 0 && di < coreIdx.DocCnt && di < coreIdx.DocEntries.TextOff.Length then
-            let o = coreIdx.DocEntries.TextOff.[di].Pos
-            let l = coreIdx.DocEntries.TextLen.[di].Pos
+        let der = coreIdx.DocEntries.R
+        if di >= 0 && di < coreIdx.DocCnt && di < der.TextOff.Length then
+            let o = der.TextOff.[di].Pos
+            let l = der.TextLen.[di].Pos
             if l > 0 && o >= 0 && o + l <= coreIdx.DocText.Length then
                 dOff <- o
                 dLen <- l
@@ -482,9 +509,10 @@ let lspCoreEmitClefDoc (resp: int array) (rpos: int array) (coreIdx: LspCoreInde
         let di = coreIdx.DocIdx.[idx]
         let mutable dOff = 0
         let mutable dLen = 0
-        if di >= 0 && di < coreIdx.DocCnt && di < coreIdx.DocEntries.TextOff.Length then
-            let o = coreIdx.DocEntries.TextOff.[di].Pos
-            let l = coreIdx.DocEntries.TextLen.[di].Pos
+        let der = coreIdx.DocEntries.R
+        if di >= 0 && di < coreIdx.DocCnt && di < der.TextOff.Length then
+            let o = der.TextOff.[di].Pos
+            let l = der.TextLen.[di].Pos
             if l > 0 && o >= 0 && o + l <= coreIdx.DocText.Length then
                 dOff <- o
                 dLen <- l
@@ -502,9 +530,10 @@ let lspCoreEmitSignatureHelp (resp: int array) (rpos: int array) (coreIdx: LspCo
         let di = coreIdx.DocIdx.[idx]
         let mutable dOff = 0
         let mutable dLen = 0
-        if di >= 0 && di < coreIdx.DocCnt && di < coreIdx.DocEntries.TextOff.Length then
-            let o = coreIdx.DocEntries.TextOff.[di].Pos
-            let l = coreIdx.DocEntries.TextLen.[di].Pos
+        let der = coreIdx.DocEntries.R
+        if di >= 0 && di < coreIdx.DocCnt && di < der.TextOff.Length then
+            let o = der.TextOff.[di].Pos
+            let l = der.TextLen.[di].Pos
             if l > 0 && o >= 0 && o + l <= coreIdx.DocText.Length then
                 dOff <- o
                 dLen <- l

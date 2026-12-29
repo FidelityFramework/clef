@@ -1373,6 +1373,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                     let armN = ex.[aStart + ai]
                     let savedL = st.[(stSlotIdx StateSlot.LocCnt)]
                     let _ = checkPattern ast.F1.[armN].Idx scrTy src tok ast ex sym strBuf st
+                    checkPatternNoDupVars ast.F1.[armN].Idx src tok ast ex sym st
                     if ast.F2.[armN].Idx >= 0 then
                         let _ = checkExpr ast.F2.[armN].Idx (int PrimType.Bool) src tok ast ex sym strBuf st
                         ()
@@ -5562,7 +5563,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 reportOblDiagAt "CCS8480 [ContractImpureExpression]: extern FFI call is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
                             elif tcErasedBackEdge modFi ast sym st then
                                 reportOblDiagAt "CCS8486 [LemmaNotTotal]: a local erased helper calls an enclosing function" (tokStart tok memT) (tokLen tok memT) (int DiagKind.LemmaTotal) sym st
-                            elif not (hasFnFlag mFlags FnFlag.Erased) && hasFnFlag mFlags FnFlag.Rec && mDn >= 0 && not (tcBodyHasDecreases ast.F5.[mDn] ast ex) then
+                            elif not (hasFnFlag mFlags FnFlag.Erased) && hasFnFlag mFlags FnFlag.Rec && mDn >= 0 && not (tcBodyHasDecreases ast.F5.[mDn] ast ex) && tcFnIsActuallyRecursive modFi mDn src tok ast ex sym then
                                 reportOblDiagAt "CCS8486 [LemmaNotTotal]: recursive function called inside contract must declare a decreases measure" (tokStart tok memT) (tokLen tok memT) (int DiagKind.LemmaTotal) sym st
                             if not (hasFnFlag mFlags FnFlag.GenericTmpl) then
                                 tcRequirePure modFi (tokStart tok memT) (tokLen tok memT) sym
@@ -6688,7 +6689,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                         reportOblDiagAt "CCS8480 [ContractImpureExpression]: extern FFI call is forbidden inside erased contracts" nns nnl (int DiagKind.ContractImpure) sym st
                                     elif tcErasedBackEdge fi ast sym st then
                                         reportOblDiagAt "CCS8486 [LemmaNotTotal]: a local erased helper calls an enclosing function" nns nnl (int DiagKind.LemmaTotal) sym st
-                                    elif not (hasFnFlag fnFlags FnFlag.Erased) && hasFnFlag fnFlags FnFlag.Rec && fnDn >= 0 && not (tcBodyHasDecreases ast.F5.[fnDn] ast ex) then
+                                    elif not (hasFnFlag fnFlags FnFlag.Erased) && hasFnFlag fnFlags FnFlag.Rec && fnDn >= 0 && not (tcBodyHasDecreases ast.F5.[fnDn] ast ex) && tcFnIsActuallyRecursive fi fnDn src tok ast ex sym then
                                         reportOblDiagAt "CCS8486 [LemmaNotTotal]: recursive function called inside contract must declare a decreases measure" nns nnl (int DiagKind.LemmaTotal) sym st
                                     if not (hasFnFlag fnFlags FnFlag.GenericTmpl) then
                                         tcRequirePure fi nns nnl sym
@@ -7653,6 +7654,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
                 if not ambigCons then
                     checkPattern patN scrutTy src tok ast ex sym strBuf st
+                    checkPatternNoDupVars patN src tok ast ex sym st
                     if patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatVar) && ast.F4.[patN].Idx = (int PatVarKind.Bind) then
                         let ptNc = ast.F1.[patN].Idx
                         tcCheckNoCopyImplicit scrutN scrutTy (if ptNc >= 0 then tokStart tok ptNc else 0) (if ptNc >= 0 then tokLen tok ptNc else 1) ast sym st

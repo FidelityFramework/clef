@@ -674,6 +674,7 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
             let powers = mcFactorPowers rStart rCnt src tok
             let mutable i = 0
             while i < rCnt do
+                invariant (mgStoreShape g)
                 let ti = rStart + i
                 let tk = tokKind tok ti
                 if tk = (int TokenKind.Ident) && i + 1 < rCnt && tokKind tok (ti + 1) = (int TokenKind.Dot) then
@@ -684,7 +685,7 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
                     i <- next.[0]
                     let tOff = tokStart tok ti
                     let tLen = tokLen tok ti
-                    let id = if 0 <= tOff && 0 <= tLen && tOff + tLen <= src.Length then mgReserveDimension g src tOff tLen else -1
+                    let id = if 0 <= tOff && 0 <= tLen && tOff + tLen <= src.Length && mgCheckStoreShape g then mgReserveDimension g src tOff tLen else -1
                     if id >= 0 && tc < MC_MAX_TERMS then
                         tIds.[tc] <- id
                         tExps.[tc] <- e
@@ -692,7 +693,7 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
                 else
                     i <- i + 1
             let tcN = mgClampCount tc MC_MAX_TERMS
-            let r = mgRegisterDimension g src ns nl (rCnt > 0) tIds tExps 0 tcN
+            let r = if mgCheckStoreShape g then mgRegisterDimension g src ns nl (rCnt > 0) tIds tExps 0 tcN else MG_ERR_CAPACITY
             if report && r <> MG_OK && r <> MG_PENDING then
                 reportOblDiagAt "CCS8040 [UnitMismatch]: inconsistent or cyclic dimension declaration" ns nl (int DiagKind.UnitMismatch) sym st
     elif not isDim then
@@ -727,8 +728,9 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
                 if report && not isGen then reportOblDiagAt "CLEF3052 [CyclicMeasureAbbreviation]: a measure abbreviation leads back to itself" ns nl (int DiagKind.CyclicMeasureAbbreviation) sym st
             elif rCnt > 0 then
                 let mId = mgFindMeasure g src ns nl
-                if isGen && mId >= 0 && mId < MG_MEAS_CAP then
-                    let r = mgRelate g g.MeasVec (mId * MS_VEC_STRIDE) info.[MSP_NUM] info.[MSP_DEN] rhsG 0
+                let mOff = mId * MS_VEC_STRIDE
+                if isGen && mId >= 0 && mId < g.MeasNameOff.Length && mOff >= 0 && mOff + MS_VEC_STRIDE <= g.MeasVec.Length then
+                    let r = mgRelate g g.MeasVec mOff info.[MSP_NUM] info.[MSP_DEN] rhsG 0
                     let gen = g.MeasGen.[mId]
                     if not report then ()
                     elif r = MG_ERR_DIM_MISMATCH then
@@ -813,7 +815,7 @@ let mcReportScaleCycles (g: MeasureGraphStore) (sym: SymStore) (st: int array) :
         i <- 0
         while i < n do
             let m = g.GenMeas.[i]
-            if (reach.[i*n+i] || g.GenDimKnown.[i] < 0) && g.GenDimKnown.[i] <= 0 && m >= 0 && m < MG_MEAS_CAP then
+            if (reach.[i*n+i] || g.GenDimKnown.[i] < 0) && g.GenDimKnown.[i] <= 0 && m >= 0 && m < g.MeasNameOff.Length && m < g.MeasNameLen.Length then
                 let mutable inconsistent = g.GenDimKnown.[i] < 0
                 let mutable j = 0
                 while j < n do

@@ -854,6 +854,45 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     ()
                 (int ProofOutcome.Proved)
             else (int ProofOutcome.Refuted)
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o].Idx
+            let bCnt = ast.F2.[o].Idx
+            if bCnt <= 0 || bStart < 0 || bStart + bCnt > ex.Length then int ProofOutcome.Unsettled
+            else
+                let mutable allPure = true
+                let mutable bi = 0
+                while bi < bCnt - 1 && allPure do
+                    let sn = ex.[bStart + bi]
+                    if sn < 0 || sn >= ast.Kind.Length then allPure <- false
+                    elif phgMayWrite ast sn then allPure <- false
+                    elif ast.Kind.[sn] = NodeKind.Let && ast.F2.[sn].Idx <> 0 then allPure <- false
+                    elif ast.Kind.[sn] = NodeKind.While || ast.Kind.[sn] = NodeKind.For then allPure <- false
+                    bi <- bi + 1
+                if not allPure then int ProofOutcome.Unsettled
+                else
+                    let spB = ccPoolPush ccPool fEnv relEnv fMeta
+                    if spB < 0 then int ProofOutcome.Unsettled
+                    else
+                        let mutable bi2 = 0
+                        while bi2 < bCnt - 1 do
+                            let sn = ex.[bStart + bi2]
+                            if ast.Kind.[sn] = NodeKind.Let && ast.F2.[sn].Idx = 0 then
+                                let vt = ast.F1.[sn].Idx
+                                let rhs = ast.F4.[sn].Idx
+                                if vt >= 0 && rhs >= 0 && not (tokEqLit src tok vt "_") then
+                                    let vh = pkTokenKey src tok vt
+                                    feDropVar fEnv relEnv fMeta vh
+                                    let rB : int array = Array.zeroCreate 8
+                                    ccEvalArith rhs src tok ast fEnv fMeta subParamH subArgNode subCnt rB 0
+                                    if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh rB.[abSlot ArithBoundSlot.Lo]
+                                    if rB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta vh rB.[abSlot ArithBoundSlot.Hi]
+                                    if rB.[abSlot ArithBoundSlot.Neq0] <> 0 then feAddNeq0 fEnv fMeta vh
+                                    if rB.[abSlot ArithBoundSlot.BaseH] <> 0 then
+                                        feAddEq fEnv fMeta vh rB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseOff]
+                            bi2 <- bi2 + 1
+                        let outB = ccEvalPredCore ex.[bStart + bCnt - 1] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                        ccPoolPop ccPool spB fEnv relEnv fMeta
+                        outB
         | NodeKind.Var ->
             let subN = ccResolveSubVar o src tok ast subParamH subArgNode subCnt
             if subN >= 0 then

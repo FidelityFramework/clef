@@ -34,9 +34,9 @@ open Fidelity.Data.Json
 //     discovery & lifecycle banners (Pass 1a-doc `DocAttr` side channel, `FileChecker.tcScanDeclDocTags`)
 // =========================================================================
 
-let literal DOC_MAX_ENTRIES = 1024
+let literal DOC_INIT_ENTRIES = 128
 let literal DOC_ENTRY_STRIDE = 6
-let literal DOC_MAX_DOCTESTS = 256
+let literal DOC_INIT_DOCTESTS = 32
 let literal DOC_DOCTEST_STRIDE = 6
 
 type DocTestMode =
@@ -50,66 +50,148 @@ type DocTestMode =
 let toDocTestMode (raw: int) : DocTestMode =
     if raw >= 1 && raw <= 5 then enum<DocTestMode>(raw) else DocTestMode.None
 
-/// RFC 0007 Dogfooding (T07): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned) for FileDocs entries.
-type DocEntrySoA : struct(alignment = CacheLine) = {
-    TextOff    : View<SourceOffset>
-    TextLen    : View<SourceOffset>
-    TargetOff  : View<SourceOffset>
-    IsDetached : View<bool>
-    RawOff     : View<SourceOffset>
-    HasXmlTag  : View<bool>
-} invariant (
-    TextLen.Length = TextOff.Length && TargetOff.Length = TextOff.Length && IsDetached.Length = TextOff.Length &&
-    RawOff.Length = TextOff.Length && HasXmlTag.Length = TextOff.Length &&
-    View.disjoint TextOff TextLen && View.disjoint TextOff TargetOff && View.disjoint TextOff IsDetached &&
-    View.disjoint TextOff RawOff && View.disjoint TextOff HasXmlTag &&
-    View.disjoint TextLen TargetOff && View.disjoint TextLen IsDetached && View.disjoint TextLen RawOff && View.disjoint TextLen HasXmlTag &&
-    View.disjoint TargetOff IsDetached && View.disjoint TargetOff RawOff && View.disjoint TargetOff HasXmlTag &&
-    View.disjoint IsDetached RawOff && View.disjoint IsDetached HasXmlTag && View.disjoint RawOff HasXmlTag
-)
+/// Immutable verified-length slab for FileDocs entries (`rule.saturation.unbounded@0239`).
+type DocEntryRows = {
+    TextOff    : SourceOffset array
+    TextLen    : SourceOffset array
+    TargetOff  : SourceOffset array
+    IsDetached : bool array
+    RawOff     : SourceOffset array
+    HasXmlTag  : bool array
+}
+    invariant (TextLen.Length = TextOff.Length && TargetOff.Length = TextOff.Length && IsDetached.Length = TextOff.Length && RawOff.Length = TextOff.Length && HasXmlTag.Length = TextOff.Length)
+
+/// Unbounded demand-grown columnar SoA for FileDocs entries (`rule.saturation.unbounded@0239`).
+type DocEntrySoA = {
+    mutable R : DocEntryRows
+}
+
+let docGrowSourceOff (src: SourceOffset array) (keep: int) (newCap: int) : SourceOffset array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : SourceOffset array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
+
+let docGrowBool (src: bool array) (keep: int) (newCap: int) : bool array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : bool array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
+
+let docGrowMode (src: DocTestMode array) (keep: int) (newCap: int) : DocTestMode array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : DocTestMode array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
+
+let docEntryEnsureCap (e: DocEntrySoA) (live: int) (need: int) : bool =
+    let r = e.R
+    if need < 1 || need > 10000000 then need = 0
+    elif need <= r.TextOff.Length then true
+    else
+        let cur = r.TextOff.Length
+        let dbl = if cur >= 1 && cur <= 5000000 then cur * 2 else need
+        let nc = if dbl >= need then dbl else need
+        let nTextOff = docGrowSourceOff r.TextOff live nc
+        let nTextLen = docGrowSourceOff r.TextLen live nc
+        let nTargetOff = docGrowSourceOff r.TargetOff live nc
+        let nIsDetached = docGrowBool r.IsDetached live nc
+        let nRawOff = docGrowSourceOff r.RawOff live nc
+        let nHasXmlTag = docGrowBool r.HasXmlTag live nc
+        e.R <-
+            { TextOff = nTextOff
+              TextLen = nTextLen
+              TargetOff = nTargetOff
+              IsDetached = nIsDetached
+              RawOff = nRawOff
+              HasXmlTag = nHasXmlTag }
+        need <= e.R.TextOff.Length
 
 let docEntrySoaCreate () : DocEntrySoA =
-    let ar = Arena.create ((DOC_MAX_ENTRIES + 8) * 3 + 32)
-    let c0 : View<SourceOffset> = Arena.alloc ar DOC_MAX_ENTRIES
-    let c1 : View<SourceOffset> = Arena.alloc ar DOC_MAX_ENTRIES
-    let c2 : View<SourceOffset> = Arena.alloc ar DOC_MAX_ENTRIES
-    let c3 : View<bool> = Arena.alloc ar DOC_MAX_ENTRIES
-    let c4 : View<SourceOffset> = Arena.alloc ar DOC_MAX_ENTRIES
-    let c5 : View<bool> = Arena.alloc ar DOC_MAX_ENTRIES
-    { TextOff = c0; TextLen = c1; TargetOff = c2; IsDetached = c3; RawOff = c4; HasXmlTag = c5 }
+    let emptySo : SourceOffset array = Array.zeroCreate 0
+    let emptyB : bool array = Array.zeroCreate 0
+    let nTextOff = docGrowSourceOff emptySo 0 DOC_INIT_ENTRIES
+    let nTextLen = docGrowSourceOff emptySo 0 DOC_INIT_ENTRIES
+    let nTargetOff = docGrowSourceOff emptySo 0 DOC_INIT_ENTRIES
+    let nIsDetached = docGrowBool emptyB 0 DOC_INIT_ENTRIES
+    let nRawOff = docGrowSourceOff emptySo 0 DOC_INIT_ENTRIES
+    let nHasXmlTag = docGrowBool emptyB 0 DOC_INIT_ENTRIES
+    let rows : DocEntryRows =
+        { TextOff = nTextOff
+          TextLen = nTextLen
+          TargetOff = nTargetOff
+          IsDetached = nIsDetached
+          RawOff = nRawOff
+          HasXmlTag = nHasXmlTag }
+    { R = rows }
 
-/// RFC 0007 Dogfooding (T07): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned) for extracted doctests.
-type DocTestSoA : struct(alignment = CacheLine) = {
-    Mode    : View<DocTestMode>
-    CodeOff : View<SourceOffset>
-    CodeLen : View<SourceOffset>
-    LineNum : View<SourceOffset>
-    ExpOff  : View<SourceOffset>
-    ExpLen  : View<SourceOffset>
-} invariant (
-    CodeOff.Length = Mode.Length && CodeLen.Length = Mode.Length && LineNum.Length = Mode.Length &&
-    ExpOff.Length = Mode.Length && ExpLen.Length = Mode.Length &&
-    View.disjoint Mode CodeOff && View.disjoint Mode CodeLen && View.disjoint Mode LineNum &&
-    View.disjoint Mode ExpOff && View.disjoint Mode ExpLen &&
-    View.disjoint CodeOff CodeLen && View.disjoint CodeOff LineNum && View.disjoint CodeOff ExpOff && View.disjoint CodeOff ExpLen &&
-    View.disjoint CodeLen LineNum && View.disjoint CodeLen ExpOff && View.disjoint CodeLen ExpLen &&
-    View.disjoint LineNum ExpOff && View.disjoint LineNum ExpLen && View.disjoint ExpOff ExpLen
-)
+/// Immutable verified-length slab for extracted doctests (`rule.saturation.unbounded@0239`).
+type DocTestRows = {
+    Mode    : DocTestMode array
+    CodeOff : SourceOffset array
+    CodeLen : SourceOffset array
+    LineNum : SourceOffset array
+    ExpOff  : SourceOffset array
+    ExpLen  : SourceOffset array
+}
+    invariant (CodeOff.Length = Mode.Length && CodeLen.Length = Mode.Length && LineNum.Length = Mode.Length && ExpOff.Length = Mode.Length && ExpLen.Length = Mode.Length)
+
+/// Unbounded demand-grown columnar SoA for extracted doctests (`rule.saturation.unbounded@0239`).
+type DocTestSoA = {
+    mutable R : DocTestRows
+}
+
+let docTestEnsureCap (d: DocTestSoA) (live: int) (need: int) : bool =
+    let r = d.R
+    if need < 1 || need > 10000000 then need = 0
+    elif need <= r.Mode.Length then true
+    else
+        let cur = r.Mode.Length
+        let dbl = if cur >= 1 && cur <= 5000000 then cur * 2 else need
+        let nc = if dbl >= need then dbl else need
+        let nMode = docGrowMode r.Mode live nc
+        let nCodeOff = docGrowSourceOff r.CodeOff live nc
+        let nCodeLen = docGrowSourceOff r.CodeLen live nc
+        let nLineNum = docGrowSourceOff r.LineNum live nc
+        let nExpOff = docGrowSourceOff r.ExpOff live nc
+        let nExpLen = docGrowSourceOff r.ExpLen live nc
+        d.R <-
+            { Mode = nMode
+              CodeOff = nCodeOff
+              CodeLen = nCodeLen
+              LineNum = nLineNum
+              ExpOff = nExpOff
+              ExpLen = nExpLen }
+        need <= d.R.Mode.Length
 
 let docTestSoaCreate () : DocTestSoA =
-    let ar = Arena.create ((DOC_MAX_DOCTESTS + 8) * 3 + 32)
-    let c0 : View<DocTestMode> = Arena.alloc ar DOC_MAX_DOCTESTS
-    let c1 : View<SourceOffset> = Arena.alloc ar DOC_MAX_DOCTESTS
-    let c2 : View<SourceOffset> = Arena.alloc ar DOC_MAX_DOCTESTS
-    let c3 : View<SourceOffset> = Arena.alloc ar DOC_MAX_DOCTESTS
-    let c4 : View<SourceOffset> = Arena.alloc ar DOC_MAX_DOCTESTS
-    let c5 : View<SourceOffset> = Arena.alloc ar DOC_MAX_DOCTESTS
-    { Mode = c0; CodeOff = c1; CodeLen = c2; LineNum = c3; ExpOff = c4; ExpLen = c5 }
+    let emptyM : DocTestMode array = Array.zeroCreate 0
+    let emptySo : SourceOffset array = Array.zeroCreate 0
+    let nMode = docGrowMode emptyM 0 DOC_INIT_DOCTESTS
+    let nCodeOff = docGrowSourceOff emptySo 0 DOC_INIT_DOCTESTS
+    let nCodeLen = docGrowSourceOff emptySo 0 DOC_INIT_DOCTESTS
+    let nLineNum = docGrowSourceOff emptySo 0 DOC_INIT_DOCTESTS
+    let nExpOff = docGrowSourceOff emptySo 0 DOC_INIT_DOCTESTS
+    let nExpLen = docGrowSourceOff emptySo 0 DOC_INIT_DOCTESTS
+    let rows : DocTestRows =
+        { Mode = nMode
+          CodeOff = nCodeOff
+          CodeLen = nCodeLen
+          LineNum = nLineNum
+          ExpOff = nExpOff
+          ExpLen = nExpLen }
+    { R = rows }
 
-prove doc_table_strides_sound (i: int) =
-    require (0 <= i && i < DOC_MAX_ENTRIES)
+prove doc_table_strides_sound (i: int) (cap: int) =
+    require (0 <= i && i < cap && cap <= 10000000)
     let o = i * DOC_ENTRY_STRIDE
-    ensure (o >= 0 && o + 5 < DOC_MAX_ENTRIES * DOC_ENTRY_STRIDE)
+    ensure (o >= 0 && o + 5 < cap * DOC_ENTRY_STRIDE)
 
 /// Emit a `DocAttr` message slot into `dst`/`pos` (JSON-escaped if `jsonEsc`): a `TK_STR` token slot (`>= 0`) emits the
 /// unquoted string bytes; a Pass 1a-doc `///` comment slot (`<= DOC_MSG_SRC_BASE`) emits the tag message from source up to
@@ -371,14 +453,16 @@ let docScanFileDocs (src: int array) (srcLen: int) (entries: DocEntrySoA) (textB
                     k <- k + 1
                 let (dOff, dLen) = docDedentEmit tmpBuf tpos.[0] textBuf textPos
                 let tgtOff = docFindAttachedTargetOff src i srcLen
-                if eCnt < DOC_MAX_ENTRIES && eCnt < entries.TextOff.Length then
-                    entries.TextOff.[eCnt] <- sourceOffset dOff
-                    entries.TextLen.[eCnt] <- sourceOffset dLen
-                    entries.TargetOff.[eCnt] <- sourceOffset tgtOff
-                    entries.IsDetached.[eCnt] <- tgtOff < 0
-                    entries.RawOff.[eCnt] <- sourceOffset rawStart
-                    entries.HasXmlTag.[eCnt] <- docHasLegacyXml textBuf dOff dLen
-                    eCnt <- eCnt + 1
+                if docEntryEnsureCap entries eCnt (eCnt + 1) then
+                    let er = entries.R
+                    if eCnt >= 0 && eCnt < er.TextOff.Length then
+                        er.TextOff.[eCnt] <- sourceOffset dOff
+                        er.TextLen.[eCnt] <- sourceOffset dLen
+                        er.TargetOff.[eCnt] <- sourceOffset tgtOff
+                        er.IsDetached.[eCnt] <- tgtOff < 0
+                        er.RawOff.[eCnt] <- sourceOffset rawStart
+                        er.HasXmlTag.[eCnt] <- docHasLegacyXml textBuf dOff dLen
+                        eCnt <- eCnt + 1
             elif i + 2 < srcLen && src.[i + 2] = 47 && (i + 3 >= srcLen || (src.[i + 3] <> 47 && src.[i + 3] <> 123)) then
                 // Contiguous `///` doc line block
                 let rawStart = i
@@ -404,14 +488,16 @@ let docScanFileDocs (src: int array) (srcLen: int) (entries: DocEntrySoA) (textB
                 // Backtrack one newline if `i` already consumed the newline after the last `///` line
                 let checkPos = if i > rawStart && src.[i - 1] = 10 then i - 1 else i
                 let tgtOff = docFindAttachedTargetOff src checkPos srcLen
-                if eCnt < DOC_MAX_ENTRIES && eCnt < entries.TextOff.Length then
-                    entries.TextOff.[eCnt] <- sourceOffset dOff
-                    entries.TextLen.[eCnt] <- sourceOffset dLen
-                    entries.TargetOff.[eCnt] <- sourceOffset tgtOff
-                    entries.IsDetached.[eCnt] <- tgtOff < 0
-                    entries.RawOff.[eCnt] <- sourceOffset rawStart
-                    entries.HasXmlTag.[eCnt] <- docHasLegacyXml textBuf dOff dLen
-                    eCnt <- eCnt + 1
+                if docEntryEnsureCap entries eCnt (eCnt + 1) then
+                    let er = entries.R
+                    if eCnt >= 0 && eCnt < er.TextOff.Length then
+                        er.TextOff.[eCnt] <- sourceOffset dOff
+                        er.TextLen.[eCnt] <- sourceOffset dLen
+                        er.TargetOff.[eCnt] <- sourceOffset tgtOff
+                        er.IsDetached.[eCnt] <- tgtOff < 0
+                        er.RawOff.[eCnt] <- sourceOffset rawStart
+                        er.HasXmlTag.[eCnt] <- docHasLegacyXml textBuf dOff dLen
+                        eCnt <- eCnt + 1
             elif i + 2 < srcLen && src.[i + 2] = 123 then
                 // Ordinary nestable `//{ ... }//` block comment (discarded)
                 i <- i + 3
@@ -441,11 +527,12 @@ let docFindEntryForDecl (src: int array) (declNameOff: int) (entries: DocEntrySo
     else
         let mutable ls = declNameOff
         while ls > 0 && src.[ls - 1] <> 10 do ls <- ls - 1
-        let lim = if eCnt < entries.TargetOff.Length then eCnt else entries.TargetOff.Length
+        let er = entries.R
+        let lim = if eCnt < er.TargetOff.Length then eCnt else er.TargetOff.Length
         let mutable best = -1
         let mutable i = 0
         while i < lim && best < 0 do
-            let tgt = entries.TargetOff.[i].Pos
+            let tgt = er.TargetOff.[i].Pos
             if tgt >= ls && tgt <= declNameOff then best <- i
             i <- i + 1
         best
@@ -628,17 +715,17 @@ let docResolveLink (symBuf: int array) (sOff: int) (sLen: int) (src: int array) 
 /// Extract fenced ` ```clef... ` doctests from `FileDocs` entries into `dtRows` (`DocTestSoA`) and `codeBuf`.
 let docExtractDoctests (entries: DocEntrySoA) (eCnt: int) (textBuf: int array) (dtRows: DocTestSoA) (codeBuf: int array) (codePos: int array) : int =
     require (codePos.Length >= 1)
-    let eLim = if eCnt < entries.TextOff.Length then eCnt else entries.TextOff.Length
-    let dtLim = if DOC_MAX_DOCTESTS < dtRows.Mode.Length then DOC_MAX_DOCTESTS else dtRows.Mode.Length
+    let er = entries.R
+    let eLim = if eCnt < er.TextOff.Length then eCnt else er.TextOff.Length
     let mutable dtCnt = 0
     let mutable ei = 0
-    while ei < eLim && dtCnt < dtLim do
-        let dOff = entries.TextOff.[ei].Pos
-        let dLen = entries.TextLen.[ei].Pos
+    while ei < eLim do
+        let dOff = er.TextOff.[ei].Pos
+        let dLen = er.TextLen.[ei].Pos
         let lim = if dOff >= 0 && dLen >= 0 && dOff <= textBuf.Length - dLen then dOff + dLen else dOff
         let mutable p = dOff
         let mutable lineIdx = 1
-        while p < lim && dtCnt < dtLim do
+        while p < lim do
             let ls = p
             let mutable le = p
             while le < lim && docByteAt textBuf (le) <> 10 do le <- le + 1
@@ -681,14 +768,16 @@ let docExtractDoctests (entries: DocEntrySoA) (eCnt: int) (textBuf: int array) (
                         fdEmitByte codeBuf codePos 10
                         q <- if qle < lim then qle + 1 else lim
                 let codeLen = codePos.[0] - codeStart
-                if mode <> (int DocTestMode.Ignore) then
-                    dtRows.Mode.[dtCnt] <- toDocTestMode mode
-                    dtRows.CodeOff.[dtCnt] <- sourceOffset codeStart
-                    dtRows.CodeLen.[dtCnt] <- sourceOffset codeLen
-                    dtRows.LineNum.[dtCnt] <- sourceOffset lineIdx
-                    dtRows.ExpOff.[dtCnt] <- sourceOffset expOff
-                    dtRows.ExpLen.[dtCnt] <- sourceOffset expLen
-                    dtCnt <- dtCnt + 1
+                if mode <> (int DocTestMode.Ignore) && docTestEnsureCap dtRows dtCnt (dtCnt + 1) then
+                    let dr = dtRows.R
+                    if dtCnt >= 0 && dtCnt < dr.Mode.Length then
+                        dr.Mode.[dtCnt] <- toDocTestMode mode
+                        dr.CodeOff.[dtCnt] <- sourceOffset codeStart
+                        dr.CodeLen.[dtCnt] <- sourceOffset codeLen
+                        dr.LineNum.[dtCnt] <- sourceOffset lineIdx
+                        dr.ExpOff.[dtCnt] <- sourceOffset expOff
+                        dr.ExpLen.[dtCnt] <- sourceOffset expLen
+                        dtCnt <- dtCnt + 1
                 p <- q
             else
                 p <- if le < lim then le + 1 else lim
@@ -1572,19 +1661,20 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
     let dpos : int array = Array.zeroCreate 1
     let mutable diagCnt = 0
     // Collect detached (`DOC0002`) & legacy XML (`DOC0001`) doc diagnostics
-    let eLim0 = if eCnt < entries.IsDetached.Length then eCnt else entries.IsDetached.Length
+    let er0 = entries.R
+    let eLim0 = if eCnt < er0.IsDetached.Length then eCnt else er0.IsDetached.Length
     let mutable ei0 = 0
     while ei0 < eLim0 do
-        if entries.IsDetached.[ei0] then
+        if er0.IsDetached.[ei0] then
             if diagCnt > 0 then fdEmitByte diagBuf dpos 44
             fdEmitStr diagBuf dpos "{\"code\":\"DOC0002\",\"name\":\"DetachedDocComment\",\"offset\":"
-            fdEmitInt diagBuf dpos entries.RawOff.[ei0].Pos
+            fdEmitInt diagBuf dpos er0.RawOff.[ei0].Pos
             fdEmitStr diagBuf dpos "}"
             diagCnt <- diagCnt + 1
-        if entries.HasXmlTag.[ei0] then
+        if er0.HasXmlTag.[ei0] then
             if diagCnt > 0 then fdEmitByte diagBuf dpos 44
             fdEmitStr diagBuf dpos "{\"code\":\"DOC0001\",\"name\":\"LegacyXmlDocTag\",\"offset\":"
-            fdEmitInt diagBuf dpos entries.RawOff.[ei0].Pos
+            fdEmitInt diagBuf dpos er0.RawOff.[ei0].Pos
             fdEmitStr diagBuf dpos "}"
             diagCnt <- diagCnt + 1
         ei0 <- ei0 + 1
@@ -1728,9 +1818,10 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             // Join parse-only `FileDocs` entry
             let docHit = docFindEntryForDecl src sym.Core.Fn.NameOff.[fo] entries eCnt
             fdEmitStr outBuf pos "\",\"docs\":{"
-            if docHit >= 0 && docHit < entries.TextOff.Length then
-                let dOff = entries.TextOff.[docHit].Pos
-                let dLen = entries.TextLen.[docHit].Pos
+            let erJ = entries.R
+            if docHit >= 0 && docHit < erJ.TextOff.Length then
+                let dOff = erJ.TextOff.[docHit].Pos
+                let dLen = erJ.TextLen.[docHit].Pos
                 let (sumOff, sumLen) = docSummarySlice textBuf dOff dLen
                 fdEmitStr outBuf pos "\"summary\":\""
                 bufEmitJsonEscSlice outBuf pos textBuf sumOff sumLen
@@ -1940,8 +2031,9 @@ let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                         docEmitTokStr outBuf pos src tok lifeTokL false
                         fdEmitStr outBuf pos ")"
                     let docHit = docFindEntryForDecl src sym.Core.Fn.NameOff.[fo] entries eCnt
-                    if docHit >= 0 && docHit < entries.TextOff.Length then
-                        let (sumOff, sumLen) = docSummarySlice textBuf entries.TextOff.[docHit].Pos entries.TextLen.[docHit].Pos
+                    let erL = entries.R
+                    if docHit >= 0 && docHit < erL.TextOff.Length then
+                        let (sumOff, sumLen) = docSummarySlice textBuf erL.TextOff.[docHit].Pos erL.TextLen.[docHit].Pos
                         if sumLen > 0 then
                             fdEmitStr outBuf pos " — "
                             fdEmitSlice outBuf pos textBuf sumOff sumLen
@@ -2047,8 +2139,9 @@ let docEmitHtml (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                         else fdEmitStr outBuf pos "Unstable opt-in API."
                         fdEmitStr outBuf pos "</p>"
                     let docHit = docFindEntryForDecl src sym.Core.Fn.NameOff.[fo] entries eCnt
-                    if docHit >= 0 && docHit < entries.TextOff.Length then
-                        let (sumOff, sumLen) = docSummarySlice textBuf entries.TextOff.[docHit].Pos entries.TextLen.[docHit].Pos
+                    let erL = entries.R
+                    if docHit >= 0 && docHit < erL.TextOff.Length then
+                        let (sumOff, sumLen) = docSummarySlice textBuf erL.TextOff.[docHit].Pos erL.TextLen.[docHit].Pos
                         if sumLen > 0 then
                             fdEmitStr outBuf pos "<p>"
                             fdEmitSlice outBuf pos textBuf sumOff sumLen

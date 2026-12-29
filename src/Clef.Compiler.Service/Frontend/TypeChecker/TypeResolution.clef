@@ -2210,6 +2210,83 @@ let classifyAtomicOrderTok (src: int array) (tok: TokenSoA) (subT: int) : int =
     else (int AtomicOrder.SeqCst)
 
 /// Check whether a function body begins with a leading `NK_DECREASES` clause (`erasable-contracts.md` Â§2.6).
+let rec tcBodyCallsName (nid: int) (nameOff: int) (nameLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 || nameLen <= 0 then false
+    else
+        let o = nid
+        match toNodeKind (int ast.Kind.[o]) with
+        | NodeKind.Var ->
+            let ti = ast.F1.[o].Idx
+            ti >= 0 && ti < tok.Start.Length && tokLen tok ti = nameLen && bytesEq src (tokStart tok ti) nameLen src nameOff nameLen
+        | NodeKind.Field ->
+            let mt = ast.F2.[o].Idx
+            (mt >= 0 && mt < tok.Start.Length && tokLen tok mt = nameLen && bytesEq src (tokStart tok mt) nameLen src nameOff nameLen) ||
+            tcBodyCallsName ast.F1.[o].Idx nameOff nameLen src tok ast ex (depth + 1)
+        | NodeKind.Call ->
+            if tcBodyCallsName ast.F1.[o].Idx nameOff nameLen src tok ast ex (depth + 1) then true
+            else
+                let aS = ast.F2.[o].Idx
+                let aC = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < aC && not hit && aS + i >= 0 && aS + i < ex.Length do
+                    if tcBodyCallsName ex.[aS + i] nameOff nameLen src tok ast ex (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.Binop ->
+            tcBodyCallsName ast.F2.[o].Idx nameOff nameLen src tok ast ex (depth + 1) ||
+            tcBodyCallsName ast.F3.[o].Idx nameOff nameLen src tok ast ex (depth + 1)
+        | NodeKind.Unary ->
+            tcBodyCallsName ast.F2.[o].Idx nameOff nameLen src tok ast ex (depth + 1)
+        | NodeKind.If ->
+            tcBodyCallsName ast.F1.[o].Idx nameOff nameLen src tok ast ex (depth + 1) ||
+            tcBodyCallsName ast.F2.[o].Idx nameOff nameLen src tok ast ex (depth + 1) ||
+            tcBodyCallsName ast.F3.[o].Idx nameOff nameLen src tok ast ex (depth + 1)
+        | NodeKind.Let ->
+            tcBodyCallsName ast.F4.[o].Idx nameOff nameLen src tok ast ex (depth + 1)
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit && s + i >= 0 && s + i < ex.Length do
+                if tcBodyCallsName ex.[s + i] nameOff nameLen src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Match ->
+            if tcBodyCallsName ast.F1.[o].Idx nameOff nameLen src tok ast ex (depth + 1) then true
+            else
+                let aS = ast.F2.[o].Idx
+                let aC = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < aC && not hit && aS + i >= 0 && aS + i < ex.Length do
+                    let arm = ex.[aS + i]
+                    if arm >= 0 && arm < ast.Kind.Length then
+                        if tcBodyCallsName ast.F2.[arm].Idx nameOff nameLen src tok ast ex (depth + 1) ||
+                           tcBodyCallsName ast.F3.[arm].Idx nameOff nameLen src tok ast ex (depth + 1) then
+                            hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.Lambda ->
+            tcBodyCallsName ast.F3.[o].Idx nameOff nameLen src tok ast ex (depth + 1)
+        | NodeKind.While ->
+            tcBodyCallsName ast.F1.[o].Idx nameOff nameLen src tok ast ex (depth + 1) ||
+            tcBodyCallsName ast.F2.[o].Idx nameOff nameLen src tok ast ex (depth + 1)
+        | NodeKind.For ->
+            tcBodyCallsName ast.F2.[o].Idx nameOff nameLen src tok ast ex (depth + 1) ||
+            tcBodyCallsName ast.F3.[o].Idx nameOff nameLen src tok ast ex (depth + 1) ||
+            tcBodyCallsName ast.F5.[o] nameOff nameLen src tok ast ex (depth + 1)
+        | _ -> false
+
+let tcFnIsActuallyRecursive (fi: int) (fnDn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    if fi < 0 || fi >= sym.Core.Fn.NameOff.Length || fnDn < 0 || fnDn >= ast.Kind.Length then true
+    elif fi < sym.Core.Fn.MutualGrp.Length && sym.Core.Fn.MutualGrp.[fi] > 0 then true
+    else
+        tcBodyCallsName ast.F5.[fnDn] sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi] src tok ast ex 0
+
 let tcBodyHasDecreases (bodyN: int) (ast: AstSoA) (ex: int array) : bool =
     if bodyN < 0 then false
     else
@@ -2420,8 +2497,20 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
         | NodeKind.PatWild -> ()
         | NodeKind.PatInt ->
             let itokP = ast.F1.[o].Idx
-            let pTyI = if itokP >= 0 && tokKind tok itokP = (int TokenKind.Char) then (int PrimType.Char) else (int PrimType.Int)
-            checkForeignCompat scrutTy pTyI (if itokP >= 0 then tokStart tok itokP else 0) (if itokP >= 0 then tokLen tok itokP else 1) sym st
+            let mStartP = ast.F3.[o].Idx
+            let mCntP = ast.F4.[o].Idx
+            let pOff = if itokP >= 0 then tokStart tok itokP else 0
+            let pLen = if itokP >= 0 then tokLen tok itokP else 1
+            let pTyI =
+                if itokP >= 0 && tokKind tok itokP = (int TokenKind.Char) then (int PrimType.Char)
+                elif mCntP > 0 then
+                    let did = evalMeasureSpan mStartP mCntP src tok sym st
+                    if did > 0 then (int TypeRange.IntDimBase) + did else (int PrimType.Int)
+                else (int PrimType.Int)
+            if (isIntDimType scrutTy || isIntDimType pTyI) && scrutTy <> (int PrimType.Unknown) && scrutTy <> pTyI then
+                reportOblDiagAt "CLEF3049 [UnitMismatch]: integer literal pattern measure does not match scrutinee measure" pOff pLen (int DiagKind.UnitMismatch) sym st
+            else
+                checkForeignCompat scrutTy pTyI pOff pLen sym st
         | NodeKind.PatBool ->
             let btokP = ast.F1.[o].Idx
             checkForeignCompat scrutTy (int PrimType.Bool) (if btokP >= 0 then tokStart tok btokP else 0) (if btokP >= 0 then tokLen tok btokP else 1) sym st
@@ -2434,6 +2523,14 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
         | NodeKind.PatVar ->
             let nt = ast.F1.[o].Idx
             if tokEqLit src tok nt "None" && scrutTy >= (int TypeRange.OptBase) && scrutTy < (int TypeRange.ResBase) then
+                ast.F4.[o] <- nodeIndex (int PatVarKind.OptionNone)
+                ast.F5.[o] <- 0
+            elif tokEqLit src tok nt "Some" && scrutTy >= (int TypeRange.OptBase) && scrutTy < (int TypeRange.ResBase) then
+                reportOblDiagAt "CLEF4053 [ConstructorMissingPayload]: case 'Some' requires a payload pattern" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BadPattern) sym st
+                ast.F4.[o] <- nodeIndex (int PatVarKind.OptionNone)
+                ast.F5.[o] <- 1
+            elif (tokEqLit src tok nt "Ok" || tokEqLit src tok nt "Error") && scrutTy >= (int TypeRange.ResBase) && scrutTy < (int TypeRange.FnBase) then
+                reportOblDiagAt "CLEF4053 [ConstructorMissingPayload]: Result case requires a payload pattern" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BadPattern) sym st
                 ast.F4.[o] <- nodeIndex (int PatVarKind.OptionNone)
                 ast.F5.[o] <- 0
             elif scrutTy = (int PrimType.Comparison) && (tokEqLit src tok nt "Less" || tokEqLit src tok nt "Equal" || tokEqLit src tok nt "More") then
@@ -2450,6 +2547,10 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                    sym.Core.DuCase.DuId.[ci] >= 0 && sym.Core.DuCase.DuId.[ci] < sym.Core.Du.Flags.Length &&
                    (sym.Core.Du.Flags.[sym.Core.DuCase.DuId.[ci]] &&& (int DuFlag.RequireQualifiedAccess)) <> 0 then
                     recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.RqaCaseAlone) sym st
+                    ast.F4.[o] <- nodeIndex (int PatVarKind.NullaryDuOrEmpty)
+                    ast.F5.[o] <- sym.Core.DuCase.Tag.[ci]
+                elif ci >= 0 && sym.Core.DuCase.PayCnt.[ci] > 0 && scrutTy = (int TypeRange.DuBase) + sym.Core.DuCase.DuId.[ci] then
+                    reportOblDiagAt "CLEF4053 [ConstructorMissingPayload]: discriminated union case requires a payload pattern" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BadPattern) sym st
                     ast.F4.[o] <- nodeIndex (int PatVarKind.NullaryDuOrEmpty)
                     ast.F5.[o] <- sym.Core.DuCase.Tag.[ci]
                 elif ci >= 0 && sym.Core.DuCase.PayCnt.[ci] = 0 && scrutTy = (int TypeRange.DuBase) + sym.Core.DuCase.DuId.[ci] then
@@ -2855,6 +2956,15 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                     let subP = ex.[fStart + i * 2 + 1]
                     let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
                     if fIdx >= 0 then
+                        let mutable dupF = false
+                        let mutable j = 0
+                        while j < i && not dupF do
+                            let prevTok = ex.[fStart + j * 2]
+                            if findRecField src sym recId (tokStart tok prevTok) (tokLen tok prevTok) = fIdx then
+                                dupF <- true
+                            j <- j + 1
+                        if dupF then
+                            reportOblDiagAt "CLEF4047 [DuplicateRecordPatternField]: record field matched more than once in pattern" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.BadPattern) sym st
                         let fTy = sym.Core.RecFld.Ty.[rfStartP + fIdx]
                         checkPattern subP fTy src tok ast ex sym strBuf st
                     else
@@ -2921,6 +3031,69 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
             checkPattern ast.F1.[o].Idx scrutTy src tok ast ex sym strBuf st
             checkPattern ast.F2.[o].Idx scrutTy src tok ast ex sym strBuf st
         | _ -> ()
+
+/// Check that no pattern branch binds the same variable name more than once (`CLEF4039`).
+/// Each arm of a `PatOr` (`p1 | p2`) is checked independently so `(1, x) | (2, x)` is valid while `(1, x) | (x, x)` is rejected.
+let rec checkPatDupVars (pid: int) (seenToks: int array) (seenCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 32 && seenCnt.Length >= 1)
+    decreases (32 - depth)
+    if pid >= 0 && pid < ast.Kind.Length && depth < 32 then
+        let o = pid
+        match toNodeKind (int ast.Kind.[o]) with
+        | NodeKind.PatVar ->
+            if ast.F4.[o].Idx = (int PatVarKind.Bind) then
+                let nt = ast.F1.[o].Idx
+                if nt >= 0 && nt < tok.Start.Length && not (tokEqLit src tok nt "_") then
+                    let ns = tokStart tok nt
+                    let nl = tokLen tok nt
+                    let cur = if seenCnt.[0] <= seenToks.Length then seenCnt.[0] else seenToks.Length
+                    let mutable dup = false
+                    let mutable i = 0
+                    while i < cur && not dup do
+                        let pt = seenToks.[i]
+                        if pt >= 0 && pt < tok.Start.Length && tokLen tok pt = nl && bytesEq src (tokStart tok pt) nl src ns nl then
+                            dup <- true
+                        i <- i + 1
+                    if dup then
+                        reportOblDiagAt "CLEF4039 [DuplicatePatternBinding]: variable bound more than once in pattern" ns nl (int DiagKind.BadPattern) sym st
+                    elif cur >= 0 && cur < seenToks.Length then
+                        seenToks.[cur] <- nt
+                        seenCnt.[0] <- cur + 1
+        | NodeKind.PatOr ->
+            let saved = seenCnt.[0]
+            checkPatDupVars ast.F1.[o].Idx seenToks seenCnt src tok ast ex sym st (depth + 1)
+            seenCnt.[0] <- saved
+            checkPatDupVars ast.F2.[o].Idx seenToks seenCnt src tok ast ex sym st (depth + 1)
+        | NodeKind.PatAnd | NodeKind.PatCons ->
+            checkPatDupVars ast.F1.[o].Idx seenToks seenCnt src tok ast ex sym st (depth + 1)
+            checkPatDupVars ast.F2.[o].Idx seenToks seenCnt src tok ast ex sym st (depth + 1)
+        | NodeKind.PatTup | NodeKind.PatArr ->
+            let ps = ast.F1.[o].Idx
+            let pc = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < pc && ps + i >= 0 && ps + i < ex.Length do
+                checkPatDupVars ex.[ps + i] seenToks seenCnt src tok ast ex sym st (depth + 1)
+                i <- i + 1
+        | NodeKind.PatCtor ->
+            let ps = ast.F2.[o].Idx
+            let pc = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < pc && ps + i >= 0 && ps + i < ex.Length do
+                checkPatDupVars ex.[ps + i] seenToks seenCnt src tok ast ex sym st (depth + 1)
+                i <- i + 1
+        | NodeKind.PatRec ->
+            let fs = ast.F1.[o].Idx
+            let fc = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < fc && fs + i * 2 + 1 >= 0 && fs + i * 2 + 1 < ex.Length do
+                checkPatDupVars ex.[fs + i * 2 + 1] seenToks seenCnt src tok ast ex sym st (depth + 1)
+                i <- i + 1
+        | _ -> ()
+
+let checkPatternNoDupVars (pid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let seenToks : int array = Array.zeroCreate 64
+    let seenCnt : int array = Array.zeroCreate 1
+    checkPatDupVars pid seenToks seenCnt src tok ast ex sym st 0
 
 let checkStaticArrBounds (arrN: int) (idxN: int) (arrTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let idxVal = evalConstIntScoped idxN src tok ast ex sym st

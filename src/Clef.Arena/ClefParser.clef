@@ -723,7 +723,7 @@ let rec parseTypeRec (mode: TypeParseMode) (src: int array) (tok: TokenSoA) (ast
             st.[(stSlotIdx StateSlot.StkTop)] <- baseTop + tot - 1
             let pCnt = tot - 1
             let pStart = flushStkToEx stk ex st baseTop
-            let baseFn = allocAst ast st (int NodeKind.TyFn) pStart pCnt retNode 0 0
+            let baseFn = allocAst ast st (int NodeKind.TyFn) pStart pCnt retNode (pName0 + 1) (pName1 + 1)
             if reqTokPos >= 0 || ensTokPos >= 0 then
                 let rfn = allocAst ast st (int NodeKind.TyRfn) baseFn pName0 reqTokPos ensTokPos ensRetTok
                 ast.Aux.[rfn] <- pName1
@@ -1427,11 +1427,31 @@ let rec parsePatRec (mode: PatParseMode) (src: int array) (tok: TokenSoA) (ast: 
         match toTokenKind (curKind tok st) with
         | TokenKind.Int | TokenKind.Char | TokenKind.OctetChar ->
             let t = advance tok st
-            allocAst ast st (int NodeKind.PatInt) t 0 0 0 0
+            let mutable mStart = 0
+            let mutable mCnt = 0
+            if tokKind tok t = (int TokenKind.Int) then
+                let angle = curTok st
+                if curKind tok st = (int TokenKind.Lt) && tokStart tok angle = tokStart tok t + tokLen tok t then
+                    let stop = measureSpanEnd tok (angle + 1) true false
+                    if stop > angle + 1 && stop < tok.Kind.Length && tok.Kind.[stop] = TokenKind.Gt then
+                        mStart <- angle + 1
+                        mCnt <- stop - mStart
+                        st.[stSlotIdx StateSlot.Pos] <- stop + 1
+            allocAst ast st (int NodeKind.PatInt) t 0 mStart mCnt 0
         | TokenKind.Minus ->
             let _ = advance tok st
             let t = advance tok st
-            allocAst ast st (int NodeKind.PatInt) t 1 0 0 0
+            let mutable mStart = 0
+            let mutable mCnt = 0
+            if tokKind tok t = (int TokenKind.Int) then
+                let angle = curTok st
+                if curKind tok st = (int TokenKind.Lt) && tokStart tok angle = tokStart tok t + tokLen tok t then
+                    let stop = measureSpanEnd tok (angle + 1) true false
+                    if stop > angle + 1 && stop < tok.Kind.Length && tok.Kind.[stop] = TokenKind.Gt then
+                        mStart <- angle + 1
+                        mCnt <- stop - mStart
+                        st.[stSlotIdx StateSlot.Pos] <- stop + 1
+            allocAst ast st (int NodeKind.PatInt) t 1 mStart mCnt 0
         | TokenKind.True ->
             let _ = advance tok st
             allocAst ast st (int NodeKind.PatBool) 1 0 0 0 0
@@ -5702,12 +5722,29 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                     while (curKind tok st = (int TokenKind.Lparen) || curKind tok st = (int TokenKind.Ident)) && not (curIsLineStart tok st) do
                         let pNode = parseParam src tok ast ex stk st
                         pushStk stk st pNode
-                    let pCnt = st.[(stSlotIdx StateSlot.StkTop)] - pBase
-                    let pStart = flushStkToEx stk ex st pBase
+                    let mutable pCnt = st.[(stSlotIdx StateSlot.StkTop)] - pBase
+                    let mutable pStart = flushStkToEx stk ex st pBase
                     let mutable retTyNode = -1
                     if curKind tok st = (int TokenKind.Colon) then
                         let _ = advance tok st
                         retTyNode <- parseType src tok ast ex stk st
+                    if pCnt = 0 && retTyNode >= 0 && (int ast.Kind.[retTyNode]) = (int NodeKind.TyFn) && ast.F4.[retTyNode].Idx > 0 then
+                        let tfStart = ast.F1.[retTyNode].Idx
+                        let tfCnt = ast.F2.[retTyNode].Idx
+                        let tfRet = ast.F3.[retTyNode].Idx
+                        let fnP0 = ast.F4.[retTyNode].Idx - 1
+                        let fnP1 = ast.F5.[retTyNode] - 1
+                        let fpBase = st.[(stSlotIdx StateSlot.StkTop)]
+                        let mutable fpi = 0
+                        while fpi < tfCnt do
+                            let pTok = if fpi = 0 then fnP0 elif fpi = 1 then fnP1 else -1
+                            let pTy = if tfStart + fpi >= 0 && tfStart + fpi < ex.Length then ex.[tfStart + fpi] else -1
+                            let pn = allocAst ast st (int NodeKind.Param) pTok pTy 0 0 0
+                            pushStk stk st pn
+                            fpi <- fpi + 1
+                        pCnt <- st.[(stSlotIdx StateSlot.StkTop)] - fpBase
+                        pStart <- flushStkToEx stk ex st fpBase
+                        retTyNode <- tfRet
                     if curKind tok st = (int TokenKind.Eq) then
                         let cp = st.[(stSlotIdx StateSlot.Pos)]
                         recordParseErr (tokStart tok cp) (tokLen tok cp) (int DiagKind.SyntaxExtern) st

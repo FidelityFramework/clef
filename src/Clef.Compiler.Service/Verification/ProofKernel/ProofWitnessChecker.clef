@@ -27,10 +27,9 @@ open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 //     4. Binary resolution & CDCL RUP refutation witnesses (`pkAuditResolutionWitness`, `pkAuditCdclRup`)
 // =========================================================================
 
-// Baseline buffer sizes for callers with small witnesses. Actual storage is checked per witness.
+// Baseline buffer sizes for callers with small witnesses. Actual storage is checked/grown per witness.
 let literal PK_AUDIT_MAX_EDGES = 128
 let literal PK_AUDIT_UF_CAP = 256
-let literal PK_AUDIT_CP_CAP = 2048
 
 /// Set of possible integer orderings. Bits 0, 1 and 2 mean less, equal
 /// and greater. Intersect only facts valid for both operands. An empty set
@@ -790,8 +789,9 @@ let pkBridgeCutToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
 ///               `3` = integer Chvatal-Gomory cut `floor(row(stA.[s]) / stM1.[s])` (requires `g >= 2` dividing every coeff!).
 /// Returns `true` iff EVERY step is sound and the final step has all-zero coefficients and `rhs < 0`.
 let pkAuditVerifyCuttingPlaneChain (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (stOp: int array) (stA: int array) (stB: int array) (stM1: int array) (stM2: int array) (stepCnt: int) : bool =
-    require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 1 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length && stOp.Length >= PK_AUDIT_CP_CAP && stA.Length >= PK_AUDIT_CP_CAP && stB.Length >= PK_AUDIT_CP_CAP && stM1.Length >= PK_AUDIT_CP_CAP && stM2.Length >= PK_AUDIT_CP_CAP)
-    if stepCnt < 1 || stepCnt > PK_AUDIT_CP_CAP || sc.DRows.Length < PK_AUDIT_CP_CAP * 8 || sc.DRhs.Length < PK_AUDIT_CP_CAP then false
+    require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 1 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
+    if stepCnt < 1 || stepCnt > stOp.Length || stepCnt > stA.Length || stepCnt > stB.Length || stepCnt > stM1.Length || stepCnt > stM2.Length ||
+       not (pkAuditScratchEnsureCp sc 0 stepCnt) || sc.DRhs.Length < stepCnt || sc.DRows.Length < stepCnt * 8 then false
     else
         let dRows = sc.DRows
         let dRhs = sc.DRhs
@@ -878,16 +878,22 @@ let pkAuditVerifyCuttingPlaneChain (sc: PkAuditScratch) (inRows: int array) (inR
                     cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
                 else false
 
-/// Combine one `(pos, neg)` row pair `(rp, rn)` eliminating `bestV`, recording cutting-plane step(s) in `stOp..stM2`.
-let pkAuditLiaCombinePair (curRows: int array) (curRhs: int array) (curSid: int array) (nxtRows: int array) (nxtRhs: int array) (nxtSid: int array) (stOp: int array) (stA: int array) (stB: int array) (stM1: int array) (stM2: int array) (rp: int) (rn: int) (bestV: int) (varCnt: int) (stateBox: int array) : unit =
-    require (0 <= rp && rp < 64 && 0 <= rn && rn < 64 && 0 <= bestV && bestV < varCnt && 1 <= varCnt && varCnt <= 8 && curRows.Length >= 512 && curRhs.Length >= 64 && curSid.Length >= 64 && nxtRows.Length >= 512 && nxtRhs.Length >= 64 && nxtSid.Length >= 64 && stOp.Length >= PK_AUDIT_CP_CAP && stA.Length >= PK_AUDIT_CP_CAP && stB.Length >= PK_AUDIT_CP_CAP && stM1.Length >= PK_AUDIT_CP_CAP && stM2.Length >= PK_AUDIT_CP_CAP && stateBox.Length >= 3)
+/// Combine one `(pos, neg)` row pair `(rp, rn)` eliminating `bestV`, recording cutting-plane step(s) in demand-grown `sc.St*`.
+let pkAuditLiaCombinePair (sc: PkAuditScratch) (curRows: int array) (curRhs: int array) (curSid: int array) (nxtRows: int array) (nxtRhs: int array) (nxtSid: int array) (rp: int) (rn: int) (bestV: int) (varCnt: int) (stateBox: int array) : unit =
+    require (0 <= rp && rp < 64 && 0 <= rn && rn < 64 && 0 <= bestV && bestV < varCnt && 1 <= varCnt && varCnt <= 8 && curRows.Length >= 512 && curRhs.Length >= 64 && curSid.Length >= 64 && nxtRows.Length >= 512 && nxtRhs.Length >= 64 && nxtSid.Length >= 64 && stateBox.Length >= 3)
     // stateBox.[0]=nxtCnt, stateBox.[1]=stepCnt, stateBox.[2]=foundContra
     let nxtCnt = stateBox.[0]
     let stepCnt = stateBox.[1]
-    if bestV >= 0 && bestV < 8 && nxtCnt >= 0 && nxtCnt < 64 && stepCnt >= 0 && stepCnt + 2 <= PK_AUDIT_CP_CAP && stateBox.[2] = 0 then
+    if bestV >= 0 && bestV < 8 && nxtCnt >= 0 && nxtCnt < 64 && stepCnt >= 0 && stateBox.[2] = 0 &&
+       pkAuditScratchEnsureCp sc stepCnt (stepCnt + 2) then
+        let stOp = sc.StOp
+        let stA = sc.StA
+        let stB = sc.StB
+        let stM1 = sc.StM1
+        let stM2 = sc.StM2
         let cp = curRows.[rp * 8 + bestV]
         let cn = curRows.[rn * 8 + bestV]
-        if cp > 0 && cn < 0 then
+        if cp > 0 && cn < 0 && stepCnt + 2 <= stOp.Length && stepCnt + 2 <= stA.Length && stepCnt + 2 <= stB.Length && stepCnt + 2 <= stM1.Length && stepCnt + 2 <= stM2.Length then
             let safeFac = PK_SAFE_LIM
             let safeAcc = PK_SAFE_SUM / 4
             let aPos = cp
@@ -947,17 +953,10 @@ let pkAuditLiaCombinePair (curRows: int array) (curRhs: int array) (curSid: int 
 let pkAuditLiaUnsatCertificate (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
     if inCnt <= 0 || varCnt <= 0 ||
-       sc.StOp.Length < PK_AUDIT_CP_CAP || sc.StA.Length < PK_AUDIT_CP_CAP || sc.StB.Length < PK_AUDIT_CP_CAP ||
-       sc.StM1.Length < PK_AUDIT_CP_CAP || sc.StM2.Length < PK_AUDIT_CP_CAP ||
        sc.CurRows.Length < 512 || sc.CurRhs.Length < 64 || sc.CurSid.Length < 64 ||
        sc.NxtRows.Length < 512 || sc.NxtRhs.Length < 64 || sc.NxtSid.Length < 64 ||
        sc.Elim.Length < 8 || sc.StateBox.Length < 3 then false
     else
-        let stOp = sc.StOp
-        let stA = sc.StA
-        let stB = sc.StB
-        let stM1 = sc.StM1
-        let stM2 = sc.StM2
         let curRows = sc.CurRows
         let curRhs = sc.CurRhs
         let curSid = sc.CurSid
@@ -977,12 +976,13 @@ let pkAuditLiaUnsatCertificate (sc: PkAuditScratch) (inRows: int array) (inRowsO
         stateBox.[2] <- 0
         let mutable curCnt = 0
         let mutable i = 0
-        while i < inCnt && curCnt < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 && stateBox.[2] = 0 do
+        while i < inCnt && curCnt < 64 && stateBox.[2] = 0 do
             invariant (0 <= i && i <= inCnt && 0 <= curCnt && curCnt <= 64)
             decreases (inCnt - i)
             let sIn = stateBox.[1]
-            if sIn >= 0 && sIn < PK_AUDIT_CP_CAP - 2 then
-                stOp.[sIn] <- 1; stA.[sIn] <- i; stB.[sIn] <- 0; stM1.[sIn] <- 0; stM2.[sIn] <- 0
+            if sIn >= 0 && pkAuditScratchEnsureCp sc sIn (sIn + 2) &&
+               sIn + 2 <= sc.StOp.Length && sIn + 2 <= sc.StA.Length && sIn + 2 <= sc.StB.Length && sIn + 2 <= sc.StM1.Length && sIn + 2 <= sc.StM2.Length then
+                sc.StOp.[sIn] <- 1; sc.StA.[sIn] <- i; sc.StB.[sIn] <- 0; sc.StM1.[sIn] <- 0; sc.StM2.[sIn] <- 0
                 stateBox.[1] <- sIn + 1
                 let mutable g = 0
                 let mutable v = 0
@@ -1000,7 +1000,7 @@ let pkAuditLiaUnsatCertificate (sc: PkAuditScratch) (inRows: int array) (inRowsO
                     if rv < 0 then stateBox.[2] <- 1
                 elif g > 1 then
                     let sDiv = sIn + 1
-                    stOp.[sDiv] <- 3; stA.[sDiv] <- sIn; stB.[sDiv] <- 0; stM1.[sDiv] <- g; stM2.[sDiv] <- 0
+                    sc.StOp.[sDiv] <- 3; sc.StA.[sDiv] <- sIn; sc.StB.[sDiv] <- 0; sc.StM1.[sDiv] <- g; sc.StM2.[sDiv] <- 0
                     stateBox.[1] <- sDiv + 1
                     v <- 0
                     while v < varCnt do
@@ -1018,7 +1018,7 @@ let pkAuditLiaUnsatCertificate (sc: PkAuditScratch) (inRows: int array) (inRowsO
             i <- i + 1
         let mutable round = 0
         let mutable stopElim = false
-        while round < varCnt && stateBox.[2] = 0 && not stopElim && curCnt > 0 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+        while round < varCnt && stateBox.[2] = 0 && not stopElim && curCnt > 0 do
             invariant (0 <= round && round <= varCnt && 0 <= curCnt && curCnt <= 64)
             decreases (varCnt - round)
             let mutable bestV = -1
@@ -1064,15 +1064,15 @@ let pkAuditLiaUnsatCertificate (sc: PkAuditScratch) (inRows: int array) (inRowsO
                     r <- r + 1
                 stateBox.[0] <- nxtCnt
                 let mutable rp = 0
-                while rp < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+                while rp < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 do
                     invariant (0 <= rp && rp <= curCnt)
                     decreases (curCnt - rp)
                     if curRows.[rp * 8 + bestV] > 0 then
                         let mutable rn = 0
-                        while rn < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+                        while rn < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 do
                             invariant (0 <= rn && rn <= curCnt)
                             decreases (curCnt - rn)
-                            pkAuditLiaCombinePair curRows curRhs curSid nxtRows nxtRhs nxtSid stOp stA stB stM1 stM2 rp rn bestV varCnt stateBox
+                            pkAuditLiaCombinePair sc curRows curRhs curSid nxtRows nxtRhs nxtSid rp rn bestV varCnt stateBox
                             rn <- rn + 1
                     rp <- rp + 1
                 if stateBox.[2] = 0 then
@@ -1093,8 +1093,8 @@ let pkAuditLiaUnsatCertificate (sc: PkAuditScratch) (inRows: int array) (inRowsO
                     curCnt <- finNxt
             round <- round + 1
         let finSteps = stateBox.[1]
-        if stateBox.[2] <> 0 && finSteps >= 1 && finSteps <= PK_AUDIT_CP_CAP then
-            pkAuditVerifyCuttingPlaneChain sc inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps
+        if stateBox.[2] <> 0 && finSteps >= 1 then
+            pkAuditVerifyCuttingPlaneChain sc inRows inRowsOff inRhs inRhsOff inCnt varCnt sc.StOp sc.StA sc.StB sc.StM1 sc.StM2 finSteps
         else false
 
 /// Construct, verify, AND stream a genuine bound `CFAM_LINEAR_CUT` cutting-plane certificate into `ledger` (if enabled).
@@ -1103,17 +1103,10 @@ let pkAuditLiaUnsatToLedger (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRow
     if not (liveCertIsEnabled ledger) then
         pkAuditLiaUnsatCertificate sc inRows inRowsOff inRhs inRhsOff inCnt varCnt
     elif inCnt <= 0 || varCnt <= 0 ||
-         sc.StOp.Length < PK_AUDIT_CP_CAP || sc.StA.Length < PK_AUDIT_CP_CAP || sc.StB.Length < PK_AUDIT_CP_CAP ||
-         sc.StM1.Length < PK_AUDIT_CP_CAP || sc.StM2.Length < PK_AUDIT_CP_CAP ||
          sc.CurRows.Length < 512 || sc.CurRhs.Length < 64 || sc.CurSid.Length < 64 ||
          sc.NxtRows.Length < 512 || sc.NxtRhs.Length < 64 || sc.NxtSid.Length < 64 ||
          sc.Elim.Length < 8 || sc.StateBox.Length < 3 then false
     else
-        let stOp = sc.StOp
-        let stA = sc.StA
-        let stB = sc.StB
-        let stM1 = sc.StM1
-        let stM2 = sc.StM2
         let curRows = sc.CurRows
         let curRhs = sc.CurRhs
         let curSid = sc.CurSid
@@ -1133,12 +1126,13 @@ let pkAuditLiaUnsatToLedger (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRow
         stateBox.[2] <- 0
         let mutable curCnt = 0
         let mutable i = 0
-        while i < inCnt && curCnt < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 && stateBox.[2] = 0 do
+        while i < inCnt && curCnt < 64 && stateBox.[2] = 0 do
             invariant (0 <= i && i <= inCnt && 0 <= curCnt && curCnt <= 64)
             decreases (inCnt - i)
             let sIn = stateBox.[1]
-            if sIn >= 0 && sIn < PK_AUDIT_CP_CAP - 2 then
-                stOp.[sIn] <- 1; stA.[sIn] <- i; stB.[sIn] <- 0; stM1.[sIn] <- 0; stM2.[sIn] <- 0
+            if sIn >= 0 && pkAuditScratchEnsureCp sc sIn (sIn + 2) &&
+               sIn + 2 <= sc.StOp.Length && sIn + 2 <= sc.StA.Length && sIn + 2 <= sc.StB.Length && sIn + 2 <= sc.StM1.Length && sIn + 2 <= sc.StM2.Length then
+                sc.StOp.[sIn] <- 1; sc.StA.[sIn] <- i; sc.StB.[sIn] <- 0; sc.StM1.[sIn] <- 0; sc.StM2.[sIn] <- 0
                 stateBox.[1] <- sIn + 1
                 let mutable g = 0
                 let mutable v = 0
@@ -1156,7 +1150,7 @@ let pkAuditLiaUnsatToLedger (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRow
                     if rv < 0 then stateBox.[2] <- 1
                 elif g > 1 then
                     let sDiv = sIn + 1
-                    stOp.[sDiv] <- 3; stA.[sDiv] <- sIn; stB.[sDiv] <- 0; stM1.[sDiv] <- g; stM2.[sDiv] <- 0
+                    sc.StOp.[sDiv] <- 3; sc.StA.[sDiv] <- sIn; sc.StB.[sDiv] <- 0; sc.StM1.[sDiv] <- g; sc.StM2.[sDiv] <- 0
                     stateBox.[1] <- sDiv + 1
                     v <- 0
                     while v < varCnt do
@@ -1174,7 +1168,7 @@ let pkAuditLiaUnsatToLedger (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRow
             i <- i + 1
         let mutable round = 0
         let mutable stopElim = false
-        while round < varCnt && stateBox.[2] = 0 && not stopElim && curCnt > 0 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+        while round < varCnt && stateBox.[2] = 0 && not stopElim && curCnt > 0 do
             invariant (0 <= round && round <= varCnt && 0 <= curCnt && curCnt <= 64)
             decreases (varCnt - round)
             let mutable bestV = -1
@@ -1220,15 +1214,15 @@ let pkAuditLiaUnsatToLedger (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRow
                     r <- r + 1
                 stateBox.[0] <- nxtCnt
                 let mutable rp = 0
-                while rp < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+                while rp < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 do
                     invariant (0 <= rp && rp <= curCnt)
                     decreases (curCnt - rp)
                     if curRows.[rp * 8 + bestV] > 0 then
                         let mutable rn = 0
-                        while rn < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+                        while rn < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 do
                             invariant (0 <= rn && rn <= curCnt)
                             decreases (curCnt - rn)
-                            pkAuditLiaCombinePair curRows curRhs curSid nxtRows nxtRhs nxtSid stOp stA stB stM1 stM2 rp rn bestV varCnt stateBox
+                            pkAuditLiaCombinePair sc curRows curRhs curSid nxtRows nxtRhs nxtSid rp rn bestV varCnt stateBox
                             rn <- rn + 1
                     rp <- rp + 1
                 if stateBox.[2] = 0 then
@@ -1249,12 +1243,12 @@ let pkAuditLiaUnsatToLedger (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRow
                     curCnt <- finNxt
             round <- round + 1
         let finSteps = stateBox.[1]
-        if stateBox.[2] <> 0 && finSteps >= 1 && finSteps <= PK_AUDIT_CP_CAP &&
-           pkAuditVerifyCuttingPlaneChain sc inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps then
+        if stateBox.[2] <> 0 && finSteps >= 1 &&
+           pkAuditVerifyCuttingPlaneChain sc inRows inRowsOff inRhs inRhsOff inCnt varCnt sc.StOp sc.StA sc.StB sc.StM1 sc.StM2 finSteps then
             let i32Need = 3 + finSteps * 3
             let i64Need = inCnt * varCnt + inCnt + finSteps * 2 + inCnt + 2
             if liveCertEnsureBuf ledger 1 i32Need i64Need 1 then
-                let cIdx = pkBridgeCutToCertBuf ledger.Buf 0 0 inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps
+                let cIdx = pkBridgeCutToCertBuf ledger.Buf 0 0 inRows inRowsOff inRhs inRhsOff inCnt varCnt sc.StOp sc.StA sc.StB sc.StM1 sc.StM2 finSteps
                 if cIdx >= 0 then
                     let cb = ledger.Buf
                     let cutI64Off = cb.CertI64Off.[cIdx].Idx
@@ -1283,28 +1277,29 @@ let pkAuditLiaUnsatToLedger (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRow
         else false
 
 /// Independent binary resolution proof verifier (`Opt 7b-audit`).
-/// `lits`/`offsets`/`lens` hold `origCnt` original CNF clauses (`1..128`), signed 1-based literals.
-/// `steps.[s*3 .. s*3+2]` holds `(cA, cB, pivotLit)` for `s in 0..stepCnt-1` (`1..128`).
-/// Independently verifies every resolution step (pivot present in `cA`, `-pivot` in `cB`, non-tautological resolvent)
-/// and returns `true` iff the final derived clause is the empty clause `[]`.
+/// `lits`/`offsets`/`lens` hold `origCnt` original CNF clauses, signed 1-based literals.
+/// `steps.[s*3 .. s*3+2]` holds `(cA, cB, pivotLit)` for `s in 0..stepCnt-1`.
+/// Demand-grows `sc.ClOff`/`sc.ClLen`/`sc.ResArena` (`rule.saturation.unbounded@0239`).
 let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: int array) (lens: int array) (origCnt: int) (steps: int array) (stepCnt: int) : bool =
-    ensure fun r -> r = false || (origCnt >= 1 && origCnt <= 128 && stepCnt >= 1 && stepCnt <= 128)
-    if origCnt < 1 || origCnt > 128 || stepCnt < 1 || stepCnt > 128 then false
+    ensure fun r -> r = false || (origCnt >= 1 && stepCnt >= 1)
+    if origCnt < 1 || stepCnt < 1 then false
+    elif origCnt > 10000000 || stepCnt > 10000000 then false
     elif offsets.Length < origCnt || lens.Length < origCnt || steps.Length < stepCnt * 3 then false
-    elif sc.ClOff.Length < 256 || sc.ClLen.Length < 256 || sc.ResArena.Length < 4096 then false
     else
+        let initOk = pkAuditScratchEnsureRes sc 0 (origCnt + stepCnt) 0 1024
         let clOff = sc.ClOff
         let clLen = sc.ClLen
-        let arena = sc.ResArena
         let mutable aTop = 0
-        let mutable ok = true
+        let mutable ok = initOk && origCnt + stepCnt <= clOff.Length && origCnt + stepCnt <= clLen.Length
         let mutable i = 0
         while i < origCnt && ok do
-            invariant (0 <= i && i <= origCnt && 0 <= aTop && aTop <= 4096)
+            invariant (0 <= i && i <= origCnt && 0 <= aTop)
             decreases (origCnt - i)
             let off = offsets.[i]
             let len = lens.[i]
-            if off < 0 || len < 0 || len > 4096 || off + len > lits.Length || aTop + len > 4096 then
+            let growOk = if off < 0 || len < 0 || off > lits.Length - len then false else pkAuditScratchEnsureRes sc i (origCnt + stepCnt) aTop (aTop + len)
+            let arena = sc.ResArena
+            if not growOk || off < 0 || len < 0 || off > lits.Length - len || aTop + len > arena.Length then
                 ok <- false
             else
                 let nextTop = aTop + len
@@ -1312,16 +1307,15 @@ let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: in
                 clLen.[i] <- len
                 let mutable k = 0
                 while k < len do
-                    invariant (0 <= k && k <= len && aTop + k <= 4096)
+                    invariant (0 <= k && k <= len)
                     decreases (len - k)
                     arena.[aTop + k] <- lits.[off + k]
                     k <- k + 1
-                if nextTop >= 0 && nextTop <= 4096 then aTop <- nextTop
-                else ok <- false
+                if nextTop >= 0 then aTop <- nextTop
             i <- i + 1
         let mutable s = 0
         while s < stepCnt && ok do
-            invariant (0 <= s && s <= stepCnt && 0 <= aTop && aTop <= 4096)
+            invariant (0 <= s && s <= stepCnt && 0 <= aTop)
             decreases (stepCnt - s)
             let cA = steps.[s * 3]
             let cB = steps.[s * 3 + 1]
@@ -1334,7 +1328,13 @@ let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: in
                 let lenA = clLen.[cA]
                 let offB = clOff.[cB]
                 let lenB = clLen.[cB]
-                if offA < 0 || lenA < 0 || offA + lenA > 4096 || offB < 0 || lenB < 0 || offB + lenB > 4096 then
+                let growOk =
+                    if offA < 0 || lenA < 0 || offB < 0 || lenB < 0 || offA > aTop - lenA || offB > aTop - lenB then false
+                    else pkAuditScratchEnsureRes sc curTotal (origCnt + stepCnt) aTop (aTop + lenA + lenB)
+                let arena = sc.ResArena
+                if not growOk || offA < 0 || lenA < 0 || offB < 0 || lenB < 0 ||
+                   offA > aTop - lenA || offB > aTop - lenB ||
+                   offA + lenA > arena.Length || offB + lenB > arena.Length || aTop + lenA + lenB > arena.Length then
                     ok <- false
                 else
                     let mutable hasPivA = false
@@ -1343,7 +1343,7 @@ let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: in
                     let mutable rEnd = rStart
                     let mutable kA = 0
                     while kA < lenA && ok do
-                        invariant (0 <= kA && kA <= lenA && rStart <= rEnd && rEnd <= 4096)
+                        invariant (0 <= kA && kA <= lenA && rStart <= rEnd && rEnd <= rStart + kA)
                         decreases (lenA - kA)
                         let lit = arena.[offA + kA]
                         if lit = piv then hasPivA <- true
@@ -1358,14 +1358,14 @@ let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: in
                                 elif arena.[j] = 0 - lit then ok <- false
                                 j <- j + 1
                             if ok && not dup then
-                                if rEnd < 4096 then
+                                if rEnd < arena.Length then
                                     arena.[rEnd] <- lit
                                     rEnd <- rEnd + 1
                                 else ok <- false
                         kA <- kA + 1
                     let mutable kB = 0
                     while kB < lenB && ok do
-                        invariant (0 <= kB && kB <= lenB && rStart <= rEnd && rEnd <= 4096)
+                        invariant (0 <= kB && kB <= lenB && rStart <= rEnd && rEnd <= rStart + lenA + kB)
                         decreases (lenB - kB)
                         let lit = arena.[offB + kB]
                         if lit = 0 - piv then hasNegB <- true
@@ -1380,7 +1380,7 @@ let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: in
                                 elif arena.[j] = 0 - lit then ok <- false
                                 j <- j + 1
                             if ok && not dup then
-                                if rEnd < 4096 then
+                                if rEnd < arena.Length then
                                     arena.[rEnd] <- lit
                                     rEnd <- rEnd + 1
                                 else ok <- false
@@ -1389,9 +1389,9 @@ let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: in
                     else
                         clOff.[curTotal] <- rStart
                         clLen.[curTotal] <- rEnd - rStart
-                        aTop <- rEnd
+                        if rEnd >= 0 then aTop <- rEnd else ok <- false
             s <- s + 1
-        ok && clLen.[origCnt + stepCnt - 1] = 0
+        ok && origCnt + stepCnt - 1 < clLen.Length && clLen.[origCnt + stepCnt - 1] = 0
 
 /// Independent naive unit-propagation RUP check on `cdcl` clauses `0 .. clauseLimit - 1`:
 /// Assumes every literal in `assumeClauseIdx` (if `>= 0`) is FALSE, runs pure scan unit propagation
@@ -1995,7 +1995,7 @@ prove cert_is_comm_binop_matches_egraph =
 // =========================================================================
 
 prove pk_audit_constants_sound =
-    ensure (PK_AUDIT_MAX_EDGES = 128 && PK_AUDIT_UF_CAP = 256 && PK_AUDIT_MAX_EDGES * 2 <= PK_AUDIT_UF_CAP && PK_AUDIT_MAX_EDGES * 3 = 384 && PK_AUDIT_CP_CAP = 2048)
+    ensure (PK_AUDIT_MAX_EDGES = 128 && PK_AUDIT_UF_CAP = 256 && PK_AUDIT_MAX_EDGES * 2 <= PK_AUDIT_UF_CAP && PK_AUDIT_MAX_EDGES * 3 = 384)
 
 /// Pure 2-row, 1-var Farkas soundness law (models the core check of `pkAuditFarkasOrCutWitness`):
 /// If `m0 >= 0 && m1 >= 0 && m0*a0 + m1*a1 = 0 && m0*b0 + m1*b1 < 0`, then NO integer `x` can satisfy `a0*x <= b0 && a1*x <= b1`.

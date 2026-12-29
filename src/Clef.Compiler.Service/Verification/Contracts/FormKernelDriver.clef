@@ -37,6 +37,80 @@ let literal FK_ANS_YES = 1
 let literal FK_ANS_NO = 2
 let literal FK_ANS_BROKEN = 3
 
+// Gate 0 `Answers.v` 6-way verdict taxonomy (`Yes`, `Refused`, `Unknown`, `NotYet`, `Stopped`, `Broken`).
+let literal FK_VERDICT_YES = 1
+let literal FK_VERDICT_REFUSED = 2
+let literal FK_VERDICT_UNKNOWN = 3
+let literal FK_VERDICT_NOT_YET = 4
+let literal FK_VERDICT_STOPPED = 5
+let literal FK_VERDICT_BROKEN = 6
+
+// Gate 0 structured reason codes aligned with `programs.tsv` & `KernelWhole.v`.
+let literal FK_REASON_OK = 0
+let literal FK_REASON_DOMAINS = 1
+let literal FK_REASON_CALLS = 2
+let literal FK_REASON_MATCHES_FULL = 3
+let literal FK_REASON_CLAUSES = 4
+let literal FK_REASON_CLAUSES_PURE = 5
+let literal FK_REASON_CLAUSES_END = 6
+let literal FK_REASON_CLAUSE_PLACES = 7
+let literal FK_REASON_MEASURES = 8
+let literal FK_REASON_STORAGE_CIRCLES = 9
+let literal FK_REASON_FIELDS_TWICE = 10
+let literal FK_REASON_NAMES = 11
+let literal FK_REASON_TYPE_RULES = 12
+let literal FK_REASON_STRUCTS_FINITE = 13
+let literal FK_REASON_NO_COPY = 14
+let literal FK_REASON_TYPE_INVARIANTS = 15
+let literal FK_REASON_VOLATILE_FIELDS = 16
+let literal FK_REASON_OWN_EQUALITY = 17
+let literal FK_REASON_ACTIVE_PATTERNS = 18
+let literal FK_REASON_SEQUENCES = 19
+let literal FK_REASON_LAZY_EFFECT = 20
+let literal FK_REASON_DISPOSAL = 21
+let literal FK_REASON_ELEMENT_READS = 22
+let literal FK_REASON_TUPLE_MEASURES = 23
+let literal FK_REASON_OTHER_OPS = 24
+let literal FK_REASON_CONTRACTS = 25
+let literal FK_REASON_BROKEN = 26
+
+let fkVerdictName (v: int) : string =
+    if v = FK_VERDICT_YES then "Yes"
+    elif v = FK_VERDICT_REFUSED then "Refused"
+    elif v = FK_VERDICT_UNKNOWN then "Unknown"
+    elif v = FK_VERDICT_NOT_YET then "NotYet"
+    elif v = FK_VERDICT_STOPPED then "Stopped"
+    else "Broken"
+
+let fkReasonName (r: int) : string =
+    if r = FK_REASON_OK then "OK"
+    elif r = FK_REASON_DOMAINS then "Domains"
+    elif r = FK_REASON_CALLS then "Calls"
+    elif r = FK_REASON_MATCHES_FULL then "MatchesFull"
+    elif r = FK_REASON_CLAUSES then "Clauses"
+    elif r = FK_REASON_CLAUSES_PURE then "ClausesPure"
+    elif r = FK_REASON_CLAUSES_END then "ClausesEnd"
+    elif r = FK_REASON_CLAUSE_PLACES then "ClausePlaces"
+    elif r = FK_REASON_MEASURES then "Measures"
+    elif r = FK_REASON_STORAGE_CIRCLES then "StorageCircles"
+    elif r = FK_REASON_FIELDS_TWICE then "FieldsTwice"
+    elif r = FK_REASON_NAMES then "Names"
+    elif r = FK_REASON_TYPE_RULES then "TypeRules"
+    elif r = FK_REASON_STRUCTS_FINITE then "StructsFinite"
+    elif r = FK_REASON_NO_COPY then "NoCopy"
+    elif r = FK_REASON_TYPE_INVARIANTS then "TypeInvariants"
+    elif r = FK_REASON_VOLATILE_FIELDS then "VolatileFields"
+    elif r = FK_REASON_OWN_EQUALITY then "OwnEquality"
+    elif r = FK_REASON_ACTIVE_PATTERNS then "ActivePatterns"
+    elif r = FK_REASON_SEQUENCES then "Sequences"
+    elif r = FK_REASON_LAZY_EFFECT then "LazyEffect"
+    elif r = FK_REASON_DISPOSAL then "Disposal"
+    elif r = FK_REASON_ELEMENT_READS then "ElementReads"
+    elif r = FK_REASON_TUPLE_MEASURES then "TupleMeasures"
+    elif r = FK_REASON_OTHER_OPS then "OtherOperations"
+    elif r = FK_REASON_CONTRACTS then "Contracts_"
+    else "Broken"
+
 let literal FNEED_NONE = 0
 let literal FNEED_SOP_DIV = 1
 let literal FNEED_SOP_SHIFT = 2
@@ -88,6 +162,9 @@ type FormNeedsSoA =
 
 type FormKernelResult =
     { Answer: int
+      Verdict: int
+      Reason: int
+      FormPending: int
       Stage01VerifyCode: int
       PreMono: FormPreMonoSoA
       Emitted: EmittedSoA
@@ -1071,9 +1148,9 @@ let fkRunDemandHoudini (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) :
 ///   - Stage 2 & 8: Real `elaborate` -> bound `EmittedSoA` (`ProvenCertIdx`/`CheckCertIdx` audited via
 ///     `emittedVerifyFull` against `formLedger.Buf`), `MonoSummarySoA`, and cross-chunk purity propagation
 ///   - Stage 9-11: Value-cycle guard, non-vacuity, final `YES`/`NO`/`BROKEN` verdict.
-let fkRunWholeKernel
+let fkRunWholeKernelWithSiteFilter
     (f: FormSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
-    (ledger: LiveCertLedger) (outStats: int array) : FormKernelResult =
+    (ledger: LiveCertLedger) (userMinSite: int) (skipPendingSite: int array) (outStats: int array) : FormKernelResult =
     require (f.Counts.Length = FC_COUNTS_LEN && f.TargetInfo.Length = FT_TARGET_LEN && f.FrontChecksMask.Length = 1 && f.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 && outStats.Length >= 16)
     // Stage 0-1: Structural `Unanswered` 0-is-`Broken`, 23/23 `FrontChecks`, `FormPreMonoSoA`
     let verErrRow : int array = Array.create 1 (-1)
@@ -1349,6 +1426,8 @@ let fkRunWholeKernel
     if emVerifyCode <> EMIT_VER_OK then formDiffs <- formDiffs + 1
     if st01Code <> FVER_OK then formDiffs <- formDiffs + 1
     if pm.Counts.[FPM_OVERFLOW] <> 0 then formDiffs <- formDiffs + 1
+    let mutable formPending = 0
+    let mutable firstPendKind = -1
     let rawOb = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
     let obLim = if rawOb <= 0 then 0 elif rawOb <= phgObs.Status.Length && rawOb <= phgObs.Site.Length && rawOb <= phgObs.Kind.Length then rawOb else 0
     let mutable oi = 0
@@ -1364,6 +1443,12 @@ let fkRunWholeKernel
                 formDiffs <- formDiffs + 1
         elif stO = ObligationStatus.Violated then
             formRefusals <- formRefusals + 1
+        elif stO = ObligationStatus.Pending then
+            let sN = phgObs.Site.[oi].Idx
+            let isSkippedTmpl = sN > 0 && sN - 1 < skipPendingSite.Length && skipPendingSite.[sN - 1] <> 0
+            if not isSkippedTmpl && (userMinSite <= 0 || sN >= userMinSite) then
+                formPending <- formPending + 1
+                if firstPendKind < 0 then firstPendKind <- int phgObs.Kind.[oi]
         oi <- oi + 1
     let rawCt = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
     let ctLim = if rawCt <= 0 then 0 elif rawCt <= phgCts.Rows.Owner.Length && rawCt <= phgCts.Rows.Packed.Length then rawCt else 0
@@ -1401,13 +1486,72 @@ let fkRunWholeKernel
                             valueCycles <- valueCycles + 1
             si <- si + 1
 
-    // Stage 11: Final `kernel_whole` verdict (fail-closed on Broken, Refusals, N! NotYet guards, impure clauses, value cycles)
-    let nbangCnt = pm.Counts.[FPM_NBANG_CNT]
-    let incMatchCnt = pm.Counts.[FPM_INCOMPLETE_MATCH_CNT]
+    // Stage 11: Final `kernel_whole` verdict (fail-closed on Broken, Refusals, Pending, N! NotYet guards, incomplete matches, impure clauses, value cycles)
+    // When `userMinSite > 0` and `Clef.Core` prelude is unit 0 (`f.Counts.[FC_UNIT] >= 2`), scope N! & incomplete-match counts to user units (`row >= f.Units.StartRow.[1]`, `decl >= f.Units.DeclStart.[1]`).
+    let userMinFormRow =
+        if userMinSite > 0 && f.Counts.[FC_UNIT] >= 2 && f.Units.StartRow.Length >= 2 && f.Units.StartRow.[1] >= 1 then
+            f.Units.StartRow.[1]
+        else 1
+    let userMinDecl =
+        if userMinSite > 0 && f.Counts.[FC_UNIT] >= 2 && f.Units.DeclStart.Length >= 2 && f.Units.DeclStart.[1] >= 0 then
+            f.Units.DeclStart.[1]
+        else 0
+    let mutable userDeclGuard = 0
+    if userMinDecl = 0 && pm.GuardFlags.Length > 0 then
+        userDeclGuard <- pm.GuardFlags.[0].Bits
+    else
+        let dLimU = formClampLim f.Counts.[FC_DECL] f.Decl.Shape.Length
+        let mutable udi = if userMinDecl >= 0 && userMinDecl <= dLimU then userMinDecl else dLimU
+        while udi < dLimU do
+            invariant (0 <= udi && udi <= dLimU)
+            decreases (dLimU - udi)
+            userDeclGuard <- userDeclGuard ||| formPreMonoIsDeclNBang f udi
+            udi <- udi + 1
+    let mutable nbangCnt = if userDeclGuard <> 0 then 1 else 0
+    let mutable incMatchCnt = 0
+    let mutable firstNBangReason = FK_REASON_OTHER_OPS
+    if (userDeclGuard &&& NGUARD_NO_COPY) <> 0 then firstNBangReason <- FK_REASON_NO_COPY
+    elif (userDeclGuard &&& NGUARD_OWN_EQ) <> 0 || (userDeclGuard &&& NGUARD_OWN_ORD) <> 0 then firstNBangReason <- FK_REASON_OWN_EQUALITY
+    elif (userDeclGuard &&& NGUARD_LATER_FORM) <> 0 then firstNBangReason <- FK_REASON_VOLATILE_FIELDS
+    let gLim = pm.GuardFlags.Length
+    let mutable gi = if userMinFormRow >= 1 && userMinFormRow <= gLim then userMinFormRow else gLim
+    while gi < gLim do
+        invariant (0 <= gi && gi <= gLim)
+        decreases (gLim - gi)
+        let gf = pm.GuardFlags.[gi].Bits
+        if gf <> 0 then
+            nbangCnt <- nbangCnt + 1
+            if firstNBangReason = FK_REASON_OTHER_OPS then
+                if (gf &&& NGUARD_USED) <> 0 then firstNBangReason <- FK_REASON_DISPOSAL
+                elif (gf &&& NGUARD_YIELD) <> 0 then firstNBangReason <- FK_REASON_SEQUENCES
+                elif (gf &&& NGUARD_NO_COPY) <> 0 then firstNBangReason <- FK_REASON_NO_COPY
+                elif (gf &&& NGUARD_OWN_EQ) <> 0 then firstNBangReason <- FK_REASON_OWN_EQUALITY
+        if pm.MatchExhaustive.[gi].Val = FMATCH_INCOMPLETE then
+            incMatchCnt <- incMatchCnt + 1
+        gi <- gi + 1
     let answer =
         if st01Code <> FVER_OK || emVerifyCode <> EMIT_VER_OK || pm.Counts.[FPM_OVERFLOW] <> 0 then FK_ANS_BROKEN
-        elif formRefusals > 0 || nbangCnt > 0 || impureClauses > 0 || valueCycles > 0 || dh.Counts.[DH_REJECTED_HINTS] > 0 then FK_ANS_NO
+        elif formRefusals > 0 || formPending > 0 || incMatchCnt > 0 || nbangCnt > 0 || impureClauses > 0 || valueCycles > 0 || dh.Counts.[DH_REJECTED_HINTS] > 0 then FK_ANS_NO
         else FK_ANS_YES
+    let verdict =
+        if answer = FK_ANS_BROKEN then FK_VERDICT_BROKEN
+        elif answer = FK_ANS_YES then FK_VERDICT_YES
+        elif nbangCnt > 0 && formRefusals = 0 && formPending = 0 && incMatchCnt = 0 then FK_VERDICT_NOT_YET
+        elif impureClauses > 0 || valueCycles > 0 then FK_VERDICT_REFUSED
+        elif formRefusals > 0 || formPending > 0 || incMatchCnt > 0 || dh.Counts.[DH_REJECTED_HINTS] > 0 then FK_VERDICT_UNKNOWN
+        else FK_VERDICT_NOT_YET
+    let reason =
+        if verdict = FK_VERDICT_YES then FK_REASON_OK
+        elif verdict = FK_VERDICT_BROKEN then FK_REASON_BROKEN
+        elif impureClauses > 0 then FK_REASON_CLAUSES_PURE
+        elif valueCycles > 0 then FK_REASON_STORAGE_CIRCLES
+        elif incMatchCnt > 0 then FK_REASON_MATCHES_FULL
+        elif formRefusals > 0 || formPending > 0 then
+            if firstPendKind = int ObligationKind.MatchExhaustive then FK_REASON_MATCHES_FULL
+            elif firstPendKind = int ObligationKind.ContractCheck then FK_REASON_CLAUSES
+            else FK_REASON_DOMAINS
+        elif nbangCnt > 0 then firstNBangReason
+        else FK_REASON_CLAUSES
 
     outStats.[0] <- answer
     outStats.[1] <- formNeeds
@@ -1426,6 +1570,9 @@ let fkRunWholeKernel
     outStats.[14] <- formClauseVerified
     outStats.[15] <- formDeclVerified
     { Answer = answer
+      Verdict = verdict
+      Reason = reason
+      FormPending = formPending
       Stage01VerifyCode = st01Code
       PreMono = pm
       Emitted = lastEm
@@ -1454,3 +1601,10 @@ let fkRunWholeKernel
       IncompleteMatches = incMatchCnt
       HintsValid = dh.Counts.[DH_VALID_HINTS]
       HintsRejected = dh.Counts.[DH_REJECTED_HINTS] }
+
+let fkRunWholeKernel
+    (f: FormSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
+    (ledger: LiveCertLedger) (outStats: int array) : FormKernelResult =
+    require (f.Counts.Length = FC_COUNTS_LEN && f.TargetInfo.Length = FT_TARGET_LEN && f.FrontChecksMask.Length = 1 && f.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 && outStats.Length >= 16)
+    let noSkip : int array = Array.zeroCreate 0
+    fkRunWholeKernelWithSiteFilter f phgHdr phgObs phgCts ledger 0 noSkip outStats

@@ -654,6 +654,33 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let mutable oldSnapDone = false
             let mutable i = 0
             let mutable splitDone = false
+            // Sibling `require` order-independence (`require-needs-the-other-ok`): when a function preamble
+            // has 2+ contiguous `require` clauses and an earlier clause has a partial op (e.g. `0 < 100 / x`),
+            // pre-assume non-contradictory pure leaf sibling `require` clauses (e.g. `0 < x`) into `fEnv` BEFORE
+            // checking all `require` clauses in exact source order (preserving PHG frontier order & vacuity!).
+            if depth = 0 && bCnt >= 2 && bStart >= 0 && bStart + bCnt <= ex.Length then
+                let mutable reqRun = 0
+                while reqRun < bCnt && ex.[bStart + reqRun] >= 0 && ex.[bStart + reqRun] < ast.Kind.Length && ast.Kind.[ex.[bStart + reqRun]] = NodeKind.Require do
+                    reqRun <- reqRun + 1
+                if reqRun >= 2 then
+                    let mutable hasNonLeaf = false
+                    let mutable riCheck = 0
+                    while riCheck < reqRun - 1 && not hasNonLeaf do
+                        let rPredC = ast.F2.[ex.[bStart + riCheck]].Idx
+                        if not (ccIsPureLeafPred rPredC ast 0) then hasNonLeaf <- true
+                        riCheck <- riCheck + 1
+                    if hasNonLeaf then
+                        let mutable riPre = 1
+                        while riPre < reqRun do
+                            let rPredP = ast.F2.[ex.[bStart + riPre]].Idx
+                            if ccIsPureLeafPred rPredP ast 0 then
+                                let spPre = ccPoolPush ccPool fEnv relEnv fMeta
+                                if spPre >= 0 then
+                                    ccAssumePred rPredP true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                                    let preBad = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+                                    if preBad then ccPoolPop ccPool spPre fEnv relEnv fMeta
+                                    else ccPoolRewindTop ccPool spPre
+                            riPre <- riPre + 1
             while i < bCnt && not splitDone do
                 let sn = ex.[bStart + i]
                 let sk = (int ast.Kind.[sn])
@@ -2263,6 +2290,22 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     if ccPool.IfScratch.Length >= 2 && tScalOff >= 0 && tRelHiOff >= 0 && tRelLoOff >= 0 then
                         ccSnapMutVarsStateAt fEnv relEnv fMeta ifScr keys mCnt edges pCnt tScalOff tRelHiOff tRelLoOff ccPool.IfScratch
                     else ccReportDiag "CCS8488 [KernelProofRejected]: invalid branch snapshot frame" st
+            else
+                // Dead branch (contradictory path condition): vacuously discharge any pending obligations inside `thenN`.
+                let dLo = if thenN >= 0 then thenN + 1 else 0
+                let dHi = if elseN > thenN then elseN else if thenN >= 0 then thenN + 64 else 0
+                let obCntD = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+                let mutable doi = 0
+                while dLo > 0 && doi < obCntD && doi < phgObs.Status.Length && doi < phgObs.Site.Length && doi < phgObs.Kind.Length do
+                    let dsN = phgObs.Site.[doi].Idx
+                    if phgObs.Status.[doi] = ObligationStatus.Pending && dsN >= dLo && dsN <= dHi && ast.Owner.[dsN - 1] = ast.Owner.[nid] then
+                        let dk = phgObs.Kind.[doi]
+                        phgSetObligationStatus phgHdr phgObs doi dsN dk ObligationStatus.Static
+                        if liveCertIsEnabled ccPool.LiveCerts then
+                            let pOutD : int array = Array.zeroCreate 3
+                            let _ = pkEmitBoundFarkasGap ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4419 dsN) 0 0 1 pOutD
+                            ccBindOblCertAtSite ccPool.LiveCerts dsN (int dk) phgHdr phgObs
+                    doi <- doi + 1
             if elseN >= 0 then
                 ccPoolRestore ccPool spI fEnv relEnv fMeta
                 ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
@@ -2273,6 +2316,21 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         if ccPool.IfScratch.Length >= 2 && eScalOff >= 0 && eRelHiOff >= 0 && eRelLoOff >= 0 then
                             ccSnapMutVarsStateAt fEnv relEnv fMeta ifScr keys mCnt edges pCnt eScalOff eRelHiOff eRelLoOff ccPool.IfScratch
                         else ccReportDiag "CCS8488 [KernelProofRejected]: invalid branch snapshot frame" st
+                else
+                    let dLoE = elseN + 1
+                    let dHiE = elseN + 64
+                    let obCntDE = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+                    let mutable doiE = 0
+                    while doiE < obCntDE && doiE < phgObs.Status.Length && doiE < phgObs.Site.Length && doiE < phgObs.Kind.Length do
+                        let dsNE = phgObs.Site.[doiE].Idx
+                        if phgObs.Status.[doiE] = ObligationStatus.Pending && dsNE >= dLoE && dsNE <= dHiE && ast.Owner.[dsNE - 1] = ast.Owner.[nid] then
+                            let dkE = phgObs.Kind.[doiE]
+                            phgSetObligationStatus phgHdr phgObs doiE dsNE dkE ObligationStatus.Static
+                            if liveCertIsEnabled ccPool.LiveCerts then
+                                let pOutDE : int array = Array.zeroCreate 3
+                                let _ = pkEmitBoundFarkasGap ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4420 dsNE) 0 0 1 pOutDE
+                                ccBindOblCertAtSite ccPool.LiveCerts dsNE (int dkE) phgHdr phgObs
+                        doiE <- doiE + 1
             elif isRetPos && ensCnt > 0 then
                 // Implicit `else ()` path in return position MUST also verify all `ensure` postconditions!
                 ccPoolRestore ccPool spI fEnv relEnv fMeta
@@ -2864,9 +2922,96 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let bodyN = loops.Body.[row]
             let fMode = forLoopMode ast.F4.[o].Idx
             if fMode = ForLoopMode.ContigIn then
-                // `for x in xs do body` (contiguous array/view iteration)
+                // `for x in xs do body` (contiguous array/view or list iteration)
                 ccCheckExpr loN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                 let vh = if vTok >= 0 then pkTokenKey src tok vTok else 0
+                // Collect explicit leading `invariant` clauses from `bodyN` (`invariant-broken-by-body-ok`, `invariant-false-at-start-ok`)
+                let inInvList : int array = Array.zeroCreate (ccClauseSpace bodyN ast)
+                let mutable inInvCnt = 0
+                let mutable inHdrCnt = 0
+                if bodyN >= 0 && bodyN < ast.Kind.Length && ast.Kind.[bodyN] = NodeKind.Block then
+                    let bsI = ast.F1.[bodyN].Idx
+                    let bcI = ast.F2.[bodyN].Idx
+                    let mutable ki = 0
+                    let mutable keepH = true
+                    while ki < bcI && keepH && bsI + ki >= 0 && bsI + ki < ex.Length do
+                        let snI = ex.[bsI + ki]
+                        if snI >= 0 && snI < ast.Kind.Length && ast.Kind.[snI] = NodeKind.Invariant then
+                            if inInvCnt < inInvList.Length then
+                                inInvList.[inInvCnt] <- snI
+                                inInvCnt <- inInvCnt + 1
+                            inHdrCnt <- ki + 1
+                        else keepH <- false
+                        ki <- ki + 1
+                elif bodyN >= 0 && bodyN < ast.Kind.Length && ast.Kind.[bodyN] = NodeKind.Invariant then
+                    if inInvCnt < inInvList.Length then
+                        inInvList.[inInvCnt] <- bodyN
+                        inInvCnt <- inInvCnt + 1
+                    inHdrCnt <- 1
+                if inInvCnt > 0 then
+                    let mutable entryOk = true
+                    let inInvCtIdx : int array = Array.create inInvCnt (-1)
+                    let mutable ii = 0
+                    while ii < inInvCnt do
+                        let invN = inInvList.[ii]
+                        let predN = ast.F2.[invN].Idx
+                        let errPre = st.[stSlotIdx StateSlot.ContractErr]
+                        ccCheckDefinedness predN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0
+                        let ov = if st.[stSlotIdx StateSlot.ContractErr] = errPre then ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0 else int ProofOutcome.Unsettled
+                        if ov = int ProofOutcome.Proved then
+                            let acc = phgAddContract ast phgHdr phgCts ownerNid (invN + 1) (predN + 1) (-1) (int ContractKind.Invariant) (int ContractDischarge.Proved) 0 (-1)
+                            if acc >= 0 then
+                                inInvCtIdx.[ii] <- acc
+                                if liveCertIsEnabled ccPool.LiveCerts then
+                                    if ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
+                                        let pOut : int array = Array.zeroCreate 3
+                                        let _ = pkEmitBoundFarkasGap ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4421 invN) 0 0 1 pOut
+                                        ()
+                                    ccBindLiveCertToCt ccPool.LiveCerts acc (invN + 1) ownerNid (int ContractKind.Invariant) (predN + 1)
+                        elif ov = int ProofOutcome.Refuted then
+                            entryOk <- false
+                            let _ = phgAddContract ast phgHdr phgCts ownerNid (invN + 1) (predN + 1) (-1) (int ContractKind.Invariant) (int ContractDischarge.Refuted) 0 (-1)
+                            ccReportDiag "CCS8482 [ContractRefuted]: for-loop invariant refuted at entry" st
+                        else
+                            entryOk <- false
+                            let _ = phgAddContract ast phgHdr phgCts ownerNid (invN + 1) (predN + 1) (-1) (int ContractKind.Invariant) (int ContractDischarge.Unsettled) 0 (-1)
+                            ccReportDiag "CCS8483 [ContractUnsettled]: for-loop invariant unsettled at entry" st
+                        ii <- ii + 1
+                    ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                    ii <- 0
+                    while ii < inInvCnt do
+                        ccAssumePred ast.F2.[inInvList.[ii]].Idx true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                        ii <- ii + 1
+                    let spIn = ccPoolPush ccPool fEnv relEnv fMeta
+                    if spIn >= 0 then
+                        if vh <> 0 then feDropVar fEnv relEnv fMeta vh
+                        if bodyN >= 0 && bodyN < ast.Kind.Length && ast.Kind.[bodyN] = NodeKind.Block then
+                            let bsB = ast.F1.[bodyN].Idx
+                            let bcB = ast.F2.[bodyN].Idx
+                            let mutable bi = inHdrCnt
+                            while bi < bcB && bsB + bi >= 0 && bsB + bi < ex.Length do
+                                ccCheckExpr ex.[bsB + bi] ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
+                                bi <- bi + 1
+                        let mutable stepOk = true
+                        ii <- 0
+                        while ii < inInvCnt do
+                            let invN = inInvList.[ii]
+                            let predN = ast.F2.[invN].Idx
+                            let ovS = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                            if ovS = int ProofOutcome.Refuted then
+                                stepOk <- false
+                                phgRejectInduction phgHdr phgCts inInvCtIdx.[ii] ownerNid (predN + 1) true
+                                ccReportDiag "CCS8482 [InvariantRefuted]: for-loop invariant refuted on inductive step" st
+                            elif ovS <> int ProofOutcome.Proved then
+                                stepOk <- false
+                                phgRejectInduction phgHdr phgCts inInvCtIdx.[ii] ownerNid (predN + 1) false
+                                ccReportDiag "CCS8483 [InvariantUnsettled]: for-loop invariant unsettled on inductive step" st
+                            ii <- ii + 1
+                        ccPoolPop ccPool spIn fEnv relEnv fMeta
+                        if not (entryOk && stepOk) then
+                            let _ = phgCloseInduction ast phgHdr phgCts ownerNid inInvList inInvCtIdx inInvCnt false
+                            ()
+                else
                 // @spec-rule: rule.for.enumerable.is-match@0065, rule.saturation.closure@0239
                 // The cursor counts consumed elements, independently of the
                 // element binder. Only a stable array/view can name the exit length.
@@ -4575,7 +4720,21 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             while pi < pCnt do
                                 let pnt = ast.F1.[ex.[pStart + pi]].Idx
                                 subP.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
-                                subA.[pi] <- ex.[aStart + pi]
+                                let rawArg = ex.[aStart + pi]
+                                let effArg =
+                                    if rawArg >= 0 && rawArg < ast.Kind.Length && ast.Kind.[rawArg] = NodeKind.Block then
+                                        let bsA = ast.F1.[rawArg].Idx
+                                        let bcA = ast.F2.[rawArg].Idx
+                                        if bcA >= 1 && bsA >= 0 && bsA + bcA <= ex.Length then
+                                            let lastA = ex.[bsA + bcA - 1]
+                                            if lastA >= 0 && lastA < ast.Kind.Length &&
+                                               (ast.Kind.[lastA] = NodeKind.Int || ast.Kind.[lastA] = NodeKind.Bool ||
+                                                (ast.Kind.[lastA] = NodeKind.Unary && ast.F1.[lastA].Idx = int TokenKind.Minus && ast.F2.[lastA].Idx >= 0 && ast.Kind.[ast.F2.[lastA].Idx] = NodeKind.Int)) then
+                                                lastA
+                                            else rawArg
+                                        else rawArg
+                                    else rawArg
+                                subA.[pi] <- effArg
                                 pi <- pi + 1
                             // RFC 0006 §2.2.2 #3: substitute callee preamble `require let` / `prove let` top-down into caller `require` discharge!
                             let cBodyR = ast.F5.[dn]

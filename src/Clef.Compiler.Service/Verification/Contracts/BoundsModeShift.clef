@@ -810,19 +810,36 @@ let ccCondEvalPremiseInCaller (kind: int) (arrArgN: int) (argAN: int) (argBN: in
                     else false
     else false
 
-/// Record a call edge into `CC_POOL_COND_EDGES` (fail-closed sets `CC_POOL_COND_EDGE_OVF = 1` on overflow).
+/// Record a call edge into `ccPool.Conditions.[0].Edges` (demand-grows on capacity, fail-closed only at `COND_EDGE_MAX_ROWS`).
 let ccCondRecordEdge (ccPool: CcPoolStore) (callerFi: int) (calleeFi: int) (callSiteNid: int) (status: int) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
-    let cEdge = ccPool.Conditions.[0].Edges
     let ec = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)]
-    if ec >= 0 && ec < ccPool.Conditions.[0].Edges.CallerFi.Length then
-        cEdge.CallerFi.[ec] <- callerFi
-        cEdge.CalleeFi.[ec] <- calleeFi
-        cEdge.CallSiteNid.[ec] <- callSiteNid
-        // A recursive edge depends on the final summary of its own
-        // component. This applies to restored and worker edges as well.
-        cEdge.Status.[ec] <- if callerFi = calleeFi && status = 0 then -1 else status
-        ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)] <- ec + 1
+    if ec >= 0 then
+        let prev = ccPool.Conditions.[0]
+        if ec >= prev.Edges.CallerFi.Length then
+            let cur = prev.Edges.CallerFi.Length
+            let dbl = if cur <= COND_EDGE_MAX_ROWS / 2 then cur * 2 else COND_EDGE_MAX_ROWS
+            let nc = if dbl > ec then dbl elif ec + 1 <= COND_EDGE_MAX_ROWS then ec + 1 else COND_EDGE_MAX_ROWS
+            if nc > ec && nc <= COND_EDGE_MAX_ROWS then
+                let ne = ccCondNewEdges nc
+                let keep = if ec <= cur then ec else cur
+                if keep > 0 then
+                    ccBlitViewToView prev.Edges.CallerFi 0 ne.CallerFi 0 keep
+                    ccBlitViewToView prev.Edges.CalleeFi 0 ne.CalleeFi 0 keep
+                    ccBlitViewToView prev.Edges.CallSiteNid 0 ne.CallSiteNid 0 keep
+                    ccBlitViewToView prev.Edges.Status 0 ne.Status 0 keep
+                ccPool.Conditions.[0] <- { prev with Edges = ne }
+        let cEdge = ccPool.Conditions.[0].Edges
+        if ec < cEdge.CallerFi.Length then
+            cEdge.CallerFi.[ec] <- callerFi
+            cEdge.CalleeFi.[ec] <- calleeFi
+            cEdge.CallSiteNid.[ec] <- callSiteNid
+            // A recursive edge depends on the final summary of its own
+            // component. This applies to restored and worker edges as well.
+            cEdge.Status.[ec] <- if callerFi = calleeFi && status = 0 then -1 else status
+            ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)] <- ec + 1
+        else
+            ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeOvf)] <- 1
     else
         ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeOvf)] <- 1
 

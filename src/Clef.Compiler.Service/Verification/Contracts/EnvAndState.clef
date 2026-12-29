@@ -43,13 +43,13 @@ let literal CC_FRAME_HDR_LEN = 64
 let literal CC_AUTO_CAP = 32
 let literal CC_AUTO_STRIDE = 6
 let literal CC_POOL_IF_STRIDE = 1184
-let literal COND_EDGE_CAP = 8192
+let literal COND_EDGE_INIT = 8192
 let literal COND_EDGE_STRIDE = 4
 let literal COND_CACHE_STRIDE = 24
 let literal COND_EDGE_CACHE_CAP = 8192
 let literal COND_EDGE_CACHE_STRIDE = 3
 let literal CC_OWNER_STACK_CAP = 32
-let literal CC_POOL_LEN = 664124
+let literal CC_POOL_LEN = 270908
 // VM-backed (`VmSoaTable`) variable-size regions of `CcPoolStore`: frame-offset stack, If-join table, frame snapshot slab.
 let literal CC_FRAME_WARM = 512
 let literal CC_IF_WARM_FRAMES = 512
@@ -318,14 +318,13 @@ type CcPoolRegion =
     | CondPrems = 66068
     | CondObLink = 147988
     | CondEdges = 213524
-    | CondCache = 246292
-    | CondEdgeCacheCnt = 639508
-    | CondEdgeCache = 639512
-    | OwnerStackCnt = 664088
-    | SuppressInvTy = 664089
-    | SplitSite = 664090
-    | SplitPath = 664091
-    | OwnerStackBase = 664092
+    | CondEdgeCacheCnt = 246292
+    | CondEdgeCache = 246296
+    | OwnerStackCnt = 270872
+    | SuppressInvTy = 270873
+    | SplitSite = 270874
+    | SplitPath = 270875
+    | OwnerStackBase = 270876
 
 let ccPoolSlot (r: CcPoolRegion) : int =
     require (int r >= 0 && int r < CC_POOL_LEN)
@@ -352,8 +351,7 @@ prove cc_pool_cond_layout_slots =
         && int CcPoolRegion.CondFnMeta + COND_FN_INIT * COND_FN_META_STRIDE = int CcPoolRegion.CondPrems
         && int CcPoolRegion.CondPrems + COND_FN_INIT * COND_PREM_PER_FN * COND_PREM_STRIDE = int CcPoolRegion.CondObLink
         && int CcPoolRegion.CondObLink + COND_OB_INIT = int CcPoolRegion.CondEdges
-        && int CcPoolRegion.CondEdges + COND_EDGE_CAP * COND_EDGE_STRIDE = int CcPoolRegion.CondCache
-        && int CcPoolRegion.CondCache + CC_INC_FN_CAP * COND_CACHE_STRIDE = int CcPoolRegion.CondEdgeCacheCnt
+        && int CcPoolRegion.CondEdges + COND_EDGE_INIT * COND_EDGE_STRIDE = int CcPoolRegion.CondEdgeCacheCnt
         && int CcPoolRegion.CondEdgeCacheCnt + 4 = int CcPoolRegion.CondEdgeCache
         && int CcPoolRegion.CondEdgeCache + COND_EDGE_CACHE_CAP * COND_EDGE_CACHE_STRIDE = int CcPoolRegion.OwnerStackCnt
         && int CcPoolRegion.OwnerStackCnt + 4 = int CcPoolRegion.OwnerStackBase
@@ -655,11 +653,11 @@ type CondEdgeSoA : struct(alignment = CacheLine) = {
 
 let ccCondEdgeSoaOfPool (ccPool: int array) : CondEdgeSoA =
     require (ccPool.Length >= CC_POOL_LEN)
-    ensure fun r -> r.CallerFi.Length = COND_EDGE_CAP
-    let c0 = View.slice ((int CcPoolRegion.CondEdges) + 0 * COND_EDGE_CAP) ((int CcPoolRegion.CondEdges) + 1 * COND_EDGE_CAP - 1) ccPool
-    let c1 = View.slice ((int CcPoolRegion.CondEdges) + 1 * COND_EDGE_CAP) ((int CcPoolRegion.CondEdges) + 2 * COND_EDGE_CAP - 1) ccPool
-    let c2 = View.slice ((int CcPoolRegion.CondEdges) + 2 * COND_EDGE_CAP) ((int CcPoolRegion.CondEdges) + 3 * COND_EDGE_CAP - 1) ccPool
-    let c3 = View.slice ((int CcPoolRegion.CondEdges) + 3 * COND_EDGE_CAP) ((int CcPoolRegion.CondEdges) + 4 * COND_EDGE_CAP - 1) ccPool
+    ensure fun r -> r.CallerFi.Length = COND_EDGE_INIT
+    let c0 = View.slice ((int CcPoolRegion.CondEdges) + 0 * COND_EDGE_INIT) ((int CcPoolRegion.CondEdges) + 1 * COND_EDGE_INIT - 1) ccPool
+    let c1 = View.slice ((int CcPoolRegion.CondEdges) + 1 * COND_EDGE_INIT) ((int CcPoolRegion.CondEdges) + 2 * COND_EDGE_INIT - 1) ccPool
+    let c2 = View.slice ((int CcPoolRegion.CondEdges) + 2 * COND_EDGE_INIT) ((int CcPoolRegion.CondEdges) + 3 * COND_EDGE_INIT - 1) ccPool
+    let c3 = View.slice ((int CcPoolRegion.CondEdges) + 3 * COND_EDGE_INIT) ((int CcPoolRegion.CondEdges) + 4 * COND_EDGE_INIT - 1) ccPool
     { CallerFi = c0; CalleeFi = c1; CallSiteNid = c2; Status = c3 }
 
 /// Project the pooled `PhgTheoremSoA` (`8` disjoint `CacheLine`-aligned columns) out of `ccPool.[CcPoolRegion.ThmBase..]`.
@@ -1030,48 +1028,131 @@ let rlTrackSoaCreate (slots: int) : ReqLetTrackSoA =
         Start = Array.zeroCreate (max 0 (slots + 1)); Parent = Array.zeroCreate (max 0 slots)
     }
 
-type IncCacheMetaSoA : struct(alignment = CacheLine) = {
-    ImportSeq  : int array
-    Inputs     : PhgProofInput array
-    FnKey      : View<int>
-    BodyDigest : View<int>
-    ObsStart   : View<NodeIndex>
-    ObCnt      : View<NodeIndex>
-    CtsStart   : View<NodeIndex>
-    CtsCnt     : View<NodeIndex>
-    T4Flags    : View<SmallCount>
-    ExpFlags   : View<SmallCount>
-} invariant (
-    ImportSeq.Length = 1 && Inputs.Length = FnKey.Length && BodyDigest.Length = FnKey.Length && ObsStart.Length = FnKey.Length && ObCnt.Length = FnKey.Length &&
-    CtsStart.Length = FnKey.Length && CtsCnt.Length = FnKey.Length && T4Flags.Length = FnKey.Length && ExpFlags.Length = FnKey.Length &&
-    View.disjoint FnKey BodyDigest && View.disjoint FnKey ObsStart && View.disjoint FnKey ObCnt && View.disjoint FnKey CtsStart && View.disjoint FnKey CtsCnt && View.disjoint FnKey T4Flags && View.disjoint FnKey ExpFlags &&
-    View.disjoint BodyDigest ObsStart && View.disjoint BodyDigest ObCnt && View.disjoint BodyDigest CtsStart && View.disjoint BodyDigest CtsCnt && View.disjoint BodyDigest T4Flags && View.disjoint BodyDigest ExpFlags &&
-    View.disjoint ObsStart ObCnt && View.disjoint ObsStart CtsStart && View.disjoint ObsStart CtsCnt && View.disjoint ObsStart T4Flags && View.disjoint ObsStart ExpFlags &&
-    View.disjoint ObCnt CtsStart && View.disjoint ObCnt CtsCnt && View.disjoint ObCnt T4Flags && View.disjoint ObCnt ExpFlags &&
-    View.disjoint CtsStart CtsCnt && View.disjoint CtsStart T4Flags && View.disjoint CtsStart ExpFlags &&
-    View.disjoint CtsCnt T4Flags && View.disjoint CtsCnt ExpFlags && View.disjoint T4Flags ExpFlags
-)
+let literal CC_INC_FN_INIT = 1024
 
-/// Per-function summary metadata SoA with `fnCap` rows per column (callers bound every slot by `FnKey.Length`).
-let literal INC_META_MAX_ROWS = (ARENA_MAX_WORDS - 32) / 5 - 8
+/// Immutable SoA column slab with verified uniform column lengths (`rule.saturation.unbounded@0239`).
+type IncCacheMetaRows = {
+    Inputs     : PhgProofInput array
+    FnKey      : int array
+    BodyDigest : int array
+    ObsStart   : NodeIndex array
+    ObCnt      : NodeIndex array
+    CtsStart   : NodeIndex array
+    CtsCnt     : NodeIndex array
+    T4Flags    : SmallCount array
+    ExpFlags   : SmallCount array
+    CondCache  : int array
+}
+    invariant (Inputs.Length = FnKey.Length && BodyDigest.Length = FnKey.Length && ObsStart.Length = FnKey.Length && ObCnt.Length = FnKey.Length && CtsStart.Length = FnKey.Length && CtsCnt.Length = FnKey.Length && T4Flags.Length = FnKey.Length && ExpFlags.Length = FnKey.Length && CondCache.Length = FnKey.Length * COND_CACHE_STRIDE)
+
+/// Unbounded demand-grown per-function incremental proof summary metadata + conditional cache (`rule.saturation.unbounded@0239`).
+type IncCacheMetaSoA = {
+    ImportSeq : int array
+    mutable R : IncCacheMetaRows
+}
+
+let incGrowInt (src: int array) (keep: int) (newCap: int) : int array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : int array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
+
+let incGrowNodeIdx (src: NodeIndex array) (keep: int) (newCap: int) : NodeIndex array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : NodeIndex array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
+
+let incGrowSmallCnt (src: SmallCount array) (keep: int) (newCap: int) : SmallCount array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : SmallCount array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
+
+let incGrowInputs (src: PhgProofInput array) (keep: int) (newCap: int) : PhgProofInput array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : PhgProofInput array = Array.create newCap { ProofWords = Array.zeroCreate 0; Batch = 0 }
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    let mutable i = 0
+    while i < k do
+        invariant (0 <= i && i <= k)
+        decreases (k - i)
+        dst.[i] <- src.[i]
+        i <- i + 1
+    dst
+
+let incCacheMetaEnsureCap (m: IncCacheMetaSoA) (live: int) (need: int) : bool =
+    let r = m.R
+    if need < 1 || need > 10000000 then need = 0
+    elif need <= r.FnKey.Length then true
+    else
+        let cur = r.FnKey.Length
+        let dbl = if cur >= 1 && cur <= 5000000 then cur * 2 else need
+        let nc = if dbl >= need then dbl else need
+        let k = if live < 0 then 0 else live
+        let nInputs = incGrowInputs r.Inputs k nc
+        let nFnKey = incGrowInt r.FnKey k nc
+        let nBodyDigest = incGrowInt r.BodyDigest k nc
+        let nObsStart = incGrowNodeIdx r.ObsStart k nc
+        let nObCnt = incGrowNodeIdx r.ObCnt k nc
+        let nCtsStart = incGrowNodeIdx r.CtsStart k nc
+        let nCtsCnt = incGrowNodeIdx r.CtsCnt k nc
+        let nT4Flags = incGrowSmallCnt r.T4Flags k nc
+        let nExpFlags = incGrowSmallCnt r.ExpFlags k nc
+        let nCondCache = incGrowInt r.CondCache (k * COND_CACHE_STRIDE) (nc * COND_CACHE_STRIDE)
+        m.R <-
+            { Inputs = nInputs
+              FnKey = nFnKey
+              BodyDigest = nBodyDigest
+              ObsStart = nObsStart
+              ObCnt = nObCnt
+              CtsStart = nCtsStart
+              CtsCnt = nCtsCnt
+              T4Flags = nT4Flags
+              ExpFlags = nExpFlags
+              CondCache = nCondCache }
+        need <= m.R.FnKey.Length
 
 let incCacheMetaSoaCreateWithCap (fnCap: int) : IncCacheMetaSoA =
-    require (fnCap >= 1 && fnCap <= INC_META_MAX_ROWS)
-    let ar = Arena.create ((fnCap + 8) * 5 + 32)
-    let c0 : View<int> = Arena.alloc ar fnCap
-    let c1 : View<int> = Arena.alloc ar fnCap
-    let c2 : View<NodeIndex> = Arena.alloc ar fnCap
-    let c3 : View<NodeIndex> = Arena.alloc ar fnCap
-    let c4 : View<NodeIndex> = Arena.alloc ar fnCap
-    let c5 : View<NodeIndex> = Arena.alloc ar fnCap
-    let c6 : View<SmallCount> = Arena.alloc ar fnCap
-    let c7 : View<SmallCount> = Arena.alloc ar fnCap
+    let n = if fnCap >= 16 && fnCap <= 10000000 then fnCap else CC_INC_FN_INIT
     let seqNo : int array = Array.zeroCreate 1
-    let inputs : PhgProofInput array = Array.create fnCap { ProofWords = Array.zeroCreate 0; Batch = 0 }
-    { ImportSeq = seqNo; Inputs = inputs; FnKey = c0; BodyDigest = c1; ObsStart = c2; ObCnt = c3; CtsStart = c4; CtsCnt = c5; T4Flags = c6; ExpFlags = c7 }
+    let emptyIn : PhgProofInput array = Array.zeroCreate 0
+    let emptyInt : int array = Array.zeroCreate 0
+    let emptyNi : NodeIndex array = Array.zeroCreate 0
+    let emptySc : SmallCount array = Array.zeroCreate 0
+    let nInputs = incGrowInputs emptyIn 0 n
+    let nFnKey = incGrowInt emptyInt 0 n
+    let nBodyDigest = incGrowInt emptyInt 0 n
+    let nObsStart = incGrowNodeIdx emptyNi 0 n
+    let nObCnt = incGrowNodeIdx emptyNi 0 n
+    let nCtsStart = incGrowNodeIdx emptyNi 0 n
+    let nCtsCnt = incGrowNodeIdx emptyNi 0 n
+    let nT4Flags = incGrowSmallCnt emptySc 0 n
+    let nExpFlags = incGrowSmallCnt emptySc 0 n
+    let nCondCache = incGrowInt emptyInt 0 (n * COND_CACHE_STRIDE)
+    let rows : IncCacheMetaRows =
+        { Inputs = nInputs
+          FnKey = nFnKey
+          BodyDigest = nBodyDigest
+          ObsStart = nObsStart
+          ObCnt = nObCnt
+          CtsStart = nCtsStart
+          CtsCnt = nCtsCnt
+          T4Flags = nT4Flags
+          ExpFlags = nExpFlags
+          CondCache = nCondCache }
+    { ImportSeq = seqNo
+      R = rows }
 
 let incCacheMetaSoaCreate () : IncCacheMetaSoA =
-    incCacheMetaSoaCreateWithCap CC_INC_FN_CAP
+    incCacheMetaSoaCreateWithCap CC_INC_FN_INIT
 
 type IncCacheCtsSoA : struct(alignment = CacheLine) = {
     Packed : View<PhgCtPacked>

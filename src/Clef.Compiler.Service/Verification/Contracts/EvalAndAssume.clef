@@ -2439,6 +2439,8 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                                 if outB.[outOff + abSlot ArithBoundSlot.HasHi] = 0 || candHi < outB.[outOff + abSlot ArithBoundSlot.Hi] then
                                     outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
                                     outB.[outOff + abSlot ArithBoundSlot.Hi] <- candHi
+                            if off = 0 && (feNeq0 fv (bIdx)) <> 0 then
+                                outB.[outOff + abSlot ArithBoundSlot.Neq0] <- 1
         elif k = (int NodeKind.Binop) then
             let op = ast.F1.[o].Idx
             let lNode = ast.F2.[o].Idx
@@ -5326,6 +5328,8 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                     elif op = (int TokenKind.Neq) then
                         if lh <> 0 && rConst && rB.[abSlot ArithBoundSlot.Lo] = 0 && lB.[abSlot ArithBoundSlot.BaseOff] = 0 then feAddNeq0 fEnv fMeta lh
                         if rh <> 0 && lConst && lB.[abSlot ArithBoundSlot.Lo] = 0 && rB.[abSlot ArithBoundSlot.BaseOff] = 0 then feAddNeq0 fEnv fMeta rh
+                        if rawLh <> 0 && rawLh <> lh && rConst && rB.[abSlot ArithBoundSlot.Lo] = 0 && lB.[abSlot ArithBoundSlot.BaseOff] = 0 then feAddNeq0 fEnv fMeta rawLh
+                        if rawRh <> 0 && rawRh <> rh && lConst && lB.[abSlot ArithBoundSlot.Lo] = 0 && rB.[abSlot ArithBoundSlot.BaseOff] = 0 then feAddNeq0 fEnv fMeta rawRh
                         // Sound integer interval boundary tightening: `x <= k && x <> k => x <= k - 1`, `x >= k && x <> k => x >= k + 1`
                         if lh <> 0 && rConst && lB.[abSlot ArithBoundSlot.BaseOff] = 0 then
                             let kv = rB.[abSlot ArithBoundSlot.Lo]

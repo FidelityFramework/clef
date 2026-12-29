@@ -89,20 +89,64 @@ let wsFileSoaCreate (cap: int) : WsFileSoA =
     let c0 : View<NodeIndex> = Arena.alloc a n; let c1 : View<NodeIndex> = Arena.alloc a n; let c2 : View<NodeIndex> = Arena.alloc a n; let c3 : View<NodeIndex> = Arena.alloc a n
     { ErrCnt = c0; WarnCnt = c1; ObCnt = c2; ViolCnt = c3 }
 
-type LspOpenSoA : struct(alignment = CacheLine) =
-    { Off: View<SourceOffset>
-      Len: View<SourceOffset>
-      Cap: View<SourceOffset> }
-    invariant (Len.Length = Off.Length && Cap.Length = Off.Length && View.disjoint Off Len && View.disjoint Off Cap && View.disjoint Len Cap)
+/// Immutable verified-length slab for open-document overlays (`rule.saturation.unbounded@0239`).
+type LspOpenRows =
+    { Keys: string array
+      Off: SourceOffset array
+      Len: SourceOffset array
+      Cap: SourceOffset array }
+    invariant (Off.Length = Keys.Length && Len.Length = Keys.Length && Cap.Length = Keys.Length)
 
-let literal LSP_OPEN_MAX_ROWS = (ARENA_MAX_WORDS - 24) / 2 - 8
+/// Demand-grown open-document overlay table (`rule.saturation.unbounded@0239`).
+type LspOpenSoA =
+    { mutable R: LspOpenRows }
 
-let lspOpenSoaCreate (cap: int) : LspOpenSoA =
-    require (cap <= LSP_OPEN_MAX_ROWS)
-    let n = if cap > 0 then cap else 1
-    let a = Arena.create ((n + 8) * 2 + 24)
-    let c0 : View<SourceOffset> = Arena.alloc a n; let c1 : View<SourceOffset> = Arena.alloc a n; let c2 : View<SourceOffset> = Arena.alloc a n
-    { Off = c0; Len = c1; Cap = c2 }
+let lspOpenGrowStr (src: string array) (keep: int) (newCap: int) : string array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : string array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    let mutable i = 0
+    while i < k do
+        invariant (0 <= i && i <= k)
+        decreases (k - i)
+        dst.[i] <- src.[i]
+        i <- i + 1
+    dst
+
+let lspOpenGrowOff (src: SourceOffset array) (keep: int) (newCap: int) : SourceOffset array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : SourceOffset array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    if k > 0 then Array.blit src 0 dst 0 k
+    dst
+
+let lspOpenSoaCreate (initCap: int) : LspOpenSoA =
+    let n = if initCap >= 16 then initCap else 16
+    let emptyS : string array = Array.zeroCreate 0
+    let emptyO : SourceOffset array = Array.zeroCreate 0
+    let nKeys = lspOpenGrowStr emptyS 0 n
+    let nOff = lspOpenGrowOff emptyO 0 n
+    let nLen = lspOpenGrowOff emptyO 0 n
+    let nCap = lspOpenGrowOff emptyO 0 n
+    let rows : LspOpenRows = { Keys = nKeys; Off = nOff; Len = nLen; Cap = nCap }
+    { R = rows }
+
+let lspOpenEnsureCap (t: LspOpenSoA) (live: int) (need: int) : bool =
+    let r = t.R
+    if need < 1 || need > 10000000 then need = 0
+    elif need <= r.Keys.Length then true
+    else
+        let cur = r.Keys.Length
+        let dbl = if cur >= 1 && cur <= 5000000 then cur * 2 else need
+        let nc = if dbl >= need then dbl else need
+        let nKeys = lspOpenGrowStr r.Keys live nc
+        let nOff = lspOpenGrowOff r.Off live nc
+        let nLen = lspOpenGrowOff r.Len live nc
+        let nCap = lspOpenGrowOff r.Cap live nc
+        t.R <- { Keys = nKeys; Off = nOff; Len = nLen; Cap = nCap }
+        need <= t.R.Keys.Length
 
 let lspUriToPath (uri: string) : string =
     let b = String.toBytes uri
@@ -264,51 +308,52 @@ let lspCollectDagSources (projPathRaw: string) (visPaths: string array) (visStat
     let st : int array = Array.zeroCreate 64
     collectFidprojDag projPathRaw visPaths visState allFiles meta st false true true true
 
-let literal LSP_OPEN_CAP = 32
-
-let lspOpenFind (normKey: string) (openKeys: string array) (openTbl: LspOpenSoA) (openMeta: int array) : int =
-    require (openKeys.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+let lspOpenFind (normKey: string) (openTbl: LspOpenSoA) (openMeta: int array) : int =
+    require (openMeta.Length >= 4)
+    let r = openTbl.R
     let cnt = openMeta.[0]
-    let lim = if cnt < LSP_OPEN_CAP then cnt else LSP_OPEN_CAP
+    let lim = if cnt < r.Keys.Length then cnt else r.Keys.Length
     let mutable found = -1
     let mutable i = 0
     while i < lim && found < 0 do
-        if openTbl.Len.[i].Pos >= 0 && openKeys.[i] = normKey then
+        if r.Len.[i].Pos >= 0 && r.Keys.[i] = normKey then
             found <- i
         i <- i + 1
     found
 
 let lspOpenCompact (openTbl: LspOpenSoA) (openSlab: int array) (openMeta: int array) : unit =
-    require (openTbl.Off.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openTbl.Cap.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+    require (openMeta.Length >= 4)
+    let r = openTbl.R
     let cnt = openMeta.[0]
-    let lim = if cnt < LSP_OPEN_CAP then cnt else LSP_OPEN_CAP
+    let lim = if cnt < r.Off.Length then cnt else r.Off.Length
     let mutable dst = 0
     let mutable i = 0
     while i < lim do
-        let l = openTbl.Len.[i].Pos
+        let l = r.Len.[i].Pos
         if l >= 0 then
-            let srcOff = openTbl.Off.[i].Pos
+            let srcOff = r.Off.[i].Pos
             if srcOff <> dst && l > 0 && srcOff + l <= openSlab.Length && dst + l <= openSlab.Length then
                 Array.blit openSlab srcOff openSlab dst l
-            openTbl.Off.[i] <- sourceOffset dst
-            openTbl.Cap.[i] <- sourceOffset l
+            r.Off.[i] <- sourceOffset dst
+            r.Cap.[i] <- sourceOffset l
             dst <- dst + l
         else
-            openTbl.Off.[i] <- { Pos = 0 }
-            openTbl.Cap.[i] <- { Pos = 0 }
+            r.Off.[i] <- { Pos = 0 }
+            r.Cap.[i] <- { Pos = 0 }
         i <- i + 1
     openMeta.[1] <- dst
 
-let lspOpenSet (normKey: string) (srcBuf: int array) (srcLen: int) (openKeys: string array) (openTbl: LspOpenSoA) (openSlab: int array) (openMeta: int array) : unit =
-    require (openKeys.Length >= LSP_OPEN_CAP && openTbl.Off.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openTbl.Cap.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+let lspOpenSet (normKey: string) (srcBuf: int array) (srcLen: int) (openTbl: LspOpenSoA) (openSlab: int array) (openMeta: int array) : unit =
+    require (openMeta.Length >= 4)
     if normKey.Length > 0 && srcLen >= 0 && srcLen <= srcBuf.Length && srcLen <= openSlab.Length then
         if srcLen > 0 then stripBomAndShebang srcBuf srcLen
-        let existing = lspOpenFind normKey openKeys openTbl openMeta
-        if existing >= 0 && srcLen <= openTbl.Cap.[existing].Pos && openTbl.Off.[existing].Pos + srcLen <= openSlab.Length then
-            if srcLen > 0 then Array.blit srcBuf 0 openSlab openTbl.Off.[existing].Pos srcLen
-            openTbl.Len.[existing] <- sourceOffset srcLen
+        let existing = lspOpenFind normKey openTbl openMeta
+        let r0 = openTbl.R
+        if existing >= 0 && existing < r0.Cap.Length && srcLen <= r0.Cap.[existing].Pos && r0.Off.[existing].Pos + srcLen <= openSlab.Length then
+            if srcLen > 0 then Array.blit srcBuf 0 openSlab r0.Off.[existing].Pos srcLen
+            r0.Len.[existing] <- sourceOffset srcLen
         else
-            if existing >= 0 then openTbl.Len.[existing] <- { Pos = -1 }
+            if existing >= 0 && existing < r0.Len.Length then r0.Len.[existing] <- { Pos = -1 }
             let allocCap = if srcLen + 4096 <= openSlab.Length then srcLen + 4096 else srcLen
             if openMeta.[1] + allocCap > openSlab.Length then
                 lspOpenCompact openTbl openSlab openMeta
@@ -317,28 +362,31 @@ let lspOpenSet (normKey: string) (srcBuf: int array) (srcLen: int) (openKeys: st
                 let mutable slot = existing
                 if slot < 0 then
                     let cnt = openMeta.[0]
-                    let lim = if cnt < LSP_OPEN_CAP then cnt else LSP_OPEN_CAP
+                    let r1 = openTbl.R
+                    let lim = if cnt < r1.Len.Length then cnt else r1.Len.Length
                     let mutable i = 0
                     while i < lim && slot < 0 do
-                        if openTbl.Len.[i].Pos < 0 then slot <- i
+                        if r1.Len.[i].Pos < 0 then slot <- i
                         i <- i + 1
-                    if slot < 0 && cnt < LSP_OPEN_CAP then
+                    if slot < 0 && cnt >= 0 && lspOpenEnsureCap openTbl cnt (cnt + 1) then
                         slot <- cnt
                         openMeta.[0] <- cnt + 1
-                if slot >= 0 && slot < LSP_OPEN_CAP then
+                let r2 = openTbl.R
+                if slot >= 0 && slot < r2.Keys.Length then
                     let off = openMeta.[1]
                     if srcLen > 0 then Array.blit srcBuf 0 openSlab off srcLen
-                    openKeys.[slot] <- normKey
-                    openTbl.Off.[slot] <- sourceOffset off
-                    openTbl.Len.[slot] <- sourceOffset srcLen
-                    openTbl.Cap.[slot] <- sourceOffset needCap
+                    r2.Keys.[slot] <- normKey
+                    r2.Off.[slot] <- sourceOffset off
+                    r2.Len.[slot] <- sourceOffset srcLen
+                    r2.Cap.[slot] <- sourceOffset needCap
                     openMeta.[1] <- off + needCap
 
-let lspOpenClose (normKey: string) (openKeys: string array) (openTbl: LspOpenSoA) (openMeta: int array) : unit =
-    require (openKeys.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
-    let idx = lspOpenFind normKey openKeys openTbl openMeta
-    if idx >= 0 && idx < LSP_OPEN_CAP then
-        openTbl.Len.[idx] <- { Pos = -1 }
+let lspOpenClose (normKey: string) (openTbl: LspOpenSoA) (openMeta: int array) : unit =
+    require (openMeta.Length >= 4)
+    let idx = lspOpenFind normKey openTbl openMeta
+    let r = openTbl.R
+    if idx >= 0 && idx < r.Len.Length then
+        r.Len.[idx] <- { Pos = -1 }
 
 let lspResetDagCache (diskSpans: SegSpanSoA) (dagCacheMeta: int array) : unit =
     require (dagCacheMeta.Length >= 4)
@@ -354,16 +402,17 @@ let lspResetDagCache (diskSpans: SegSpanSoA) (dagCacheMeta: int array) : unit =
 /// Fast byte-size estimator for a DAG file list (uses `openSlab` for open buffers and `lseek` for disk files).
 let lspMeasureDagBytes
     (dagFiles: string array) (fileCnt: int)
-    (openKeys: string array) (openTbl: LspOpenSoA) (openMeta: int array)
+    (openTbl: LspOpenSoA) (openMeta: int array)
     (diskSpans: SegSpanSoA) : int =
-    require (openKeys.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+    require (openMeta.Length >= 4)
     let mutable total = 0
     let mutable k = 0
     while k < fileCnt && k < dagFiles.Length do
         let fk = hostNormKey dagFiles.[k]
-        let oIdx = lspOpenFind fk openKeys openTbl openMeta
-        if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
-            total <- total + openTbl.Len.[oIdx].Pos + 1
+        let oIdx = lspOpenFind fk openTbl openMeta
+        let orM = openTbl.R
+        if oIdx >= 0 && oIdx < orM.Len.Length then
+            total <- total + orM.Len.[oIdx].Pos + 1
         elif k < diskSpans.Len.Length && diskSpans.Len.[k].Pos > 0 then
             total <- total + (diskSpans.Len.[k].Pos - 1) + 1
         else
@@ -381,9 +430,9 @@ let lspMeasureDagBytes
 let lspComposeCachedDag
     (dagFiles: string array) (fileCnt: int) (activeKey: string)
     (workBuf: int array) (fileSpans: FileSpanSoA) (activeSpan: int array)
-    (openKeys: string array) (openTbl: LspOpenSoA) (openSlab: int array) (openMeta: int array)
+    (openTbl: LspOpenSoA) (openSlab: int array) (openMeta: int array)
     (diskSpans: SegSpanSoA) (diskSlab: int array) (dagCacheMeta: int array) : int =
-    require (openKeys.Length >= LSP_OPEN_CAP && openTbl.Off.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openMeta.Length >= 4 && dagCacheMeta.Length >= 4 && activeSpan.Length >= 4)
+    require (openMeta.Length >= 4 && dagCacheMeta.Length >= 4 && activeSpan.Length >= 4)
     activeSpan.[0] <- 0
     activeSpan.[1] <- 0
     activeSpan.[2] <- -1
@@ -395,10 +444,11 @@ let lspComposeCachedDag
         let fk = hostNormKey dagFiles.[k]
         let isActive = activeKey.Length > 0 && fk = activeKey
         if isActive then activeSpan.[0] <- combLen
-        let openIdx = lspOpenFind fk openKeys openTbl openMeta
-        if openIdx >= 0 && openIdx < LSP_OPEN_CAP then
-            let fl = openTbl.Len.[openIdx].Pos
-            let fo = openTbl.Off.[openIdx].Pos
+        let openIdx = lspOpenFind fk openTbl openMeta
+        let orC = openTbl.R
+        if openIdx >= 0 && openIdx < orC.Len.Length then
+            let fl = orC.Len.[openIdx].Pos
+            let fo = orC.Off.[openIdx].Pos
             if fl > 0 && fo + fl <= openSlab.Length && combLen + fl + 1 <= workBuf.Length then
                 Array.blit openSlab fo workBuf combLen fl
                 combLen <- combLen + fl
