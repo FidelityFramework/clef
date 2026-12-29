@@ -722,7 +722,7 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
             else
                 let b : int array = Array.zeroCreate 8
                 ccEvalArith inn src tok ast fEnv fMeta fMeta fMeta 0 b 0
-                (b.[0] <> 0 && b.[1] >= (0 - PK_SAFE_SUM)) || ccLiaVarSafeBound b.[5] b.[6] PK_SAFE_LIM false fEnv relEnv fMeta
+                (b.[0] <> 0 && b.[1] >= (0 - PK_INTERVAL_LIM)) || ccLiaVarSafeBound b.[5] b.[6] PK_SAFE_LIM false fEnv relEnv fMeta
         elif k = (int NodeKind.Binop) then
             let op = ast.F1.[o].Idx
             let lN = ast.F2.[o].Idx
@@ -734,26 +734,35 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                 let rB : int array = Array.zeroCreate 8
                 ccEvalArith lN src tok ast fEnv fMeta fMeta fMeta 0 lB 0
                 ccEvalArith rN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
-                let lLoFast = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_SAFE_SUM)
-                let lHiFast = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= PK_SAFE_SUM
-                let rLoFast = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_SAFE_SUM)
-                let rHiFast = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= PK_SAFE_SUM
+                let lLoFast = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_INTERVAL_LIM)
+                let lHiFast = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
+                let rLoFast = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_INTERVAL_LIM)
+                let rHiFast = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
                 let lNonNeg = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0
                 let lNonPos = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= 0
                 let rNonNeg = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 0
                 let rNonPos = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= 0
-                // Symmetric overflow theorem: `a / y + y` and `y + a / y` never overflow `i64` when `0 <= a <= PK_SAFE_SUM` and `y >= 1`
-                // (since `y <= a => a/y + y <= 2*a`, and `y > a => a/y = 0 => 0 + y = y`).
-                let lDivSelf =
-                    lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Binop) && ast.F1.[lN].Idx = (int TokenKind.Slash) &&
-                    rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 1 && rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseOff] = 0 &&
-                    lNonNeg && lHiFast &&
-                    ccKeyHash ast.F3.[lN].Idx src tok ast fMeta fMeta 0 0 = rB.[abSlot ArithBoundSlot.BaseH]
-                let rDivSelf =
-                    rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Binop) && ast.F1.[rN].Idx = (int TokenKind.Slash) &&
-                    lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 1 && lB.[abSlot ArithBoundSlot.BaseH] <> 0 && lB.[abSlot ArithBoundSlot.BaseOff] = 0 &&
-                    rNonNeg && rHiFast &&
-                    ccKeyHash ast.F3.[rN].Idx src tok ast fMeta fMeta 0 0 = lB.[abSlot ArithBoundSlot.BaseH]
+                // Symmetric overflow theorem: `a / y + y` and `y + a / y` never overflow `i64` when `0 <= a <= PK_INTERVAL_LIM` and `y >= 1`
+                // (since `y <= a => floor(a/y) + y <= a + 1 <= 2^62 < INT64_MAX`, and `y > a => floor(a/y) = 0 => 0 + y = y <= INT64_MAX`).
+                // Must bound the numerator `a` directly (not the quotient `a / y`, which can be `<= PK_INTERVAL_LIM` even for `a = INT64_MAX`).
+                let mutable lDivSelf = false
+                if lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Binop) && ast.F1.[lN].Idx = (int TokenKind.Slash) &&
+                   rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 1 && rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseOff] = 0 &&
+                   ccKeyHash ast.F3.[lN].Idx src tok ast fMeta fMeta 0 0 = rB.[abSlot ArithBoundSlot.BaseH] then
+                    let numB : int array = Array.zeroCreate 8
+                    ccEvalArith ast.F2.[lN].Idx src tok ast fEnv fMeta fMeta fMeta 0 numB 0
+                    if numB.[abSlot ArithBoundSlot.HasLo] <> 0 && numB.[abSlot ArithBoundSlot.Lo] >= 0 &&
+                       numB.[abSlot ArithBoundSlot.HasHi] <> 0 && numB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM then
+                        lDivSelf <- true
+                let mutable rDivSelf = false
+                if rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Binop) && ast.F1.[rN].Idx = (int TokenKind.Slash) &&
+                   lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 1 && lB.[abSlot ArithBoundSlot.BaseH] <> 0 && lB.[abSlot ArithBoundSlot.BaseOff] = 0 &&
+                   ccKeyHash ast.F3.[rN].Idx src tok ast fMeta fMeta 0 0 = lB.[abSlot ArithBoundSlot.BaseH] then
+                    let numB : int array = Array.zeroCreate 8
+                    ccEvalArith ast.F2.[rN].Idx src tok ast fEnv fMeta fMeta fMeta 0 numB 0
+                    if numB.[abSlot ArithBoundSlot.HasLo] <> 0 && numB.[abSlot ArithBoundSlot.Lo] >= 0 &&
+                       numB.[abSlot ArithBoundSlot.HasHi] <> 0 && numB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM then
+                        rDivSelf <- true
                 // Symmetric overflow theorem: `(a - b) + r` and `r + (a - b)` never overflow `i64` when `a >= 0 && 0 <= r <= b`
                 // (since `-b <= (a - b) + r <= a` and both `a, b` are valid non-negative i64 values).
                 let mutable lSubPlusSafe = false
@@ -799,10 +808,10 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                 let rB : int array = Array.zeroCreate 8
                 ccEvalArith lN src tok ast fEnv fMeta fMeta fMeta 0 lB 0
                 ccEvalArith rN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
-                let lLoFast = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_SAFE_SUM)
-                let lHiFast = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= PK_SAFE_SUM
-                let rLoFast = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_SAFE_SUM)
-                let rHiFast = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= PK_SAFE_SUM
+                let lLoFast = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_INTERVAL_LIM)
+                let lHiFast = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
+                let rLoFast = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_INTERVAL_LIM)
+                let rHiFast = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
                 let lNonNeg = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0
                 let lNonPos = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= 0
                 let rNonNeg = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 0
@@ -839,7 +848,16 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                     rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rLoVal >= 0 && rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseOff] = 0 &&
                     lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lLoVal = lB.[abSlot ArithBoundSlot.Hi] && lLoVal >= 1 && lLoVal <= 64 &&
                     ccLinHasScaledUpper rB.[abSlot ArithBoundSlot.BaseH] lLoVal relEnv fMeta
-                if lConst01 || rConst01 || lScaledOk || rScaledOk then true
+                let mulRectSafe =
+                    lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.HasHi] <> 0 &&
+                    rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.HasHi] <> 0 &&
+                    lB.[abSlot ArithBoundSlot.Lo] <= lB.[abSlot ArithBoundSlot.Hi] &&
+                    rB.[abSlot ArithBoundSlot.Lo] <= rB.[abSlot ArithBoundSlot.Hi] &&
+                    pkMulWithin lB.[abSlot ArithBoundSlot.Lo] rB.[abSlot ArithBoundSlot.Lo] PK_INTERVAL_LIM &&
+                    pkMulWithin lB.[abSlot ArithBoundSlot.Lo] rB.[abSlot ArithBoundSlot.Hi] PK_INTERVAL_LIM &&
+                    pkMulWithin lB.[abSlot ArithBoundSlot.Hi] rB.[abSlot ArithBoundSlot.Lo] PK_INTERVAL_LIM &&
+                    pkMulWithin lB.[abSlot ArithBoundSlot.Hi] rB.[abSlot ArithBoundSlot.Hi] PK_INTERVAL_LIM
+                if lConst01 || rConst01 || lScaledOk || rScaledOk || mulRectSafe then true
                 else
                     ((lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_SAFE_LIM)) || ccLiaVarSafeBound lB.[abSlot ArithBoundSlot.BaseH] lB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_LIM false fEnv relEnv fMeta) &&
                     ((lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= PK_SAFE_LIM) || ccLiaVarSafeBound lB.[abSlot ArithBoundSlot.BaseH] lB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_LIM true fEnv relEnv fMeta) &&
@@ -851,7 +869,7 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                 ccEvalArith lN src tok ast fEnv fMeta fMeta fMeta 0 lB 0
                 ccEvalArith rN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
                 // Reject potential INT64_MIN / -1 or INT64_MIN % -1 overflow!
-                let lNotMin = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] > (0 - PK_SAFE_SUM)
+                let lNotMin = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] > (0 - PK_INTERVAL_LIM)
                 let rNotNeg1 =
                     (rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 0) ||
                     (rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= -2)

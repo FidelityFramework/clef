@@ -1482,7 +1482,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.If) && ast.F3.[rhsN].Idx >= 0 then
                             let joined = ccJoinBranches (ccBranchStart fMeta (-1)) vh rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool 0
                             ccPublishBranchRelations joined vh relEnv fMeta
-                        // Sound Euclidean division / right-shift law: for `vh = num / k` or `num >>> s` (2 <= k <= 2^30, num >= 0):
+                        // Sound Euclidean division / right-shift law: for `vh = num / k` or `num >>> s` (2 <= k <= PK_SAFE_LIM, num >= 0):
                         // `0 <= vh`, `k * vh <= num`, `num <= k * vh + (k - 1)`, and when `num >= 1`, `vh <= num - 1`.
                         if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && (ast.F1.[rhsN].Idx = (int TokenKind.Slash) || ast.F1.[rhsN].Idx = (int TokenKind.Shr)) then
                             let divOp = ast.F1.[rhsN].Idx
@@ -1490,8 +1490,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let divR = ast.F3.[rhsN].Idx
                             if divR >= 0 && (int ast.Kind.[divR]) = (int NodeKind.Int) then
                                 let rv = parseIntVal src tok ast.F1.[divR].Idx
-                                let kDiv = if divOp = (int TokenKind.Slash) then rv elif rv >= 1 && rv <= 30 then (1 <<< rv) else 0
-                                if kDiv >= 2 && kDiv <= 1073741824 then
+                                let kDiv = if divOp = (int TokenKind.Slash) then rv elif rv >= 1 && rv <= 29 then (1 <<< rv) else 0
+                                if kDiv >= 2 && kDiv <= PK_SAFE_LIM then
                                     let numB : int array = Array.zeroCreate 8
                                     ccEvalArith divL src tok ast fEnv fMeta emptyP emptyA 0 numB 0
                                     if numB.[abSlot ArithBoundSlot.HasLo] <> 0 && numB.[abSlot ArithBoundSlot.Lo] >= 0 then
@@ -1514,7 +1514,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                                 feAddRelLe relEnv fMeta vh numH (-1)
                                             else
                                                 feAddRelLe relEnv fMeta vh numH 0
-                        // Sound linear equality for overflow-safe immutable constant scaling `vh = x * c` or `c * x` (1 <= c <= 2^30):
+                        // Sound linear equality for overflow-safe immutable constant scaling `vh = x * c` or `c * x` (1 <= c <= PK_SAFE_LIM):
                         if isMut = 0 && not rhsReadsIdx && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && ast.F1.[rhsN].Idx = (int TokenKind.Star) then
                             let mL = ast.F2.[rhsN].Idx
                             let mR = ast.F3.[rhsN].Idx
@@ -1526,7 +1526,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             elif mL >= 0 && (int ast.Kind.[mL]) = (int NodeKind.Int) then
                                 mVarN <- mR
                                 mConst <- parseIntVal src tok ast.F1.[mL].Idx
-                            if mVarN >= 0 && mConst >= 1 && mConst <= 1073741824 then
+                            if mVarN >= 0 && mConst >= 1 && mConst <= PK_SAFE_LIM then
                                 let mVarH = ccKeyHash mVarN src tok ast emptyP emptyA 0 0
                                 if mVarH <> 0 && mVarH <> vh then
                                     let mVH : int array = Array.zeroCreate 2

@@ -640,11 +640,14 @@ let abSlot (s: ArithBoundSlot) : int =
 let literal PK_SAFE_LIM = 1000000000
 let literal PK_SAFE_SUM = 1000000000000000
 let literal PK_FM_MAX_COEFF = 1000000
+let literal PK_I64_MAX = 9223372036854775807
+let literal PK_INTERVAL_LIM = 4611686018427387903
 
 // Phase 1.5 R3: Solver Arithmetic Envelope Theorem (zero runtime MLIR ops)
-// Guarantees Fourier-Motzkin coefficient scaling (`FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM`)
-// and two-term interval sums (`PK_SAFE_SUM + PK_SAFE_SUM`) never wrap 64-bit signed arithmetic.
-prove (PK_SAFE_LIM > 0 && PK_FM_MAX_COEFF > 0 && PK_FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM && PK_SAFE_SUM + PK_SAFE_SUM = 2000000000000000)
+// Guarantees Fourier-Motzkin coefficient scaling (`FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM`),
+// two-term interval sums (`PK_SAFE_SUM + PK_SAFE_SUM`), and 62-bit interval sums
+// (`PK_INTERVAL_LIM + PK_INTERVAL_LIM < PK_I64_MAX`) never wrap 64-bit signed arithmetic.
+prove (PK_SAFE_LIM > 0 && PK_FM_MAX_COEFF > 0 && PK_FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM && PK_SAFE_SUM + PK_SAFE_SUM = 2000000000000000 && PK_INTERVAL_LIM > 0 && PK_INTERVAL_LIM = PK_I64_MAX / 2 && PK_INTERVAL_LIM + PK_INTERVAL_LIM = PK_I64_MAX - 1)
 
 /// Compare in the signed domain. Negating the least int would wrap and
 /// allow an out-of-range operand to enter certificate arithmetic.
@@ -653,6 +656,30 @@ let pkMagnitudeWithin (x: int) (limit: int) : bool =
     limit >= 0 && x >= -limit && x <= limit
 
 let pkAbs (x: int) : int = if x < 0 then 0 - x else x
+
+/// Exact overflow-free signed product envelope check: returns `true` iff `|a * b| <= limit`
+/// without ever overflowing 64-bit signed arithmetic or negating `Int64.MinValue`.
+/// @spec-rule: rule.arithmetic.integer-exact@0044
+let pkMulWithin (a: int) (b: int) (limit: int) : bool =
+    if limit < 0 then false
+    elif a = 0 || b = 0 then true
+    elif a <= -PK_I64_MAX || b <= -PK_I64_MAX then false
+    else
+        let aa = if a < 0 then 0 - a else a
+        let bb = if b < 0 then 0 - b else b
+        if bb > 0 then aa <= limit / bb else false
+
+/// Exact overflow-free non-negative left-shift check: returns `true` iff `0 <= v`, `0 <= sh <= 62`,
+/// and `(v <<< sh) <= limit` without touching the 64-bit sign bit.
+/// @spec-rule: rule.arithmetic.integer-exact@0044
+let pkShlWithin (v: int) (sh: int) (limit: int) : bool =
+    limit >= 0 && v >= 0 && sh >= 0 && sh <= 62 && v <= (limit >>> sh)
+
+/// True iff `m` is a contiguous low-bit mask `2^k - 1` (`0 <= m < PK_I64_MAX`),
+/// so `0 <= x <= m` implies `(x &&& m) = x`.
+/// @spec-rule: rule.arithmetic.integer-exact@0044
+let pkIsContigBitMask (m: int) : bool =
+    m >= 0 && m < PK_I64_MAX && (m &&& (m + 1)) = 0
 
 // Compile-time sanity checks directly beside `PK_SAFE_LIM`/`pkAbs` (zero runtime MLIR ops).
 prove ((int ProofOutcome.Unsettled) = 0 && (int ProofOutcome.Proved) = 1 && (int ProofOutcome.Refuted) = 2 && PK_SAFE_LIM = 1000000000 && PK_SAFE_LIM > 0)

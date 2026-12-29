@@ -2041,16 +2041,28 @@ let ccEvalArithBinopCombine (op: int) (lB: int array) (lOff: int) (rB: int array
     let rBaseOff = rB.[rOff + abSlot ArithBoundSlot.BaseOff]
     match toTokenKind (op) with
     | TokenKind.Plus ->
-        if lHasLo <> 0 && rHasLo <> 0 && pkMagnitudeWithin lLo PK_SAFE_SUM && pkMagnitudeWithin rLo PK_SAFE_SUM then
-            let s = lLo + rLo
-            if pkMagnitudeWithin s PK_SAFE_SUM then
-                outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
-                outB.[outOff + abSlot ArithBoundSlot.Lo] <- s
-        if lHasHi <> 0 && rHasHi <> 0 && pkMagnitudeWithin lHi PK_SAFE_SUM && pkMagnitudeWithin rHi PK_SAFE_SUM then
-            let s = lHi + rHi
-            if pkMagnitudeWithin s PK_SAFE_SUM then
-                outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
-                outB.[outOff + abSlot ArithBoundSlot.Hi] <- s
+        let bothI62 =
+            lHasLo <> 0 && lHasHi <> 0 && rHasLo <> 0 && rHasHi <> 0 &&
+            lLo <= lHi && rLo <= rHi &&
+            pkMagnitudeWithin lLo PK_INTERVAL_LIM && pkMagnitudeWithin lHi PK_INTERVAL_LIM &&
+            pkMagnitudeWithin rLo PK_INTERVAL_LIM && pkMagnitudeWithin rHi PK_INTERVAL_LIM &&
+            pkMagnitudeWithin (lLo + rLo) PK_INTERVAL_LIM && pkMagnitudeWithin (lHi + rHi) PK_INTERVAL_LIM
+        if bothI62 then
+            outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+            outB.[outOff + abSlot ArithBoundSlot.Lo] <- lLo + rLo
+            outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+            outB.[outOff + abSlot ArithBoundSlot.Hi] <- lHi + rHi
+        else
+            if lHasLo <> 0 && rHasLo <> 0 && pkMagnitudeWithin lLo PK_SAFE_SUM && pkMagnitudeWithin rLo PK_SAFE_SUM then
+                let s = lLo + rLo
+                if pkMagnitudeWithin s PK_SAFE_SUM then
+                    outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+                    outB.[outOff + abSlot ArithBoundSlot.Lo] <- s
+            if lHasHi <> 0 && rHasHi <> 0 && pkMagnitudeWithin lHi PK_SAFE_SUM && pkMagnitudeWithin rHi PK_SAFE_SUM then
+                let s = lHi + rHi
+                if pkMagnitudeWithin s PK_SAFE_SUM then
+                    outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+                    outB.[outOff + abSlot ArithBoundSlot.Hi] <- s
         if lBaseH <> 0 && rHasLo <> 0 && rHasHi <> 0 && rLo = rHi && pkMagnitudeWithin lBaseOff PK_SAFE_SUM && pkMagnitudeWithin rLo PK_SAFE_SUM then
             outB.[outOff + abSlot ArithBoundSlot.BaseH] <- lBaseH
             outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- lBaseOff + rLo
@@ -2058,16 +2070,28 @@ let ccEvalArithBinopCombine (op: int) (lB: int array) (lOff: int) (rB: int array
             outB.[outOff + abSlot ArithBoundSlot.BaseH] <- rBaseH
             outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- rBaseOff + lLo
     | TokenKind.Minus ->
-        if lHasLo <> 0 && rHasHi <> 0 && pkMagnitudeWithin lLo PK_SAFE_SUM && pkMagnitudeWithin rHi PK_SAFE_SUM then
-            let s = lLo - rHi
-            if pkMagnitudeWithin s PK_SAFE_SUM then
-                outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
-                outB.[outOff + abSlot ArithBoundSlot.Lo] <- s
-        if lHasHi <> 0 && rHasLo <> 0 && pkMagnitudeWithin lHi PK_SAFE_SUM && pkMagnitudeWithin rLo PK_SAFE_SUM then
-            let s = lHi - rLo
-            if pkMagnitudeWithin s PK_SAFE_SUM then
-                outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
-                outB.[outOff + abSlot ArithBoundSlot.Hi] <- s
+        let bothI62 =
+            lHasLo <> 0 && lHasHi <> 0 && rHasLo <> 0 && rHasHi <> 0 &&
+            lLo <= lHi && rLo <= rHi &&
+            pkMagnitudeWithin lLo PK_INTERVAL_LIM && pkMagnitudeWithin lHi PK_INTERVAL_LIM &&
+            pkMagnitudeWithin rLo PK_INTERVAL_LIM && pkMagnitudeWithin rHi PK_INTERVAL_LIM &&
+            pkMagnitudeWithin (lLo - rHi) PK_INTERVAL_LIM && pkMagnitudeWithin (lHi - rLo) PK_INTERVAL_LIM
+        if bothI62 then
+            outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+            outB.[outOff + abSlot ArithBoundSlot.Lo] <- lLo - rHi
+            outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+            outB.[outOff + abSlot ArithBoundSlot.Hi] <- lHi - rLo
+        else
+            if lHasLo <> 0 && rHasHi <> 0 && pkMagnitudeWithin lLo PK_SAFE_SUM && pkMagnitudeWithin rHi PK_SAFE_SUM then
+                let s = lLo - rHi
+                if pkMagnitudeWithin s PK_SAFE_SUM then
+                    outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+                    outB.[outOff + abSlot ArithBoundSlot.Lo] <- s
+            if lHasHi <> 0 && rHasLo <> 0 && pkMagnitudeWithin lHi PK_SAFE_SUM && pkMagnitudeWithin rLo PK_SAFE_SUM then
+                let s = lHi - rLo
+                if pkMagnitudeWithin s PK_SAFE_SUM then
+                    outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+                    outB.[outOff + abSlot ArithBoundSlot.Hi] <- s
         if lBaseH <> 0 && rHasLo <> 0 && rHasHi <> 0 && rLo = rHi && pkMagnitudeWithin lBaseOff PK_SAFE_SUM && pkMagnitudeWithin rLo PK_SAFE_SUM then
             outB.[outOff + abSlot ArithBoundSlot.BaseH] <- lBaseH
             outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- lBaseOff - rLo
@@ -2079,6 +2103,18 @@ let ccEvalArithBinopCombine (op: int) (lB: int array) (lOff: int) (rB: int array
             outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
             outB.[outOff + abSlot ArithBoundSlot.Hi] <- bv
             outB.[outOff + abSlot ArithBoundSlot.Neq0] <- if bv <> 0 then 1 else 0
+        elif lHasLo <> 0 && lHasHi <> 0 && lLo >= 0 && lLo <= lHi && rHasLo <> 0 && rHasHi <> 0 && rLo = rHi && pkIsContigBitMask rLo && lHi <= rLo then
+            outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+            outB.[outOff + abSlot ArithBoundSlot.Lo] <- lLo
+            outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+            outB.[outOff + abSlot ArithBoundSlot.Hi] <- lHi
+            if lLo > 0 then outB.[outOff + abSlot ArithBoundSlot.Neq0] <- 1
+        elif rHasLo <> 0 && rHasHi <> 0 && rLo >= 0 && rLo <= rHi && lHasLo <> 0 && lHasHi <> 0 && lLo = lHi && pkIsContigBitMask lLo && rHi <= lLo then
+            outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+            outB.[outOff + abSlot ArithBoundSlot.Lo] <- rLo
+            outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+            outB.[outOff + abSlot ArithBoundSlot.Hi] <- rHi
+            if rLo > 0 then outB.[outOff + abSlot ArithBoundSlot.Neq0] <- 1
         elif rHasLo <> 0 && rLo >= 0 then
             outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
             outB.[outOff + abSlot ArithBoundSlot.Lo] <- 0
@@ -2099,6 +2135,16 @@ let ccEvalArithBinopCombine (op: int) (lB: int array) (lOff: int) (rB: int array
             outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
             outB.[outOff + abSlot ArithBoundSlot.Hi] <- bv
             outB.[outOff + abSlot ArithBoundSlot.Neq0] <- if bv <> 0 then 1 else 0
+        elif lHasLo <> 0 && lLo >= 0 && rHasLo <> 0 && rLo >= 0 then
+            let loV = if lLo >= rLo then lLo else rLo
+            outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+            outB.[outOff + abSlot ArithBoundSlot.Lo] <- loV
+            if loV > 0 then outB.[outOff + abSlot ArithBoundSlot.Neq0] <- 1
+            if lHasHi <> 0 && rHasHi <> 0 && lHi >= 0 && rHi >= 0 && lHi <= PK_INTERVAL_LIM && rHi <= PK_INTERVAL_LIM then
+                let hiSum = lHi + rHi
+                if hiSum <= PK_INTERVAL_LIM then
+                    outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+                    outB.[outOff + abSlot ArithBoundSlot.Hi] <- hiSum
     | TokenKind.Bxor ->
         if lHasLo <> 0 && lHasHi <> 0 && lLo = lHi && rHasLo <> 0 && rHasHi <> 0 && rLo = rHi then
             let bv = lLo ^^^ rLo
@@ -2107,11 +2153,13 @@ let ccEvalArithBinopCombine (op: int) (lB: int array) (lOff: int) (rB: int array
             outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
             outB.[outOff + abSlot ArithBoundSlot.Hi] <- bv
             outB.[outOff + abSlot ArithBoundSlot.Neq0] <- if bv <> 0 then 1 else 0
-        elif lHasLo <> 0 && lHasHi <> 0 && lLo >= 0 && lHi <= PK_SAFE_SUM && rHasLo <> 0 && rHasHi <> 0 && rLo >= 0 && rHi <= PK_SAFE_SUM then
-            outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
-            outB.[outOff + abSlot ArithBoundSlot.Lo] <- 0
-            outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
-            outB.[outOff + abSlot ArithBoundSlot.Hi] <- lHi + rHi
+        elif lHasLo <> 0 && lHasHi <> 0 && lLo >= 0 && lHi >= 0 && lHi <= PK_INTERVAL_LIM && rHasLo <> 0 && rHasHi <> 0 && rLo >= 0 && rHi >= 0 && rHi <= PK_INTERVAL_LIM then
+            let hiSum = lHi + rHi
+            if hiSum <= PK_INTERVAL_LIM then
+                outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+                outB.[outOff + abSlot ArithBoundSlot.Lo] <- 0
+                outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+                outB.[outOff + abSlot ArithBoundSlot.Hi] <- hiSum
     | TokenKind.Shl ->
         if lHasLo <> 0 && lHasHi <> 0 && lLo = lHi && rHasLo <> 0 && rHasHi <> 0 && rLo = rHi && rLo >= 0 && rLo < 64 then
             let bv = lLo <<< rLo
@@ -2120,7 +2168,7 @@ let ccEvalArithBinopCombine (op: int) (lB: int array) (lOff: int) (rB: int array
             outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
             outB.[outOff + abSlot ArithBoundSlot.Hi] <- bv
             outB.[outOff + abSlot ArithBoundSlot.Neq0] <- if bv <> 0 then 1 else 0
-        elif lHasLo <> 0 && lHasHi <> 0 && lLo >= 0 && lHi <= PK_SAFE_LIM && rHasLo <> 0 && rHasHi <> 0 && rLo >= 0 && rLo <= 30 && rHi >= 0 && rHi <= 30 then
+        elif lHasLo <> 0 && lHasHi <> 0 && lLo >= 0 && lLo <= lHi && rHasLo <> 0 && rHasHi <> 0 && rLo >= 0 && rLo <= rHi && rHi <= 62 && pkShlWithin lHi rHi PK_INTERVAL_LIM then
             let loV = lLo <<< rLo
             let hiV = lHi <<< rHi
             outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
@@ -2138,10 +2186,11 @@ let ccEvalArithBinopCombine (op: int) (lB: int array) (lOff: int) (rB: int array
             outB.[outOff + abSlot ArithBoundSlot.Neq0] <- if bv <> 0 then 1 else 0
     | TokenKind.Star ->
         // The extrema of an integer product over a closed rectangle occur
-        // at corners. Check the carrier before evaluating any corner.
+        // at corners. Check the exact 62-bit carrier envelope before evaluating any corner.
         if lHasLo <> 0 && lHasHi <> 0 && rHasLo <> 0 && rHasHi <> 0 &&
-           lLo <= lHi && rLo <= rHi && lLo >= -PK_SAFE_LIM && rLo >= -PK_SAFE_LIM &&
-           lHi <= PK_SAFE_LIM && rHi <= PK_SAFE_LIM then
+           lLo <= lHi && rLo <= rHi &&
+           pkMulWithin lLo rLo PK_INTERVAL_LIM && pkMulWithin lLo rHi PK_INTERVAL_LIM &&
+           pkMulWithin lHi rLo PK_INTERVAL_LIM && pkMulWithin lHi rHi PK_INTERVAL_LIM then
             let a = lLo * rLo
             let b = lLo * rHi
             let c = lHi * rLo
@@ -2465,7 +2514,23 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 let rawC = if (int ast.Kind.[rNode]) = (int NodeKind.Int) then parseIntVal src tok ast.F1.[rNode].Idx else ast.Aux.[rNode]
                 let delta = if op = (int TokenKind.Plus) then rawC else 0 - rawC
                 ccEvalArithInto lNode src tok ast fEnv fMeta subParamH subArgNode subCnt outB outOff (depth + 1)
-                if pkMagnitudeWithin delta PK_SAFE_SUM then
+                let bothI62Add =
+                    outB.[outOff + abSlot ArithBoundSlot.HasLo] <> 0 && outB.[outOff + abSlot ArithBoundSlot.HasHi] <> 0 &&
+                    outB.[outOff + abSlot ArithBoundSlot.Lo] <= outB.[outOff + abSlot ArithBoundSlot.Hi] &&
+                    pkMagnitudeWithin delta PK_INTERVAL_LIM &&
+                    pkMagnitudeWithin outB.[outOff + abSlot ArithBoundSlot.Lo] PK_INTERVAL_LIM &&
+                    pkMagnitudeWithin outB.[outOff + abSlot ArithBoundSlot.Hi] PK_INTERVAL_LIM &&
+                    pkMagnitudeWithin (outB.[outOff + abSlot ArithBoundSlot.Lo] + delta) PK_INTERVAL_LIM &&
+                    pkMagnitudeWithin (outB.[outOff + abSlot ArithBoundSlot.Hi] + delta) PK_INTERVAL_LIM
+                if bothI62Add then
+                    outB.[outOff + abSlot ArithBoundSlot.Lo] <- outB.[outOff + abSlot ArithBoundSlot.Lo] + delta
+                    outB.[outOff + abSlot ArithBoundSlot.Hi] <- outB.[outOff + abSlot ArithBoundSlot.Hi] + delta
+                    if outB.[outOff + abSlot ArithBoundSlot.BaseH] <> 0 && pkMagnitudeWithin delta PK_SAFE_SUM && pkMagnitudeWithin outB.[outOff + abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM && pkMagnitudeWithin (outB.[outOff + abSlot ArithBoundSlot.BaseOff] + delta) PK_SAFE_SUM then
+                        outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- outB.[outOff + abSlot ArithBoundSlot.BaseOff] + delta
+                    else
+                        outB.[outOff + abSlot ArithBoundSlot.BaseH] <- 0
+                        outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- 0
+                elif pkMagnitudeWithin delta PK_SAFE_SUM then
                     if outB.[outOff + abSlot ArithBoundSlot.HasLo] <> 0 && pkMagnitudeWithin outB.[outOff + abSlot ArithBoundSlot.Lo] PK_SAFE_SUM && pkMagnitudeWithin (outB.[outOff + abSlot ArithBoundSlot.Lo] + delta) PK_SAFE_SUM then
                         outB.[outOff + abSlot ArithBoundSlot.Lo] <- outB.[outOff + abSlot ArithBoundSlot.Lo] + delta
                     else
@@ -2509,6 +2574,17 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 if c = 0 then
                     outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
                     outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+                elif lHasLo && lHasHi && lLo <= lHi && pkMulWithin lLo c PK_INTERVAL_LIM && pkMulWithin lHi c PK_INTERVAL_LIM then
+                    if c > 0 then
+                        outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+                        outB.[outOff + abSlot ArithBoundSlot.Lo] <- lLo * c
+                        outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+                        outB.[outOff + abSlot ArithBoundSlot.Hi] <- lHi * c
+                    else
+                        outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+                        outB.[outOff + abSlot ArithBoundSlot.Lo] <- lHi * c
+                        outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+                        outB.[outOff + abSlot ArithBoundSlot.Hi] <- lLo * c
                 elif c > 0 && c <= PK_SAFE_LIM then
                     if lHasLo && pkMagnitudeWithin lLo PK_SAFE_LIM then
                         outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
