@@ -1,0 +1,1317 @@
+module Clef.Compiler.Service.Diagnostics.RocqExport
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Arena.SyntaxKinds
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Diagnostics.Dossier
+open Fidelity.Data.SpanScanner
+
+// =========================================================================
+// Tier 2 -> Tier 4 Zero-Axiom Rocq 9.3.0 Mode-Interface Exporter (#264)
+//
+// Emits compiler-checked Rocq `.v` artifacts directly from verified PHG
+// Tier 2 symbols and contracts with ZERO `Axiom`, ZERO `Admitted`, and
+// ZERO `Parameter` declarations:
+//   - Section 1: Compiler-exported integer constants, enum cases, and
+//     tag-only discriminated union tags as `Definition ... : Z := ...`.
+//   - Section 2: Verified pure linear-integer (`ZArith` / `lia`) Tier 2
+//     `DeclFn` definitions + `Theorem <id>_tier2_spec` bindings and
+//     `DeclProve` lemmas discharged by `Ltac clef_lia` + `Qed.`.
+//   - Fail-closed: returns `-1` if compilation had any error, violated
+//     obligation, saturation, or non-proved (`Refuted`/`Falsifiable`/
+//     `Vacuous`/`Unsettled`) contract; cleanly skips functions outside
+//     the decidable LIA fragment.
+// =========================================================================
+
+let literal ROCQ_SCOPE_CAP = 64
+let literal ROCQ_CLAUSE_CAP = 64
+let literal ROCQ_NAME_BUF_CAP = 256
+
+let rocqIsIdentStart (b: int) : bool =
+    (65 <= b && b <= 90) || (97 <= b && b <= 122) || b = 95
+
+let rocqIsIdentCont (b: int) : bool =
+    rocqIsIdentStart b || (48 <= b && b <= 57)
+
+let rocqSliceEqStr (src: int array) (off: int) (len: int) (lit: string) : bool =
+    let n = lit.Length
+    if len <> n || off < 0 || off + len > src.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while i < n && eq do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            if (src.[off + i] &&& 255) <> int lit.[i] then eq <- false
+            i <- i + 1
+        eq
+
+/// Returns `true` iff `src.[off..off+len-1]` collides with a Rocq reserved keyword or `ZArith`/`Bool` core name.
+let rocqIsReservedSlice (src: int array) (off: int) (len: int) : bool =
+    if len = 1 then
+        rocqSliceEqStr src off len "Z" || rocqSliceEqStr src off len "_"
+    elif len = 2 then
+        rocqSliceEqStr src off len "as" || rocqSliceEqStr src off len "at" ||
+        rocqSliceEqStr src off len "by" || rocqSliceEqStr src off len "do" ||
+        rocqSliceEqStr src off len "if" || rocqSliceEqStr src off len "in" ||
+        rocqSliceEqStr src off len "is" || rocqSliceEqStr src off len "of" ||
+        rocqSliceEqStr src off len "or" || rocqSliceEqStr src off len "Z0" ||
+        rocqSliceEqStr src off len "xH" || rocqSliceEqStr src off len "xI" ||
+        rocqSliceEqStr src off len "xO"
+    elif len = 3 then
+        rocqSliceEqStr src off len "end" || rocqSliceEqStr src off len "for" ||
+        rocqSliceEqStr src off len "fun" || rocqSliceEqStr src off len "let" ||
+        rocqSliceEqStr src off len "mod" || rocqSliceEqStr src off len "not" ||
+        rocqSliceEqStr src off len "set" || rocqSliceEqStr src off len "and" ||
+        rocqSliceEqStr src off len "fix" || rocqSliceEqStr src off len "Set" ||
+        rocqSliceEqStr src off len "nat" || rocqSliceEqStr src off len "pos" ||
+        rocqSliceEqStr src off len "neg" || rocqSliceEqStr src off len "lia" ||
+        rocqSliceEqStr src off len "Qed" || rocqSliceEqStr src off len "orb" ||
+        rocqSliceEqStr src off len "Lia"
+    elif len = 4 then
+        rocqSliceEqStr src off len "true" || rocqSliceEqStr src off len "else" ||
+        rocqSliceEqStr src off len "then" || rocqSliceEqStr src off len "with" ||
+        rocqSliceEqStr src off len "type" || rocqSliceEqStr src off len "Prop" ||
+        rocqSliceEqStr src off len "Type" || rocqSliceEqStr src off len "bool" ||
+        rocqSliceEqStr src off len "list" || rocqSliceEqStr src off len "True" ||
+        rocqSliceEqStr src off len "Zpos" || rocqSliceEqStr src off len "Zneg" ||
+        rocqSliceEqStr src off len "Ltac" || rocqSliceEqStr src off len "Open" ||
+        rocqSliceEqStr src off len "From" || rocqSliceEqStr src off len "andb" ||
+        rocqSliceEqStr src off len "negb" || rocqSliceEqStr src off len "Bool"
+    elif len = 5 then
+        rocqSliceEqStr src off len "false" || rocqSliceEqStr src off len "match" ||
+        rocqSliceEqStr src off len "where" || rocqSliceEqStr src off len "cofix" ||
+        rocqSliceEqStr src off len "False" || rocqSliceEqStr src off len "Lemma" ||
+        rocqSliceEqStr src off len "Proof" || rocqSliceEqStr src off len "Axiom" ||
+        rocqSliceEqStr src off len "Scope" || rocqSliceEqStr src off len "Check" ||
+        rocqSliceEqStr src off len "SProp"
+    elif len = 6 then
+        rocqSliceEqStr src off len "forall" || rocqSliceEqStr src off len "exists" ||
+        rocqSliceEqStr src off len "return" || rocqSliceEqStr src off len "struct" ||
+        rocqSliceEqStr src off len "Module" || rocqSliceEqStr src off len "Import" ||
+        rocqSliceEqStr src off len "Export" || rocqSliceEqStr src off len "Record" ||
+        rocqSliceEqStr src off len "Stdlib" || rocqSliceEqStr src off len "ZArith"
+    elif len = 7 then
+        rocqSliceEqStr src off len "Theorem" || rocqSliceEqStr src off len "Section" ||
+        rocqSliceEqStr src off len "Require" || rocqSliceEqStr src off len "Declare" ||
+        rocqSliceEqStr src off len "Example"
+    elif len = 8 then
+        rocqSliceEqStr src off len "clef_lia" || rocqSliceEqStr src off len "Admitted" ||
+        rocqSliceEqStr src off len "Fixpoint" || rocqSliceEqStr src off len "Variable"
+    elif len = 9 then
+        rocqSliceEqStr src off len "Inductive" || rocqSliceEqStr src off len "Parameter"
+    elif len = 10 then
+        rocqSliceEqStr src off len "Definition" || rocqSliceEqStr src off len "Hypothesis"
+    else
+        false
+
+/// Emit a sanitized Rocq identifier into `dst` at `pos.[0]`.
+let rocqEmitSanitizedSlice (dst: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
+    require (pos.Length >= 1)
+    if off < 0 || len <= 0 || off + len > src.Length then
+        fdEmitStr dst pos "clef_anon"
+    else
+        let first = src.[off] &&& 255
+        let needPrefix = (not (rocqIsIdentStart first)) || first = 95 || rocqIsReservedSlice src off len
+        if needPrefix then fdEmitStr dst pos "clef_"
+        let mutable i = 0
+        while i < len do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            let b = src.[off + i] &&& 255
+            if rocqIsIdentCont b then fdEmitByte dst pos b
+            else fdEmitByte dst pos 95
+            i <- i + 1
+
+/// Emit a sanitized fragment (used after an existing prefix like `<Mod>_`).
+let rocqEmitSanitizedTail (dst: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
+    require (pos.Length >= 1)
+    if off < 0 || len <= 0 || off + len > src.Length then
+        fdEmitStr dst pos "anon"
+    else
+        let mutable i = 0
+        while i < len do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            let b = src.[off + i] &&& 255
+            if rocqIsIdentCont b then fdEmitByte dst pos b
+            else fdEmitByte dst pos 95
+            i <- i + 1
+
+/// Emit a signed 64-bit integer literal in Rocq `Z_scope` (parenthesizing negative numbers).
+let rocqEmitZLit (dst: int array) (pos: int array) (v: int) : unit =
+    require (pos.Length >= 1)
+    if v < 0 then
+        fdEmitByte dst pos 40
+        fdEmitInt dst pos v
+        fdEmitByte dst pos 41
+    else
+        fdEmitInt dst pos v
+
+/// Non-negative 62-bit FNV-1a hash of byte slice `buf.[0..len-1]` for `SymIntMap` name deduplication.
+let rocqHashNameBuf (buf: int array) (len: int) : int =
+    ensure fun r -> r >= 1
+    let lim = if len <= 0 then 0 elif len <= buf.Length then len else buf.Length
+    let mutable h = 2166136261
+    let mutable i = 0
+    while i < lim do
+        invariant (0 <= i && i <= lim)
+        decreases (lim - i)
+        h <- ((h ^^^ (buf.[i] &&& 255)) * 16777619) &&& 4611686018427387903
+        i <- i + 1
+    if h <= 0 then 1 else h
+
+/// Hash the sanitized Rocq identifier of token `t` for binder collision and shadowing checks.
+let rocqHashSanitizedTok (src: int array) (tok: TokenSoA) (t: int) (tmpBuf: int array) (tmpPos: int array) : int =
+    require (tmpPos.Length >= 1)
+    ensure fun r -> r >= 1
+    tmpPos.[0] <- 0
+    rocqEmitSanitizedSlice tmpBuf tmpPos src (tokStart tok t) (tokLen tok t)
+    rocqHashNameBuf tmpBuf tmpPos.[0]
+
+/// Deduplicate the candidate Rocq identifier in `nameBuf.[0..namePos.[0]-1]` against `seen`,
+/// appending `suffixTag + idx` (and an incrementing counter if needed) on collision.
+let rocqReserveUniqueName (seen: SymIntMap) (nameBuf: int array) (namePos: int array) (suffixTag: string) (idx: int) : unit =
+    require (namePos.Length >= 1)
+    let h0 = rocqHashNameBuf nameBuf namePos.[0]
+    if symIntMapGet seen h0 = 0 then
+        symIntMapSet seen h0 1
+    else
+        fdEmitStr nameBuf namePos suffixTag
+        fdEmitInt nameBuf namePos idx
+        let mutable h1 = rocqHashNameBuf nameBuf namePos.[0]
+        let mutable tries = 0
+        while symIntMapGet seen h1 <> 0 && tries < 64 do
+            invariant (0 <= tries && tries <= 64)
+            decreases (64 - tries)
+            fdEmitByte nameBuf namePos 95
+            fdEmitInt nameBuf namePos tries
+            h1 <- rocqHashNameBuf nameBuf namePos.[0]
+            tries <- tries + 1
+        symIntMapSet seen h1 1
+
+let rocqNameCollidesLocal (h: int) (scopeSanH: int array) (pCnt: int) (ensRetSanH: int array) (ensRetCnt: int) : bool =
+    let limP = if pCnt <= 0 then 0 elif pCnt <= scopeSanH.Length then pCnt else scopeSanH.Length
+    let mutable hit = false
+    let mutable i = 0
+    while i < limP && not hit do
+        invariant (0 <= i && i <= limP)
+        decreases (limP - i)
+        if scopeSanH.[i] = h then hit <- true
+        i <- i + 1
+    let limE = if ensRetCnt <= 0 then 0 elif ensRetCnt <= ensRetSanH.Length then ensRetCnt else ensRetSanH.Length
+    let mutable j = 0
+    while j < limE && not hit do
+        invariant (0 <= j && j <= limE)
+        decreases (limE - j)
+        if ensRetSanH.[j] = h then hit <- true
+        j <- j + 1
+    hit
+
+/// Reserve BOTH `<name>` and `<name>_tier2_spec` in `seen`, also ensuring `<name>` does not collide
+/// with any sanitized parameter or `ensure` return binder hash (even after collision suffixing).
+/// Returns `true` iff a collision-free pair was reserved; `false` fails closed.
+let rocqReserveUniqueFnAndSpec
+    (seen: SymIntMap) (nameBuf: int array) (namePos: int array)
+    (specBuf: int array) (specPos: int array)
+    (suffixTag: string) (idx: int)
+    (checkLocals: bool) (scopeSanH: int array) (pCnt: int) (ensRetSanH: int array) (ensRetCnt: int) : bool =
+    require (namePos.Length >= 1 && specPos.Length >= 1)
+    let mutable found = false
+    let mutable hName = 1
+    let mutable hSpec = 1
+    let mutable tries = 0
+    while not found && tries < 65 do
+        invariant (0 <= tries && tries <= 65)
+        decreases (65 - tries)
+        if tries = 1 then
+            fdEmitStr nameBuf namePos suffixTag
+            fdEmitInt nameBuf namePos idx
+        elif tries > 1 then
+            fdEmitByte nameBuf namePos 95
+            fdEmitInt nameBuf namePos (tries - 2)
+        let nLen = namePos.[0]
+        hName <- rocqHashNameBuf nameBuf nLen
+        specPos.[0] <- 0
+        fdEmitSlice specBuf specPos nameBuf 0 nLen
+        fdEmitStr specBuf specPos "_tier2_spec"
+        hSpec <- rocqHashNameBuf specBuf specPos.[0]
+        let localClash = checkLocals && rocqNameCollidesLocal hName scopeSanH pCnt ensRetSanH ensRetCnt
+        if (not localClash) && symIntMapGet seen hName = 0 && symIntMapGet seen hSpec = 0 && hName <> hSpec then
+            found <- true
+        tries <- tries + 1
+    if found then
+        symIntMapSet seen hName 1
+        symIntMapSet seen hSpec 1
+        true
+    else
+        false
+
+/// Transactional Rocq buffer commit: commits `closeStr` iff `pos.[0] + closeStr.Length <= limit`;
+/// otherwise restores `pos.[0] <- savedPos` and returns `false` so no truncated Rocq syntax is emitted.
+let rocqCommitEntry (outBuf: int array) (pos: int array) (savedPos: int) (closeStr: string) (limit: int) : bool =
+    require (pos.Length >= 1)
+    let closeLen = String.byteLength closeStr
+    let p = pos.[0]
+    if savedPos >= 0 && p >= savedPos && p + closeLen <= limit && p + closeLen <= outBuf.Length then
+        fdEmitStr outBuf pos closeStr
+        true
+    else
+        if savedPos >= 0 then pos.[0] <- savedPos
+        false
+
+let rocqUnwrapIntNode (nid0: int) (ast: AstSoA) (depth: int) : int =
+    require (0 <= depth && depth <= ast.Kind.Length)
+    let mutable cur = nid0
+    let mutable steps = 0
+    let mutable cont = true
+    while cont && steps < 16 && cur >= 0 && cur < ast.Kind.Length do
+        invariant (0 <= steps && steps <= 16)
+        decreases (16 - steps)
+        let k = ast.Kind.[cur]
+        if k = NodeKind.TyAnnot && ast.F1.[cur].Idx >= 0 then
+            cur <- ast.F1.[cur].Idx
+        elif k = NodeKind.EnumCast && ast.F3.[cur].Idx >= 0 then
+            cur <- ast.F3.[cur].Idx
+        elif k = NodeKind.Call && ast.F4.[cur].Idx = int CallKind.CastInt && ast.F5.[cur] >= 0 then
+            cur <- ast.F5.[cur]
+        else
+            cont <- false
+        steps <- steps + 1
+    cur
+
+let rocqIsIntLikeTy (sym: SymStore) (ty: int) : bool =
+    if ty = int PrimType.Int then true
+    elif ty >= int TypeRange.EnumBase && ty <= int TypeRangeMax.EnumMax then true
+    elif ty >= int TypeRange.DuBase && ty < int TypeRange.TupBase then
+        let di = ty - int TypeRange.DuBase
+        di >= 0 && di < sym.Core.Du.Flags.Length && (sym.Core.Du.Flags.[di] &&& int DuFlag.TagOnly) <> 0
+    else false
+
+let rocqScopeContains (scopeH: int array) (scopeCnt: int) (h: int) : bool =
+    if h = 0 || scopeCnt <= 0 then false
+    else
+        let lim = if scopeCnt <= scopeH.Length then scopeCnt else scopeH.Length
+        let mutable i = 0
+        let mutable hit = false
+        while i < lim && not hit do
+            invariant (0 <= i && i <= lim)
+            decreases (lim - i)
+            if scopeH.[i] = h then hit <- true
+            i <- i + 1
+        hit
+
+/// Returns `true` iff `nid0` evaluates to a compile-time constant integer (for linear `*` admission in `lia`).
+let rec rocqIsConstIntExpr (nid0: int) (ast: AstSoA) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if depth >= ast.Kind.Length || nid0 < 0 || nid0 >= ast.Kind.Length then false
+    else
+        let n = rocqUnwrapIntNode nid0 ast depth
+        if n < 0 || n >= ast.Kind.Length then false
+        else
+            match ast.Kind.[n] with
+            | NodeKind.Int ->
+                let ty = ast.Ty.[n].Idx
+                ty = int PrimType.Int || ty = int PrimType.Unknown
+            | NodeKind.Var ->
+                let vk = toVarKind ast.F4.[n].Idx
+                (vk = VarKind.ConstLit && ast.Ty.[n].Idx = int PrimType.Int) || vk = VarKind.NullaryDu
+            | NodeKind.Field ->
+                toFieldKind ast.F4.[n].Idx = FieldKind.EnumMember
+            | NodeKind.Unary ->
+                ast.F1.[n].Idx = int TokenKind.Minus && rocqIsConstIntExpr ast.F2.[n].Idx ast (depth + 1)
+            | NodeKind.Binop ->
+                let op = ast.F1.[n].Idx
+                (op = int TokenKind.Plus || op = int TokenKind.Minus || op = int TokenKind.Star) &&
+                rocqIsConstIntExpr ast.F2.[n].Idx ast (depth + 1) &&
+                rocqIsConstIntExpr ast.F3.[n].Idx ast (depth + 1)
+            | _ -> false
+
+/// Strictly verify whether AST expression `nid0` lies inside the decidable Rocq `ZArith` + `lia` fragment
+/// with every local variable reference resolved inside `scopeH.[0..scopeCnt-1]` and zero sanitized-name
+/// collisions in `scopeSanH.[0..scopeCnt-1]`.
+let rec rocqExprOk
+    (nid0: int) (wantBool: bool) (isProp: bool)
+    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+    (scopeH: int array) (scopeSanH: int array) (scopeCnt: int)
+    (tmpBuf: int array) (tmpPos: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length && scopeCnt >= 0 && scopeCnt <= scopeH.Length && scopeSanH.Length >= scopeH.Length && tmpPos.Length >= 1)
+    decreases (ast.Kind.Length - depth)
+    if depth >= ast.Kind.Length || nid0 < 0 || nid0 >= ast.Kind.Length then false
+    else
+        let n =
+            if wantBool then
+                if ast.Kind.[nid0] = NodeKind.TyAnnot && ast.F1.[nid0].Idx >= 0 then ast.F1.[nid0].Idx else nid0
+            else
+                rocqUnwrapIntNode nid0 ast depth
+        if n < 0 || n >= ast.Kind.Length then false
+        elif wantBool then
+            match ast.Kind.[n] with
+            | NodeKind.Bool -> true
+            | NodeKind.Unary ->
+                ast.F1.[n].Idx = int TokenKind.Not &&
+                rocqExprOk ast.F2.[n].Idx true isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1)
+            | NodeKind.Binop ->
+                let op = ast.F1.[n].Idx
+                let lN = ast.F2.[n].Idx
+                let rN = ast.F3.[n].Idx
+                if op = int TokenKind.And || op = int TokenKind.Or then
+                    rocqExprOk lN true isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1) &&
+                    rocqExprOk rN true isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1)
+                elif op = int TokenKind.Eq || op = int TokenKind.Neq ||
+                     op = int TokenKind.Lt || op = int TokenKind.Le ||
+                     op = int TokenKind.Gt || op = int TokenKind.Ge then
+                    if lN >= 0 && rN >= 0 && lN < ast.Kind.Length && rN < ast.Kind.Length &&
+                       rocqIsIntLikeTy sym ast.Ty.[lN].Idx && rocqIsIntLikeTy sym ast.Ty.[rN].Idx then
+                        rocqExprOk lN false isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1) &&
+                        rocqExprOk rN false isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1)
+                    else false
+                else false
+            | NodeKind.If ->
+                let cN = ast.F1.[n].Idx
+                let tN = ast.F2.[n].Idx
+                let eN = ast.F3.[n].Idx
+                cN >= 0 && tN >= 0 && eN >= 0 &&
+                rocqExprOk cN true isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1) &&
+                rocqExprOk tN true isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1) &&
+                rocqExprOk eN true isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1)
+            | _ -> false
+        else
+            match ast.Kind.[n] with
+            | NodeKind.Int ->
+                let ty = ast.Ty.[n].Idx
+                ty = int PrimType.Int || ty = int PrimType.Unknown
+            | NodeKind.Var ->
+                let vk = toVarKind ast.F4.[n].Idx
+                if vk = VarKind.ConstLit then
+                    ast.Ty.[n].Idx = int PrimType.Int
+                elif vk = VarKind.NullaryDu then
+                    true
+                elif vk = VarKind.Local then
+                    let vt = ast.F1.[n].Idx
+                    vt >= 0 && rocqIsIntLikeTy sym ast.Ty.[n].Idx &&
+                    rocqScopeContains scopeH scopeCnt (pkTokenKey src tok vt)
+                else false
+            | NodeKind.Field ->
+                toFieldKind ast.F4.[n].Idx = FieldKind.EnumMember
+            | NodeKind.Unary ->
+                ast.F1.[n].Idx = int TokenKind.Minus &&
+                rocqExprOk ast.F2.[n].Idx false isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1)
+            | NodeKind.Binop ->
+                let op = ast.F1.[n].Idx
+                let lN = ast.F2.[n].Idx
+                let rN = ast.F3.[n].Idx
+                if op = int TokenKind.Plus || op = int TokenKind.Minus then
+                    rocqExprOk lN false isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1) &&
+                    rocqExprOk rN false isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1)
+                elif op = int TokenKind.Star then
+                    (rocqIsConstIntExpr lN ast (depth + 1) || rocqIsConstIntExpr rN ast (depth + 1)) &&
+                    rocqExprOk lN false isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1) &&
+                    rocqExprOk rN false isProp src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1)
+                else false
+            | NodeKind.If ->
+                let cN = ast.F1.[n].Idx
+                let tN = ast.F2.[n].Idx
+                let eN = ast.F3.[n].Idx
+                // Inside a Rocq `Z`-valued `if c then t else e`, `c` is always `bool` (`isProp = false`).
+                cN >= 0 && tN >= 0 && eN >= 0 &&
+                rocqExprOk cN true false src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1) &&
+                rocqExprOk tN false false src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1) &&
+                rocqExprOk eN false false src tok ast ex sym scopeH scopeSanH scopeCnt tmpBuf tmpPos (depth + 1)
+            | NodeKind.Block ->
+                if isProp then false
+                else
+                    let bStart = ast.F1.[n].Idx
+                    let bCnt = ast.F2.[n].Idx
+                    if bStart < 0 || bCnt <= 0 || bStart + bCnt > ex.Length then false
+                    else
+                        let mutable curScope = scopeCnt
+                        let mutable ok = true
+                        let mutable i = 0
+                        let lastIdx = bCnt - 1
+                        while i < lastIdx && ok do
+                            invariant (0 <= i && i <= lastIdx && curScope >= scopeCnt && curScope <= scopeH.Length)
+                            decreases (lastIdx - i)
+                            let sn = ex.[bStart + i]
+                            if sn < 0 || sn >= ast.Kind.Length then ok <- false
+                            else
+                                let sk = ast.Kind.[sn]
+                                if sk = NodeKind.Prove || sk = NodeKind.Invariant || sk = NodeKind.Decreases then
+                                    ()
+                                elif sk = NodeKind.Let && ast.F2.[sn].Idx = 0 then
+                                    let lt = ast.F1.[sn].Idx
+                                    let rhs = ast.F4.[sn].Idx
+                                    if lt < 0 || rhs < 0 || rhs >= ast.Kind.Length || curScope >= scopeH.Length then
+                                        ok <- false
+                                    elif not (rocqIsIntLikeTy sym ast.Ty.[rhs].Idx) then
+                                        ok <- false
+                                    elif not (rocqExprOk rhs false false src tok ast ex sym scopeH scopeSanH curScope tmpBuf tmpPos (depth + 1)) then
+                                        ok <- false
+                                    else
+                                        let lh = pkTokenKey src tok lt
+                                        let lSanH = rocqHashSanitizedTok src tok lt tmpBuf tmpPos
+                                        if rocqScopeContains scopeH curScope lh || rocqScopeContains scopeSanH curScope lSanH then
+                                            ok <- false
+                                        else
+                                            scopeH.[curScope] <- lh
+                                            scopeSanH.[curScope] <- lSanH
+                                            curScope <- curScope + 1
+                                else
+                                    ok <- false
+                            i <- i + 1
+                        if ok then
+                            let tailN = ex.[bStart + lastIdx]
+                            rocqExprOk tailN false false src tok ast ex sym scopeH scopeSanH curScope tmpBuf tmpPos (depth + 1)
+                        else false
+            | _ -> false
+
+/// Emit an admitted Rocq `Z` / `bool` / `Prop` expression (1:1 mirror of `rocqExprOk`).
+let rec rocqEmitExpr
+    (dst: int array) (pos: int array)
+    (nid0: int) (wantBool: bool) (isProp: bool)
+    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : unit =
+    require (pos.Length >= 1 && 0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if depth < ast.Kind.Length && nid0 >= 0 && nid0 < ast.Kind.Length then
+        let n =
+            if wantBool then
+                if ast.Kind.[nid0] = NodeKind.TyAnnot && ast.F1.[nid0].Idx >= 0 then ast.F1.[nid0].Idx else nid0
+            else
+                rocqUnwrapIntNode nid0 ast depth
+        if n >= 0 && n < ast.Kind.Length then
+            if wantBool then
+                match ast.Kind.[n] with
+                | NodeKind.Bool ->
+                    let bVal = ast.F1.[n].Idx <> 0
+                    if isProp then fdEmitStr dst pos (if bVal then "True" else "False")
+                    else fdEmitStr dst pos (if bVal then "true" else "false")
+                | NodeKind.Unary ->
+                    if isProp then fdEmitStr dst pos "(~ ("
+                    else fdEmitStr dst pos "(Bool.negb ("
+                    rocqEmitExpr dst pos ast.F2.[n].Idx true isProp src tok ast ex (depth + 1)
+                    fdEmitStr dst pos "))"
+                | NodeKind.Binop ->
+                    let op = ast.F1.[n].Idx
+                    let lN = ast.F2.[n].Idx
+                    let rN = ast.F3.[n].Idx
+                    if op = int TokenKind.And then
+                        if isProp then
+                            fdEmitByte dst pos 40
+                            rocqEmitExpr dst pos lN true true src tok ast ex (depth + 1)
+                            fdEmitStr dst pos " /\\ "
+                            rocqEmitExpr dst pos rN true true src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 41
+                        else
+                            fdEmitStr dst pos "(Bool.andb "
+                            rocqEmitExpr dst pos lN true false src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 32
+                            rocqEmitExpr dst pos rN true false src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 41
+                    elif op = int TokenKind.Or then
+                        if isProp then
+                            fdEmitByte dst pos 40
+                            rocqEmitExpr dst pos lN true true src tok ast ex (depth + 1)
+                            fdEmitStr dst pos " \\/ "
+                            rocqEmitExpr dst pos rN true true src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 41
+                        else
+                            fdEmitStr dst pos "(Bool.orb "
+                            rocqEmitExpr dst pos lN true false src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 32
+                            rocqEmitExpr dst pos rN true false src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 41
+                    elif op = int TokenKind.Eq then
+                        fdEmitByte dst pos 40
+                        rocqEmitExpr dst pos lN false isProp src tok ast ex (depth + 1)
+                        fdEmitStr dst pos (if isProp then " = " else " =? ")
+                        rocqEmitExpr dst pos rN false isProp src tok ast ex (depth + 1)
+                        fdEmitByte dst pos 41
+                    elif op = int TokenKind.Neq then
+                        if isProp then
+                            fdEmitByte dst pos 40
+                            rocqEmitExpr dst pos lN false true src tok ast ex (depth + 1)
+                            fdEmitStr dst pos " <> "
+                            rocqEmitExpr dst pos rN false true src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 41
+                        else
+                            fdEmitStr dst pos "(Bool.negb ("
+                            rocqEmitExpr dst pos lN false false src tok ast ex (depth + 1)
+                            fdEmitStr dst pos " =? "
+                            rocqEmitExpr dst pos rN false false src tok ast ex (depth + 1)
+                            fdEmitStr dst pos "))"
+                    elif op = int TokenKind.Lt then
+                        fdEmitByte dst pos 40
+                        rocqEmitExpr dst pos lN false isProp src tok ast ex (depth + 1)
+                        fdEmitStr dst pos (if isProp then " < " else " <? ")
+                        rocqEmitExpr dst pos rN false isProp src tok ast ex (depth + 1)
+                        fdEmitByte dst pos 41
+                    elif op = int TokenKind.Le then
+                        fdEmitByte dst pos 40
+                        rocqEmitExpr dst pos lN false isProp src tok ast ex (depth + 1)
+                        fdEmitStr dst pos (if isProp then " <= " else " <=? ")
+                        rocqEmitExpr dst pos rN false isProp src tok ast ex (depth + 1)
+                        fdEmitByte dst pos 41
+                    elif op = int TokenKind.Gt then
+                        if isProp then
+                            fdEmitByte dst pos 40
+                            rocqEmitExpr dst pos lN false true src tok ast ex (depth + 1)
+                            fdEmitStr dst pos " > "
+                            rocqEmitExpr dst pos rN false true src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 41
+                        else
+                            fdEmitByte dst pos 40
+                            rocqEmitExpr dst pos rN false false src tok ast ex (depth + 1)
+                            fdEmitStr dst pos " <? "
+                            rocqEmitExpr dst pos lN false false src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 41
+                    else
+                        // TokenKind.Ge
+                        if isProp then
+                            fdEmitByte dst pos 40
+                            rocqEmitExpr dst pos lN false true src tok ast ex (depth + 1)
+                            fdEmitStr dst pos " >= "
+                            rocqEmitExpr dst pos rN false true src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 41
+                        else
+                            fdEmitByte dst pos 40
+                            rocqEmitExpr dst pos rN false false src tok ast ex (depth + 1)
+                            fdEmitStr dst pos " <=? "
+                            rocqEmitExpr dst pos lN false false src tok ast ex (depth + 1)
+                            fdEmitByte dst pos 41
+                | NodeKind.If ->
+                    let cN = ast.F1.[n].Idx
+                    let tN = ast.F2.[n].Idx
+                    let eN = ast.F3.[n].Idx
+                    if isProp then
+                        fdEmitStr dst pos "((("
+                        rocqEmitExpr dst pos cN true true src tok ast ex (depth + 1)
+                        fdEmitStr dst pos ") -> ("
+                        rocqEmitExpr dst pos tN true true src tok ast ex (depth + 1)
+                        fdEmitStr dst pos ")) /\\ ((~ ("
+                        rocqEmitExpr dst pos cN true true src tok ast ex (depth + 1)
+                        fdEmitStr dst pos ")) -> ("
+                        rocqEmitExpr dst pos eN true true src tok ast ex (depth + 1)
+                        fdEmitStr dst pos ")))"
+                    else
+                        fdEmitStr dst pos "(if "
+                        rocqEmitExpr dst pos cN true false src tok ast ex (depth + 1)
+                        fdEmitStr dst pos " then "
+                        rocqEmitExpr dst pos tN true false src tok ast ex (depth + 1)
+                        fdEmitStr dst pos " else "
+                        rocqEmitExpr dst pos eN true false src tok ast ex (depth + 1)
+                        fdEmitByte dst pos 41
+                | _ -> ()
+            else
+                match ast.Kind.[n] with
+                | NodeKind.Int ->
+                    rocqEmitZLit dst pos (parseIntVal src tok ast.F1.[n].Idx)
+                | NodeKind.Var ->
+                    let vk = toVarKind ast.F4.[n].Idx
+                    if vk = VarKind.ConstLit || vk = VarKind.NullaryDu then
+                        rocqEmitZLit dst pos ast.Aux.[n]
+                    else
+                        let vt = ast.F1.[n].Idx
+                        if vt >= 0 then
+                            rocqEmitSanitizedSlice dst pos src (tokStart tok vt) (tokLen tok vt)
+                | NodeKind.Field ->
+                    rocqEmitZLit dst pos ast.F5.[n]
+                | NodeKind.Unary ->
+                    let subN = ast.F2.[n].Idx
+                    if ast.F1.[n].Idx = int TokenKind.Minus && subN >= 0 && subN < ast.Kind.Length && ast.Kind.[subN] = NodeKind.Int then
+                        rocqEmitZLit dst pos (phgNegatedLiteral (parseIntVal src tok ast.F1.[subN].Idx))
+                    else
+                        fdEmitStr dst pos "(- ("
+                        rocqEmitExpr dst pos subN false isProp src tok ast ex (depth + 1)
+                        fdEmitStr dst pos "))"
+                | NodeKind.Binop ->
+                    let op = ast.F1.[n].Idx
+                    let lN = ast.F2.[n].Idx
+                    let rN = ast.F3.[n].Idx
+                    fdEmitByte dst pos 40
+                    rocqEmitExpr dst pos lN false isProp src tok ast ex (depth + 1)
+                    if op = int TokenKind.Plus then fdEmitStr dst pos " + "
+                    elif op = int TokenKind.Minus then fdEmitStr dst pos " - "
+                    else fdEmitStr dst pos " * "
+                    rocqEmitExpr dst pos rN false isProp src tok ast ex (depth + 1)
+                    fdEmitByte dst pos 41
+                | NodeKind.If ->
+                    let cN = ast.F1.[n].Idx
+                    let tN = ast.F2.[n].Idx
+                    let eN = ast.F3.[n].Idx
+                    fdEmitStr dst pos "(if "
+                    rocqEmitExpr dst pos cN true false src tok ast ex (depth + 1)
+                    fdEmitStr dst pos " then "
+                    rocqEmitExpr dst pos tN false false src tok ast ex (depth + 1)
+                    fdEmitStr dst pos " else "
+                    rocqEmitExpr dst pos eN false false src tok ast ex (depth + 1)
+                    fdEmitByte dst pos 41
+                | NodeKind.Block ->
+                    let bStart = ast.F1.[n].Idx
+                    let bCnt = ast.F2.[n].Idx
+                    if bStart >= 0 && bCnt > 0 && bStart + bCnt <= ex.Length then
+                        fdEmitByte dst pos 40
+                        let lastIdx = bCnt - 1
+                        let mutable i = 0
+                        while i < lastIdx do
+                            invariant (0 <= i && i <= lastIdx)
+                            decreases (lastIdx - i)
+                            let sn = ex.[bStart + i]
+                            if sn >= 0 && sn < ast.Kind.Length && ast.Kind.[sn] = NodeKind.Let && ast.F2.[sn].Idx = 0 then
+                                let lt = ast.F1.[sn].Idx
+                                let rhs = ast.F4.[sn].Idx
+                                if lt >= 0 && rhs >= 0 then
+                                    fdEmitStr dst pos "let "
+                                    rocqEmitSanitizedSlice dst pos src (tokStart tok lt) (tokLen tok lt)
+                                    fdEmitStr dst pos " := "
+                                    rocqEmitExpr dst pos rhs false false src tok ast ex (depth + 1)
+                                    fdEmitStr dst pos " in "
+                            i <- i + 1
+                        rocqEmitExpr dst pos ex.[bStart + lastIdx] false false src tok ast ex (depth + 1)
+                        fdEmitByte dst pos 41
+                | _ -> ()
+
+/// Recommended byte capacity for `rocqEmitTier2Bridge` output buffer.
+let rocqRecommendedBufSize (phgHdr: int array) (st: int array) (sym: SymStore) (srcLen: int) : int =
+    require (phgHdr.Length >= 32)
+    ensure fun r -> r >= 262144
+    let ctRaw = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
+    let fnSlot = stSlotIdx StateSlot.FnCnt
+    let fnRaw = if fnSlot >= 0 && fnSlot < st.Length then st.[fnSlot] else 0
+    let cSlot = stSlotIdx StateSlot.ConstCnt
+    let cRaw = if cSlot >= 0 && cSlot < st.Length then st.[cSlot] else 0
+    let ecRaw = sym.Raw.[symSlot SymRegion.EnumCaseCnt]
+    let dcSlot = stSlotIdx StateSlot.DuCaseCnt
+    let dcRaw = if dcSlot >= 0 && dcSlot < st.Length then st.[dcSlot] else 0
+    let ctC = if ctRaw <= 0 then 0 else ctRaw
+    let fnC = if fnRaw <= 0 then 0 else fnRaw
+    let cC = if cRaw <= 0 then 0 else cRaw
+    let ecC = if ecRaw <= 0 then 0 else ecRaw
+    let dcC = if dcRaw <= 0 then 0 else dcRaw
+    let sC = if srcLen <= 0 then 0 else srcLen
+    let est = 262144 + ctC * 512 + fnC * 1024 + cC * 128 + ecC * 128 + dcC * 128 + sC * 2
+    if est < 262144 then 262144 else est
+
+/// Emit a zero-axiom Rocq 9.3.0 Tier 2 -> Tier 4 bridge `.v` file into `outBuf`.
+/// Fail-closed: returns `-1` if compilation had any error, violated obligation, saturation,
+/// or non-proved (`Refuted`/`Falsifiable`/`Vacuous`/`Unsettled`) contract.
+/// Returns exact byte length written (`>= 0`) on success.
+let rocqEmitTier2Bridge
+    (pkgName: string) (pkgVer: string)
+    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
+    (phgHdr: int array) (phgCts: PhgCtsSoA) (outBuf: int array) : int =
+    require (phgHdr.Length >= 32 && st.Length >= 64 && outBuf.Length >= 4096)
+    let errCnt = st.[stSlotIdx StateSlot.ErrCnt]
+    let obViol = phgHdr.[phgHdrSlot PhgHdrSlot.ObViolated]
+    let satCnt = phgHdr.[phgHdrSlot PhgHdrSlot.SatCnt]
+    let isEmerg = sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <> 0
+    let rawCtCnt = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
+    let ctCnt = if rawCtCnt <= 0 then 0 elif rawCtCnt <= phgCts.Rows.Owner.Length then rawCtCnt else phgCts.Rows.Owner.Length
+    let rawFnCnt = st.[stSlotIdx StateSlot.FnCnt]
+    let fnCnt = if rawFnCnt <= 0 then 0 else rawFnCnt
+    let fnCap = if fnCnt > 0 then fnCnt else 1
+    let astCap = if ast.Kind.Length > 0 then ast.Kind.Length else 1
+    let declToFn : int array = Array.create astCap (-1)
+    let dfiLim = if fnCnt <= sym.Core.Fn.DeclNode.Length then fnCnt else sym.Core.Fn.DeclNode.Length
+    let mutable dfi = 0
+    while dfi < dfiLim do
+        invariant (0 <= dfi && dfi <= dfiLim)
+        decreases (dfiLim - dfi)
+        let dnF = sym.Core.Fn.DeclNode.[dfi]
+        if dnF >= 0 && dnF < astCap then
+            declToFn.[dnF] <- dfi
+        dfi <- dfi + 1
+
+    // Scan contract table: fail-closed on any Refuted / Falsifiable / Vacuous / Unsettled contract anywhere;
+    // record per-function proved ensure/prove count and dynamic-contract taint.
+    let fnProvedGoal : int array = Array.zeroCreate fnCap
+    let fnBadCt : bool array = Array.zeroCreate fnCap
+    let mutable anyFatalContract = false
+    let mutable ci = 0
+    while ci < ctCnt do
+        invariant (0 <= ci && ci <= ctCnt)
+        decreases (ctCnt - ci)
+        let packed = phgCts.Rows.Packed.[ci]
+        let ck = packed.Kind
+        let ds = packed.Discharge
+        let ownerDn = phgCts.Rows.Owner.[ci].Idx - 1
+        let ownerFi = if ownerDn >= 0 && ownerDn < astCap then declToFn.[ownerDn] else -1
+        if ds = int ContractDischarge.Refuted || ds = int ContractDischarge.Falsifiable ||
+           ds = int ContractDischarge.Vacuous || ds = int ContractDischarge.Unsettled then
+            anyFatalContract <- true
+            if ownerFi >= 0 && ownerFi < fnCap then fnBadCt.[ownerFi] <- true
+        elif ds = int ContractDischarge.Dynamic then
+            if ownerFi >= 0 && ownerFi < fnCap then fnBadCt.[ownerFi] <- true
+        elif ds = int ContractDischarge.Proved || ds = int ContractDischarge.Kernel || ds = int ContractDischarge.Product then
+            if (ck = int ContractKind.Ensure || ck = int ContractKind.Prove) && ownerFi >= 0 && ownerFi < fnCap then
+                fnProvedGoal.[ownerFi] <- fnProvedGoal.[ownerFi] + 1
+        else
+            // Fail-closed on `ContractDischarge.Assumed` or any unrecognized discharge state.
+            anyFatalContract <- true
+            if ownerFi >= 0 && ownerFi < fnCap then fnBadCt.[ownerFi] <- true
+        ci <- ci + 1
+
+    if errCnt <> 0 || obViol <> 0 || satCnt <> 0 || isEmerg || anyFatalContract then
+        -1
+    else
+        let pos : int array = Array.zeroCreate 1
+        pos.[0] <- 0
+        let bodyLimit = outBuf.Length - 256
+        let seen = symIntMapCreate 512
+        let nameBuf : int array = Array.zeroCreate ROCQ_NAME_BUF_CAP
+        let namePos : int array = Array.zeroCreate 1
+
+        // Header + Ltac clef_lia (ZERO Axiom / Admitted / Parameter!)
+        fdEmitStr outBuf pos "(** Clef Tier 2 -> Tier 4 Zero-Axiom Rocq 9.3.0 Bridge (clef.rocq.v1)\n"
+        fdEmitStr outBuf pos "    Package: "
+        fdEmitStr outBuf pos pkgName
+        fdEmitStr outBuf pos " ("
+        fdEmitStr outBuf pos pkgVer
+        fdEmitStr outBuf pos ")\n"
+        fdEmitStr outBuf pos "    Generated directly from compiler-verified PHG Tier 2 symbols and contracts.\n"
+        fdEmitStr outBuf pos "    Zero Axiom, zero Admitted, zero Parameter declarations. *)\n\n"
+        fdEmitStr outBuf pos "From Stdlib Require Import ZArith Bool Lia.\n"
+        fdEmitStr outBuf pos "Open Scope Z_scope.\n\n"
+        fdEmitStr outBuf pos "Ltac clef_lia :=\n"
+        fdEmitStr outBuf pos "  intros;\n"
+        fdEmitStr outBuf pos "  repeat (\n"
+        fdEmitStr outBuf pos "    cbv zeta in *;\n"
+        fdEmitStr outBuf pos "    repeat match goal with\n"
+        fdEmitStr outBuf pos "    | |- context[if ?c then _ else _] => destruct c eqn:?\n"
+        fdEmitStr outBuf pos "    | H : context[if ?c then _ else _] |- _ => destruct c eqn:?\n"
+        fdEmitStr outBuf pos "    end;\n"
+        fdEmitStr outBuf pos "    repeat (\n"
+        fdEmitStr outBuf pos "      rewrite ?Bool.andb_true_iff, ?Bool.andb_false_iff,\n"
+        fdEmitStr outBuf pos "              ?Bool.orb_true_iff, ?Bool.orb_false_iff,\n"
+        fdEmitStr outBuf pos "              ?Bool.negb_true_iff, ?Bool.negb_false_iff,\n"
+        fdEmitStr outBuf pos "              ?Z.leb_le, ?Z.leb_gt, ?Z.ltb_lt, ?Z.ltb_ge,\n"
+        fdEmitStr outBuf pos "              ?Z.eqb_eq, ?Z.eqb_neq in *\n"
+        fdEmitStr outBuf pos "    )\n"
+        fdEmitStr outBuf pos "  );\n"
+        fdEmitStr outBuf pos "  try lia.\n\n"
+
+        // -----------------------------------------------------------------
+        // Section 1: Compiler-exported integer constants, enum cases, and tag-only DU tags
+        // -----------------------------------------------------------------
+        fdEmitStr outBuf pos "(** Section 1: Compiler-exported integer constants, enum values, and tag-only DU tags *)\n\n"
+        let mutable constEm = 0
+        let mutable enumEm = 0
+        let mutable duEm = 0
+        let mutable omitCnt = 0
+
+        let rawConstCnt = st.[stSlotIdx StateSlot.ConstCnt]
+        let constLimA = if rawConstCnt <= 0 then 0 elif rawConstCnt <= sym.Core.Const.NameOff.Length then rawConstCnt else sym.Core.Const.NameOff.Length
+        let mutable kci = 0
+        while kci < constLimA do
+            invariant (0 <= kci && kci <= constLimA)
+            decreases (constLimA - kci)
+            let cTy = sym.Core.Const.Ty.[kci]
+            let cOff = sym.Core.Const.NameOff.[kci]
+            let cLen = sym.Core.Const.NameLen.[kci]
+            if cTy = int PrimType.Int && cOff >= 0 && cLen > 0 && cOff + cLen <= src.Length then
+                namePos.[0] <- 0
+                rocqEmitSanitizedSlice nameBuf namePos src cOff cLen
+                rocqReserveUniqueName seen nameBuf namePos "_c" kci
+                let savedPos = pos.[0]
+                fdEmitStr outBuf pos "Definition "
+                fdEmitSlice outBuf pos nameBuf 0 namePos.[0]
+                fdEmitStr outBuf pos " : Z := "
+                rocqEmitZLit outBuf pos sym.Core.Const.Val.[kci]
+                if rocqCommitEntry outBuf pos savedPos ".\n" bodyLimit then
+                    constEm <- constEm + 1
+                else
+                    omitCnt <- omitCnt + 1
+            kci <- kci + 1
+
+        let rawEnumCaseCnt = sym.Raw.[symSlot SymRegion.EnumCaseCnt]
+        let ecLimA = if rawEnumCaseCnt <= 0 then 0 elif rawEnumCaseCnt <= sym.Ext.EnumCase.NameOff.Length then rawEnumCaseCnt else sym.Ext.EnumCase.NameOff.Length
+        let mutable eci = 0
+        while eci < ecLimA do
+            invariant (0 <= eci && eci <= ecLimA)
+            decreases (ecLimA - eci)
+            let eId = sym.Ext.EnumCase.EnumId.[eci]
+            let cOff = sym.Ext.EnumCase.NameOff.[eci]
+            let cLen = sym.Ext.EnumCase.NameLen.[eci]
+            if eId >= 0 && eId < sym.Ext.Enum.NameOff.Length && cOff >= 0 && cLen > 0 && cOff + cLen <= src.Length then
+                let eOff = sym.Ext.Enum.NameOff.[eId]
+                let eLen = sym.Ext.Enum.NameLen.[eId]
+                if eOff >= 0 && eLen > 0 && eOff + eLen <= src.Length then
+                    namePos.[0] <- 0
+                    rocqEmitSanitizedSlice nameBuf namePos src eOff eLen
+                    fdEmitByte nameBuf namePos 95
+                    rocqEmitSanitizedTail nameBuf namePos src cOff cLen
+                    rocqReserveUniqueName seen nameBuf namePos "_e" eci
+                    let savedPos = pos.[0]
+                    fdEmitStr outBuf pos "Definition "
+                    fdEmitSlice outBuf pos nameBuf 0 namePos.[0]
+                    fdEmitStr outBuf pos " : Z := "
+                    rocqEmitZLit outBuf pos sym.Ext.EnumCase.ConstVal.[eci]
+                    if rocqCommitEntry outBuf pos savedPos ".\n" bodyLimit then
+                        enumEm <- enumEm + 1
+                    else
+                        omitCnt <- omitCnt + 1
+            eci <- eci + 1
+
+        let rawDuCaseCnt = st.[stSlotIdx StateSlot.DuCaseCnt]
+        let dcLimA = if rawDuCaseCnt <= 0 then 0 elif rawDuCaseCnt <= sym.Core.DuCase.NameOff.Length then rawDuCaseCnt else sym.Core.DuCase.NameOff.Length
+        let mutable dci = 0
+        while dci < dcLimA do
+            invariant (0 <= dci && dci <= dcLimA)
+            decreases (dcLimA - dci)
+            let duId = sym.Core.DuCase.DuId.[dci]
+            let cOff = sym.Core.DuCase.NameOff.[dci]
+            let cLen = sym.Core.DuCase.NameLen.[dci]
+            if duId >= 0 && duId < sym.Core.Du.Flags.Length &&
+               (sym.Core.Du.Flags.[duId] &&& int DuFlag.TagOnly) <> 0 &&
+               cOff >= 0 && cLen > 0 && cOff + cLen <= src.Length then
+                let dOff = sym.Core.Du.NameOff.[duId]
+                let dLen = sym.Core.Du.NameLen.[duId]
+                if dOff >= 0 && dLen > 0 && dOff + dLen <= src.Length then
+                    namePos.[0] <- 0
+                    rocqEmitSanitizedSlice nameBuf namePos src dOff dLen
+                    fdEmitByte nameBuf namePos 95
+                    rocqEmitSanitizedTail nameBuf namePos src cOff cLen
+                    rocqReserveUniqueName seen nameBuf namePos "_d" dci
+                    let savedPos = pos.[0]
+                    fdEmitStr outBuf pos "Definition "
+                    fdEmitSlice outBuf pos nameBuf 0 namePos.[0]
+                    fdEmitStr outBuf pos " : Z := "
+                    rocqEmitZLit outBuf pos sym.Core.DuCase.Tag.[dci]
+                    if rocqCommitEntry outBuf pos savedPos ".\n" bodyLimit then
+                        duEm <- duEm + 1
+                    else
+                        omitCnt <- omitCnt + 1
+            dci <- dci + 1
+
+        // -----------------------------------------------------------------
+        // Section 2: Verified pure linear-integer Tier 2 functions & lemmas
+        // -----------------------------------------------------------------
+        fdEmitStr outBuf pos "\n(** Section 2: Verified Tier 2 linear-integer Definitions and zero-axiom Theorems *)\n\n"
+        let mutable fnEm = 0
+        let mutable lemmaEm = 0
+        let mutable skipCnt = 0
+        let scopeH : int array = Array.zeroCreate ROCQ_SCOPE_CAP
+        let scopeSanH : int array = Array.zeroCreate ROCQ_SCOPE_CAP
+        let ensRetSanH : int array = Array.zeroCreate ROCQ_CLAUSE_CAP
+        let reqNodes : int array = Array.zeroCreate ROCQ_CLAUSE_CAP
+        let ensNodes : int array = Array.zeroCreate ROCQ_CLAUSE_CAP
+        let letNodes : int array = Array.zeroCreate ROCQ_CLAUSE_CAP
+        let paramNameBuf : int array = Array.zeroCreate ROCQ_NAME_BUF_CAP
+        let paramNamePos : int array = Array.zeroCreate 1
+        let specNameBuf : int array = Array.zeroCreate (ROCQ_NAME_BUF_CAP + 32)
+        let specNamePos : int array = Array.zeroCreate 1
+        let fnLim = if fnCnt <= sym.Core.Fn.DeclNode.Length then fnCnt else sym.Core.Fn.DeclNode.Length
+        let mutable fi = 0
+        while fi < fnLim do
+            invariant (0 <= fi && fi <= fnLim)
+            decreases (fnLim - fi)
+            let flags = sym.Core.Fn.Flags.[fi]
+            let dn = sym.Core.Fn.DeclNode.[fi]
+            let skipByFlag =
+                hasFnFlag flags FnFlag.Extern || hasFnFlag flags FnFlag.JsExtern ||
+                hasFnFlag flags FnFlag.Lambda || hasFnFlag flags FnFlag.Rec ||
+                hasFnFlag flags FnFlag.GenericTmpl || hasFnFlag flags FnFlag.CoreIntrinsic ||
+                hasFnFlag flags FnFlag.CoreAttribute || hasFnFlag flags FnFlag.CsLaw ||
+                hasFnFlag flags FnFlag.LawSchema || hasFnFlag flags FnFlag.Unreachable ||
+                hasFnFlag flags FnFlag.ModuleMutable
+            if not skipByFlag && dn >= 0 && dn < ast.Kind.Length &&
+               fi < fnCap && fnProvedGoal.[fi] > 0 && not fnBadCt.[fi] then
+                let dk = ast.Kind.[dn]
+                let isFn = dk = NodeKind.DeclFn && sym.Core.Fn.RetTy.[fi] = int PrimType.Int
+                let isProve = dk = NodeKind.DeclProve && (ast.Aux.[dn] &&& int ProveDeclFlag.Rec) = 0
+                if isFn || isProve then
+                    let pStart = sym.Core.Fn.ParamStart.[fi]
+                    let pCnt = sym.Core.Fn.ParamCnt.[fi]
+                    let bodyN = ast.F5.[dn]
+                    if pCnt < 0 || pCnt > ROCQ_SCOPE_CAP || pStart < 0 || pStart + pCnt > ex.Length || bodyN < 0 || bodyN >= ast.Kind.Length || (isFn && pCnt = 0) then
+                        skipCnt <- skipCnt + 1
+                    else
+                        let mutable paramsOk = true
+                        let mutable pi = 0
+                        while pi < pCnt && paramsOk do
+                            invariant (0 <= pi && pi <= pCnt)
+                            decreases (pCnt - pi)
+                            let pn = ex.[pStart + pi]
+                            if pn < 0 || pn >= ast.Kind.Length then paramsOk <- false
+                            else
+                                let pt = ast.F1.[pn].Idx
+                                let pty = ast.Ty.[pn].Idx
+                                if pt < 0 || pty <> int PrimType.Int then
+                                    paramsOk <- false
+                                else
+                                    let ph = pkTokenKey src tok pt
+                                    let pSanH = rocqHashSanitizedTok src tok pt paramNameBuf paramNamePos
+                                    if rocqScopeContains scopeH pi ph || rocqScopeContains scopeSanH pi pSanH then paramsOk <- false
+                                    else
+                                        scopeH.[pi] <- ph
+                                        scopeSanH.[pi] <- pSanH
+                            pi <- pi + 1
+                        if not paramsOk then
+                            skipCnt <- skipCnt + 1
+                        elif isFn then
+                            // Decompose `DeclFn` body: leading `Require`/`Ensure` clauses + pure LIA body statements
+                            let mutable reqCnt = 0
+                            let mutable ensCnt = 0
+                            let mutable ensRetCnt = 0
+                            let mutable letCnt = 0
+                            let mutable tailExpr = -1
+                            let mutable fnOk = true
+                            if ast.Kind.[bodyN] = NodeKind.Block then
+                                let bStart = ast.F1.[bodyN].Idx
+                                let bCnt = ast.F2.[bodyN].Idx
+                                if bStart < 0 || bCnt <= 0 || bStart + bCnt > ex.Length then
+                                    fnOk <- false
+                                else
+                                    let lastIdx = bCnt - 1
+                                    let mutable inHeader = true
+                                    let mutable curScope = pCnt
+                                    let mutable si = 0
+                                    while si < lastIdx && fnOk do
+                                        invariant (0 <= si && si <= lastIdx && curScope >= pCnt && curScope <= ROCQ_SCOPE_CAP && 0 <= reqCnt && reqCnt <= ROCQ_CLAUSE_CAP && 0 <= ensCnt && ensCnt <= ROCQ_CLAUSE_CAP && 0 <= ensRetCnt && ensRetCnt <= ROCQ_CLAUSE_CAP && 0 <= letCnt && letCnt <= ROCQ_CLAUSE_CAP)
+                                        decreases (lastIdx - si)
+                                        let sn = ex.[bStart + si]
+                                        if sn < 0 || sn >= ast.Kind.Length then fnOk <- false
+                                        else
+                                            let sk = ast.Kind.[sn]
+                                            if sk = NodeKind.Require then
+                                                let predN = ast.F2.[sn].Idx
+                                                if (not inHeader) || reqCnt >= ROCQ_CLAUSE_CAP ||
+                                                   not (rocqExprOk predN true true src tok ast ex sym scopeH scopeSanH pCnt paramNameBuf paramNamePos 0) then
+                                                    fnOk <- false
+                                                else
+                                                    reqNodes.[reqCnt] <- sn
+                                                    reqCnt <- reqCnt + 1
+                                            elif sk = NodeKind.Ensure then
+                                                let predN = ast.F2.[sn].Idx
+                                                let rTok = ast.F3.[sn].Idx
+                                                if (not inHeader) || ensCnt >= ROCQ_CLAUSE_CAP then
+                                                    fnOk <- false
+                                                elif rTok >= 0 then
+                                                    if pCnt >= ROCQ_SCOPE_CAP || ensRetCnt >= ROCQ_CLAUSE_CAP then fnOk <- false
+                                                    else
+                                                        let rh = pkTokenKey src tok rTok
+                                                        let rSanH = rocqHashSanitizedTok src tok rTok paramNameBuf paramNamePos
+                                                        if rocqScopeContains scopeH pCnt rh || rocqScopeContains scopeSanH pCnt rSanH then fnOk <- false
+                                                        else
+                                                            scopeH.[pCnt] <- rh
+                                                            scopeSanH.[pCnt] <- rSanH
+                                                            if rocqExprOk predN true true src tok ast ex sym scopeH scopeSanH (pCnt + 1) paramNameBuf paramNamePos 0 then
+                                                                ensNodes.[ensCnt] <- sn
+                                                                ensCnt <- ensCnt + 1
+                                                                ensRetSanH.[ensRetCnt] <- rSanH
+                                                                ensRetCnt <- ensRetCnt + 1
+                                                            else fnOk <- false
+                                                else
+                                                    if rocqExprOk predN true true src tok ast ex sym scopeH scopeSanH pCnt paramNameBuf paramNamePos 0 then
+                                                        ensNodes.[ensCnt] <- sn
+                                                        ensCnt <- ensCnt + 1
+                                                    else fnOk <- false
+                                            elif sk = NodeKind.Prove || sk = NodeKind.Invariant || sk = NodeKind.Decreases then
+                                                ()
+                                            elif sk = NodeKind.Let && ast.F2.[sn].Idx = 0 then
+                                                inHeader <- false
+                                                let lt = ast.F1.[sn].Idx
+                                                let rhs = ast.F4.[sn].Idx
+                                                if lt < 0 || rhs < 0 || rhs >= ast.Kind.Length ||
+                                                   letCnt >= ROCQ_CLAUSE_CAP || curScope >= ROCQ_SCOPE_CAP then
+                                                    fnOk <- false
+                                                elif not (rocqIsIntLikeTy sym ast.Ty.[rhs].Idx) then
+                                                    fnOk <- false
+                                                elif not (rocqExprOk rhs false false src tok ast ex sym scopeH scopeSanH curScope paramNameBuf paramNamePos 0) then
+                                                    fnOk <- false
+                                                else
+                                                    let lh = pkTokenKey src tok lt
+                                                    let lSanH = rocqHashSanitizedTok src tok lt paramNameBuf paramNamePos
+                                                    if rocqScopeContains scopeH curScope lh || rocqScopeContains scopeSanH curScope lSanH then
+                                                        fnOk <- false
+                                                    else
+                                                        letNodes.[letCnt] <- sn
+                                                        letCnt <- letCnt + 1
+                                                        scopeH.[curScope] <- lh
+                                                        scopeSanH.[curScope] <- lSanH
+                                                        curScope <- curScope + 1
+                                            else
+                                                fnOk <- false
+                                        si <- si + 1
+                                    if fnOk then
+                                        tailExpr <- ex.[bStart + lastIdx]
+                                        if not (rocqExprOk tailExpr false false src tok ast ex sym scopeH scopeSanH curScope paramNameBuf paramNamePos 0) then
+                                            fnOk <- false
+                            else
+                                // Single-expression body cannot have `ensure`, so skip
+                                fnOk <- false
+
+                            if fnOk && ensCnt > 0 && tailExpr >= 0 then
+                                // Build unique Rocq identifier `<Mod>_<Fn>`, reserving both `<id>` and `<id>_tier2_spec`
+                                // and rejecting any shadowing of parameter/return binder names even after suffixing.
+                                namePos.[0] <- 0
+                                let ownerTag = (flags >>> 16) &&& 4095
+                                let modIdx = ownerTag - 1
+                                if ownerTag > 0 && modIdx >= 0 && modIdx < sym.Core.Mod.NameOff.Length && modIdx < sym.Core.Mod.NameLen.Length then
+                                    let mo = sym.Core.Mod.NameOff.[modIdx]
+                                    let ml = sym.Core.Mod.NameLen.[modIdx]
+                                    if mo >= 0 && ml > 0 && mo + ml <= src.Length then
+                                        rocqEmitSanitizedSlice nameBuf namePos src mo ml
+                                        fdEmitByte nameBuf namePos 95
+                                        rocqEmitSanitizedTail nameBuf namePos src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi]
+                                    else
+                                        rocqEmitSanitizedSlice nameBuf namePos src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi]
+                                else
+                                    rocqEmitSanitizedSlice nameBuf namePos src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi]
+                                if not (rocqReserveUniqueFnAndSpec seen nameBuf namePos specNameBuf specNamePos "_f" fi true scopeSanH pCnt ensRetSanH ensRetCnt) then
+                                    skipCnt <- skipCnt + 1
+                                else
+                                    let savedPos = pos.[0]
+                                    // Emit Definition
+                                    fdEmitStr outBuf pos "Definition "
+                                    fdEmitSlice outBuf pos nameBuf 0 namePos.[0]
+                                    fdEmitStr outBuf pos " ("
+                                    let mutable epi = 0
+                                    while epi < pCnt do
+                                        invariant (0 <= epi && epi <= pCnt)
+                                        decreases (pCnt - epi)
+                                        if epi > 0 then fdEmitByte outBuf pos 32
+                                        let pnt = ast.F1.[ex.[pStart + epi]].Idx
+                                        rocqEmitSanitizedSlice outBuf pos src (tokStart tok pnt) (tokLen tok pnt)
+                                        epi <- epi + 1
+                                    fdEmitStr outBuf pos " : Z) : Z :=\n  "
+                                    let mutable eli = 0
+                                    while eli < letCnt do
+                                        invariant (0 <= eli && eli <= letCnt)
+                                        decreases (letCnt - eli)
+                                        let ln = letNodes.[eli]
+                                        let lt = ast.F1.[ln].Idx
+                                        let rhs = ast.F4.[ln].Idx
+                                        fdEmitStr outBuf pos "let "
+                                        rocqEmitSanitizedSlice outBuf pos src (tokStart tok lt) (tokLen tok lt)
+                                        fdEmitStr outBuf pos " := "
+                                        rocqEmitExpr outBuf pos rhs false false src tok ast ex 0
+                                        fdEmitStr outBuf pos " in "
+                                        eli <- eli + 1
+                                    rocqEmitExpr outBuf pos tailExpr false false src tok ast ex 0
+                                    fdEmitStr outBuf pos ".\n\n"
+
+                                    // Emit Theorem <name>_tier2_spec
+                                    fdEmitStr outBuf pos "Theorem "
+                                    fdEmitSlice outBuf pos nameBuf 0 namePos.[0]
+                                    fdEmitStr outBuf pos "_tier2_spec :\n  forall ("
+                                    epi <- 0
+                                    while epi < pCnt do
+                                        invariant (0 <= epi && epi <= pCnt)
+                                        decreases (pCnt - epi)
+                                        if epi > 0 then fdEmitByte outBuf pos 32
+                                        let pnt = ast.F1.[ex.[pStart + epi]].Idx
+                                        rocqEmitSanitizedSlice outBuf pos src (tokStart tok pnt) (tokLen tok pnt)
+                                        epi <- epi + 1
+                                    fdEmitStr outBuf pos " : Z),\n  "
+                                    let mutable eri = 0
+                                    while eri < reqCnt do
+                                        invariant (0 <= eri && eri <= reqCnt)
+                                        decreases (reqCnt - eri)
+                                        rocqEmitExpr outBuf pos ast.F2.[reqNodes.[eri]].Idx true true src tok ast ex 0
+                                        fdEmitStr outBuf pos " ->\n  "
+                                        eri <- eri + 1
+                                    let mutable eei = 0
+                                    while eei < ensCnt do
+                                        invariant (0 <= eei && eei <= ensCnt)
+                                        decreases (ensCnt - eei)
+                                        if eei > 0 then fdEmitStr outBuf pos " /\\\n  "
+                                        let en = ensNodes.[eei]
+                                        let rTok = ast.F3.[en].Idx
+                                        let ePred = ast.F2.[en].Idx
+                                        if rTok >= 0 then
+                                            fdEmitStr outBuf pos "(let "
+                                            rocqEmitSanitizedSlice outBuf pos src (tokStart tok rTok) (tokLen tok rTok)
+                                            fdEmitStr outBuf pos " := "
+                                            fdEmitSlice outBuf pos nameBuf 0 namePos.[0]
+                                            epi <- 0
+                                            while epi < pCnt do
+                                                invariant (0 <= epi && epi <= pCnt)
+                                                decreases (pCnt - epi)
+                                                fdEmitByte outBuf pos 32
+                                                let pnt = ast.F1.[ex.[pStart + epi]].Idx
+                                                rocqEmitSanitizedSlice outBuf pos src (tokStart tok pnt) (tokLen tok pnt)
+                                                epi <- epi + 1
+                                            fdEmitStr outBuf pos " in "
+                                            rocqEmitExpr outBuf pos ePred true true src tok ast ex 0
+                                            fdEmitByte outBuf pos 41
+                                        else
+                                            rocqEmitExpr outBuf pos ePred true true src tok ast ex 0
+                                        eei <- eei + 1
+                                    fdEmitStr outBuf pos ".\nProof.\n  intros; unfold "
+                                    fdEmitSlice outBuf pos nameBuf 0 namePos.[0]
+                                    if rocqCommitEntry outBuf pos savedPos " in *; clef_lia.\nQed.\n\n" bodyLimit then
+                                        fnEm <- fnEm + 1
+                                    else
+                                        omitCnt <- omitCnt + 1
+                            else
+                                skipCnt <- skipCnt + 1
+                        else
+                            // `DeclProve`: leading `Require` -> immutable `Let` -> `Ensure`/`Prove` conclusions
+                            let mutable reqCnt = 0
+                            let mutable letCnt = 0
+                            let mutable goalCnt = 0
+                            let mutable hasExplicitEnsure = false
+                            let mutable prOk = true
+                            let mutable curScope = pCnt
+                            if ast.Kind.[bodyN] = NodeKind.Ensure || ast.Kind.[bodyN] = NodeKind.Prove then
+                                let gPred = ast.F2.[bodyN].Idx
+                                if ast.F3.[bodyN].Idx < 0 && rocqExprOk gPred true true src tok ast ex sym scopeH scopeSanH curScope paramNameBuf paramNamePos 0 then
+                                    ensNodes.[0] <- bodyN
+                                    goalCnt <- 1
+                                else prOk <- false
+                            elif ast.Kind.[bodyN] = NodeKind.Block then
+                                let bStart = ast.F1.[bodyN].Idx
+                                let bCnt = ast.F2.[bodyN].Idx
+                                if bStart < 0 || bCnt <= 0 || bStart + bCnt > ex.Length then prOk <- false
+                                else
+                                    let mutable sawLet = false
+                                    let mutable sawGoal = false
+                                    let mutable si = 0
+                                    while si < bCnt && prOk do
+                                        invariant (0 <= si && si <= bCnt && curScope >= pCnt && curScope <= ROCQ_SCOPE_CAP && 0 <= reqCnt && reqCnt <= ROCQ_CLAUSE_CAP && 0 <= letCnt && letCnt <= ROCQ_CLAUSE_CAP && 0 <= goalCnt && goalCnt <= ROCQ_CLAUSE_CAP)
+                                        decreases (bCnt - si)
+                                        let sn = ex.[bStart + si]
+                                        if sn < 0 || sn >= ast.Kind.Length then prOk <- false
+                                        else
+                                            let sk = ast.Kind.[sn]
+                                            if sk = NodeKind.Require then
+                                                let predN = ast.F2.[sn].Idx
+                                                if sawLet || sawGoal || reqCnt >= ROCQ_CLAUSE_CAP ||
+                                                   not (rocqExprOk predN true true src tok ast ex sym scopeH scopeSanH pCnt paramNameBuf paramNamePos 0) then
+                                                    prOk <- false
+                                                else
+                                                    reqNodes.[reqCnt] <- sn
+                                                    reqCnt <- reqCnt + 1
+                                            elif sk = NodeKind.Let && ast.F2.[sn].Idx = 0 then
+                                                sawLet <- true
+                                                let lt = ast.F1.[sn].Idx
+                                                let rhs = ast.F4.[sn].Idx
+                                                if sawGoal || lt < 0 || rhs < 0 || rhs >= ast.Kind.Length ||
+                                                   letCnt >= ROCQ_CLAUSE_CAP || curScope >= ROCQ_SCOPE_CAP then
+                                                    prOk <- false
+                                                elif not (rocqIsIntLikeTy sym ast.Ty.[rhs].Idx) then
+                                                    prOk <- false
+                                                elif not (rocqExprOk rhs false false src tok ast ex sym scopeH scopeSanH curScope paramNameBuf paramNamePos 0) then
+                                                    prOk <- false
+                                                else
+                                                    let lh = pkTokenKey src tok lt
+                                                    let lSanH = rocqHashSanitizedTok src tok lt paramNameBuf paramNamePos
+                                                    if rocqScopeContains scopeH curScope lh || rocqScopeContains scopeSanH curScope lSanH then prOk <- false
+                                                    else
+                                                        letNodes.[letCnt] <- sn
+                                                        letCnt <- letCnt + 1
+                                                        scopeH.[curScope] <- lh
+                                                        scopeSanH.[curScope] <- lSanH
+                                                        curScope <- curScope + 1
+                                            elif sk = NodeKind.Ensure || sk = NodeKind.Prove then
+                                                if sk = NodeKind.Ensure then hasExplicitEnsure <- true
+                                                sawGoal <- true
+                                                let predN = ast.F2.[sn].Idx
+                                                if ast.F3.[sn].Idx >= 0 || goalCnt >= ROCQ_CLAUSE_CAP ||
+                                                   not (rocqExprOk predN true true src tok ast ex sym scopeH scopeSanH curScope paramNameBuf paramNamePos 0) then
+                                                    prOk <- false
+                                                else
+                                                    ensNodes.[goalCnt] <- sn
+                                                    goalCnt <- goalCnt + 1
+                                            else
+                                                prOk <- false
+                                        si <- si + 1
+                            else
+                                prOk <- false
+
+                            if prOk && goalCnt > 0 then
+                                namePos.[0] <- 0
+                                let ownerTag = (flags >>> 16) &&& 4095
+                                let modIdx = ownerTag - 1
+                                if ownerTag > 0 && modIdx >= 0 && modIdx < sym.Core.Mod.NameOff.Length && modIdx < sym.Core.Mod.NameLen.Length then
+                                    let mo = sym.Core.Mod.NameOff.[modIdx]
+                                    let ml = sym.Core.Mod.NameLen.[modIdx]
+                                    if mo >= 0 && ml > 0 && mo + ml <= src.Length then
+                                        rocqEmitSanitizedSlice nameBuf namePos src mo ml
+                                        fdEmitByte nameBuf namePos 95
+                                        rocqEmitSanitizedTail nameBuf namePos src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi]
+                                    else
+                                        rocqEmitSanitizedSlice nameBuf namePos src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi]
+                                else
+                                    rocqEmitSanitizedSlice nameBuf namePos src sym.Core.Fn.NameOff.[fi] sym.Core.Fn.NameLen.[fi]
+                                if not (rocqReserveUniqueFnAndSpec seen nameBuf namePos specNameBuf specNamePos "_p" fi false scopeSanH 0 ensRetSanH 0) then
+                                    skipCnt <- skipCnt + 1
+                                else
+                                    let savedPos = pos.[0]
+                                    fdEmitStr outBuf pos "Theorem "
+                                    fdEmitSlice outBuf pos nameBuf 0 namePos.[0]
+                                    fdEmitStr outBuf pos "_tier2_spec :\n  "
+                                    if pCnt > 0 then
+                                        fdEmitStr outBuf pos "forall ("
+                                        let mutable epi = 0
+                                        while epi < pCnt do
+                                            invariant (0 <= epi && epi <= pCnt)
+                                            decreases (pCnt - epi)
+                                            if epi > 0 then fdEmitByte outBuf pos 32
+                                            let pnt = ast.F1.[ex.[pStart + epi]].Idx
+                                            rocqEmitSanitizedSlice outBuf pos src (tokStart tok pnt) (tokLen tok pnt)
+                                            epi <- epi + 1
+                                        fdEmitStr outBuf pos " : Z),\n  "
+                                    let mutable eri = 0
+                                    while eri < reqCnt do
+                                        invariant (0 <= eri && eri <= reqCnt)
+                                        decreases (reqCnt - eri)
+                                        rocqEmitExpr outBuf pos ast.F2.[reqNodes.[eri]].Idx true true src tok ast ex 0
+                                        fdEmitStr outBuf pos " ->\n  "
+                                        eri <- eri + 1
+                                    let mutable eli = 0
+                                    while eli < letCnt do
+                                        invariant (0 <= eli && eli <= letCnt)
+                                        decreases (letCnt - eli)
+                                        let ln = letNodes.[eli]
+                                        let lt = ast.F1.[ln].Idx
+                                        let rhs = ast.F4.[ln].Idx
+                                        fdEmitStr outBuf pos "let "
+                                        rocqEmitSanitizedSlice outBuf pos src (tokStart tok lt) (tokLen tok lt)
+                                        fdEmitStr outBuf pos " := "
+                                        rocqEmitExpr outBuf pos rhs false false src tok ast ex 0
+                                        fdEmitStr outBuf pos " in\n  "
+                                        eli <- eli + 1
+                                    let mutable egi = 0
+                                    let mutable emittedGoal = 0
+                                    while egi < goalCnt do
+                                        invariant (0 <= egi && egi <= goalCnt)
+                                        decreases (goalCnt - egi)
+                                        let gn = ensNodes.[egi]
+                                        if (not hasExplicitEnsure) || ast.Kind.[gn] = NodeKind.Ensure then
+                                            if emittedGoal > 0 then fdEmitStr outBuf pos " /\\\n  "
+                                            rocqEmitExpr outBuf pos ast.F2.[gn].Idx true true src tok ast ex 0
+                                            emittedGoal <- emittedGoal + 1
+                                        egi <- egi + 1
+                                    if rocqCommitEntry outBuf pos savedPos ".\nProof.\n  clef_lia.\nQed.\n\n" bodyLimit then
+                                        lemmaEm <- lemmaEm + 1
+                                    else
+                                        omitCnt <- omitCnt + 1
+                            else
+                                skipCnt <- skipCnt + 1
+                else
+                    skipCnt <- skipCnt + 1
+            fi <- fi + 1
+
+        fdEmitStr outBuf pos "(* clef.rocq.v1 summary: constants="
+        fdEmitInt outBuf pos constEm
+        fdEmitStr outBuf pos " enums="
+        fdEmitInt outBuf pos enumEm
+        fdEmitStr outBuf pos " dus="
+        fdEmitInt outBuf pos duEm
+        fdEmitStr outBuf pos " functions="
+        fdEmitInt outBuf pos fnEm
+        fdEmitStr outBuf pos " lemmas="
+        fdEmitInt outBuf pos lemmaEm
+        fdEmitStr outBuf pos " skipped="
+        fdEmitInt outBuf pos skipCnt
+        fdEmitStr outBuf pos " omitted="
+        fdEmitInt outBuf pos omitCnt
+        fdEmitStr outBuf pos " *)\n"
+        pos.[0]

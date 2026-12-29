@@ -75,5 +75,6 @@ sources = [
     "Diagnostics/Analysis.clef",
     "Diagnostics/Diagnostics.clef",
     "Diagnostics/Dossier.clef",
-    "Diagnostics/SourceDocs.clef"
+    "Diagnostics/SourceDocs.clef",
+    "Diagnostics/RocqExport.clef"
 ]
