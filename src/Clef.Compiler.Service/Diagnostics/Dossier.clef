@@ -83,6 +83,119 @@ let dossierFindFnByDecl (dn: int) (sym: SymStore) (st: int array) : int =
         i <- i + 1
     found
 
+/// Structural equality on pure contract AST expressions for syntactic tautology detection (`SAT(!C_i)`).
+let rec dossierExprStructEq (a0: int) (b0: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) : bool =
+    require (depth >= 0 && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if depth >= ast.Kind.Length || a0 < 0 || b0 < 0 || a0 >= ast.Kind.Length || b0 >= ast.Kind.Length then false
+    else
+        let a = if ast.Kind.[a0] = NodeKind.TyAnnot && ast.F1.[a0].Idx >= 0 then ast.F1.[a0].Idx else a0
+        let b = if ast.Kind.[b0] = NodeKind.TyAnnot && ast.F1.[b0].Idx >= 0 then ast.F1.[b0].Idx else b0
+        if a < 0 || b < 0 || a >= ast.Kind.Length || b >= ast.Kind.Length then false
+        elif a = b then true
+        elif ast.Kind.[a] <> ast.Kind.[b] then false
+        else
+            match ast.Kind.[a] with
+            | NodeKind.Int ->
+                parseIntVal src tok ast.F1.[a].Idx = parseIntVal src tok ast.F1.[b].Idx
+            | NodeKind.Bool ->
+                ast.F1.[a].Idx = ast.F1.[b].Idx
+            | NodeKind.Var ->
+                let ta = ast.F1.[a].Idx
+                let tb = ast.F1.[b].Idx
+                ta >= 0 && tb >= 0 && bytesEq src (tokStart tok ta) (tokLen tok ta) src (tokStart tok tb) (tokLen tok tb)
+            | NodeKind.Unary ->
+                ast.F1.[a].Idx = ast.F1.[b].Idx && dossierExprStructEq ast.F2.[a].Idx ast.F2.[b].Idx src tok ast (depth + 1)
+            | NodeKind.Binop ->
+                ast.F1.[a].Idx = ast.F1.[b].Idx
+                && dossierExprStructEq ast.F2.[a].Idx ast.F2.[b].Idx src tok ast (depth + 1)
+                && dossierExprStructEq ast.F3.[a].Idx ast.F3.[b].Idx src tok ast (depth + 1)
+            | NodeKind.Field ->
+                let fa = ast.F2.[a].Idx
+                let fb = ast.F2.[b].Idx
+                fa >= 0 && fb >= 0 && bytesEq src (tokStart tok fa) (tokLen tok fa) src (tokStart tok fb) (tokLen tok fb)
+                && dossierExprStructEq ast.F1.[a].Idx ast.F1.[b].Idx src tok ast (depth + 1)
+            | NodeKind.ArrLength ->
+                dossierExprStructEq ast.F1.[a].Idx ast.F1.[b].Idx src tok ast (depth + 1)
+            | NodeKind.Index ->
+                dossierExprStructEq ast.F1.[a].Idx ast.F1.[b].Idx src tok ast (depth + 1)
+                && dossierExprStructEq ast.F2.[a].Idx ast.F2.[b].Idx src tok ast (depth + 1)
+            | NodeKind.EnumCast ->
+                ast.F1.[a].Idx = ast.F1.[b].Idx && dossierExprStructEq ast.F3.[a].Idx ast.F3.[b].Idx src tok ast (depth + 1)
+            | _ -> false
+
+/// Returns `true` iff a leaf predicate conjunct is a syntactic tautology (`!C_i` is trivially UNSAT, e.g. `true`, `x = x`, `x <= x`, `p || not p`).
+let dossierIsLeafTautology (nid0: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+    if nid0 < 0 || nid0 >= ast.Kind.Length then false
+    else
+        let nid = if ast.Kind.[nid0] = NodeKind.TyAnnot && ast.F1.[nid0].Idx >= 0 then ast.F1.[nid0].Idx else nid0
+        if nid < 0 || nid >= ast.Kind.Length then false
+        elif ast.Kind.[nid] = NodeKind.Bool then ast.F1.[nid].Idx <> 0
+        elif ast.Kind.[nid] = NodeKind.Unary && ast.F1.[nid].Idx = (int TokenKind.Not) then
+            let inn = ast.F2.[nid].Idx
+            inn >= 0 && inn < ast.Kind.Length && ast.Kind.[inn] = NodeKind.Bool && ast.F1.[inn].Idx = 0
+        elif ast.Kind.[nid] = NodeKind.Binop then
+            let op = ast.F1.[nid].Idx
+            let lN = ast.F2.[nid].Idx
+            let rN = ast.F3.[nid].Idx
+            if op = (int TokenKind.Eq) || op = (int TokenKind.Le) || op = (int TokenKind.Ge) then
+                if dossierExprStructEq lN rN src tok ast 0 then true
+                elif lN >= 0 && rN >= 0 && lN < ast.Kind.Length && rN < ast.Kind.Length && ast.Kind.[lN] = NodeKind.Int && ast.Kind.[rN] = NodeKind.Int then
+                    let lv = parseIntVal src tok ast.F1.[lN].Idx
+                    let rv = parseIntVal src tok ast.F1.[rN].Idx
+                    if op = (int TokenKind.Eq) then lv = rv elif op = (int TokenKind.Le) then lv <= rv else lv >= rv
+                else false
+            elif op = (int TokenKind.Lt) || op = (int TokenKind.Gt) || op = (int TokenKind.Neq) then
+                if lN >= 0 && rN >= 0 && lN < ast.Kind.Length && rN < ast.Kind.Length && ast.Kind.[lN] = NodeKind.Int && ast.Kind.[rN] = NodeKind.Int then
+                    let lv = parseIntVal src tok ast.F1.[lN].Idx
+                    let rv = parseIntVal src tok ast.F1.[rN].Idx
+                    if op = (int TokenKind.Lt) then lv < rv elif op = (int TokenKind.Gt) then lv > rv else lv <> rv
+                else false
+            elif op = (int TokenKind.Or) then
+                let lTrue = lN >= 0 && lN < ast.Kind.Length && ast.Kind.[lN] = NodeKind.Bool && ast.F1.[lN].Idx <> 0
+                let rTrue = rN >= 0 && rN < ast.Kind.Length && ast.Kind.[rN] = NodeKind.Bool && ast.F1.[rN].Idx <> 0
+                let lNotR = lN >= 0 && lN < ast.Kind.Length && ast.Kind.[lN] = NodeKind.Unary && ast.F1.[lN].Idx = (int TokenKind.Not) && dossierExprStructEq ast.F2.[lN].Idx rN src tok ast 0
+                let rNotL = rN >= 0 && rN < ast.Kind.Length && ast.Kind.[rN] = NodeKind.Unary && ast.F1.[rN].Idx = (int TokenKind.Not) && dossierExprStructEq ast.F2.[rN].Idx lN src tok ast 0
+                lTrue || rTrue || lNotR || rNotL
+            else false
+        else false
+
+/// Split top-level `&&` conjuncts of contract predicate `nid0`, counting total (`outCnts.[0]`) and non-tautological (`outCnts.[1]`).
+let rec dossierInspectConjuncts (nid0: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) (outCnts: int array) : unit =
+    require (depth >= 0 && depth <= ast.Kind.Length && outCnts.Length >= 2)
+    decreases (ast.Kind.Length - depth)
+    if nid0 >= 0 && nid0 < ast.Kind.Length && depth < ast.Kind.Length then
+        let k = ast.Kind.[nid0]
+        if k = NodeKind.Lambda then
+            dossierInspectConjuncts ast.F3.[nid0].Idx src tok ast (depth + 1) outCnts
+        elif k = NodeKind.TyAnnot then
+            dossierInspectConjuncts ast.F1.[nid0].Idx src tok ast (depth + 1) outCnts
+        elif k = NodeKind.Binop && ast.F1.[nid0].Idx = (int TokenKind.And) then
+            dossierInspectConjuncts ast.F2.[nid0].Idx src tok ast (depth + 1) outCnts
+            dossierInspectConjuncts ast.F3.[nid0].Idx src tok ast (depth + 1) outCnts
+        else
+            outCnts.[0] <- outCnts.[0] + 1
+            if not (dossierIsLeafTautology nid0 src tok ast) then
+                outCnts.[1] <- outCnts.[1] + 1
+
+let dossierEmitFnModuleName (dst: int array) (pos: int array) (fi: int) (pkgName: string) (src: int array) (sym: SymStore) (st: int array) : unit =
+    require (pos.Length >= 1)
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length then
+        let ownerTag = (sym.Core.Fn.Flags.[fi] >>> 16) &&& 4095
+        let modIdx = ownerTag - 1
+        if ownerTag > 0 && modIdx >= 0 && modIdx < sym.Core.Mod.NameOff.Length && modIdx < sym.Core.Mod.NameLen.Length then
+            let mo = sym.Core.Mod.NameOff.[modIdx]
+            let ml = sym.Core.Mod.NameLen.[modIdx]
+            if mo >= 0 && ml > 0 && mo + ml <= src.Length then
+                bufEmitJsonEscSlice dst pos src mo ml
+            else
+                bufEmitJsonEscStr dst pos pkgName
+        else
+            bufEmitJsonEscStr dst pos pkgName
+    else
+        bufEmitJsonEscStr dst pos pkgName
+
 let dossierContractKindStr (k: int) : string =
     match toContractKind k with
     | ContractKind.Require -> "require"
@@ -423,7 +536,7 @@ let dossierRecommendedBufSize (phgHdr: int array) (st: int array) (srcLen: int) 
     let obC = if obRaw <= 0 then 0 else obRaw
     let fnC = if fnRaw <= 0 then 0 else fnRaw
     let sC = if srcLen <= 0 then 0 else srcLen
-    let est = 262144 + ctC * 192 + obC * 128 + fnC * 192 + sC * 2
+    let est = 262144 + ctC * 512 + obC * 128 + fnC * 448 + sC * 2
     if est < 262144 then 262144
     else est
 
@@ -443,14 +556,62 @@ let dossierEmitJson
     // Count dynamic contracts before truncating the checks section.
     let rawCtCnt = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
     let ctCnt = if rawCtCnt <= 0 then 0 elif rawCtCnt <= phgCts.Rows.Owner.Length then rawCtCnt else phgCts.Rows.Owner.Length
+    let rawFnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = if rawFnCnt <= 0 then 0 else rawFnCnt
+    let fnCap = if fnCnt > 0 then fnCnt else 1
+    let astCap = if ast.Kind.Length > 0 then ast.Kind.Length else 1
+    let declToFn : int array = Array.create astCap (-1)
+    let dfiLim = if fnCnt <= sym.Core.Fn.DeclNode.Length then fnCnt else sym.Core.Fn.DeclNode.Length
+    let mutable dfi = 0
+    while dfi < dfiLim do
+        invariant (0 <= dfi && dfi <= dfiLim)
+        decreases (dfiLim - dfi)
+        let dnF = sym.Core.Fn.DeclNode.[dfi]
+        if dnF >= 0 && dnF < astCap then
+            declToFn.[dnF] <- dfi
+        dfi <- dfi + 1
+    let fnHasVacuous : bool array = Array.zeroCreate fnCap
     let mutable dynamicCount = 0
     let mutable row = 0
     while row < ctCnt do
         invariant (0 <= row && row <= ctCnt && 0 <= dynamicCount && dynamicCount <= row)
         decreases (ctCnt - row)
-        if phgCts.Rows.Packed.[row].Discharge = int ContractDischarge.Dynamic then
+        let ds0 = phgCts.Rows.Packed.[row].Discharge
+        if ds0 = int ContractDischarge.Dynamic then
             dynamicCount <- dynamicCount + 1
+        elif ds0 = int ContractDischarge.Vacuous then
+            let ownerDn0 = phgCts.Rows.Owner.[row].Idx - 1
+            if ownerDn0 >= 0 && ownerDn0 < astCap then
+                let oFi0 = declToFn.[ownerDn0]
+                if oFi0 >= 0 && oFi0 < fnCap then
+                    fnHasVacuous.[oFi0] <- true
         row <- row + 1
+    let fnPendTot : int array = Array.zeroCreate fnCap
+    let fnPendByKind : int array = Array.zeroCreate (fnCap * 15)
+    let mutable pendUnattributed = 0
+    let rawObCnt0 = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+    let obLimA = if rawObCnt0 <= 0 then 0 elif rawObCnt0 <= phgObs.Site.Length then rawObCnt0 else phgObs.Site.Length
+    let obLimB = if obLimA <= phgObs.Status.Length then obLimA else phgObs.Status.Length
+    let obLimC = if obLimB <= phgObs.Kind.Length then obLimB else phgObs.Kind.Length
+    let obLim0 = if obLimC <= 0 then 0 else obLimC
+    let mutable poi = 0
+    while poi < obLim0 do
+        invariant (0 <= poi && poi <= obLim0)
+        decreases (obLim0 - poi)
+        if phgObs.Status.[poi] = ObligationStatus.Pending then
+            let site0 = phgObs.Site.[poi].Idx - 1
+            let obK0 = int phgObs.Kind.[poi]
+            if site0 >= 0 && site0 < ast.Owner.Length then
+                let oFiP = ast.Owner.[site0]
+                if oFiP >= 0 && oFiP < fnCap then
+                    fnPendTot.[oFiP] <- fnPendTot.[oFiP] + 1
+                    if obK0 >= 1 && obK0 <= DOSSIER_OB_KIND_COUNT then
+                        fnPendByKind.[oFiP * 15 + obK0] <- fnPendByKind.[oFiP * 15 + obK0] + 1
+                else
+                    pendUnattributed <- pendUnattributed + 1
+            else
+                pendUnattributed <- pendUnattributed + 1
+        poi <- poi + 1
     let externCnt = stats.[10] + stats.[11]
     let isEmergencyUnverified = sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <> 0
     let vCode = dossierAdmissionCode st.[(stSlotIdx StateSlot.ErrCnt)] phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] stats.[6] stats.[7] phgHdr.[(phgHdrSlot PhgHdrSlot.ObPending)] externCnt
@@ -468,7 +629,6 @@ let dossierEmitJson
     let bodyLimit = outBuf.Length - 896
     let nameLimit = bodyLimit - 1792
     let verLimit = bodyLimit - 1664
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let obTotByKind : int array = Array.zeroCreate 16
     let obPendByKind : int array = Array.zeroCreate 16
     dossierCountObligationsByKind phgHdr phgObs obTotByKind obPendByKind
@@ -498,6 +658,8 @@ let dossierEmitJson
     dossierEmitKindBreakdownJson outBuf pos obTotByKind
     fdEmitStr outBuf pos ",\"pendingByKind\":"
     dossierEmitKindBreakdownJson outBuf pos obPendByKind
+    fdEmitStr outBuf pos ",\"pendingUnattributed\":"
+    fdEmitInt outBuf pos pendUnattributed
     fdEmitStr outBuf pos ",\"contractsTotal\":"
     fdEmitInt outBuf pos stats.[4]
     fdEmitStr outBuf pos ",\"contractsProved\":"
@@ -568,8 +730,8 @@ let dossierEmitJson
         fdEmitInt outBuf pos stats.[29]
     fdEmitStr outBuf pos "},\"guarantees\":["
 
-    // Exact byte reservation for pre-emitted `extern_ffi` block + section separator overhead (`64` bytes).
-    let guarLimit = if bodyLimit - pos.[0] > exactExtLen + 64 then bodyLimit - exactExtLen - 64 else pos.[0]
+    // Exact byte reservation for pre-emitted `extern_ffi` block + section separator overhead (`96` bytes >= 70 bytes actual).
+    let guarLimit = if bodyLimit - pos.[0] > exactExtLen + 96 then bodyLimit - exactExtLen - 96 else pos.[0]
 
     // Guarantees (all proved contracts; transactional rollback on buffer limit with explicit accounting)
     let mutable gEm = 0
@@ -583,7 +745,7 @@ let dossierEmitJson
             let savedPos = pos.[0]
             if gEm > 0 then fdEmitByte outBuf pos 44
             let ownerDn = phgCts.Rows.Owner.[ci].Idx - 1
-            let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
+            let ownerFi = if ownerDn >= 0 && ownerDn < astCap then declToFn.[ownerDn] else -1
             let tierStr = if ds = (int ContractDischarge.Product) then "T4" elif ds = (int ContractDischarge.Kernel) then "T3" else "T2"
             fdEmitStr outBuf pos "{\"function\":\""
             dossierEmitFnName outBuf pos ownerFi src sym st
@@ -625,7 +787,7 @@ let dossierEmitJson
             let savedPos = pos.[0]
             if fEm > 0 then fdEmitByte outBuf pos 44
             let ownerDn = phgCts.Rows.Owner.[ci].Idx - 1
-            let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
+            let ownerFi = if ownerDn >= 0 && ownerDn < astCap then declToFn.[ownerDn] else -1
             fdEmitStr outBuf pos "{\"kind\":\"contract\",\"function\":\""
             dossierEmitFnName outBuf pos ownerFi src sym st
             fdEmitStr outBuf pos "\",\"clauseKind\":\""
@@ -646,6 +808,7 @@ let dossierEmitJson
     fdEmitStr outBuf pos "],\"checks\":["
     let mutable kEm = 0
     let mutable kOmit = 0
+    let conjCnts : int array = Array.zeroCreate 2
     ci <- 0
     while ci < ctCnt do
         let packed = phgCts.Rows.Packed.[ci]
@@ -655,12 +818,61 @@ let dossierEmitJson
             let savedPos = pos.[0]
             if kEm > 0 then fdEmitByte outBuf pos 44
             let ownerDn = phgCts.Rows.Owner.[ci].Idx - 1
-            let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
+            let ownerFi = if ownerDn >= 0 && ownerDn < astCap then declToFn.[ownerDn] else -1
             fdEmitStr outBuf pos "{\"function\":\""
             dossierEmitFnName outBuf pos ownerFi src sym st
             fdEmitStr outBuf pos "\",\"kind\":\""
             fdEmitStr outBuf pos (dossierContractKindStr ck)
             if dossierCommitEntry outBuf pos savedPos "\",\"status\":\"dynamic\"}" guarLimit then
+                kEm <- kEm + 1
+            else
+                kOmit <- kOmit + 1
+        elif ds = (int ContractDischarge.Proved) || ds = (int ContractDischarge.Kernel) || ds = (int ContractDischarge.Product) || ds = (int ContractDischarge.Vacuous) then
+            let savedPos = pos.[0]
+            if kEm > 0 then fdEmitByte outBuf pos 44
+            let ownerDn = phgCts.Rows.Owner.[ci].Idx - 1
+            let ownerFi = if ownerDn >= 0 && ownerDn < astCap then declToFn.[ownerDn] else -1
+            let ownerVac = ownerFi >= 0 && ownerFi < fnCap && fnHasVacuous.[ownerFi]
+            let isVacRow = ds = (int ContractDischarge.Vacuous) || ownerVac
+            let tierStr = if ds = (int ContractDischarge.Product) then "T4" elif ds = (int ContractDischarge.Kernel) then "T3" else "T2"
+            let siteId = if ci < phgCts.Rows.Clause.Length then phgCts.Rows.Clause.[ci].Idx else 0
+            let predSiteId = if ci < phgCts.Rows.Pred.Length then phgCts.Rows.Pred.[ci].Idx else 0
+            conjCnts.[0] <- 0
+            conjCnts.[1] <- 0
+            if predSiteId > 0 && predSiteId - 1 < ast.Kind.Length then
+                dossierInspectConjuncts (predSiteId - 1) src tok ast 0 conjCnts
+            let satHStr = if isVacRow then "UNSAT" else "SAT"
+            let unsatGoalStr =
+                if isVacRow then "VACUOUS"
+                elif ck = (int ContractKind.Require) then "PREMISE_ADMITTED"
+                else "UNSAT"
+            let conjSatStr =
+                if conjCnts.[0] <= 0 then "UNKNOWN"
+                elif conjCnts.[1] = conjCnts.[0] then "SAT"
+                else "TAUTOLOGICAL"
+            fdEmitStr outBuf pos "{\"function\":\""
+            dossierEmitFnName outBuf pos ownerFi src sym st
+            fdEmitStr outBuf pos "\",\"kind\":\""
+            fdEmitStr outBuf pos (dossierContractKindStr ck)
+            fdEmitStr outBuf pos "\",\"site\":"
+            fdEmitInt outBuf pos siteId
+            fdEmitStr outBuf pos ",\"predSite\":"
+            fdEmitInt outBuf pos predSiteId
+            fdEmitStr outBuf pos ",\"tier\":\""
+            fdEmitStr outBuf pos tierStr
+            fdEmitStr outBuf pos "\",\"status\":\""
+            fdEmitStr outBuf pos (if isVacRow then "vacuous" else "discharged")
+            fdEmitStr outBuf pos "\",\"satH\":\""
+            fdEmitStr outBuf pos satHStr
+            fdEmitStr outBuf pos "\",\"unsatHAndNotC\":\""
+            fdEmitStr outBuf pos unsatGoalStr
+            fdEmitStr outBuf pos "\",\"conjunctCount\":"
+            fdEmitInt outBuf pos conjCnts.[0]
+            fdEmitStr outBuf pos ",\"conjunctsNonTautological\":"
+            fdEmitInt outBuf pos conjCnts.[1]
+            fdEmitStr outBuf pos ",\"conjunctNotCSat\":\""
+            fdEmitStr outBuf pos conjSatStr
+            if dossierCommitEntry outBuf pos savedPos "\"}" guarLimit then
                 kEm <- kEm + 1
             else
                 kOmit <- kOmit + 1
@@ -704,11 +916,56 @@ let dossierEmitJson
                 oCondOmit <- oCondOmit + 1
         fi <- fi + 1
 
+    fdEmitStr outBuf pos "],\"pendingByOwner\":["
+    let mutable pboEm = 0
+    let mutable pboOmit = 0
+    let pfiLim = if fnCnt <= fnCap then fnCnt else fnCap
+    let mutable pfi = 0
+    while pfi < pfiLim do
+        invariant (0 <= pfi && pfi <= pfiLim)
+        decreases (pfiLim - pfi)
+        if fnPendTot.[pfi] > 0 then
+            let savedPos = pos.[0]
+            if pboEm > 0 then fdEmitByte outBuf pos 44
+            let pFlags = if pfi < sym.Core.Fn.Flags.Length then sym.Core.Fn.Flags.[pfi] else 0
+            let pVis =
+                if (pFlags &&& (int FnFlag.Lambda)) <> 0 then "lambda"
+                elif (pFlags &&& (int FnFlag.Hidden)) <> 0 then "private"
+                else "public"
+            fdEmitStr outBuf pos "{\"module\":\""
+            dossierEmitFnModuleName outBuf pos pfi pkgName src sym st
+            fdEmitStr outBuf pos "\",\"function\":\""
+            dossierEmitFnName outBuf pos pfi src sym st
+            fdEmitStr outBuf pos "\",\"visibility\":\""
+            fdEmitStr outBuf pos pVis
+            fdEmitStr outBuf pos "\",\"pendingTotal\":"
+            fdEmitInt outBuf pos fnPendTot.[pfi]
+            fdEmitStr outBuf pos ",\"pendingByKind\":{"
+            let mutable firstPk = true
+            let mutable pk = 1
+            while pk <= DOSSIER_OB_KIND_COUNT do
+                invariant (1 <= pk && pk <= DOSSIER_OB_KIND_COUNT + 1)
+                decreases (DOSSIER_OB_KIND_COUNT + 1 - pk)
+                let cntPk = fnPendByKind.[pfi * 15 + pk]
+                if cntPk > 0 then
+                    if not firstPk then fdEmitByte outBuf pos 44
+                    fdEmitByte outBuf pos 34
+                    fdEmitStr outBuf pos (dossierObligationKindName pk)
+                    fdEmitStr outBuf pos "\":"
+                    fdEmitInt outBuf pos cntPk
+                    firstPk <- false
+                pk <- pk + 1
+            if dossierCommitEntry outBuf pos savedPos "}}" bodyLimit then
+                pboEm <- pboEm + 1
+            else
+                pboOmit <- pboOmit + 1
+        pfi <- pfi + 1
+
     fdEmitStr outBuf pos "],\"layouts\":["
     let lOmitArr : int array = Array.zeroCreate 1
     dossierEmitLayoutsJsonBounded src sym st outBuf pos bodyLimit lOmitArr
     let lOmit = lOmitArr.[0]
-    let anyTrunc = metaTrunc || gOmit > 0 || fOmit > 0 || kOmit > 0 || oCondOmit > 0 || oExtOmit > 0 || lOmit > 0 || condCapOmit > 0
+    let anyTrunc = metaTrunc || gOmit > 0 || fOmit > 0 || kOmit > 0 || oCondOmit > 0 || oExtOmit > 0 || pboOmit > 0 || lOmit > 0 || condCapOmit > 0
     fdEmitStr outBuf pos "],\"truncation\":{\"truncated\":"
     fdEmitStr outBuf pos (if anyTrunc then "true" else "false")
     fdEmitStr outBuf pos ",\"metadataTruncated\":"
@@ -725,6 +982,8 @@ let dossierEmitJson
     fdEmitInt outBuf pos oExtEm
     fdEmitStr outBuf pos ",\"openExternOmitted\":"
     fdEmitInt outBuf pos oExtOmit
+    fdEmitStr outBuf pos ",\"pendingByOwnerOmitted\":"
+    fdEmitInt outBuf pos pboOmit
     fdEmitStr outBuf pos ",\"layoutsOmitted\":"
     fdEmitInt outBuf pos lOmit
     fdEmitStr outBuf pos ",\"condFnCapOmitted\":"

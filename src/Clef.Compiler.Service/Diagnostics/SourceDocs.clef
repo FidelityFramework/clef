@@ -1650,7 +1650,8 @@ let docEmitLspHover (resp: int array) (rpos: int array) (itemKind: int) (itemId:
         docEmitFormattedMarkdown resp rpos tbl
 
 /// Emit `clef.doc.v1` JSON document (`source-documentation.md §8`) and write lint count into `lintOut.[0]`.
-let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (showPending: bool) (lintOut: int array) (outBuf: int array) : int =
+/// When `includePrivate` is true, also projects private/hidden functions (and lambdas with pending obligations when `showPending` is true).
+let docEmitJsonEx (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (showPending: bool) (includePrivate: bool) (lintOut: int array) (outBuf: int array) : int =
     require (lintOut.Length >= 1)
     let pos : int array = Array.zeroCreate 1
     let entries = docEntrySoaCreate ()
@@ -1767,14 +1768,24 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
         let fo = fi
         let flags = sym.Core.Fn.Flags.[fo]
         let dn = sym.Core.Fn.DeclNode.[fo]
-        if (flags &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda))) = 0 && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
+        let isHidden = (flags &&& (int FnFlag.Hidden)) <> 0
+        let isLambda = (flags &&& (int FnFlag.Lambda)) <> 0
+        let includeItem =
+            if not isLambda && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
+                (not isHidden) || includePrivate
+            elif isLambda && includePrivate && showPending && fo * 3 + 1 < counts.Length && counts.[fo * 3 + 1] > 0 then
+                true
+            else false
+        if includeItem then
             let aRow = docFindAttrRow 1 fi sym
             let df = if aRow >= 0 then sym.Ext.DocAttr.DocFlags.[aRow] else 0
             let grpTok = if aRow >= 0 then sym.Ext.DocAttr.DocGroupTok.[aRow] else -1
             let lifeTok = if aRow >= 0 then sym.Ext.DocAttr.LifeMsgTok.[aRow] else -1
             let mustTok = if aRow >= 0 then sym.Ext.DocAttr.MustUseMsgTok.[aRow] else -1
             let visStr =
-                if (df &&& (int DocFlag.Unlisted)) <> 0 then "unlisted"
+                if isLambda then "lambda"
+                elif isHidden then "private"
+                elif (df &&& (int DocFlag.Unlisted)) <> 0 then "unlisted"
                 elif (df &&& (int DocFlag.Advanced)) <> 0 then "advanced"
                 else "public"
             let lifeStr =
@@ -1785,9 +1796,15 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             fdEmitStr outBuf pos "{\"address\":\"module:"
             bufEmitJsonEscStr outBuf pos pkgName
             fdEmitStr outBuf pos "/binding:"
-            bufEmitJsonEscSlice outBuf pos src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo]
+            if sym.Core.Fn.NameLen.[fo] > 0 then
+                bufEmitJsonEscSlice outBuf pos src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo]
+            else
+                fdEmitStr outBuf pos "<anon>"
             fdEmitStr outBuf pos "\",\"name\":\""
-            bufEmitJsonEscSlice outBuf pos src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo]
+            if sym.Core.Fn.NameLen.[fo] > 0 then
+                bufEmitJsonEscSlice outBuf pos src sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo]
+            else
+                fdEmitStr outBuf pos "<anon>"
             fdEmitStr outBuf pos "\",\"kind\":\"fn\",\"visibility\":\""
             fdEmitStr outBuf pos visStr
             fdEmitStr outBuf pos "\",\"docGroup\":"
@@ -1815,8 +1832,8 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             docEmitFnSignature sigBuf spos fi src tok ast ex sym
             fdEmitStr outBuf pos ",\"signature\":\""
             bufEmitJsonEscSlice outBuf pos sigBuf 0 spos.[0]
-            // Join parse-only `FileDocs` entry
-            let docHit = docFindEntryForDecl src sym.Core.Fn.NameOff.[fo] entries eCnt
+            // Join parse-only `FileDocs` entry (skip for synthetic lambdas)
+            let docHit = if isLambda then -1 else docFindEntryForDecl src sym.Core.Fn.NameOff.[fo] entries eCnt
             fdEmitStr outBuf pos "\",\"docs\":{"
             let erJ = entries.R
             if docHit >= 0 && docHit < erJ.TextOff.Length then
@@ -1981,6 +1998,10 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
     fdEmitStr outBuf pos "]}\n"
     lintOut.[0] <- diagCnt
     pos.[0]
+
+let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (showPending: bool) (lintOut: int array) (outBuf: int array) : int =
+    require (lintOut.Length >= 1)
+    docEmitJsonEx pkgName pkgVer src srcLen tok ast ex sym st phgHdr phgObs phgCts showPending false lintOut outBuf
 
 /// Emit token-minimal `llms.txt` Markdown API summary (`clef doc --llms`) omitting `@unlisted` items.
 let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgCts: PhgCtsSoA) (outBuf: int array) : int =
