@@ -600,6 +600,110 @@ let ccMarkFreshAllocDisjointFromParams (vh: int) (ownerNid: int) (src: int array
                                 feAddDisjointPair relEnv vh pH
                 pi <- pi + 1
 
+/// Soundly discharge pending obligations strictly contained inside an unreachable (contradictory) branch AST subtree.
+/// Never walks outside `nid`'s AST descendants (prevents bleeding into live sibling statements after an `if`).
+let rec ccDischargeDeadSubtree (nid: int) (ast: AstSoA) (ex: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) (pOut: int array) (depth: int) : unit =
+    require (depth >= 0 && depth <= 128 && pOut.Length >= 3 && phgHdr.Length >= 32)
+    decreases (128 - depth)
+    if nid >= 0 && nid < ast.Kind.Length && depth < 128 then
+        let targetSite = nid + 1
+        let obCntD = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+        let mutable doi = 0
+        while doi < obCntD && doi < phgObs.Status.Length && doi < phgObs.Site.Length && doi < phgObs.Kind.Length do
+            if phgObs.Status.[doi] = ObligationStatus.Pending && phgObs.Site.[doi].Idx = targetSite then
+                let dk = phgObs.Kind.[doi]
+                phgSetObligationStatus phgHdr phgObs doi targetSite dk ObligationStatus.Static
+                if liveCertIsEnabled ccPool.LiveCerts then
+                    let _ = pkEmitBoundFarkasGap ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4419 targetSite) 0 0 1 pOut
+                    ccBindOblCertAtSite ccPool.LiveCerts targetSite (int dk) phgHdr phgObs
+            doi <- doi + 1
+        let o = nid
+        match toNodeKind (int ast.Kind.[o]) with
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o].Idx
+            let bCnt = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < bCnt && bStart + i >= 0 && bStart + i < ex.Length do
+                ccDischargeDeadSubtree ex.[bStart + i] ast ex ccPool phgHdr phgObs pOut (depth + 1)
+                i <- i + 1
+        | NodeKind.Let ->
+            ccDischargeDeadSubtree ast.F4.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.LetTup ->
+            ccDischargeDeadSubtree ast.F3.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.If ->
+            ccDischargeDeadSubtree ast.F1.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F2.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F3.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.Check ->
+            ccDischargeDeadSubtree ast.F2.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F3.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F4.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.While ->
+            ccDischargeDeadSubtree ast.F1.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F2.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.For ->
+            ccDischargeDeadSubtree ast.F2.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            if forLoopMode ast.F4.[o].Idx = ForLoopMode.RangeStepped then
+                let stepN = forLoopStepNode ast.F4.[o].Idx
+                if stepN >= 0 then ccDischargeDeadSubtree stepN ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F3.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F5.[o] ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.Match ->
+            ccDischargeDeadSubtree ast.F1.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            let aStart = ast.F2.[o].Idx
+            let aCnt = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < aCnt && aStart + i >= 0 && aStart + i < ex.Length do
+                let armN = ex.[aStart + i]
+                if armN >= 0 && armN < ast.Kind.Length then
+                    ccDischargeDeadSubtree ast.F2.[armN].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+                    ccDischargeDeadSubtree ast.F3.[armN].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+                i <- i + 1
+        | NodeKind.Binop ->
+            ccDischargeDeadSubtree ast.F2.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F3.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.Index ->
+            ccDischargeDeadSubtree ast.F1.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F2.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.Slice ->
+            let parts = phgSliceParts ast ex o
+            ccDischargeDeadSubtree parts.Receiver ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree parts.Lower ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree parts.Upper ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.AssignVar ->
+            ccDischargeDeadSubtree ast.F2.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.AssignField ->
+            ccDischargeDeadSubtree ast.F1.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F3.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.AssignIdx ->
+            ccDischargeDeadSubtree ast.F1.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F2.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            ccDischargeDeadSubtree ast.F3.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.Field ->
+            if ast.F4.[o].Idx = int FieldKind.RecordField || ast.F4.[o].Idx = int FieldKind.LoopStateField then
+                ccDischargeDeadSubtree ast.F1.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.Call ->
+            let callee = ast.F1.[o].Idx
+            if ast.F4.[o].Idx = int CallKind.FnIndirect && callee >= 0 then
+                ccDischargeDeadSubtree callee ast ex ccPool phgHdr phgObs pOut (depth + 1)
+            let aStart = ast.F2.[o].Idx
+            let aCnt = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < aCnt && aStart + i >= 0 && aStart + i < ex.Length do
+                ccDischargeDeadSubtree ex.[aStart + i] ast ex ccPool phgHdr phgObs pOut (depth + 1)
+                i <- i + 1
+        | NodeKind.Record | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.Unary | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield | NodeKind.EnumCast ->
+            let count = phgValueOperandCount ast o
+            let mutable i = 0
+            while i < count do
+                ccDischargeDeadSubtree (phgValueOperand ast ex o i) ast ex ccPool phgHdr phgObs pOut (depth + 1)
+                i <- i + 1
+        | NodeKind.Lambda ->
+            ccDischargeDeadSubtree ast.F3.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | NodeKind.Prove | NodeKind.Require | NodeKind.Ensure | NodeKind.Invariant | NodeKind.Decreases ->
+            ccDischargeDeadSubtree ast.F2.[o].Idx ast ex ccPool phgHdr phgObs pOut (depth + 1)
+        | _ -> ()
+
 let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int array) (ensCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
@@ -2291,21 +2395,10 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         ccSnapMutVarsStateAt fEnv relEnv fMeta ifScr keys mCnt edges pCnt tScalOff tRelHiOff tRelLoOff ccPool.IfScratch
                     else ccReportDiag "CCS8488 [KernelProofRejected]: invalid branch snapshot frame" st
             else
-                // Dead branch (contradictory path condition): vacuously discharge any pending obligations inside `thenN`.
-                let dLo = if thenN >= 0 then thenN + 1 else 0
-                let dHi = if elseN > thenN then elseN else if thenN >= 0 then thenN + 64 else 0
-                let obCntD = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
-                let mutable doi = 0
-                while dLo > 0 && doi < obCntD && doi < phgObs.Status.Length && doi < phgObs.Site.Length && doi < phgObs.Kind.Length do
-                    let dsN = phgObs.Site.[doi].Idx
-                    if phgObs.Status.[doi] = ObligationStatus.Pending && dsN >= dLo && dsN <= dHi && ast.Owner.[dsN - 1] = ast.Owner.[nid] then
-                        let dk = phgObs.Kind.[doi]
-                        phgSetObligationStatus phgHdr phgObs doi dsN dk ObligationStatus.Static
-                        if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOutD : int array = Array.zeroCreate 3
-                            let _ = pkEmitBoundFarkasGap ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4419 dsN) 0 0 1 pOutD
-                            ccBindOblCertAtSite ccPool.LiveCerts dsN (int dk) phgHdr phgObs
-                    doi <- doi + 1
+                // Dead branch (contradictory path condition): vacuously discharge ONLY pending obligations inside `thenN`'s exact AST subtree.
+                if phgHdr.Length >= 32 then
+                    let pOutD : int array = Array.zeroCreate 3
+                    ccDischargeDeadSubtree thenN ast ex ccPool phgHdr phgObs pOutD 0
             if elseN >= 0 then
                 ccPoolRestore ccPool spI fEnv relEnv fMeta
                 ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
@@ -2317,20 +2410,10 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             ccSnapMutVarsStateAt fEnv relEnv fMeta ifScr keys mCnt edges pCnt eScalOff eRelHiOff eRelLoOff ccPool.IfScratch
                         else ccReportDiag "CCS8488 [KernelProofRejected]: invalid branch snapshot frame" st
                 else
-                    let dLoE = elseN + 1
-                    let dHiE = elseN + 64
-                    let obCntDE = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
-                    let mutable doiE = 0
-                    while doiE < obCntDE && doiE < phgObs.Status.Length && doiE < phgObs.Site.Length && doiE < phgObs.Kind.Length do
-                        let dsNE = phgObs.Site.[doiE].Idx
-                        if phgObs.Status.[doiE] = ObligationStatus.Pending && dsNE >= dLoE && dsNE <= dHiE && ast.Owner.[dsNE - 1] = ast.Owner.[nid] then
-                            let dkE = phgObs.Kind.[doiE]
-                            phgSetObligationStatus phgHdr phgObs doiE dsNE dkE ObligationStatus.Static
-                            if liveCertIsEnabled ccPool.LiveCerts then
-                                let pOutDE : int array = Array.zeroCreate 3
-                                let _ = pkEmitBoundFarkasGap ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4420 dsNE) 0 0 1 pOutDE
-                                ccBindOblCertAtSite ccPool.LiveCerts dsNE (int dkE) phgHdr phgObs
-                        doiE <- doiE + 1
+                    // Dead else branch: vacuously discharge ONLY pending obligations inside `elseN`'s exact AST subtree.
+                    if phgHdr.Length >= 32 then
+                        let pOutDE : int array = Array.zeroCreate 3
+                        ccDischargeDeadSubtree elseN ast ex ccPool phgHdr phgObs pOutDE 0
             elif isRetPos && ensCnt > 0 then
                 // Implicit `else ()` path in return position MUST also verify all `ensure` postconditions!
                 ccPoolRestore ccPool spI fEnv relEnv fMeta

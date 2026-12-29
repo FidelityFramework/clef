@@ -7399,7 +7399,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                         ast.F5.[o] <- 0
                         ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
                 else
-                    recordTypeDiag 0 1 (int DiagKind.BadPattern) sym st
+                    recordTypeDiagAux 0 1 (int DiagKind.BadPattern) 4040 sym st
                     ty <- (int PrimType.Unit)
             else
             let nStart = ast.F1.[o].Idx

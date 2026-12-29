@@ -2964,7 +2964,7 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                                 dupF <- true
                             j <- j + 1
                         if dupF then
-                            reportOblDiagAt "CLEF4047 [DuplicateRecordPatternField]: record field matched more than once in pattern" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.BadPattern) sym st
+                            reportOblDiagAt "CLEF4047 [DuplicateRecordPatternField]: record field matched more than once in pattern" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.RecFieldTwice) sym st
                         let fTy = sym.Core.RecFld.Ty.[rfStartP + fIdx]
                         checkPattern subP fTy src tok ast ex sym strBuf st
                     else
