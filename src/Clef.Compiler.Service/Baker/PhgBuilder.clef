@@ -3557,6 +3557,7 @@ let phgObsNodePure (o: int) (fi: int) (ast: AstSoA) (ex: int array) (sym: SymSto
             | CallKind.AtomicLoad | CallKind.AtomicStore | CallKind.AtomicFetchAdd | CallKind.AtomicExchange -> false
             | CallKind.AtomicFence | CallKind.AtomicLoadAt | CallKind.AtomicStoreAt | CallKind.AtomicFetchAddAt -> false
             | CallKind.AtomicExchangeAt | CallKind.AtomicCompareExchangeAt | CallKind.ArenaReset -> false
+            | CallKind.ArenaArray | CallKind.ArenaCreate | CallKind.ArenaFromArray -> false
             | CallKind.ArenaAlloc | CallKind.ArenaAllocFill | CallKind.ArenaAllocInit | CallKind.ArenaRemaining -> false
             | CallKind.ArenaAllocAligned | CallKind.ArenaTryAlloc | CallKind.ArenaTryAllocFill -> false
             | CallKind.ArenaTryAllocInit | CallKind.ArenaTryAllocAligned | CallKind.ArenaCreateWithFloor | CallKind.ArenaFloor -> false

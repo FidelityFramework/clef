@@ -1376,7 +1376,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let alreadyExists = feFind fEnv fMeta vh >= 0
                 if alreadyExists then feDropVar fEnv relEnv fMeta vh
                 feClearFreshArr fEnv vh
-                if isMut <> 0 then feAddMut fEnv fMeta vh ((ast.Aux.[o] &&& 1) <> 0)
+                if isMut <> 0 then feAddMut fEnv fMeta vh (((ast.Aux.[o] &&& 1) <> 0) || ast.Escapes.[o])
                 // A writable reference local (`let r = &x`, or any `byref`/`outref` value) has no tracked target. The `(vh, vh)`
                 // row (`feIsAnyTargetRef`) makes every drop of `vh` drop every fact: a write through it, loop havoc, or a
                 // call that may assign it. The summary scan marks the enclosing function as an unknown writer (bit 2).
@@ -2008,6 +2008,69 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     fQb.HiKind.[qiInit] <- 2
                                     fQb.HiVal.[qiInit] <- lh
                                     fQb.HiOff.[qiInit] <- -1
+                    elif fnArg >= 0 && ccCallHofArgsObsPure rhsN ast ex sym st then
+                        let mFi =
+                            if ast.Kind.[fnArg] = NodeKind.Var && ast.F4.[fnArg].Idx = int VarKind.FnRef then ast.F5.[fnArg]
+                            elif ast.Kind.[fnArg] = NodeKind.Field && ast.F4.[fnArg].Idx = int FieldKind.ModFnRef then ast.F5.[fnArg]
+                            elif ast.Kind.[fnArg] = NodeKind.Var && ast.F4.[fnArg].Idx = int VarKind.Local && ast.Aux.[fnArg] > 0 then ast.Aux.[fnArg] - 1
+                            else -1
+                        if mFi >= 0 && mFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[mFi] = 1 then
+                            let mBody0 = ccFnBodyNode mFi ast sym
+                            let mStart = _sFn.ParamStart.[mFi]
+                            if mBody0 >= 0 && mStart >= 0 && mStart < ex.Length then
+                                let ipn = ex.[mStart]
+                                let itok = ast.F1.[ipn].Idx
+                                let mBody = pkBodyExprNode mBody0 ast ex
+                                if itok >= 0 then
+                                    let ih = pkTokenKey src tok itok
+                                    let spInitM = ccPoolPush ccPool fEnv relEnv fMeta
+                                    if spInitM >= 0 then
+                                        feDropVar fEnv relEnv fMeta ih
+                                        feAddLo fEnv fMeta ih 0
+                                        if lB.[abSlot ArithBoundSlot.HasHi] <> 0 && pkMagnitudeWithin lB.[abSlot ArithBoundSlot.Hi] PK_SAFE_SUM then
+                                            feAddHi fEnv fMeta ih (lB.[abSlot ArithBoundSlot.Hi] - 1)
+                                        if lB.[abSlot ArithBoundSlot.BaseH] <> 0 && pkMagnitudeWithin lB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM then
+                                            feAddRelLe relEnv fMeta ih lB.[abSlot ArithBoundSlot.BaseH] (lB.[abSlot ArithBoundSlot.BaseOff] - 1)
+                                        let outIB : int array = Array.zeroCreate 8
+                                        let mReqs : int array = Array.zeroCreate (ccClauseSpace mBody0 ast)
+                                        let mEnss : int array = Array.zeroCreate (ccClauseSpace mBody0 ast)
+                                        let mCnts : int array = Array.zeroCreate 2
+                                        ccCollectFnClauses mBody0 ast ex mReqs mEnss mCnts
+                                        if mCnts.[ccntSlot ClauseCntSlot.Ens] > 0 then
+                                            let mutable eiI = 0
+                                            while eiI < mCnts.[ccntSlot ClauseCntSlot.Ens] do
+                                                let enI = mEnss.[eiI]
+                                                let rTokI = ast.F3.[enI].Idx
+                                                let pI = ast.F2.[enI].Idx
+                                                if rTokI >= 0 && pI >= 0 then
+                                                    let rH = pkTokenKey src tok rTokI
+                                                    feDropVar fEnv relEnv fMeta rH
+                                                    ccAssumePred pI true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                                                    let ri = feFind fEnv fMeta rH
+                                                    if ri >= 0 then
+                                                        if feHasLo fv ri <> 0 && (outIB.[abSlot ArithBoundSlot.HasLo] = 0 || fv.Lo.[ri] > outIB.[abSlot ArithBoundSlot.Lo]) then
+                                                            outIB.[abSlot ArithBoundSlot.HasLo] <- 1
+                                                            outIB.[abSlot ArithBoundSlot.Lo] <- fv.Lo.[ri]
+                                                        if feHasHi fv ri <> 0 && (outIB.[abSlot ArithBoundSlot.HasHi] = 0 || fv.Hi.[ri] < outIB.[abSlot ArithBoundSlot.Hi]) then
+                                                            outIB.[abSlot ArithBoundSlot.HasHi] <- 1
+                                                            outIB.[abSlot ArithBoundSlot.Hi] <- fv.Hi.[ri]
+                                                        if feNeq0 fv ri <> 0 then outIB.[abSlot ArithBoundSlot.Neq0] <- 1
+                                                eiI <- eiI + 1
+                                        if outIB.[abSlot ArithBoundSlot.HasLo] = 0 && outIB.[abSlot ArithBoundSlot.HasHi] = 0 && mBody >= 0 then
+                                            ccEvalArithJoined mBody src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool outIB 0
+                                        ccPoolPop ccPool spInitM fEnv relEnv fMeta
+                                        if outIB.[abSlot ArithBoundSlot.HasLo] <> 0 || outIB.[abSlot ArithBoundSlot.HasHi] <> 0 || outIB.[abSlot ArithBoundSlot.Neq0] <> 0 then
+                                            let qiI = fMeta.[fmSlot FMetaSlot.QFactCnt]
+                                            feAddQFact fEnv relEnv fMeta QFactKind.MapBounds ih vh (-1) (-1) (-1) emptyP emptyA 0
+                                            if qiI < fMeta.[fmSlot FMetaSlot.QFactCnt] && qiI < feTblCap fEnv.QBndTbl then
+                                                fQb.LoKind.[qiI] <- outIB.[abSlot ArithBoundSlot.HasLo]
+                                                fQb.LoVal.[qiI] <- outIB.[abSlot ArithBoundSlot.Lo]
+                                                fQb.LoOff.[qiI] <- 0
+                                                fQb.HiKind.[qiI] <- outIB.[abSlot ArithBoundSlot.HasHi]
+                                                fQb.HiVal.[qiI] <- outIB.[abSlot ArithBoundSlot.Hi]
+                                                fQb.HiOff.[qiI] <- 0
+                                                fQb.Arr2H.[qiI] <- 0
+                                                fQb.Flags.[qiI] <- outIB.[abSlot ArithBoundSlot.Neq0]
                 elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && (ast.F4.[rhsN].Idx = (int CallKind.ArrFilter) || ast.F4.[rhsN].Idx = (int CallKind.ListFilter)) && ast.F3.[rhsN].Idx >= 2 then
                     let pArg = ex.[ast.F2.[rhsN].Idx]
                     let xsArg = ex.[ast.F2.[rhsN].Idx + 1]
@@ -2051,20 +2114,22 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let xh = pkTokenKey src tok xtok
                             feAddQFact fEnv relEnv fMeta QFactKind.Coll xh vh (-1) (-1) pBody emptyP emptyA 0
                     elif pArg >= 0 && ccCallHofArgsObsPure rhsN ast ex sym st then
-                        let pFi =
-                            if ast.Kind.[pArg] = NodeKind.Var && ast.F4.[pArg].Idx = int VarKind.FnRef then ast.F5.[pArg]
-                            elif ast.Kind.[pArg] = NodeKind.Field && ast.F4.[pArg].Idx = int FieldKind.ModFnRef then ast.F5.[pArg]
-                            elif ast.Kind.[pArg] = NodeKind.Var && ast.F4.[pArg].Idx = int VarKind.Local && ast.Aux.[pArg] > 0 then ast.Aux.[pArg] - 1
-                            else -1
-                        if pFi >= 0 && pFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[pFi] = 1 then
-                            let pBody0 = ccFnBodyNode pFi ast sym
-                            let pBody = if pBody0 >= 0 then pkBodyExprNode pBody0 ast ex else -1
-                            let pStartF = _sFn.ParamStart.[pFi]
-                            if pBody >= 0 && pStartF >= 0 && pStartF < ex.Length then
-                                let xtok = ast.F1.[ex.[pStartF]].Idx
-                                if xtok >= 0 then
-                                    let xh = pkTokenKey src tok xtok
-                                    feAddQFact fEnv relEnv fMeta QFactKind.Coll xh vh (-1) (-1) pBody emptyP emptyA 0
+                        let pTokOut : int array = Array.create 1 (-1)
+                        let pBodyOut : int array = Array.create 1 (-1)
+                        let pNegOut : int array = Array.zeroCreate 1
+                        if ccResolveUnaryPredSpec pArg src tok ast ex sym st pTokOut pBodyOut pNegOut then
+                            let qPredF =
+                                if pNegOut.[0] = 0 then pBodyOut.[0]
+                                else
+                                    let negF = astAllocWorkRow ast st (int NodeKind.Unary) (int TokenKind.Not) pBodyOut.[0] 0 0 0
+                                    if negF >= 0 then
+                                        ast.Ty.[negF] <- nodeIndex (int PrimType.Bool)
+                                        ast.Pure.[negF] <- true
+                                        ast.StorageEffects.[negF] <- 0
+                                    negF
+                            if qPredF >= 0 then
+                                let xh = pkTokenKey src tok pTokOut.[0]
+                                feAddQFact fEnv relEnv fMeta QFactKind.Coll xh vh (-1) (-1) qPredF emptyP emptyA 0
                 elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && (ast.F4.[rhsN].Idx = (int CallKind.ArrMap) || ast.F4.[rhsN].Idx = (int CallKind.ListMap)) && ast.F3.[rhsN].Idx >= 2 then
                     let fArg = ex.[ast.F2.[rhsN].Idx]
                     let xsArg = ex.[ast.F2.[rhsN].Idx + 1]
@@ -3962,9 +4027,18 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let calleeK = (int ast.Kind.[calleeN])
                 if calleeK <> (int NodeKind.Var) && calleeK <> (int NodeKind.Field) then
                     ccCheckExpr calleeN ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
+            let isSeqCollHof =
+                ck = (int CallKind.User) && aCnt = 2 &&
+                ast.F5.[o] >= 0 && ast.F5.[o] < _sFn.Flags.Length &&
+                hasFnFlag _sFn.Flags.[ast.F5.[o]] FnFlag.CoreIntrinsic &&
+                aStart >= 0 && aStart + 1 < ex.Length &&
+                ex.[aStart] >= 0 && ex.[aStart] < ast.Ty.Length &&
+                ast.Ty.[ex.[aStart]].Idx >= int TypeRange.FnBase && ast.Ty.[ex.[aStart]].Idx < int TypeRange.TvarBase &&
+                ex.[aStart + 1] >= 0 && ex.[aStart + 1] < ast.Ty.Length &&
+                tcSeqElemTy ast.Ty.[ex.[aStart + 1]].Idx src sym <> int PrimType.Unknown
             let skipArgIdx =
                 if ck = (int CallKind.ArrInit) then 1
-                elif ck = (int CallKind.ArrFilter) || ck = (int CallKind.ArrMap) || ck = (int CallKind.ArrExists) || ck = (int CallKind.ListFilter) || ck = (int CallKind.ListMap) || ck = (int CallKind.ListExists) then 0
+                elif ck = (int CallKind.ArrFilter) || ck = (int CallKind.ArrMap) || ck = (int CallKind.ArrExists) || ck = (int CallKind.ListFilter) || ck = (int CallKind.ListMap) || ck = (int CallKind.ListExists) || isSeqCollHof then 0
                 elif ck = (int CallKind.ProofEqualsPointwise) then 1
                 else -1
             let isGhostQuote = ck = (int CallKind.TraceOf) || ck = (int CallKind.DistOf)
@@ -4374,8 +4448,55 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ccCheckExpr lBody (fArg + 1) false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                     ccPoolPop ccPool spInit fEnv relEnv fMeta
                 else
-                    ccCheckExpr fArg ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
-            elif (ck = (int CallKind.ArrFilter) || ck = (int CallKind.ArrMap) || ck = (int CallKind.ArrExists) || ck = (int CallKind.ListFilter) || ck = (int CallKind.ListMap) || ck = (int CallKind.ListExists)) && aCnt >= 2 then
+                    // Element-`require` discharge once under `0 <= i < n` for `Array.init n f`!
+                    let gFi =
+                        if fArg >= 0 && ast.Kind.[fArg] = NodeKind.Var && ast.F4.[fArg].Idx = int VarKind.FnRef then ast.F5.[fArg]
+                        elif fArg >= 0 && ast.Kind.[fArg] = NodeKind.Field && ast.F4.[fArg].Idx = int FieldKind.ModFnRef then ast.F5.[fArg]
+                        elif fArg >= 0 && ast.Kind.[fArg] = NodeKind.Var && ast.F4.[fArg].Idx = int VarKind.Local && ast.Aux.[fArg] > 0 then ast.Aux.[fArg] - 1
+                        else -1
+                    if gFi >= 0 && gFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[gFi] = 1 then
+                        let gBody = ccFnBodyNode gFi ast sym
+                        let gPStart = _sFn.ParamStart.[gFi]
+                        if gBody >= 0 && gPStart >= 0 && gPStart < ex.Length then
+                            let gReqs : int array = Array.zeroCreate (ccClauseSpace gBody ast)
+                            let gEnss : int array = Array.zeroCreate (ccClauseSpace gBody ast)
+                            let gCnts : int array = Array.zeroCreate 2
+                            ccCollectFnClauses gBody ast ex gReqs gEnss gCnts
+                            let gReqCnt = gCnts.[ccntSlot ClauseCntSlot.Req]
+                            if gReqCnt > 0 then
+                                let gP0 = ex.[gPStart]
+                                let gTok = ast.F1.[gP0].Idx
+                                if gTok >= 0 then
+                                    let gh = pkTokenKey src tok gTok
+                                    let spInitR = ccPoolPush ccPool fEnv relEnv fMeta
+                                    if spInitR >= 0 then
+                                        feDropVar fEnv relEnv fMeta gh
+                                        feAddLo fEnv fMeta gh 0
+                                        let nB : int array = Array.zeroCreate 8
+                                        ccEvalArith nArg src tok ast fEnv fMeta emptyP emptyA 0 nB 0
+                                        if nB.[abSlot ArithBoundSlot.HasHi] <> 0 && pkMagnitudeWithin nB.[abSlot ArithBoundSlot.Hi] PK_SAFE_SUM then
+                                            feAddHi fEnv fMeta gh (nB.[abSlot ArithBoundSlot.Hi] - 1)
+                                        if nB.[abSlot ArithBoundSlot.BaseH] <> 0 && pkMagnitudeWithin nB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM then
+                                            feAddRelLe relEnv fMeta gh nB.[abSlot ArithBoundSlot.BaseH] (nB.[abSlot ArithBoundSlot.BaseOff] - 1)
+                                        let mutable ri = 0
+                                        while ri < gReqCnt do
+                                            let reqN = gReqs.[ri]
+                                            let reqPred = ast.F2.[reqN].Idx
+                                            let outc = ccEvalPred reqPred src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                                            if outc = int ProofOutcome.Proved then
+                                                let ct = phgAddContract ast phgHdr phgCts ownerNid (o + 1) (reqPred + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
+                                                if ct >= 0 then ccBindLiveCertToCt ccPool.LiveCerts ct (o + 1) ownerNid (int ContractKind.Require) (reqPred + 1)
+                                            elif outc = int ProofOutcome.Refuted then
+                                                let _ = phgAddContract ast phgHdr phgCts ownerNid (o + 1) (reqPred + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Refuted) 0 (-1)
+                                                ccReportDiagAt "CCS8481 [PreconditionRefuted]: element function precondition refuted at Array.init" tok ast o (int DiagKind.ProofRefuted) sym st
+                                            else
+                                                let _ = phgAddContract ast phgHdr phgCts ownerNid (o + 1) (reqPred + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Unsettled) 0 (-1)
+                                                ccReportDiagAt "CCS8483 [PreconditionUnsettled]: element function precondition unsettled at Array.init" tok ast o (int DiagKind.ProofUnsettled) sym st
+                                            ri <- ri + 1
+                                        ccPoolPop ccPool spInitR fEnv relEnv fMeta
+                    else
+                        ccCheckExpr fArg ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
+            elif (ck = (int CallKind.ArrFilter) || ck = (int CallKind.ArrMap) || ck = (int CallKind.ArrExists) || ck = (int CallKind.ListFilter) || ck = (int CallKind.ListMap) || ck = (int CallKind.ListExists) || isSeqCollHof) && aCnt >= 2 then
                 let fnArg = ex.[aStart]
                 let xsArg = ex.[aStart + 1]
                 ccHavocCallback fnArg src tok ast ex sym fEnv relEnv fMeta ccPool
@@ -4425,15 +4546,16 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                             let reqN = gReqs.[ri]
                                             let reqPred = ast.F2.[reqN].Idx
                                             let outc = ccEvalPred reqPred src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                                            let elemSite = if isSeqCollHof then fnArg else o
                                             if outc = int ProofOutcome.Proved then
-                                                let ct = phgAddContract ast phgHdr phgCts ownerNid (o + 1) (reqPred + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
-                                                if ct >= 0 then ccBindLiveCertToCt ccPool.LiveCerts ct (o + 1) ownerNid (int ContractKind.Require) (reqPred + 1)
+                                                let ct = phgAddContract ast phgHdr phgCts ownerNid (elemSite + 1) (reqPred + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
+                                                if ct >= 0 then ccBindLiveCertToCt ccPool.LiveCerts ct (elemSite + 1) ownerNid (int ContractKind.Require) (reqPred + 1)
                                             elif outc = int ProofOutcome.Refuted then
-                                                let _ = phgAddContract ast phgHdr phgCts ownerNid (o + 1) (reqPred + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Refuted) 0 (-1)
-                                                ccReportDiagAt "CCS8481 [PreconditionRefuted]: element function precondition refuted at collection combinator" tok ast o (int DiagKind.ProofRefuted) sym st
+                                                let _ = phgAddContract ast phgHdr phgCts ownerNid (elemSite + 1) (reqPred + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Refuted) 0 (-1)
+                                                ccReportDiagAt "CCS8481 [PreconditionRefuted]: element function precondition refuted at collection combinator" tok ast elemSite (int DiagKind.ProofRefuted) sym st
                                             else
-                                                let _ = phgAddContract ast phgHdr phgCts ownerNid (o + 1) (reqPred + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Unsettled) 0 (-1)
-                                                ccReportDiagAt "CCS8483 [PreconditionUnsettled]: element function precondition unsettled at collection combinator" tok ast o (int DiagKind.ProofUnsettled) sym st
+                                                let _ = phgAddContract ast phgHdr phgCts ownerNid (elemSite + 1) (reqPred + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Unsettled) 0 (-1)
+                                                ccReportDiagAt "CCS8483 [PreconditionUnsettled]: element function precondition unsettled at collection combinator" tok ast elemSite (int DiagKind.ProofUnsettled) sym st
                                             ri <- ri + 1
                                         ccPoolPop ccPool spColl fEnv relEnv fMeta
                     else
@@ -5376,10 +5498,15 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         else
                             let _ = phgAddContract ast phgHdr phgCts ownerNid (nid + 1) (reqF + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Unsettled) 0 (-1)
                             ccReportDiagAt "CCS8483 [PreconditionUnsettled]: refined HOF call precondition could not be discharged statically" tok ast nid (int DiagKind.ProofUnsettled) sym st
-                // Opaque first-class closure call: soundly havoc all active mutable locals, record fields, and array/qFacts!
-                // Parametric HOF predicate parameter calls (`pred a.[cur]`, `pred h`) inside functions with parametric contracts
-                // are verified under the assumption that `pred` is observationally pure (enforced at every call site).
-                if not (ccIsParametricPredCall o ast ex) then
+                // Opaque first-class closure call: soundly havoc all mutable fields, escaping/captured mutables,
+                // indexed entries, and non-parametric QFacts. For 1-arg parametric predicate parameter calls
+                // (`pred a.[cur]`), non-escaping stack-local mutables (unreachable by `pred`) and opaque
+                // parametric `pred` QFacts (gated on `ccCallHofArgsObsPure` at every call site) are preserved.
+                if ccIsParametricPredCall o ast ex then
+                    feDropCapturedMut fEnv relEnv fMeta
+                    feDropAllFlds fEnv relEnv fMeta
+                    feDropNonParametricQFacts relEnv fMeta ast ex
+                else
                     feDropAllMut fEnv relEnv fMeta
                     feDropAllFlds fEnv relEnv fMeta
                     feInvalidateAllQFacts relEnv fMeta
