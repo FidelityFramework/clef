@@ -1686,7 +1686,10 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
     let modFEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let modRelEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
     let modFMeta : int array = Array.zeroCreate FMETA_LEN
-    let ccPool = ccPoolStoreCreate ()
+    let astCntInit = st.[stSlotIdx StateSlot.AstCnt]
+    let ccObsInit = if astCntInit >= 32768 then astCntInit / 8 else 4096
+    let ccCtInit = if astCntInit >= 32768 then astCntInit / 16 else 2048
+    let ccPool = ccPoolStoreCreateSized ccObsInit ccCtInit ccObsInit
     let reqList : int array = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.AstCnt] + 1))
     let ensList : int array = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.AstCnt] + 1))
     let cCnts : int array = Array.zeroCreate 2
@@ -1733,8 +1736,8 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
         let fo = fi
         let flags = _sFn.Flags.[fo]
         let dn = _sFn.DeclNode.[fo]
-        // Check all non-extern, non-lambda, non-template functions AND `prove` lemmas (generic `prove` templates are checked via parametric witness specialization!)
-        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 then
+        // Check all non-extern, non-core-intrinsic, non-lambda, non-template functions AND `prove` lemmas (generic `prove` templates are checked via parametric witness specialization!)
+        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.CoreIntrinsic) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 then
             let bodyN = ast.F5.[dn]
             let isErasedTop = (int ast.Kind.[dn]) = (int NodeKind.DeclProve) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet) || (int ast.Kind.[dn]) = (int NodeKind.DeclProveLet)
             let fnNeedsEg = isErasedTop || ccExprHasContractNode bodyN ast ex 0 || (hasAnyTypeInv && ccFnNeedsInvEg fo bodyN ast ex sym)

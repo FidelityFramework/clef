@@ -1290,7 +1290,8 @@ let fkRunWholeKernelWithSiteFilterPreMono
     let totalFormRows = if fCnt <= 1 then 0 else fCnt - 1
     let formWidthCert : NodeIndex array = Array.create (if fCnt > 0 then fCnt else 1) (nodeIndex (-1))
     let formCheckCert : NodeIndex array = Array.create (if fCnt > 0 then fCnt else 1) (nodeIndex (-1))
-    let formLedger = liveCertLedgerCreate 64 64
+    let estFormCerts = if fCnt > 1024 then fCnt / 10 else 256
+    let formLedger = liveCertLedgerCreateSized 64 64 estFormCerts
     formLedger.Enabled.[0] <- 1
     let premOut : int array = Array.zeroCreate 3
     let formPremsBuf = fkIntBufCreate 32
@@ -1525,11 +1526,12 @@ let fkRunWholeKernelWithSiteFilterPreMono
                     decreases (mCnt - mi)
                     let origR = chunkEm.OriginFormRow.[mi].Idx
                     let mutable pVal = chunkMono.Purity.[mi].Val
-                    // Cross-chunk bottom-up purity propagation: check any Form kid `kn < origR` (including earlier chunks!)
-                    if pVal <> MPURITY_IMPURE && origR >= 1 && origR < fCnt && chunkEm.Kind.[mi].Val <> EKIND_LAM then
+                    let isCl = chunkMono.ClauseFlag.[mi].Val <> 0
+                    // Cross-chunk bottom-up purity propagation: check any Form kid `kn < origR` (including earlier chunks!).
+                    // Inside a contract clause (`isCl`), also propagate impurity out of `EKIND_LAM` callbacks (e.g. impure HOF lambdas).
+                    if pVal <> MPURITY_IMPURE && origR >= 1 && origR < fCnt && (chunkEm.Kind.[mi].Val <> EKIND_LAM || isCl) then
                         let kfs = cr.First.[origR].Idx
                         let kkc = cr.Count.[origR].Idx
-                        let isCl = chunkMono.ClauseFlag.[mi].Val <> 0
                         if kkc > 0 && kfs >= 0 && kfs + kkc <= kd.Node.Length then
                             let mutable ki = 0
                             while ki < kkc && pVal <> MPURITY_IMPURE do
@@ -1542,7 +1544,7 @@ let fkRunWholeKernelWithSiteFilterPreMono
                                 ki <- ki + 1
                     if origR >= 1 && origR < formPurity.Length then
                         formPurity.[origR] <- byteTag pVal
-                    if chunkMono.ClauseFlag.[mi].Val <> 0 && pVal = MPURITY_IMPURE then
+                    if isCl && pVal = MPURITY_IMPURE then
                         impureClauses <- impureClauses + 1
                     mi <- mi + 1
             lastEm <- chunkEm

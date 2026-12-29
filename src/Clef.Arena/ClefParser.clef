@@ -6031,6 +6031,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                             ||| opDefFlags
                             ||| (if pCnt = 0 && isDirectEagerExpr bodyNode ast ex 0 then (int FnFlag.Eager) else 0)
                             ||| (if mutTok >= 0 then int FnFlag.ModuleMutable else 0)
+                            ||| (if isCoreIntrinsic <> 0 then (int FnFlag.CoreIntrinsic) else 0)
                             ||| letAccFlag
                         let d = allocAst ast st (int NodeKind.DeclFn) nameTok pStart pCnt retTyNode bodyNode
                         ast.Ty.[d] <- nodeIndex (if jsMetaTok >= 0 then jsMetaTok + 1 else 0)

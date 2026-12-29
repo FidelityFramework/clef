@@ -137,6 +137,7 @@ module Seq =
 
     let __ofSeq<'T> (s: Seq<'T>) : Seq<'T> = s
 
+    [<ClefIntrinsic("Seq.map")>]
     let map<'T, 'U> (mapping: 'T -> 'U) (source: Seq<'T>) : Seq<'U> =
         { Iter = fun () ->
             let it = source.Iter ()
@@ -145,7 +146,9 @@ module Seq =
                 | Some x -> Some (mapping x)
                 | None -> None }
 
+    [<ClefIntrinsic("Seq.filter")>]
     let filter<'T> (predicate: 'T -> bool) (source: Seq<'T>) : Seq<'T> =
+        ensure (fun res -> for x in res -> predicate x)
         { Iter = fun () ->
             let it = source.Iter ()
             fun () ->
@@ -246,7 +249,9 @@ module Seq =
             | Some x -> action x
             | None -> go <- false
 
+    [<ClefIntrinsic("Seq.exists")>]
     let exists<'T> (predicate: 'T -> bool) (source: Seq<'T>) : bool =
+        ensure (fun r -> r = not (for x in source -> not (predicate x)))
         let it = source.Iter ()
         let mutable found = false
         let mutable go = true
@@ -259,7 +264,9 @@ module Seq =
             | None -> go <- false
         found
 
+    [<ClefIntrinsic("Seq.forall")>]
     let forall<'T> (predicate: 'T -> bool) (source: Seq<'T>) : bool =
+        ensure (fun r -> r = (for x in source -> predicate x))
         let it = source.Iter ()
         let mutable allOk = true
         let mutable go = true
@@ -420,6 +427,8 @@ module List =
         rev revAll
 
     let rec forall<'T> (predicate: 'T -> bool) (xs: list<'T>) : bool =
+        decreases xs
+        ensure (fun r -> r = (for x in xs -> predicate x))
         match xs with
         | Empty -> true
         | h :: t -> if predicate h then forall predicate t else false
@@ -603,11 +612,12 @@ module Array =
             i <- cur + 1
 
     let forall<'T> (predicate: 'T -> bool) (arr: 'T array) : bool =
+        ensure (fun r -> r = (for k in 0 .. arr.Length - 1 -> predicate arr.[k]))
         let n = arr.Length
         let mutable ok = true
         let mutable i = 0
         while i < n && ok do
-            invariant (0 <= i && i <= n)
+            invariant (0 <= i && i <= n && (ok = (for k in 0 .. i - 1 -> predicate arr.[k])))
             decreases (n - i)
             let cur = i
             if not (predicate arr.[cur]) then ok <- false
@@ -744,6 +754,7 @@ module Array =
 
     let toList<'T> (arr: 'T array) : list<'T> = List.of arr
 
+    [<ClefIntrinsic("Array.toSeq")>]
     let toSeq<'T> (arr: 'T array) : Seq<'T> = Seq.__ofArray arr
 
     let ofList<'T> (xs: list<'T>) : 'T array = Seq.toArray (Seq.__ofList xs)
@@ -847,11 +858,12 @@ module View =
             i <- cur + 1
 
     let exists<'T> (predicate: 'T -> bool) (v: ReadOnlyView<'T>) : bool =
+        ensure (fun r -> r = not (for k in 0 .. v.Length - 1 -> not (predicate v.[k])))
         let n = v.Length
         let mutable hit = false
         let mutable i = 0
         while i < n && not hit do
-            invariant (0 <= i && i <= n)
+            invariant (0 <= i && i <= n && (hit = not (for k in 0 .. i - 1 -> not (predicate v.[k]))))
             decreases (n - i)
             let cur = i
             if predicate v.[cur] then hit <- true
@@ -859,16 +871,26 @@ module View =
         hit
 
     let forall<'T> (predicate: 'T -> bool) (v: ReadOnlyView<'T>) : bool =
+        ensure (fun r -> r = (for k in 0 .. v.Length - 1 -> predicate v.[k]))
         let n = v.Length
         let mutable ok = true
         let mutable i = 0
         while i < n && ok do
-            invariant (0 <= i && i <= n)
+            invariant (0 <= i && i <= n && (ok = (for k in 0 .. i - 1 -> predicate v.[k])))
             decreases (n - i)
             let cur = i
             if not (predicate v.[cur]) then ok <- false
             i <- cur + 1
         ok
+
+module ReadOnlyView =
+    let exists<'T> (predicate: 'T -> bool) (v: ReadOnlyView<'T>) : bool =
+        ensure (fun r -> r = not (for k in 0 .. v.Length - 1 -> not (predicate v.[k])))
+        View.exists predicate v
+
+    let forall<'T> (predicate: 'T -> bool) (v: ReadOnlyView<'T>) : bool =
+        ensure (fun r -> r = (for k in 0 .. v.Length - 1 -> predicate v.[k]))
+        View.forall predicate v
 
 /// Persistent immutable AVL Map (`Set 0205`, `Set 0237`).
 /// @spec-rule: rule.map.supplied@0205, rule.map-and-set.sentinel-zero@0205, rule.map.find.partial@0205, rule.map.find.required@0205, rule.collections.additional-ops-supplied@0237

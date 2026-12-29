@@ -1198,9 +1198,9 @@ let ccIsActiveEnclosingOrMutual (dn: int) (fi: int) (ccPool: CcPoolStore) (sym: 
         i <- i + 1
     hit
 
-/// Instantiate all active collection `qFacts` (`qKind = 1` predicate and `qKind = 4` map bounds) on `xsH` onto symbolic binder `(varNode, vh)`.
-let ccInstantiateCollQFacts (xsH: int) (varNode: int) (vh: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+/// Instantiate all active collection `qFacts` (`Coll`, `Range`, `ArrayInit`, `Map`) on `xsH` onto symbolic binder `(varNode, vh)`.
+let ccInstantiateCollQFacts (xsH: int) (varNode: int) (vh: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let fQb = fEnv.QBnd
     if xsH <> 0 && vh <> 0 && fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 then
         let qCnt = fMeta.[fmSlot FMetaSlot.QFactCnt]
@@ -1230,6 +1230,12 @@ let ccInstantiateCollQFacts (xsH: int) (varNode: int) (vh: int) (src: int array)
                         ccAssumePred qPred true src tok ast ex sym st fEnv relEnv fMeta qSubP qSubA (qSc + 1) 0
                         fMeta.[fmSlot FMetaSlot.QFactCnt] <- qCnt
                         fMeta.[fmSlot FMetaSlot.ArrBitMask] <- qMask
+                elif qk = int QFactKind.Range then
+                    let _ = ccProjectRangeElement qi xsH vh src tok ast fEnv relEnv fMeta
+                    ()
+                elif qk = int QFactKind.ArrayInit then
+                    let _ = ccProjectArrayInitElement qi xsH vh src tok ast fEnv relEnv fMeta ccPool
+                    ()
                 elif qk = 4 then
                     if fQb.LoKind.[qi] <> 0 then feAddLo fEnv fMeta vh fQb.LoVal.[qi]
                     if fQb.HiKind.[qi] <> 0 then feAddHi fEnv fMeta vh fQb.HiVal.[qi]
@@ -1906,14 +1912,26 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
                                 csc <- csc + 1
                             cpi <- cpi + 1
                         let resultRef = ccProofReference en rTok NodeKind.Var ast sym st
-                        if resultRef >= 0 && retNid >= 0 then ast.Ty.[resultRef] <- ast.Ty.[retNid]
+                        if resultRef >= 0 && retNid >= 0 then
+                            ast.Ty.[resultRef] <- ast.Ty.[retNid]
+                            ast.F4.[resultRef] <- nodeIndex (int VarKind.Local)
+                            ast.Definition.[resultRef] <- nodeIndex (en + 1)
                         let mutable cei = 0
                         while cei < cCnts.[ccntSlot ClauseCntSlot.Ens] do
                             let cen = cEnss.[cei]
                             let crTok = ast.F3.[cen].Idx
                             let cPred = ast.F2.[cen].Idx
                             if csc >= 0 && csc <= cpCnt && phgReturnUnrefuted ast phgHdr phgCts (_sFn.DeclNode.[cfi] + 1) cen retNid then
-                                if crTok >= 0 then
+                                if ccPredHasForallOrHof cPred ast ex 0 then
+                                    if ccCallHofArgsObsPure retNid ast ex sym st then
+                                        if crTok >= 0 then
+                                            cSubP.[csc] <- pkTokenKey src tok crTok
+                                            cSubA.[csc] <- resultRef
+                                        let totCsc = if crTok >= 0 then csc + 1 else csc
+                                        let instCP = ccCloneExprBetaSub cPred src tok ast ex sym st cSubP cSubA totCsc fMeta 0 0
+                                        if instCP >= 0 then
+                                            ccAssumePred instCP true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                                elif crTok >= 0 then
                                     cSubP.[csc] <- pkTokenKey src tok crTok
                                     cSubA.[csc] <- resultRef
                                     ccAssumePred cPred true src tok ast ex sym st fEnv relEnv fMeta cSubP cSubA (csc + 1) 0
@@ -1923,6 +1941,73 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
                         let retryOut = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA 0 0
                         ccPoolPop ccPool spE fEnv relEnv fMeta
                         if retryOut <> (int ProofOutcome.Unsettled) then outc <- retryOut
+        // Direct-return array/list combinator (`Array.map` / `Array.copy` / `Array.filter` / `List.filter` / `Array.init`): bind `r.Length` & element qFacts!
+        if outc = (int ProofOutcome.Unsettled) && rTok >= 0 && retNid >= 0 && (int ast.Kind.[retNid]) = (int NodeKind.Call) then
+            let rck = ast.F4.[retNid].Idx
+            let raS = ast.F2.[retNid].Idx
+            let raC = ast.F3.[retNid].Idx
+            if (rck = int CallKind.ArrMap && raC >= 2) || (rck = int CallKind.ArrCopy && raC >= 1) ||
+               ((rck = int CallKind.ArrFilter || rck = int CallKind.ListFilter) && raC >= 2) || (rck = int CallKind.ArrInit && raC >= 2) then
+                let spA = ccPoolPush ccPool fEnv relEnv fMeta
+                if spA >= 0 then
+                    let rHash = pkTokenKey src tok rTok
+                    feDropVar fEnv relEnv fMeta rHash
+                    let rLenH = pkProjection ast.Values rHash ".Length"
+                    feAddLo fEnv fMeta rLenH 0
+                    if rck = int CallKind.ArrMap || rck = int CallKind.ArrCopy || rck = int CallKind.ArrFilter || rck = int CallKind.ListFilter then
+                        let srcIdx = if rck = int CallKind.ArrCopy then raS else raS + 1
+                        if rck <> int CallKind.ListFilter && srcIdx >= 0 && srcIdx < ex.Length then
+                            let srcH = ccKeyHash ex.[srcIdx] src tok ast fMeta fMeta 0 0
+                            if srcH <> 0 then
+                                let srcLenH = pkProjection ast.Values srcH ".Length"
+                                feAddRelLe relEnv fMeta rLenH srcLenH 0
+                                let sli = feFind fEnv fMeta srcLenH
+                                if sli >= 0 && feHasHi fv sli <> 0 then feAddHi fEnv fMeta rLenH fv.Hi.[sli]
+                                if rck = int CallKind.ArrMap || rck = int CallKind.ArrCopy then
+                                    feAddEq fEnv fMeta rLenH srcLenH 0
+                                    feAddRelLe relEnv fMeta srcLenH rLenH 0
+                                    if sli >= 0 && feHasLo fv sli <> 0 then feAddLo fEnv fMeta rLenH fv.Lo.[sli]
+                        if (rck = int CallKind.ArrFilter || rck = int CallKind.ListFilter) && raS >= 0 && raS < ex.Length then
+                            let pArg = ex.[raS]
+                            if pArg >= 0 && ast.Kind.[pArg] = NodeKind.Lambda && ast.F2.[pArg].Idx >= 1 then
+                                let xpn = ex.[ast.F1.[pArg].Idx]
+                                let xtok = ast.F1.[xpn].Idx
+                                let pBody = pkBodyExprNode ast.F3.[pArg].Idx ast ex
+                                if xtok >= 0 && pBody >= 0 then
+                                    feAddQFact fEnv relEnv fMeta QFactKind.Coll (pkTokenKey src tok xtok) rHash (-1) (-1) pBody fMeta fMeta 0
+                            elif pArg >= 0 && ccCallHofArgsObsPure retNid ast ex sym st then
+                                let pFi =
+                                    if ast.Kind.[pArg] = NodeKind.Var && ast.F4.[pArg].Idx = int VarKind.FnRef then ast.F5.[pArg]
+                                    elif ast.Kind.[pArg] = NodeKind.Field && ast.F4.[pArg].Idx = int FieldKind.ModFnRef then ast.F5.[pArg]
+                                    elif ast.Kind.[pArg] = NodeKind.Var && ast.F4.[pArg].Idx = int VarKind.Local && ast.Aux.[pArg] > 0 then ast.Aux.[pArg] - 1
+                                    else -1
+                                if pFi >= 0 && pFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[pFi] = 1 then
+                                    let pBody0 = ccFnBodyNode pFi ast sym
+                                    let pBody = if pBody0 >= 0 then pkBodyExprNode pBody0 ast ex else -1
+                                    let pStartF = _sFn.ParamStart.[pFi]
+                                    if pBody >= 0 && pStartF >= 0 && pStartF < ex.Length then
+                                        let xtok = ast.F1.[ex.[pStartF]].Idx
+                                        if xtok >= 0 then
+                                            feAddQFact fEnv relEnv fMeta QFactKind.Coll (pkTokenKey src tok xtok) rHash (-1) (-1) pBody fMeta fMeta 0
+                    elif rck = int CallKind.ArrInit && raS >= 0 && raS + 1 < ex.Length then
+                        let nB : int array = Array.zeroCreate 8
+                        ccEvalArith ex.[raS] src tok ast fEnv fMeta fMeta fMeta 0 nB 0
+                        if nB.[abSlot ArithBoundSlot.HasLo] <> 0 && nB.[abSlot ArithBoundSlot.Lo] >= 0 then feAddLo fEnv fMeta rLenH nB.[abSlot ArithBoundSlot.Lo]
+                        if nB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta rLenH nB.[abSlot ArithBoundSlot.Hi]
+                        if nB.[abSlot ArithBoundSlot.BaseH] <> 0 then
+                            feAddEq fEnv fMeta rLenH nB.[abSlot ArithBoundSlot.BaseH] nB.[abSlot ArithBoundSlot.BaseOff]
+                            feAddRelLe relEnv fMeta rLenH nB.[abSlot ArithBoundSlot.BaseH] nB.[abSlot ArithBoundSlot.BaseOff]
+                            feAddRelLe relEnv fMeta nB.[abSlot ArithBoundSlot.BaseH] rLenH (0 - nB.[abSlot ArithBoundSlot.BaseOff])
+                        let fArg = ex.[raS + 1]
+                        if fArg >= 0 && ast.Kind.[fArg] = NodeKind.Lambda && ast.F2.[fArg].Idx >= 1 then
+                            let ipn = ex.[ast.F1.[fArg].Idx]
+                            let itok = ast.F1.[ipn].Idx
+                            let lBody = pkBodyExprNode ast.F3.[fArg].Idx ast ex
+                            if itok >= 0 && lBody >= 0 then
+                                feAddQFact fEnv relEnv fMeta QFactKind.ArrayInit (pkTokenKey src tok itok) rHash (-1) (-1) lBody fMeta fMeta 0
+                    let retryA = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA 0 0
+                    ccPoolPop ccPool spA fEnv relEnv fMeta
+                    if retryA <> int ProofOutcome.Unsettled then outc <- retryA
         // If return leaf is pure branchless `Bits.select cond a b`, discharge `ensure` by splitting on `cond` (after overflow-safety check on all 3 eager args)!
         if outc = (int ProofOutcome.Unsettled) && effRetNid >= 0 && (int ast.Kind.[effRetNid]) = (int NodeKind.Call) &&
            ast.F4.[effRetNid].Idx = (int CallKind.BitsSelect) && ast.F3.[effRetNid].Idx = 3 then

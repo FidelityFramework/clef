@@ -373,7 +373,11 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                 else ccEvalArith rhsN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
                 let rhsSafeL = not mayWrite && (not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0)
                 if feFind fEnv fMeta vh >= 0 then feDropVar fEnv relEnv fMeta vh
-                if rhsSafeL then
+                if ast.Kind.[rhsN] = NodeKind.Bool then
+                    let bv = if ast.F1.[rhsN].Idx <> 0 then 1 else 0
+                    feAddLo fEnv fMeta vh bv
+                    feAddHi fEnv fMeta vh bv
+                elif rhsSafeL then
                     if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh rB.[abSlot ArithBoundSlot.Lo]
                     if rB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta vh rB.[abSlot ArithBoundSlot.Hi]
                     if rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseH] <> vh && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM then
@@ -390,6 +394,24 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                 let mayWrite = (ast.StorageEffects.[rhsN] >>> STORAGE_WRITE_SHIFT) <> 0
                 if mayWrite then ccHavocAssigned rhsN src tok ast ex sym fEnv relEnv fMeta ccPool 0
                 let rhsSafe = not mayWrite && ccStepBounds rhsN src tok ast fEnv relEnv fMeta rB ast.Kind.Length
+                let preH = if fMeta.[fmSlot FMetaSlot.VarCnt] > 0 then feLoopSnapshot ast.Values ast.LoopOwner.[o] vh else 0
+                let cell = if preH = 0 then -1 else feFind fEnv fMeta vh
+                let hasPre = cell >= 0 && fv.EqBase.[cell] = preH && fv.EqOff.[cell] = 0
+                // Chase `EqBase` transitively (e.g. `let cur = i; ...; i <- cur + 1` => `cur -> i -> preH`) so step updates through locals preserve `QFact`s and `preH`!
+                let mutable effBaseH = rB.[abSlot ArithBoundSlot.BaseH]
+                let mutable effOff = rB.[abSlot ArithBoundSlot.BaseOff]
+                let mutable hop = 0
+                while rhsSafe && hop < 4 && effBaseH <> 0 && effBaseH <> vh && (not hasPre || effBaseH <> preH) do
+                    invariant (0 <= hop && hop <= 4)
+                    decreases (4 - hop)
+                    let bc = feFind fEnv fMeta effBaseH
+                    if bc >= 0 && fv.EqBase.[bc] > 0 && pkMagnitudeWithin effOff PK_SAFE_SUM && pkMagnitudeWithin fv.EqOff.[bc] PK_SAFE_SUM then
+                        effOff <- effOff + fv.EqOff.[bc]
+                        effBaseH <- fv.EqBase.[bc]
+                        hop <- hop + 1
+                    else
+                        hop <- 4
+                let isSelfStep = rhsSafe && (effBaseH = vh || (hasPre && effBaseH = preH)) && effOff >= -PK_SAFE_SUM && effOff <= PK_SAFE_SUM
                 let rLim = ccClampCnt fMeta.[fmSlot FMetaSlot.RelCnt] (feTblCap relEnv.EdgeTbl)
                 let svRhs : int array = Array.zeroCreate rLim
                 let svOff : int array = Array.zeroCreate rLim
@@ -397,8 +419,8 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                 let inLhs : int array = Array.zeroCreate rLim
                 let inOff : int array = Array.zeroCreate rLim
                 let mutable inCnt = 0
-                if rhsSafe && rB.[abSlot ArithBoundSlot.BaseH] = vh && rB.[abSlot ArithBoundSlot.BaseOff] >= -PK_SAFE_SUM && rB.[abSlot ArithBoundSlot.BaseOff] <= PK_SAFE_SUM then
-                    let step = rB.[abSlot ArithBoundSlot.BaseOff]
+                if isSelfStep then
+                    let step = effOff
                     let mutable ri = 0
                     while ri < rLim do
                         invariant (0 <= ri && ri <= rLim && 0 <= svCnt && svCnt <= rLim && 0 <= inCnt && inCnt <= rLim)
@@ -418,11 +440,21 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                                     inOff.[inCnt] <- baseOff - step
                                     inCnt <- inCnt + 1
                         ri <- ri + 1
+                if hasPre && (effBaseH = vh || effBaseH = preH) then
+                    feRewriteQAndIdxVar fEnv relEnv fMeta vh preH
                 feDropVar fEnv relEnv fMeta vh
-                if rhsSafe then
+                if ast.Kind.[rhsN] = NodeKind.Bool then
+                    let bv = if ast.F1.[rhsN].Idx <> 0 then 1 else 0
+                    feAddLo fEnv fMeta vh bv
+                    feAddHi fEnv fMeta vh bv
+                elif rhsSafe then
                     if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh rB.[abSlot ArithBoundSlot.Lo]
                     if rB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta vh rB.[abSlot ArithBoundSlot.Hi]
-                    if rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseH] <> vh && not (ccSynthHashInSet rB.[abSlot ArithBoundSlot.BaseH] asgnV asgnCnt) && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM then
+                    if hasPre && (effBaseH = vh || effBaseH = preH) && pkMagnitudeWithin effOff PK_SAFE_SUM then
+                        feAddEq fEnv fMeta vh preH effOff
+                        feAddRelLe relEnv fMeta vh preH effOff
+                        feAddRelLe relEnv fMeta preH vh (-effOff)
+                    elif rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseH] <> vh && not (ccSynthHashInSet rB.[abSlot ArithBoundSlot.BaseH] asgnV asgnCnt) && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM then
                         feAddRelLe relEnv fMeta vh rB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseOff]
                         feAddRelLe relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] vh (-rB.[abSlot ArithBoundSlot.BaseOff])
                     let svLim = if svCnt < 0 then 0 elif svCnt > rLim then rLim else svCnt
@@ -446,7 +478,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
             let elseN = ast.F3.[o].Idx
             // Preserve independent scalar invariants across calls. A writing test
             // invalidates its footprint before either branch can use the state.
-            let mayWrite = condN >= 0 && condN < ast.Kind.Length && (ast.StorageEffects.[condN] >>> STORAGE_WRITE_SHIFT) <> 0
+            let mayWrite = condN >= 0 && condN < ast.Kind.Length && (ast.StorageEffects.[condN] >>> STORAGE_WRITE_SHIFT) <> 0 && not (ccIsObsPurePredNode condN ast ex sym st 0)
             if mayWrite then ccHavocAssigned condN src tok ast ex sym fEnv relEnv fMeta ccPool 0
             if condN < 0 || condN >= ast.Kind.Length || ast.WriteCount.[condN] <> 0 then false
             elif not (ccSynthHasAssignVar thenN ast) && (elseN < 0 || not (ccSynthHasAssignVar elseN ast)) then

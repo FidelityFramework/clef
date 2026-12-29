@@ -408,7 +408,9 @@ let ccProjectRangeElement (qi: int) (arrH: int) (element: int) (src: int array) 
             let upper = bounds.HiVal.[qi]
             let covers =
                 if not translated then false
-                elif bounds.HiKind.[qi] = 2 then upper = length && bounds.HiOff.[qi] = -1 - delta
+                elif bounds.HiKind.[qi] = 2 then
+                    (upper = length || (feCheckRelLe relEnv fMeta length upper 0 && feCheckRelLe relEnv fMeta upper length 0)) &&
+                    bounds.HiOff.[qi] = -1 - delta
                 else bounds.HiKind.[qi] = 1 && li >= 0 && feHasHi fEnv.Var li <> 0 && pkMagnitudeWithin upper PK_SAFE_SUM &&
                      fEnv.Var.Hi.[li] <= upper + delta + 1
             if binder = 0 || not covers || bounds.LoVal.[qi] <> -delta then false
@@ -419,7 +421,55 @@ let ccProjectRangeElement (qi: int) (arrH: int) (element: int) (src: int array) 
                     if (op = int TokenKind.Ge) <> reversed then feAddLo fEnv fMeta element value
                     else feAddHi fEnv fMeta element value
                     true
+                elif op = int TokenKind.Gt || op = int TokenKind.Lt then
+                    if (op = int TokenKind.Gt) <> reversed then
+                        if value < PK_SAFE_SUM then feAddLo fEnv fMeta element (value + 1)
+                    else
+                        if value > 0 - PK_SAFE_SUM then feAddHi fEnv fMeta element (value - 1)
+                    true
+                elif op = int TokenKind.Eq then
+                    feAddLo fEnv fMeta element value
+                    feAddHi fEnv fMeta element value
+                    true
+                elif op = int TokenKind.Neq && value = 0 then
+                    feAddNeq0 fEnv fMeta element
+                    true
                 else false
+
+/// Project `QFactKind.ArrayInit` (`Array.init n (fun i -> body)`) element bounds onto symbolic element hash `element`.
+let ccProjectArrayInitElement (qi: int) (arrH: int) (element: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : bool =
+    require (qi >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    let qo = qi * QF_STRIDE
+    if element = 0 || qo + qfSlot QFactSlot.PredN >= relEnv.QFact.Length || relEnv.QFact.[qo] = 0 || relEnv.QFact.[qo + qfSlot QFactSlot.ArrH] <> arrH then false
+    else
+        let qVarH = relEnv.QFact.[qo + qfSlot QFactSlot.VarH]
+        let qPredN = relEnv.QFact.[qo + qfSlot QFactSlot.PredN]
+        if qVarH = 0 || qPredN < 0 || qPredN >= ast.Kind.Length then false
+        else
+            let spI = ccPoolPush ccPool fEnv relEnv fMeta
+            if spI < 0 then false
+            else
+                feDropVar fEnv relEnv fMeta qVarH
+                feAddLo fEnv fMeta qVarH 0
+                let lenH = pkProjection ast.Values arrH ".Length"
+                let li = feFind fEnv fMeta lenH
+                if li >= 0 && feHasHi fEnv.Var li <> 0 && fEnv.Var.Hi.[li] > 0 && pkMagnitudeWithin fEnv.Var.Hi.[li] PK_SAFE_SUM then
+                    feAddHi fEnv fMeta qVarH (fEnv.Var.Hi.[li] - 1)
+                feAddRelLe relEnv fMeta qVarH lenH (-1)
+                let initB : int array = Array.zeroCreate 8
+                ccEvalArith qPredN src tok ast fEnv fMeta fMeta fMeta 0 initB 0
+                ccPoolPop ccPool spI fEnv relEnv fMeta
+                let mutable projected = false
+                if initB.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                    feAddLo fEnv fMeta element initB.[abSlot ArithBoundSlot.Lo]
+                    projected <- true
+                if initB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                    feAddHi fEnv fMeta element initB.[abSlot ArithBoundSlot.Hi]
+                    projected <- true
+                if initB.[abSlot ArithBoundSlot.Neq0] <> 0 then
+                    feAddNeq0 fEnv fMeta element
+                    projected <- true
+                projected
 
 let literal CC_EMATCH_MAX_INST = 512
 let literal CC_EMATCH_MAX_QUEUE = 2048
@@ -897,7 +947,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
             let subN = ccResolveSubVar o src tok ast subParamH subArgNode subCnt
             if subN >= 0 then
                 ccEvalPredCore subN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode 0 (depth + 1)
-            elif ccImmutableBool o ast 0 then
+            elif ccTrackedBoolVar o ast 0 then
                 let key = ccKeyHash o src tok ast subParamH subArgNode 0 0
                 let row = if key <> 0 then feFind fEnv fMeta key else -1
                 if row >= 0 && feHasLo fv row <> 0 && feHasHi fv row <> 0 && fv.Lo.[row] = fv.Hi.[row] then
@@ -1104,25 +1154,26 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         astSetWorkAstCnt ast st savedAstCnt
                         evRes
                     else (int ProofOutcome.Unsettled)
-                elif fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] > 0 then
-                    // Stage 3b: Query pure boolean `CK_USER` predicate in the SoA e-graph (e.g. `validDeriv a1 e1 x1`)!
-                    let mk : int array = Array.zeroCreate 4
-                    egMark relEnv mk
-                    let subEg : int array = Array.zeroCreate (if subCnt > 0 then subCnt else 1)
-                    let mutable qRes = (int ProofOutcome.Unsettled)
-                    if subCnt = 0 || ccEgBuildSub relEnv src tok ast ex sym st subParamH subArgNode subCnt subEg then
-                        let qId = egInternExpr nid relEnv src tok ast ex sym st subParamH subEg subCnt 4 0
-                        let bv = egGetBoolVal relEnv qId
-                        if bv = 1 then
-                            if liveCertIsEnabled ccPool.LiveCerts then
-                                let pOut : int array = Array.zeroCreate 3
-                                let gH = certMix64 4306 nid
-                                let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH qId qId pOut
-                                ()
-                            qRes <- (int ProofOutcome.Proved)
-                        elif bv = 0 then qRes <- (int ProofOutcome.Refuted)
-                    egRollback relEnv mk
-                    if qRes = int ProofOutcome.Unsettled && ast.Ty.[o].Idx = int PrimType.Bool then
+                else
+                    let mutable outU = int ProofOutcome.Unsettled
+                    if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] > 0 then
+                        // Stage 3b: Query pure boolean `CK_USER` predicate in the SoA e-graph (e.g. `validDeriv a1 e1 x1`)!
+                        let mk : int array = Array.zeroCreate 4
+                        egMark relEnv mk
+                        let subEg : int array = Array.zeroCreate (if subCnt > 0 then subCnt else 1)
+                        if subCnt = 0 || ccEgBuildSub relEnv src tok ast ex sym st subParamH subArgNode subCnt subEg then
+                            let qId = egInternExpr nid relEnv src tok ast ex sym st subParamH subEg subCnt 4 0
+                            let bv = egGetBoolVal relEnv qId
+                            if bv = 1 then
+                                if liveCertIsEnabled ccPool.LiveCerts then
+                                    let pOut : int array = Array.zeroCreate 3
+                                    let gH = certMix64 4306 nid
+                                    let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH qId qId pOut
+                                    ()
+                                outU <- (int ProofOutcome.Proved)
+                            elif bv = 0 then outU <- (int ProofOutcome.Refuted)
+                        egRollback relEnv mk
+                    if outU = int ProofOutcome.Unsettled && ast.Ty.[o].Idx = int PrimType.Bool then
                         let key = pkStableBoolAtom o src tok ast ex subParamH subArgNode subCnt
                         let row = if key <> 0 then feFind fEnv fMeta key else -1
                         if row >= 0 && feHasLo fv row <> 0 && feHasHi fv row <> 0 && fv.Lo.[row] = fv.Hi.[row] then
@@ -1132,24 +1183,174 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                                     let gH = certMix64 4343 nid
                                     let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                                     ()
-                                qRes <- int ProofOutcome.Proved
-                            elif fv.Lo.[row] = 0 then qRes <- int ProofOutcome.Refuted
-                    qRes
-                elif ast.Ty.[o].Idx = int PrimType.Bool then
-                    let key = pkStableBoolAtom o src tok ast ex subParamH subArgNode subCnt
-                    let row = if key <> 0 then feFind fEnv fMeta key else -1
-                    if row >= 0 && feHasLo fv row <> 0 && feHasHi fv row <> 0 && fv.Lo.[row] = fv.Hi.[row] then
-                        if fv.Lo.[row] = 1 then
-                            if liveCertIsEnabled ccPool.LiveCerts then
+                                outU <- int ProofOutcome.Proved
+                            elif fv.Lo.[row] = 0 then outU <- int ProofOutcome.Refuted
+                        // Compositional `ensure` biconditional goal discharge (`ensure (myForall ...)`, `prove (Array.forall ...)`, `prove (List.forall ...)`):
+                        if outU = int ProofOutcome.Unsettled && fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] &&
+                           ccFnHasEnsureSummary fi sym && isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st then
+                            let ensQ : int array = Array.create 1 (-1)
+                            let ensNeg : int array = Array.zeroCreate 1
+                            if ccFindEnsureBiconditionalForFn fi src tok ast ex sym ensQ ensNeg then
+                                let pStart = _sFn.ParamStart.[fo]
+                                let pCnt = _sFn.ParamCnt.[fo]
+                                let aStart = phgValueArgs ast o
+                                let aCnt = ast.F3.[o].Idx
+                                if pCnt >= 0 && pCnt = aCnt && pStart >= 0 && pStart + pCnt <= ex.Length && aStart >= 0 && aStart + aCnt <= ex.Length then
+                                    let nSubP : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
+                                    let nSubA : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
+                                    let mutable pi = 0
+                                    while pi < pCnt do
+                                        let pnt = ast.F1.[ex.[pStart + pi]].Idx
+                                        nSubP.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
+                                        let rawArg = ex.[aStart + pi]
+                                        let unwrappedArg = ccUnwrapViewIdentity rawArg ast ex 0
+                                        let mutable mappedArg = unwrappedArg
+                                        if subCnt > 0 && unwrappedArg >= 0 && ast.Kind.[unwrappedArg] = NodeKind.Var then
+                                            let rh = pkTokenKey src tok ast.F1.[unwrappedArg].Idx
+                                            let mutable oi = 0
+                                            while oi < subCnt do
+                                                if subParamH.[oi] = rh then mappedArg <- subArgNode.[oi]
+                                                oi <- oi + 1
+                                        nSubA.[pi] <- mappedArg
+                                        pi <- pi + 1
+                                    let savedWorkAst = astCurAstCnt ast st
+                                    let savedWorkEx = astCurExCnt ast st
+                                    let ev =
+                                        if ccPredHasForallOrHof ensQ.[0] ast ex 0 then
+                                            let instN = ccCloneExprBetaSub ensQ.[0] src tok ast ex sym st nSubP nSubA pCnt fMeta 0 0
+                                            if instN >= 0 then ccEvalPredCore instN src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 (depth + 1)
+                                            else int ProofOutcome.Unsettled
+                                        else
+                                            ccEvalPredCore ensQ.[0] src tok ast ex sym st fEnv relEnv fMeta ccPool nSubP nSubA pCnt (depth + 1)
+                                    let finalEv =
+                                        if ensNeg.[0] = 0 then ev
+                                        elif ev = int ProofOutcome.Proved then int ProofOutcome.Refuted
+                                        elif ev = int ProofOutcome.Refuted then int ProofOutcome.Proved
+                                        else int ProofOutcome.Unsettled
+                                    if finalEv = int ProofOutcome.Proved && liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
+                                        let pOut : int array = Array.zeroCreate 3
+                                        let gH = certMix64 4349 nid
+                                        let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
+                                        ()
+                                    outU <- finalEv
+                                    astSetWorkAstCnt ast st savedWorkAst
+                                    astSetWorkExCnt ast st savedWorkEx
+                    outU
+            elif ast.F4.[o].Idx = int CallKind.FnLambda && ast.Ty.[o].Idx = int PrimType.Bool then
+                let fi = ast.F5.[o]
+                let mutable outL = int ProofOutcome.Unsettled
+                if fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] && ccFnHasEnsureSummary fi sym && isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st then
+                    let ensQ : int array = Array.create 1 (-1)
+                    let ensNeg : int array = Array.zeroCreate 1
+                    if ccFindEnsureBiconditionalForFn fi src tok ast ex sym ensQ ensNeg then
+                        let pStart = _sFn.ParamStart.[fi]
+                        let pCnt = _sFn.ParamCnt.[fi]
+                        let aStart = phgValueArgs ast o
+                        let aCnt = ast.F3.[o].Idx
+                        if pCnt >= 0 && pCnt = aCnt && pStart >= 0 && pStart + pCnt <= ex.Length && aStart >= 0 && aStart + aCnt <= ex.Length then
+                            let nSubP : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
+                            let nSubA : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
+                            let mutable pi = 0
+                            while pi < pCnt do
+                                let pnt = ast.F1.[ex.[pStart + pi]].Idx
+                                nSubP.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
+                                let rawArg = ex.[aStart + pi]
+                                let mutable mappedArg = rawArg
+                                if subCnt > 0 && rawArg >= 0 && ast.Kind.[rawArg] = NodeKind.Var then
+                                    let rh = pkTokenKey src tok ast.F1.[rawArg].Idx
+                                    let mutable oi = 0
+                                    while oi < subCnt do
+                                        if subParamH.[oi] = rh then mappedArg <- subArgNode.[oi]
+                                        oi <- oi + 1
+                                nSubA.[pi] <- mappedArg
+                                pi <- pi + 1
+                            let savedWorkAst = astCurAstCnt ast st
+                            let savedWorkEx = astCurExCnt ast st
+                            let ev =
+                                if ccPredHasForallOrHof ensQ.[0] ast ex 0 then
+                                    let instN = ccCloneExprBetaSub ensQ.[0] src tok ast ex sym st nSubP nSubA pCnt fMeta 0 0
+                                    if instN >= 0 then ccEvalPredCore instN src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 (depth + 1)
+                                    else int ProofOutcome.Unsettled
+                                else
+                                    ccEvalPredCore ensQ.[0] src tok ast ex sym st fEnv relEnv fMeta ccPool nSubP nSubA pCnt (depth + 1)
+                            let finalEv =
+                                if ensNeg.[0] = 0 then ev
+                                elif ev = int ProofOutcome.Proved then int ProofOutcome.Refuted
+                                elif ev = int ProofOutcome.Refuted then int ProofOutcome.Proved
+                                else int ProofOutcome.Unsettled
+                            if finalEv = int ProofOutcome.Proved && liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
                                 let pOut : int array = Array.zeroCreate 3
-                                let gH = certMix64 4343 nid
+                                let gH = certMix64 4350 nid
                                 let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                                 ()
-                            int ProofOutcome.Proved
-                        elif fv.Lo.[row] = 0 then int ProofOutcome.Refuted
-                        else int ProofOutcome.Unsettled
+                            outL <- finalEv
+                            astSetWorkAstCnt ast st savedWorkAst
+                            astSetWorkExCnt ast st savedWorkEx
+                outL
+            elif (ast.F4.[o].Idx = int CallKind.ArrExists || ast.F4.[o].Idx = int CallKind.ListExists) && ast.F3.[o].Idx >= 2 then
+                let mutable outE = int ProofOutcome.Unsettled
+                let keyE = pkStableBoolAtom o src tok ast ex subParamH subArgNode subCnt
+                let rowE = if keyE <> 0 then feFind fEnv fMeta keyE else -1
+                if rowE >= 0 && feHasLo fv rowE <> 0 && feHasHi fv rowE <> 0 && fv.Lo.[rowE] = fv.Hi.[rowE] then
+                    if fv.Lo.[rowE] = 1 then
+                        if liveCertIsEnabled ccPool.LiveCerts then
+                            let pOut : int array = Array.zeroCreate 3
+                            let gH = certMix64 4351 nid
+                            let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
+                            ()
+                        outE <- int ProofOutcome.Proved
+                    elif fv.Lo.[rowE] = 0 then outE <- int ProofOutcome.Refuted
+                if outE = int ProofOutcome.Unsettled && ccCallHofArgsObsPure o ast ex sym st then
+                    let aStart = ast.F2.[o].Idx
+                    if aStart >= 0 && aStart + 1 < ex.Length then
+                        let predArg = ex.[aStart]
+                        let xsArg = ex.[aStart + 1]
+                        if predArg >= 0 && ast.Kind.[predArg] = NodeKind.Lambda && ast.F2.[predArg].Idx = 1 && xsArg >= 0 then
+                            let lpStart = ast.F1.[predArg].Idx
+                            let lpBody = ast.F3.[predArg].Idx
+                            if lpStart >= 0 && lpStart < ex.Length && lpBody >= 0 then
+                                let vTok = ast.F1.[ex.[lpStart]].Idx
+                                if vTok >= 0 then
+                                    let savedWorkAst = astCurAstCnt ast st
+                                    let notBody = astAllocWorkRow ast st (int NodeKind.Unary) (int TokenKind.Not) lpBody 0 0 0
+                                    let varUse = astAllocWorkRow ast st (int NodeKind.Var) vTok 0 0 0 0
+                                    let fNode = if notBody >= 0 && varUse >= 0 then astAllocWorkRow ast st (int NodeKind.Forall) vTok xsArg (-1) notBody 0 else -1
+                                    if fNode >= 0 then
+                                        ast.Ty.[notBody] <- nodeIndex (int PrimType.Bool)
+                                        ast.Ty.[fNode] <- nodeIndex (int PrimType.Bool)
+                                        ast.FirstUse.[fNode] <- varUse
+                                        ast.Definition.[varUse] <- nodeIndex (fNode + 1)
+                                        let nfEv = ccEvalPredCore fNode src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                                        if nfEv = int ProofOutcome.Proved then
+                                            outE <- int ProofOutcome.Refuted
+                                        elif nfEv = int ProofOutcome.Refuted then
+                                            if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
+                                                let pOut : int array = Array.zeroCreate 3
+                                                let gH = certMix64 4352 nid
+                                                let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
+                                                ()
+                                            outE <- int ProofOutcome.Proved
+                                    astSetWorkAstCnt ast st savedWorkAst
+                outE
+            elif ast.F4.[o].Idx = int CallKind.FnIndirect && ccIsParametricPredCall o ast ex then
+                let k1 = ccParametricPredAtomKey o true src tok ast ex fEnv fMeta subParamH subArgNode subCnt
+                let r1 = if k1 <> 0 then feFind fEnv fMeta k1 else -1
+                let row =
+                    if r1 >= 0 && feHasLo fv r1 <> 0 && feHasHi fv r1 <> 0 && fv.Lo.[r1] = fv.Hi.[r1] then r1
+                    else
+                        let k0 = ccParametricPredAtomKey o false src tok ast ex fEnv fMeta subParamH subArgNode subCnt
+                        if k0 <> 0 && k0 <> k1 then feFind fEnv fMeta k0 else -1
+                if row >= 0 && feHasLo fv row <> 0 && feHasHi fv row <> 0 && fv.Lo.[row] = fv.Hi.[row] then
+                    if fv.Lo.[row] = 1 then
+                        if liveCertIsEnabled ccPool.LiveCerts then
+                            let pOut : int array = Array.zeroCreate 3
+                            let gH = certMix64 4348 nid
+                            let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
+                            ()
+                        int ProofOutcome.Proved
+                    elif fv.Lo.[row] = 0 then int ProofOutcome.Refuted
                     else int ProofOutcome.Unsettled
-                else (int ProofOutcome.Unsettled)
+                else int ProofOutcome.Unsettled
             else (int ProofOutcome.Unsettled)
         | NodeKind.Binop ->
             let op = ast.F1.[o].Idx
@@ -1229,6 +1430,8 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         let spO = ccPoolPush ccPool fEnv relEnv fMeta
                         if spO >= 0 then
                             ccAssumePred lN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                            if depth <= 1 && fEnv.Raw.[feSlot FeRegion.OrCnt] > 0 then
+                                ccWakeDeferredBoolClauses src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
                             let rv2 = ccEvalPredCore rN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                             ccPoolPop ccPool spO fEnv relEnv fMeta
                             if rv2 = (int ProofOutcome.Proved) then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
@@ -1259,6 +1462,78 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 0 pOut
                             ()
                         int ProofOutcome.Proved
+                else int ProofOutcome.Unsettled
+            elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && lN >= 0 && rN >= 0 &&
+                 lN < ast.Kind.Length && rN < ast.Kind.Length &&
+                 ast.Ty.[lN].Idx = int PrimType.Bool && ast.Ty.[rN].Idx = int PrimType.Bool &&
+                 (ccPredHasForallOrHof lN ast ex 0 || ccPredHasForallOrHof rN ast ex 0 ||
+                  (let le = if ast.Kind.[lN] = NodeKind.Var && subCnt > 0 then ccResolveSubVar lN src tok ast subParamH subArgNode subCnt else lN in
+                   let re = if ast.Kind.[rN] = NodeKind.Var && subCnt > 0 then ccResolveSubVar rN src tok ast subParamH subArgNode subCnt else rN in
+                   (le >= 0 && (ccTrackedBoolVar le ast 0 || ccPredHasForallOrHof le ast ex 0 || (ast.Kind.[le] = NodeKind.Call && (ast.F4.[le].Idx = int CallKind.User || ast.F4.[le].Idx = int CallKind.FnLambda || ast.F4.[le].Idx = int CallKind.ArrExists || ast.F4.[le].Idx = int CallKind.ListExists)))) ||
+                   (re >= 0 && (ccTrackedBoolVar re ast 0 || ccPredHasForallOrHof re ast ex 0 || (ast.Kind.[re] = NodeKind.Call && (ast.F4.[re].Idx = int CallKind.User || ast.F4.[re].Idx = int CallKind.FnLambda || ast.F4.[re].Idx = int CallKind.ArrExists || ast.F4.[re].Idx = int CallKind.ListExists)))))) then
+                let wantSame = op = int TokenKind.Eq
+                if ccExprSame lN rN src tok ast ex subParamH subArgNode subCnt &&
+                   ccAllDivisorsNonZero lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0 then
+                    if wantSame then
+                        if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
+                            let pOut : int array = Array.zeroCreate 3
+                            let gH = certMix64 4353 nid
+                            let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
+                            ()
+                        int ProofOutcome.Proved
+                    else int ProofOutcome.Refuted
+                else
+                let lv = ccEvalPredCore lN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                let rv = ccEvalPredCore rN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                if (lv = int ProofOutcome.Proved || lv = int ProofOutcome.Refuted) &&
+                   (rv = int ProofOutcome.Proved || rv = int ProofOutcome.Refuted) then
+                    let same = lv = rv
+                    if same = wantSame then
+                        if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
+                            let pOut : int array = Array.zeroCreate 3
+                            let gH = certMix64 4353 nid
+                            let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
+                            ()
+                        int ProofOutcome.Proved
+                    else int ProofOutcome.Refuted
+                elif depth <= 2 && ccAllDivisorsNonZero lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0 &&
+                     ccAllDivisorsNonZero rN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0 then
+                    if wantSame then
+                        // Prove `lN <=> rN` via `(lN => rN || not rN => not lN)` AND `(rN => lN || not lN => not rN)`.
+                        let d1 =
+                            ccTryProveBoolImp lN true rN true src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1) ||
+                            ccTryProveBoolImp rN false lN false src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                        let d2 =
+                            if not d1 then false
+                            else
+                                ccTryProveBoolImp rN true lN true src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1) ||
+                                ccTryProveBoolImp lN false rN false src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                        if d1 && d2 then
+                            if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
+                                let pOut : int array = Array.zeroCreate 3
+                                let gH = certMix64 4354 nid
+                                let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
+                                ()
+                            int ProofOutcome.Proved
+                        else int ProofOutcome.Unsettled
+                    else
+                        // Prove `lN <> rN` via `(lN => not rN || rN => not lN)` AND `(not lN => rN || not rN => lN)`.
+                        let d1 =
+                            ccTryProveBoolImp lN true rN false src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1) ||
+                            ccTryProveBoolImp rN true lN false src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                        let d2 =
+                            if not d1 then false
+                            else
+                                ccTryProveBoolImp lN false rN true src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1) ||
+                                ccTryProveBoolImp rN false lN true src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                        if d1 && d2 then
+                            if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
+                                let pOut : int array = Array.zeroCreate 3
+                                let gH = certMix64 4355 nid
+                                let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
+                                ()
+                            int ProofOutcome.Proved
+                        else int ProofOutcome.Unsettled
                 else int ProofOutcome.Unsettled
             elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && lN >= 0 && rN >= 0 &&
                  (ccNullaryDuCtorId lN src tok ast subParamH subArgNode subCnt >= 0) &&
@@ -2253,64 +2528,108 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                             (int ProofOutcome.Unsettled)
                         else result
                 else
-                    // 2) Symbolic check over an arbitrary element `x` (instantiating active collection `qFacts` on `xs`!)
-                    let spC = ccPoolPush ccPool fEnv relEnv fMeta
-                    if spC < 0 then int ProofOutcome.Unsettled
+                    let xsH0 = ccKeyHash loN src tok ast subParamH subArgNode subCnt 0
+                    let li0 = if xsH0 <> 0 then feFind fEnv fMeta (pkProjection ast.Values xsH0 ".Length") else -1
+                    let consPat = if xsH0 <> 0 then feFindConsPat relEnv fMeta xsH0 ast else -1
+                    if (li0 >= 0 && feHasHi fv li0 <> 0 && fv.Hi.[li0] = 0) ||
+                       (domN >= 0 && ast.Kind.[domN] = NodeKind.Var && toVarKind ast.F4.[domN].Idx = VarKind.ListEmpty) then
+                        // Vacuously true over provably empty collection (`xs.Length = 0`, e.g. `| [] -> ...`).
+                        if liveCertIsEnabled ccPool.LiveCerts then
+                            let pOut : int array = Array.zeroCreate 3
+                            let gH = certMix64 4331 nid
+                            let _ = pkEmitBoundSeq ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CSEQ_SYMBOLIC_SIZED 0 0 0 0 pOut
+                            ()
+                        int ProofOutcome.Proved
+                    elif vh <> 0 && consPat >= 0 && consPat < ast.Kind.Length && ast.Kind.[consPat] = NodeKind.PatCons then
+                        // Structural list decomposition: `(for x in (h :: t) -> P x)  <=>  P h && (for x in t -> P x)`.
+                        let hPat = ast.F1.[consPat].Idx
+                        let tPat = ast.F2.[consPat].Idx
+                        let hRef = if hPat >= 0 && hPat < ast.Kind.Length && ast.Kind.[hPat] = NodeKind.PatVar then ccBinderRef hPat ast sym st else -1
+                        let tRef = if tPat >= 0 && tPat < ast.Kind.Length && ast.Kind.[tPat] = NodeKind.PatVar then ccBinderRef tPat ast sym st else -1
+                        if hRef >= 0 && tRef >= 0 then
+                            let hSubP : int array = Array.zeroCreate (subCnt + 1)
+                            let hSubA : int array = Array.zeroCreate (subCnt + 1)
+                            let mutable si = 0
+                            while si < subCnt do
+                                hSubP.[si] <- subParamH.[si]
+                                hSubA.[si] <- subArgNode.[si]
+                                si <- si + 1
+                            hSubP.[subCnt] <- vh
+                            hSubA.[subCnt] <- hRef
+                            let hRes = ccEvalPredCore predN src tok ast ex sym st fEnv relEnv fMeta ccPool hSubP hSubA (subCnt + 1) (depth + 1)
+                            if hRes = int ProofOutcome.Refuted then int ProofOutcome.Refuted
+                            else
+                                let savedWorkAst = astCurAstCnt ast st
+                                let tForall = astAllocWorkRow ast st (int NodeKind.Forall) vTok tRef (-1) predN 0
+                                let mutable tRes = int ProofOutcome.Unsettled
+                                if tForall >= 0 then
+                                    ast.Ty.[tForall] <- nodeIndex (int PrimType.Bool)
+                                    if ast.FirstUse.[nid] >= 0 then ast.FirstUse.[tForall] <- ast.FirstUse.[nid]
+                                    tRes <- ccEvalPredCore tForall src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                                astSetWorkAstCnt ast st savedWorkAst
+                                if tRes = int ProofOutcome.Refuted then int ProofOutcome.Refuted
+                                elif hRes = int ProofOutcome.Proved && tRes = int ProofOutcome.Proved then
+                                    if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
+                                        let pOut : int array = Array.zeroCreate 3
+                                        let gH = certMix64 4356 nid
+                                        let _ = pkEmitBoundSeq ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CSEQ_SYMBOLIC_SIZED 1 0 0 0 pOut
+                                        ()
+                                    int ProofOutcome.Proved
+                                else int ProofOutcome.Unsettled
+                        else int ProofOutcome.Unsettled
                     else
-                        if vh <> 0 then
-                            feDropVar fEnv relEnv fMeta vh
-                            let xsH = ccKeyHash loN src tok ast subParamH subArgNode subCnt 0
-                            if xsH <> 0 && fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 then
-                                let qCntC = fMeta.[fmSlot FMetaSlot.QFactCnt]
-                                let qMaskC = fMeta.[fmSlot FMetaSlot.ArrBitMask]
-                                let mutable qiC = 0
-                                while qiC < qCntC do
-                                    let qoC = qiC * QF_STRIDE
-                                    if relEnv.QFact.[qoC] <> 0 && relEnv.QFact.[qoC + qfSlot QFactSlot.ArrH] = xsH then
-                                        let qkC = relEnv.QFact.[qoC + qfSlot QFactSlot.Kind]
-                                        if qkC = 1 && vTok >= 0 then
-                                            let qVarC = relEnv.QFact.[qoC + qfSlot QFactSlot.VarH]
-                                            let qPredC = relEnv.QFact.[qoC + qfSlot QFactSlot.PredN]
-                                            let qScC = relEnv.QFact.[qoC + qfSlot QFactSlot.SubCnt]
-                                            if qPredC >= 0 && qScC >= 0 && ast.FirstUse.[nid] >= 0 && ast.FirstUse.[nid] < ast.Kind.Length && ast.Kind.[ast.FirstUse.[nid]] = NodeKind.Var && ast.Definition.[ast.FirstUse.[nid]].Idx = nid + 1 then
-                                                let qSubP : int array = Array.zeroCreate (qScC + 2)
-                                                let qSubA : int array = Array.zeroCreate (qScC + 2)
-                                                let mutable siC = 0
-                                                while siC < qScC do
-                                                    invariant (0 <= siC)
-                                                    qSubP.[siC] <- relEnv.QFact.[qoC + ccQBindingOffset siC + 8]
-                                                    qSubA.[siC] <- relEnv.QFact.[qoC + ccQBindingOffset siC + 12]
-                                                    siC <- siC + 1
-                                                qSubP.[qScC] <- qVarC
-                                                qSubA.[qScC] <- ast.FirstUse.[nid]
-                                                fMeta.[fmSlot FMetaSlot.QFactCnt] <- 0
-                                                fMeta.[fmSlot FMetaSlot.ArrBitMask] <- 0
-                                                ccAssumePred qPredC true src tok ast ex sym st fEnv relEnv fMeta qSubP qSubA (qScC + 1) 0
-                                                fMeta.[fmSlot FMetaSlot.QFactCnt] <- qCntC
-                                                fMeta.[fmSlot FMetaSlot.ArrBitMask] <- qMaskC
-                                        elif qkC = int QFactKind.Range then
-                                            let _ = ccProjectRangeElement qiC xsH vh src tok ast fEnv relEnv fMeta
-                                            ()
-                                        elif qkC = 4 then
-                                            if fQb.LoKind.[qiC] <> 0 then feAddLo fEnv fMeta vh fQb.LoVal.[qiC]
-                                            if fQb.HiKind.[qiC] <> 0 then feAddHi fEnv fMeta vh fQb.HiVal.[qiC]
-                                            if fQb.Flags.[qiC] <> 0 then feAddNeq0 fEnv fMeta vh
-                                    qiC <- qiC + 1
-                        let cRes = ccEvalPredCore predN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
-                        ccPoolPop ccPool spC fEnv relEnv fMeta
-                        if cRes <> int ProofOutcome.Refuted then cRes
+                        // 2) Symbolic check over an arbitrary element `x` (instantiating active collection `qFacts` on `xs`!)
+                        let spC = ccPoolPush ccPool fEnv relEnv fMeta
+                        if spC < 0 then int ProofOutcome.Unsettled
                         else
-                            let key = ccKeyHash loN src tok ast subParamH subArgNode subCnt 0
-                            let li = if key <> 0 then feFind fEnv fMeta (pkProjection ast.Values key ".Length") else -1
-                            if li >= 0 && feHasHi fv li <> 0 && fv.Hi.[li] = 0 then
-                                if liveCertIsEnabled ccPool.LiveCerts then
-                                    let pOut : int array = Array.zeroCreate 3
-                                    let gH = certMix64 4331 nid
-                                    let _ = pkEmitBoundSeq ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CSEQ_SYMBOLIC_SIZED 0 0 0 0 pOut
-                                    ()
-                                int ProofOutcome.Proved
-                            elif li >= 0 && feHasLo fv li <> 0 && fv.Lo.[li] > 0 then cRes
-                            else int ProofOutcome.Unsettled
+                            if vh <> 0 then
+                                feDropVar fEnv relEnv fMeta vh
+                                let xsH = xsH0
+                                if xsH <> 0 && fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 then
+                                    let qCntC = fMeta.[fmSlot FMetaSlot.QFactCnt]
+                                    let qMaskC = fMeta.[fmSlot FMetaSlot.ArrBitMask]
+                                    let mutable qiC = 0
+                                    while qiC < qCntC do
+                                        let qoC = qiC * QF_STRIDE
+                                        if relEnv.QFact.[qoC] <> 0 && relEnv.QFact.[qoC + qfSlot QFactSlot.ArrH] = xsH then
+                                            let qkC = relEnv.QFact.[qoC + qfSlot QFactSlot.Kind]
+                                            if qkC = 1 && vTok >= 0 then
+                                                let qVarC = relEnv.QFact.[qoC + qfSlot QFactSlot.VarH]
+                                                let qPredC = relEnv.QFact.[qoC + qfSlot QFactSlot.PredN]
+                                                let qScC = relEnv.QFact.[qoC + qfSlot QFactSlot.SubCnt]
+                                                if qPredC >= 0 && qScC >= 0 && ast.FirstUse.[nid] >= 0 && ast.FirstUse.[nid] < ast.Kind.Length && ast.Kind.[ast.FirstUse.[nid]] = NodeKind.Var && (ast.Definition.[ast.FirstUse.[nid]].Idx = nid + 1 || (ast.F1.[ast.FirstUse.[nid]].Idx >= 0 && pkTokenKey src tok ast.F1.[ast.FirstUse.[nid]].Idx = vh)) then
+                                                    let qSubP : int array = Array.zeroCreate (qScC + 2)
+                                                    let qSubA : int array = Array.zeroCreate (qScC + 2)
+                                                    let mutable siC = 0
+                                                    while siC < qScC do
+                                                        invariant (0 <= siC)
+                                                        qSubP.[siC] <- relEnv.QFact.[qoC + ccQBindingOffset siC + 8]
+                                                        qSubA.[siC] <- relEnv.QFact.[qoC + ccQBindingOffset siC + 12]
+                                                        siC <- siC + 1
+                                                    qSubP.[qScC] <- qVarC
+                                                    qSubA.[qScC] <- ast.FirstUse.[nid]
+                                                    fMeta.[fmSlot FMetaSlot.QFactCnt] <- 0
+                                                    fMeta.[fmSlot FMetaSlot.ArrBitMask] <- 0
+                                                    ccAssumePred qPredC true src tok ast ex sym st fEnv relEnv fMeta qSubP qSubA (qScC + 1) 0
+                                                    fMeta.[fmSlot FMetaSlot.QFactCnt] <- qCntC
+                                                    fMeta.[fmSlot FMetaSlot.ArrBitMask] <- qMaskC
+                                            elif qkC = int QFactKind.Range then
+                                                let _ = ccProjectRangeElement qiC xsH vh src tok ast fEnv relEnv fMeta
+                                                ()
+                                            elif qkC = int QFactKind.ArrayInit then
+                                                let _ = ccProjectArrayInitElement qiC xsH vh src tok ast fEnv relEnv fMeta ccPool
+                                                ()
+                                            elif qkC = 4 then
+                                                if fQb.LoKind.[qiC] <> 0 then feAddLo fEnv fMeta vh fQb.LoVal.[qiC]
+                                                if fQb.HiKind.[qiC] <> 0 then feAddHi fEnv fMeta vh fQb.HiVal.[qiC]
+                                                if fQb.Flags.[qiC] <> 0 then feAddNeq0 fEnv fMeta vh
+                                        qiC <- qiC + 1
+                            let cRes = ccEvalPredCore predN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                            ccPoolPop ccPool spC fEnv relEnv fMeta
+                            if cRes <> int ProofOutcome.Refuted then cRes
+                            else
+                                if li0 >= 0 && feHasLo fv li0 <> 0 && fv.Lo.[li0] > 0 then cRes
+                                else int ProofOutcome.Unsettled
         | NodeKind.Match ->
             // Constructor-reducible match predicate (e.g. `ensure (fun r -> match r with | Ok i -> 0 <= i && i < len | Error _ -> true)`,
             // or DU type invariants `invariant fun this -> match this with | PosVal.Zero -> true | PosVal.Pos n -> n > 0`)
@@ -2437,6 +2756,148 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 outRes
             else (int ProofOutcome.Unsettled)
         | _ -> (int ProofOutcome.Unsettled)
+
+/// Wake deferred boolean clauses in `fEnv.Or`:
+///   - `b = Q` / `b <> Q`: once either side settles, assume the other side with matching truth;
+///   - `not (A && B)` (`TokenKind.And`): once one side is `Proved`, assume the other side `false`;
+///   - `A || B` (`TokenKind.Or`): once one side is `Refuted`, assume the other side `true`.
+/// Bounded strictly (`depth <= 1`, non-reentrant `evalDepth = 4`) so clause waking is always linear in `|Or|`.
+and ccWakeDeferredBoolClauses (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (depth: int) : unit =
+    require (0 <= depth && depth <= ast.Kind.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    if depth <= 1 && depth < ast.Kind.Length && fEnv.Raw.[feSlot FeRegion.OrCnt] > 0 then
+        let evalDepth = if ast.Kind.Length > 4 then 4 else ast.Kind.Length
+        let mutable changed = true
+        let mutable rounds = 0
+        while changed && rounds < 6 do
+            invariant (0 <= rounds && rounds <= 6)
+            decreases (6 - rounds)
+            changed <- false
+            rounds <- rounds + 1
+            let orCol = fEnv.Or
+            let orCap = feTblCap fEnv.OrTbl
+            let rawCnt = fEnv.Raw.[feSlot FeRegion.OrCnt]
+            let curCnt = if rawCnt < 0 then 0 elif rawCnt > orCap then orCap else rawCnt
+            let mutable oi = curCnt - 1
+            while oi >= 0 && not changed do
+                if oi < orCol.Length then
+                    let orN = orCol.[oi]
+                    if orN >= 0 && orN < ast.Kind.Length && ast.Kind.[orN] = NodeKind.Binop then
+                        let op = ast.F1.[orN].Idx
+                        let lhs = ast.F2.[orN].Idx
+                        let rhs = ast.F3.[orN].Idx
+                        if lhs >= 0 && rhs >= 0 && lhs < ast.Kind.Length && rhs < ast.Kind.Length then
+                            if (op = int TokenKind.Eq || op = int TokenKind.Neq) &&
+                               ast.Ty.[lhs].Idx = int PrimType.Bool && ast.Ty.[rhs].Idx = int PrimType.Bool then
+                                let mutable side = ccEvalPredCore lhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                let knownL = side = int ProofOutcome.Proved || side = int ProofOutcome.Refuted
+                                if not knownL then
+                                    side <- ccEvalPredCore rhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                if side = int ProofOutcome.Proved || side = int ProofOutcome.Refuted then
+                                    let selected = if knownL then rhs else lhs
+                                    let expected = (side = int ProofOutcome.Proved) = (op = int TokenKind.Eq)
+                                    let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
+                                    if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                                    ccAssumePred selected expected src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                                    changed <- true
+                            elif op = int TokenKind.And then
+                                let lv = ccEvalPredCore lhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                if lv = int ProofOutcome.Proved then
+                                    let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
+                                    if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                                    ccAssumePred rhs false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                                    changed <- true
+                                else
+                                    let rv = ccEvalPredCore rhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                    if rv = int ProofOutcome.Proved then
+                                        let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
+                                        if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                                        ccAssumePred lhs false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                                        changed <- true
+                            elif op = int TokenKind.Or then
+                                let lv = ccEvalPredCore lhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                if lv = int ProofOutcome.Refuted then
+                                    let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
+                                    if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                                    ccAssumePred rhs true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                                    changed <- true
+                                else
+                                    let rv = ccEvalPredCore rhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                    if rv = int ProofOutcome.Refuted then
+                                        let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
+                                        if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                                        ccAssumePred lhs true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                                        changed <- true
+                oi <- oi - 1
+
+/// Prove boolean implication `(hypN = hypTruth) => (goalN = wantTrue)` by pushing a scoped proof state.
+and ccTryProveBoolImp (hypN: int) (hypTruth: bool) (goalN: int) (wantTrue: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    if depth >= 4 || depth >= ast.Kind.Length then false
+    else
+        let spI = ccPoolPush ccPool fEnv relEnv fMeta
+        if spI < 0 then false
+        else
+            ccAssumePred hypN hypTruth src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0
+            let mutable ok =
+                feHasIntervalContradiction fEnv fMeta ||
+                ccConflictHolds fEnv relEnv fMeta src tok ast ex ||
+                feHasNeqContradiction fEnv relEnv fMeta ||
+                feHasOctagonNegCycle relEnv fMeta
+            if not ok then
+                ccWakeDeferredBoolClauses src tok ast ex sym st fEnv relEnv fMeta ccPool 1
+                ok <-
+                    feHasIntervalContradiction fEnv fMeta ||
+                    ccConflictHolds fEnv relEnv fMeta src tok ast ex ||
+                    feHasNeqContradiction fEnv relEnv fMeta ||
+                    feHasOctagonNegCycle relEnv fMeta
+            if not ok then
+                let goalDepth = if depth + 2 <= ast.Kind.Length then depth + 2 else ast.Kind.Length
+                let ev = ccEvalPredCore goalN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt goalDepth
+                ok <- if wantTrue then ev = int ProofOutcome.Proved else ev = int ProofOutcome.Refuted
+            ccPoolPop ccPool spI fEnv relEnv fMeta
+            ok
+
+/// Fast O(|Or|) wake for `NodeKind.If` branches: only wakes deferred `b = Q` / `b <> Q` biconditionals
+/// whose tracked bool variable side `b` is already known `[0..0]` or `[1..1]` in `fEnv.Var` (zero recursive eval).
+let ccWakeTrackedBoolEqClauses (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if fEnv.Raw.[feSlot FeRegion.OrCnt] > 0 then
+        let fv = fEnv.Var
+        let orCol = fEnv.Or
+        let orCap = feTblCap fEnv.OrTbl
+        let rawCnt = fEnv.Raw.[feSlot FeRegion.OrCnt]
+        let curCnt = if rawCnt < 0 then 0 elif rawCnt > orCap then orCap else rawCnt
+        let mutable oi = curCnt - 1
+        while oi >= 0 do
+            if oi < orCol.Length then
+                let orN = orCol.[oi]
+                if orN >= 0 && orN < ast.Kind.Length && ast.Kind.[orN] = NodeKind.Binop then
+                    let op = ast.F1.[orN].Idx
+                    let lhs = ast.F2.[orN].Idx
+                    let rhs = ast.F3.[orN].Idx
+                    if (op = int TokenKind.Eq || op = int TokenKind.Neq) &&
+                       lhs >= 0 && rhs >= 0 && lhs < ast.Kind.Length && rhs < ast.Kind.Length &&
+                       ast.Ty.[lhs].Idx = int PrimType.Bool && ast.Ty.[rhs].Idx = int PrimType.Bool then
+                        let mutable known = 0
+                        let mutable selected = -1
+                        if ccTrackedBoolVar lhs ast 0 then
+                            let k = ccKeyHash lhs src tok ast fMeta fMeta 0 0
+                            let r = if k <> 0 then feFind fEnv fMeta k else -1
+                            if r >= 0 && feHasLo fv r <> 0 && feHasHi fv r <> 0 && fv.Lo.[r] = fv.Hi.[r] then
+                                known <- if fv.Lo.[r] = 1 then 1 elif fv.Lo.[r] = 0 then -1 else 0
+                                selected <- rhs
+                        if known = 0 && ccTrackedBoolVar rhs ast 0 then
+                            let k = ccKeyHash rhs src tok ast fMeta fMeta 0 0
+                            let r = if k <> 0 then feFind fEnv fMeta k else -1
+                            if r >= 0 && feHasLo fv r <> 0 && feHasHi fv r <> 0 && fv.Lo.[r] = fv.Hi.[r] then
+                                known <- if fv.Lo.[r] = 1 then 1 elif fv.Lo.[r] = 0 then -1 else 0
+                                selected <- lhs
+                        if known <> 0 && selected >= 0 then
+                            let expected = (known = 1) = (op = int TokenKind.Eq)
+                            let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
+                            if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                            ccAssumePred selected expected src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+            oi <- oi - 1
 
 /// Check whether a list of assumed theory atoms `(selAtomN.[0..selCnt-1], selPol.[0..selCnt-1])` is T-UNSAT
 /// across intervals, E-graph congruence/disequality, CSR difference/octagon, and 64-var `CutSAT`.

@@ -3402,6 +3402,256 @@ let phgContractRecursion (ast: AstSoA) (ex: int array) (sym: SymStore) (count: i
             site <- ast.NextCaller.[site]
     missing
 
+/// True iff a loop body begins with a leading `NodeKind.Decreases` clause (possibly preceded by `invariant`/erased lets).
+/// @spec-rule: rule.decreases.in-loop-preamble@0041, rule.contract.pure@0031
+let phgLoopBodyHasDecreases (bodyN: int) (ast: AstSoA) (ex: int array) : bool =
+    if bodyN < 0 || bodyN >= ast.Kind.Length then false
+    else
+        match toNodeKind (int ast.Kind.[bodyN]) with
+        | NodeKind.Decreases -> true
+        | NodeKind.Block ->
+            let bStart = ast.F1.[bodyN].Idx
+            let bCntRaw = ast.F2.[bodyN].Idx
+            let bCnt = if bCntRaw < 0 then 0 else bCntRaw
+            let mutable i = 0
+            let mutable hit = false
+            let mutable keep = true
+            while i < bCnt && keep && bStart + i >= 0 && bStart + i < ex.Length do
+                invariant (0 <= i && i <= bCnt)
+                decreases (bCnt - i)
+                let sn = ex.[bStart + i]
+                if sn >= 0 && sn < ast.Kind.Length then
+                    match toNodeKind (int ast.Kind.[sn]) with
+                    | NodeKind.Decreases ->
+                        hit <- true
+                        keep <- false
+                    | NodeKind.Invariant | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.DeclRequireLet | NodeKind.DeclProveLet -> ()
+                    | _ ->
+                        keep <- false
+                else
+                    keep <- false
+                i <- i + 1
+            hit
+        | _ -> false
+
+/// True iff `arrN` is a freshly allocated local array/buffer owned by `fi` (never a parameter or aliased external buffer).
+/// @spec-rule: rule.contract.pure@0031
+let phgObsFreshLocalArr (arrN: int) (fi: int) (ast: AstSoA) : bool =
+    if arrN < 0 || arrN >= ast.Kind.Length || ast.Kind.[arrN] <> NodeKind.Var then false
+    else
+        let def = ast.Definition.[arrN].Idx - 1
+        if def < 0 || def >= ast.Kind.Length || ast.Kind.[def] <> NodeKind.Let || ast.F2.[def].Idx <> 0 || ast.Owner.[def] <> fi then false
+        else
+            let rhs = ast.F4.[def].Idx
+            if rhs < 0 || rhs >= ast.Kind.Length then false
+            else
+                let rk = ast.Kind.[rhs]
+                if rk = NodeKind.ArrLit || rk = NodeKind.ArrComp then true
+                elif rk = NodeKind.Call then
+                    let ck = ast.F4.[rhs].Idx
+                    ck = int CallKind.ArrZero || ck = int CallKind.ArrCreate || ck = int CallKind.ArrInit ||
+                    ck = int CallKind.ArrCopy || ck = int CallKind.ArrSlice || ck = int CallKind.ArrTake ||
+                    ck = int CallKind.ArrSkip || ck = int CallKind.ArrFilter || ck = int CallKind.ArrMap ||
+                    ck = int CallKind.ViewToArray
+                else false
+
+/// True iff `recN` is a non-escaping freshly constructed local non-ref record owned by `fi`.
+/// @spec-rule: rule.contract.pure@0031
+let phgObsFreshLocalRec (recN: int) (fi: int) (ast: AstSoA) (sym: SymStore) : bool =
+    if recN < 0 || recN >= ast.Kind.Length || ast.Kind.[recN] <> NodeKind.Var then false
+    else
+        let def = ast.Definition.[recN].Idx - 1
+        if def < 0 || def >= ast.Kind.Length || ast.Kind.[def] <> NodeKind.Let || ast.F2.[def].Idx <> 0 || ast.Owner.[def] <> fi || ast.Escapes.[def] then false
+        elif isRefRecTy sym ast.Ty.[def].Idx then false
+        else
+            let rhs = ast.F4.[def].Idx
+            rhs >= 0 && rhs < ast.Kind.Length && ast.Kind.[rhs] = NodeKind.Record
+
+/// True iff function-typed argument `cb` passed to an HOF inside `fi` is statically resolvable (lambda, named fn, local fn, or formal param of `fi`).
+/// @spec-rule: rule.contract.pure@0031
+let phgObsHofArgOk (cb: int) (fi: int) (ast: AstSoA) (sym: SymStore) (fnCnt: int) : bool =
+    if cb < 0 || cb >= ast.Kind.Length then false
+    else
+        let k = ast.Kind.[cb]
+        if k = NodeKind.Lambda then
+            let lfi = ast.Target.[cb]
+            lfi >= 0 && lfi < fnCnt && not (tcLamCapturesMutable lfi sym)
+        elif k = NodeKind.Var && ast.F4.[cb].Idx = int VarKind.FnRef then
+            let cfi = ast.Target.[cb]
+            cfi >= 0 && cfi < fnCnt && not (hasAnyForeignFnFlag sym.Core.Fn.Flags.[cfi])
+        elif k = NodeKind.Field && ast.F4.[cb].Idx = int FieldKind.ModFnRef then
+            let cfi = ast.Target.[cb]
+            cfi >= 0 && cfi < fnCnt && not (hasAnyForeignFnFlag sym.Core.Fn.Flags.[cfi])
+        elif k = NodeKind.Var && ast.F4.[cb].Idx = int VarKind.Local && ast.Aux.[cb] > 0 then
+            let lfi = ast.Aux.[cb] - 1
+            lfi >= 0 && lfi < fnCnt && not (tcLamCapturesMutable lfi sym)
+        elif k = NodeKind.Var then
+            let def = ast.Definition.[cb].Idx - 1
+            def >= 0 && def < ast.Kind.Length && ast.Kind.[def] = NodeKind.Param && ast.Owner.[def] = fi
+        else false
+
+/// Local observational-purity check for one non-erased AST node `o` owned by function `fi`.
+/// Permits stack-local non-escaping `let mutable`, local fresh buffer writes, finite `for`,
+/// `while` with `decreases`, and calls to `fi`'s own HOF parameters; fails closed on external
+/// mutation, unmeasured loops, foreign/I/O/atomic/arena/actor calls, and opaque indirect calls.
+/// @spec-rule: rule.contract.pure@0031, rule.decreases.in-loop-preamble@0041, rule.saturation.dependencies@0239
+let phgObsNodePure (o: int) (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (astCnt: int) (fnCnt: int) : bool =
+    require (o >= 0 && o < ast.Kind.Length && fi >= 0 && fi < fnCnt)
+    match toNodeKind (int ast.Kind.[o]) with
+    | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Float | NodeKind.Qname -> true
+    | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.EnumCast | NodeKind.Index | NodeKind.Binop -> true
+    | NodeKind.If | NodeKind.Check | NodeKind.Tuple | NodeKind.Block | NodeKind.Record | NodeKind.Match -> true
+    | NodeKind.MatchArm | NodeKind.Param | NodeKind.Slice | NodeKind.LetTup | NodeKind.ArrLit | NodeKind.ArrComp | NodeKind.InterpStr -> true
+    | NodeKind.PatWild | NodeKind.PatVar | NodeKind.PatInt | NodeKind.PatBool | NodeKind.PatStr -> true
+    | NodeKind.PatTup | NodeKind.PatCtor | NodeKind.PatOr | NodeKind.PatQual | NodeKind.PatAnd -> true
+    | NodeKind.PatArr | NodeKind.PatRec | NodeKind.PatCons -> true
+    | NodeKind.Require | NodeKind.Ensure | NodeKind.Invariant | NodeKind.Decreases | NodeKind.Prove | NodeKind.Forall -> true
+    | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup -> true
+    | NodeKind.Var ->
+        if ast.F4.[o].Idx = int VarKind.ZeroArgFn then
+            let t = ast.Target.[o]
+            t >= 0 && t < fnCnt && not (hasAnyForeignFnFlag sym.Core.Fn.Flags.[t])
+        else true
+    | NodeKind.Field ->
+        if ast.F4.[o].Idx = int FieldKind.ModZeroArgFn then
+            let t = ast.Target.[o]
+            t >= 0 && t < fnCnt && not (hasAnyForeignFnFlag sym.Core.Fn.Flags.[t])
+        else true
+    | NodeKind.Unary ->
+        if ast.F1.[o].Idx = int TokenKind.Amp then phgConfinedBorrow ast ex sym o
+        else true
+    | NodeKind.Lambda ->
+        let lfi = ast.Target.[o]
+        lfi >= 0 && lfi < fnCnt && not (tcLamCapturesMutable lfi sym)
+    | NodeKind.Let ->
+        let rhs = ast.F4.[o].Idx
+        let refLocal = rhs >= 0 && rhs < ast.Ty.Length && (isByRefTy ast.Ty.[rhs].Idx || isOutRefTy ast.Ty.[rhs].Idx)
+        if refLocal then false
+        elif ast.F2.[o].Idx <> 0 then not ast.Escapes.[o]
+        else true
+    | NodeKind.AssignVar ->
+        let def = ast.Definition.[o].Idx - 1
+        def >= 0 && def < astCnt && def < ast.Kind.Length &&
+        ast.Kind.[def] = NodeKind.Let && ast.F2.[def].Idx <> 0 && ast.Owner.[def] = fi &&
+        not ast.Escapes.[def] && not (isByRefTy ast.Ty.[def].Idx || isOutRefTy ast.Ty.[def].Idx)
+    | NodeKind.AssignIdx ->
+        phgObsFreshLocalArr ast.F1.[o].Idx fi ast
+    | NodeKind.AssignField ->
+        phgObsFreshLocalRec ast.F1.[o].Idx fi ast sym
+    | NodeKind.While ->
+        phgLoopBodyHasDecreases ast.F2.[o].Idx ast ex
+    | NodeKind.For ->
+        let fm = forLoopMode ast.F4.[o].Idx
+        fm = ForLoopMode.RangeUp || fm = ForLoopMode.RangeDown || fm = ForLoopMode.RangeStepped || fm = ForLoopMode.ContigIn
+    | NodeKind.Call ->
+        let rawCk = ast.F4.[o].Idx
+        if rawCk >= int CallKind.ActorSelf then false
+        else
+            let ck = toCallKind rawCk
+            match ck with
+            | CallKind.ArrBlit | CallKind.ConWriteln | CallKind.ConWrite | CallKind.ConEwriteln | CallKind.ConEwrite -> false
+            | CallKind.SimdOr4 | CallKind.SimdAnd4 -> false
+            | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 -> false
+            | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 | CallKind.JsNowMs | CallKind.PromiseAwait -> false
+            | CallKind.PromiseAwaitResult | CallKind.PromiseResolve | CallKind.CeAsyncAll | CallKind.RefNew -> false
+            | CallKind.AtomicLoad | CallKind.AtomicStore | CallKind.AtomicFetchAdd | CallKind.AtomicExchange -> false
+            | CallKind.AtomicFence | CallKind.AtomicLoadAt | CallKind.AtomicStoreAt | CallKind.AtomicFetchAddAt -> false
+            | CallKind.AtomicExchangeAt | CallKind.AtomicCompareExchangeAt | CallKind.ArenaReset -> false
+            | CallKind.ArenaAlloc | CallKind.ArenaAllocFill | CallKind.ArenaAllocInit | CallKind.ArenaRemaining -> false
+            | CallKind.ArenaAllocAligned | CallKind.ArenaTryAlloc | CallKind.ArenaTryAllocFill -> false
+            | CallKind.ArenaTryAllocInit | CallKind.ArenaTryAllocAligned | CallKind.ArenaCreateWithFloor | CallKind.ArenaFloor -> false
+            | CallKind.FnPtrOfFunction | CallKind.ViewItemRef -> false
+            | CallKind.FnIndirect ->
+                let cal = ast.F1.[o].Idx
+                if cal >= 0 && cal < astCnt && ast.Kind.[cal] = NodeKind.Var then
+                    let def = ast.Definition.[cal].Idx - 1
+                    def >= 0 && def < astCnt && ast.Kind.[def] = NodeKind.Param && ast.Owner.[def] = fi
+                else false
+            | CallKind.User | CallKind.FnLambda ->
+                let callee = ast.Target.[o]
+                if callee < 0 || callee >= fnCnt || hasAnyForeignFnFlag sym.Core.Fn.Flags.[callee] || hasFnFlag sym.Core.Fn.Flags.[callee] FnFlag.GenericTmpl then false
+                else
+                    let aS = ast.F2.[o].Idx
+                    let aCRaw = ast.F3.[o].Idx
+                    let aC = if aCRaw < 0 then 0 else aCRaw
+                    let mutable ok = true
+                    let mutable ai = 0
+                    while ai < aC && ok && aS + ai >= 0 && aS + ai < ex.Length do
+                        invariant (0 <= ai && ai <= aC)
+                        decreases (aC - ai)
+                        let argN = ex.[aS + ai]
+                        if argN >= 0 && argN < ast.Ty.Length && ast.Ty.[argN].Idx >= int TypeRange.FnBase && ast.Ty.[argN].Idx < int TypeRange.TvarBase then
+                            if not (phgObsHofArgOk argN fi ast sym fnCnt) then ok <- false
+                        ai <- ai + 1
+                    ok
+            | CallKind.ArrInit | CallKind.ArrMap | CallKind.ArrFilter | CallKind.ArrExists | CallKind.ListMap | CallKind.ListFilter | CallKind.ListExists ->
+                let idx = if ck = CallKind.ArrInit then 1 else 0
+                let aS = ast.F2.[o].Idx
+                if idx >= ast.F3.[o].Idx || aS + idx < 0 || aS + idx >= ex.Length then false
+                else phgObsHofArgOk ex.[aS + idx] fi ast sym fnCnt
+            | _ -> true
+    | _ -> false
+
+/// Closed O(1) observational-purity predicate on function `fi` (computed by `phgCloseObsPurity`).
+/// @spec-rule: rule.contract.pure@0031, rule.saturation.projection@0239
+let isObservationallyPureFn (fi: int) (sym: SymStore) : bool =
+    fi >= 0 && fi < sym.Writes.ObsPure.Length && sym.Writes.ObsPure.[fi]
+
+/// Monotone worklist saturation computing `FnFlag.ObsPure` for every function `0 .. fnCnt - 1`.
+/// Zero arbitrary depth/step caps: every function leaves the candidate set at most once (`O(V + E)`).
+/// @spec-rule: rule.contract.pure@0031, rule.saturation.closure@0239, rule.saturation.unbounded@0239
+let phgCloseObsPurity (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let fnCnt = st.[stSlotIdx StateSlot.FnCnt]
+    let astCnt = st.[stSlotIdx StateSlot.AstCnt]
+    let fns = sym.Core.Fn
+    if fnCnt > 0 && fnCnt <= fns.Flags.Length && astCnt >= 0 && astCnt <= ast.Kind.Length then
+        let obsPure : bool array = Array.zeroCreate fnCnt
+        let work = phgEmptyFrontier sym.Journal 0 fnCnt
+        let mutable fi = 0
+        while fi < fnCnt do
+            invariant (0 <= fi && fi <= fnCnt)
+            decreases (fnCnt - fi)
+            let flags = fns.Flags.[fi]
+            let dn = fns.DeclNode.[fi]
+            let baseOk =
+                dn >= 0 && dn < astCnt &&
+                not (hasAnyForeignFnFlag flags) &&
+                not (hasFnFlag flags FnFlag.GenericTmpl) &&
+                not (hasFnFlag flags FnFlag.Lambda && tcLamCapturesMutable fi sym)
+            obsPure.[fi] <- baseOk
+            fi <- fi + 1
+        let mutable site = 0
+        while site < astCnt do
+            invariant (0 <= site && site <= astCnt)
+            decreases (astCnt - site)
+            let owner = ast.Owner.[site]
+            if owner >= 0 && owner < fnCnt && not ast.Erased.[site] && obsPure.[owner] then
+                let oFlags = fns.Flags.[owner]
+                if not (hasFnFlag oFlags FnFlag.Erased) && not (hasFnFlag oFlags FnFlag.CoreIntrinsic) then
+                    if not (phgObsNodePure site owner ast ex sym astCnt fnCnt) then
+                        obsPure.[owner] <- false
+            site <- site + 1
+        fi <- 0
+        while fi < fnCnt do
+            invariant (0 <= fi && fi <= fnCnt)
+            decreases (fnCnt - fi)
+            if not obsPure.[fi] then phgSchedule work fi
+            fi <- fi + 1
+        while work.Count.[0] > 0 do
+            let ce = phgTake work
+            if ce >= 0 && ce < fnCnt then
+                let dn = fns.DeclNode.[ce]
+                let mutable caller = if dn >= 0 && dn < astCnt then ast.FirstCaller.[dn] else -1
+                while caller >= 0 && caller < astCnt do
+                    let owner = ast.Owner.[caller]
+                    if owner >= 0 && owner < fnCnt && not ast.Erased.[caller] && obsPure.[owner] then
+                        let oFlags = fns.Flags.[owner]
+                        if not (hasFnFlag oFlags FnFlag.Erased) && not (hasFnFlag oFlags FnFlag.CoreIntrinsic) then
+                            obsPure.[owner] <- false
+                            phgSchedule work owner
+                    caller <- ast.NextCaller.[caller]
+        sym.Writes.ObsPure <- obsPure
+
 /// Resolve every use against the same closed purity column. A missing
 /// declaration or an unresolved specialization cannot certify purity.
 /// @spec-rule: rule.saturation.projection@0239, rule.contract.pure@0031, rule.recursive.decreases-in-contract@0037
@@ -3419,16 +3669,17 @@ let phgSettlePurityRequests (ast: AstSoA) (ex: int array) (sym: SymStore) (st: i
         let detail = words.[pos + 3]
         let valid = fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt]
         let dn = if valid then fns.DeclNode.[fi] else -1
-        let pure = dn >= 0 && dn < st.[stSlotIdx StateSlot.AstCnt] && ast.Pure.[dn] && not (hasAnyForeignFnFlag fns.Flags.[fi])
+        let synPure = dn >= 0 && dn < st.[stSlotIdx StateSlot.AstCnt] && ast.Pure.[dn] && not (hasAnyForeignFnFlag fns.Flags.[fi])
+        let obsPure = valid && isObservationallyPureFn fi sym
         if kind = int PhgPurityUse.ValueKey then
-            if pure && site >= 0 && site < ast.Kind.Length && ast.Target.[site] = fi then
+            if synPure && site >= 0 && site < ast.Kind.Length && ast.Target.[site] = fi then
                 let wk = ast.Work.[0]
                 if site < wk.PureValueKey.Length then
                     wk.PureValueKey.[site] <- -(detail + 2)
         elif kind = int PhgPurityUse.ActivePattern then
-            if not pure then
+            if not synPure then
                 reportOblDiagAt "CLEF4042 [ActivePatternNotPure]: active pattern body must be pure" site detail (int DiagKind.ActivePatNotPure) sym st
-        elif not pure && not (valid && hasFnFlag fns.Flags.[fi] FnFlag.Erased) then
+        elif not obsPure && not (valid && hasFnFlag fns.Flags.[fi] FnFlag.Erased) then
             reportOblDiagAt "CCS8480 [ContractImpureExpression]: an erased contract calls an impure or unresolved function" site detail (int DiagKind.ContractImpure) sym st
         if kind = int PhgPurityUse.ContractCall && valid && missing.[fi] <> 0 then
             reportOblDiagAt "CCS8486 [LemmaNotTotal]: a contract depends on a recursive function without a decreases measure" site detail (int DiagKind.LemmaTotal) sym st
@@ -4368,7 +4619,6 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
           Count = Array.zeroCreate 1
           Rows = Array.create 1 { Decl = Array.zeroCreate 16; Previous = Array.zeroCreate 16 } }
     phgIndexUses phgCts.Operands startAst startFn astCnt fnCnt st tok ast ex sym phgNodes defs
-    phgSettlePurityRequests ast ex sym st
     let storage = phgEmptyFrontier sym.Journal startAst astCnt
     let floors : int array = Array.zeroCreate (max 0 astCnt)
     let effects = phgNodes.ParamWrites
@@ -4501,7 +4751,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                               ast.F1.[parent - 1].Idx = site && ast.F4.[parent - 1].Idx = int CallKind.User &&
                               ast.Target.[parent - 1] = fi) then
                         ast.DirectCalls.[dn] <- -1
-        if site >= startAst && (kind = NodeKind.Var || kind = NodeKind.AssignVar) then
+        if site >= startAst && ast.Owner.[site] <> -1 && (kind = NodeKind.Var || kind = NodeKind.AssignVar) then
             let t = ast.F1.[site].Idx
             if t >= 0 && t < tok.Binder.Length && phgNodes.Core.RefTgt.[id].Idx < 0 then
                 let key = tok.Binder.[t]
@@ -4522,12 +4772,12 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             phgIndexWrite site ast ex sym effects writeWork
         // Link local and quantified reads to their declaration. Calls retain
         // the separate use chain of their owning function.
-        if site >= startAst && kind = NodeKind.Var && target > startAst && target <= astCnt &&
+        if site >= startAst && ast.Owner.[site] <> -1 && kind = NodeKind.Var && target > startAst && target <= astCnt &&
            (ast.Kind.[target - 1] = NodeKind.Forall || ast.Kind.[target - 1] = NodeKind.Let || ast.Kind.[target - 1] = NodeKind.Param) && ast.Target.[site] < 0 && ast.Definition.[site].Idx = target then
             ast.NextUse.[site] <- ast.FirstUse.[target - 1]
             ast.FirstUse.[target - 1] <- site
         // A captured counter or an escaping address invalidates the direct write set.
-        if kind = NodeKind.Var && target > 0 && target <= astCnt && ast.Kind.[target - 1] = NodeKind.Let then
+        if ast.Owner.[site] <> -1 && kind = NodeKind.Var && target > 0 && target <= astCnt && ast.Kind.[target - 1] = NodeKind.Let then
             let p = ast.Control.[site]
             // Only direct element and length operations keep a local array
             // private. Aggregate construction, branch results, callbacks and
@@ -4540,7 +4790,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                (ast.Kind.[p] = NodeKind.Unary && ast.F1.[p].Idx = int TokenKind.Amp &&
                 (ast.Ty.[site].Idx <> int PrimType.Int || not (phgConfinedBorrow ast ex sym p))) then
                 ast.Escapes.[target - 1] <- true
-        if kind = NodeKind.AssignVar && target > 0 && target <= astCnt && ast.Definition.[site].Idx = target then
+        if ast.Owner.[site] <> -1 && kind = NodeKind.AssignVar && target > 0 && target <= astCnt && ast.Definition.[site].Idx = target then
             if ast.Owner.[site] <> ast.Owner.[target - 1] || ast.Control.[site] < 0 then
                 ast.Escapes.[target - 1] <- true
             ast.NextWrite.[site] <- ast.FirstWrite.[target - 1]
@@ -4581,6 +4831,8 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             phgHdr.[(phgHdrSlot PhgHdrSlot.EdgeCnt)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.EdgeCnt)] + (if target > 0 then 2 else 1)
             ()
         site <- site + 1
+    phgCloseObsPurity ast ex sym st
+    phgSettlePurityRequests ast ex sym st
     phgCloseWrites effects writeWork
     phgReplayCursorResets effects.Cursor startAst astCnt fnCnt src tok ast ex sym st
     phgArenaLayout ast ex sym tok st startAst astCnt

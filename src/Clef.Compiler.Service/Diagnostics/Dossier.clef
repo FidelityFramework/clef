@@ -529,14 +529,14 @@ let dossierRecommendedBufSize (phgHdr: int array) (st: int array) (srcLen: int) 
     require (phgHdr.Length >= 32)
     ensure fun r -> r >= 262144
     let ctRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
-    let obRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+    let obViolRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)]
     let fnSlot = stSlotIdx StateSlot.FnCnt
     let fnRaw = if fnSlot >= 0 && fnSlot < st.Length then st.[fnSlot] else 0
     let ctC = if ctRaw <= 0 then 0 else ctRaw
-    let obC = if obRaw <= 0 then 0 else obRaw
+    let obViolC = if obViolRaw <= 0 then 0 else obViolRaw
     let fnC = if fnRaw <= 0 then 0 else fnRaw
     let sC = if srcLen <= 0 then 0 else srcLen
-    let est = 262144 + ctC * 512 + obC * 128 + fnC * 448 + sC * 2
+    let est = 262144 + ctC * 512 + obViolC * 128 + fnC * 448 + sC * 2
     if est < 262144 then 262144
     else est
 

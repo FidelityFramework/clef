@@ -5321,7 +5321,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                             elif argCnt >= 1 then ty <- ast.Ty.[ex.[argStart]].Idx
                             else ty <- (int PrimType.Int)
                         elif bi = (int CallKind.ContractOld) then
-                            if sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] = 0 then
+                            if sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <> 1 then
                                 reportOblDiagAt "CCS8484 [ContractPlacementInvalid]: Contract.old is only valid inside ensure clauses" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractPure) sym st
                             if argCnt >= 1 then
                                 ast.F5.[o] <- ex.[argStart]
@@ -6011,6 +6011,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                                 if argTys.[ci3] >= (int TypeRange.FnBase) && argTys.[ci3] < (int TypeRange.TvarBase) then
                                                     tcMarkEscapeExpr ex.[argStart + ci3] ast ex sym st 0
                                                 ci3 <- ci3 + 1
+                                        tcCheckCallHofArgsInContract argStart argCnt cpStart cpCnt (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
                                         let rawRet = if extRetG <> (int PrimType.Unknown) && not (tcTypeContainsTvar extRetG sym 0) then extRetG else sym.Core.Fn.RetTy.[cfo]
                                         ty <- if rawRet = (int PrimType.Unknown) then (int PrimType.Int) else rawRet
                         else
@@ -6058,6 +6059,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 let at = tcAstTok ast ex.[argStart + i] 0
                                 if not (naIsTensorTy sym expArgTy && naIsTensorTy sym actArgTy) then checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                                 i <- i + 1
+                            tcCheckCallHofArgsInContract argStart argCnt pStart pCnt (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
                             let rawModRet = sym.Core.Fn.RetTy.[fo]
                             if modFi = st.[(stSlotIdx StateSlot.CurFn)] && not (hasFnFlag sym.Core.Fn.Flags.[fo] FnFlag.Rec) then
                                 reportOblDiagAt "CCS0039 [UndefinedIdent]: recursive function must be declared with 'let rec'" (tokStart tok memT) (tokLen tok memT) (int DiagKind.UndefFn) sym st
@@ -6262,10 +6264,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                         let at = tcAstTok ast ex.[argStart + i] 0
                         checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                         i <- i + 1
+                    tcCheckCallHofArgsInContract argStart argCnt pStart pCnt nns nnl src tok ast ex sym st
                     ty <- sym.Core.Fn.RetTy.[fo]
                 elif li >= 0 && sym.Core.Loc.Ty.[li] >= (int TypeRange.FnBase) && sym.Core.Loc.Ty.[li] < (int TypeRange.TvarBase) then
                     // Higher-order indirect call through local function value `f arg0 ...`
                     // Generic `prove` law schemas parameterize over witness ops (`op: 'T -> 'T -> 'T`) whose concrete purity is enforced post-monomorphization.
+                    // Immutable formal parameters of a `DeclFn` are also admitted parametrically inside that function's `ensure`/`invariant` clauses.
                     let curFnI = st.[(stSlotIdx StateSlot.CurFn)]
                     let inGenLawSchema =
                         curFnI >= 0 && curFnI < st.[(stSlotIdx StateSlot.FnCnt)] &&
@@ -6273,7 +6277,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                          hasFnFlag sym.Core.Fn.Flags.[curFnI] FnFlag.LawSchema) &&
                         sym.Core.Fn.DeclNode.[curFnI] >= 0 &&
                         (int ast.Kind.[sym.Core.Fn.DeclNode.[curFnI]]) = (int NodeKind.DeclProve)
-                    if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 && not inGenLawSchema then
+                    let isParametricEnsureCall =
+                        toLocKind sym.Core.Loc.Kind.[li] <> LocKind.MutLocal &&
+                        tcIsCurrentFnImmutableParam nameTok src tok ast ex sym st
+                    if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 && not inGenLawSchema && not isParametricEnsureCall then
                         reportOblDiagAt "CCS8480 [ContractImpureExpression]: indirect function call is forbidden inside erased contracts" nns nnl (int DiagKind.ContractImpure) sym st
                     let _ = checkExpr callee (int PrimType.Unknown) src tok ast ex sym strBuf st
                     let fTy = sym.Core.Loc.Ty.[li]
@@ -7147,6 +7154,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                                     if argTys.[ci3] >= (int TypeRange.FnBase) && argTys.[ci3] < (int TypeRange.TvarBase) then
                                                         tcMarkEscapeExpr ex.[argStart + ci3] ast ex sym st 0
                                                     ci3 <- ci3 + 1
+                                            tcCheckCallHofArgsInContract argStart argCnt cpStart cpCnt nns nnl src tok ast ex sym st
                                             let rawRet = if extRetGU <> (int PrimType.Unknown) && not (tcTypeContainsTvar extRetGU sym 0) then extRetGU else sym.Core.Fn.RetTy.[cfo]
                                             ty <- if rawRet = (int PrimType.Unknown) then (int PrimType.Int) else rawRet
                                 elif sym.Core.Fn.ParamCnt.[fo] = 0 && argCnt > 0 && sym.Core.Fn.RetTy.[fo] >= (int TypeRange.FnBase) && sym.Core.Fn.RetTy.[fo] < (int TypeRange.TvarBase) then
@@ -7239,6 +7247,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                         elif expArgTy = (int TypeRange.TvarBase) + 250 && isFloatTy actArgTy then
                                             polyFloatTy <- actArgTy
                                         i <- i + 1
+                                    tcCheckCallHofArgsInContract argStart argCnt pStart pCnt nns nnl src tok ast ex sym st
                                     let rawUserRet = sym.Core.Fn.RetTy.[fo]
                                     if fi = st.[(stSlotIdx StateSlot.CurFn)] && not (hasFnFlag sym.Core.Fn.Flags.[fo] FnFlag.Rec) then
                                         reportOblDiagAt "CCS0039 [UndefinedIdent]: recursive function must be declared with 'let rec'" nns nnl (int DiagKind.UndefFn) sym st
@@ -8411,6 +8420,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
             ty <- (int PrimType.Unit)
         | NodeKind.Require | NodeKind.Prove | NodeKind.Invariant ->
             let prevInC = st.[(stSlotIdx StateSlot.InContract)]
+            let prevInEI = sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure]
             let kwTokC = ast.F1.[o].Idx
             let kwOffC = if kwTokC >= 0 then tokStart tok kwTokC else 0
             let kwLenC = if kwTokC >= 0 then tokLen tok kwTokC else 1
@@ -8420,12 +8430,15 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 elif (int ast.Kind.[o]) = (int NodeKind.Invariant) then
                     reportOblDiagAt "CCS8484 [ContractPlacementInvalid]: invariant clause is forbidden inside check/require predicate tier" kwOffC kwLenC (int DiagKind.ContractPure) sym st
             st.[(stSlotIdx StateSlot.InContract)] <- if prevInC = (int ContractTier.Check) then (int ContractTier.Check) else (int ContractTier.Proof)
+            if ast.Kind.[o] = NodeKind.Invariant then
+                sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <- 2
             // @spec-rule: rule.prove.boolean-or-unit@0039, rule.lemma.is-function@0039
             let proving = ast.Kind.[o] = NodeKind.Prove
             let cTyC = checkExpr ast.F2.[o].Idx (if proving then int PrimType.Unknown else int PrimType.Bool) src tok ast ex sym strBuf st
             let ctokC = tcAstTok ast ast.F2.[o].Idx 0
             if not (proving && cTyC = int PrimType.Unit) then
                 checkAccessCompat (int PrimType.Bool) cTyC (if ctokC >= 0 then tokStart tok ctokC else 0) (if ctokC >= 0 then tokLen tok ctokC else 1) sym st
+            sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <- prevInEI
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
             ty <- (int PrimType.Unit)
         | NodeKind.Decreases ->
@@ -8547,7 +8560,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
             let elemTy =
                 if hiN >= 0 then (int PrimType.Int)
                 elif isContiguousTy domTy then accessElemTy sym domTy
-                else (int PrimType.Int)
+                elif isBuiltinListTy domTy then builtinListElemTy sym domTy
+                else
+                    let seqEt = tcSeqElemTy domTy src sym
+                    if seqEt <> (int PrimType.Unknown) then seqEt
+                    else (int PrimType.Int)
             if vTok >= 0 then
                 pushLocalToken tok sym st vTok elemTy 0
             let pTyF = checkExpr predN (int PrimType.Bool) src tok ast ex sym strBuf st

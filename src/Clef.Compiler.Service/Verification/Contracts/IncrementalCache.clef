@@ -1848,7 +1848,7 @@ let checkContractsIncrementalSharded
                     ccIncWalk inputs inpFi0 _sRfn.EnsPredN.[rfnId] false emptyP 0 tyDig src tok ast ex sym hAcc 0
                 pi <- pi + 1
             ih <- hAcc.[0]
-            if dn >= 0 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) then
+            if dn >= 0 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.CoreIntrinsic) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) then
                 let bN = ast.F5.[dn]
                 let dKind0 = (int ast.Kind.[dn])
                 let isErasedIface = dKind0 = (int NodeKind.DeclProve) || dKind0 = (int NodeKind.DeclRequire) || dKind0 = (int NodeKind.DeclRequireLet) || dKind0 = (int NodeKind.DeclProveLet)
@@ -2161,7 +2161,7 @@ let checkContractsIncrementalSharded
             decreases (curFnLim - kfI)
             let kdn = _sFn.DeclNode.[kfI]
             let kFlags = _sFn.Flags.[kfI]
-            if kdn >= 0 && not (hasFnFlag kFlags FnFlag.Extern) && not (hasFnFlag kFlags FnFlag.Lambda) && not (hasFnFlag kFlags FnFlag.GenericTmpl) && not (hasFnFlag kFlags FnFlag.LocalErased) then
+            if kdn >= 0 && not (hasFnFlag kFlags FnFlag.Extern) && not (hasFnFlag kFlags FnFlag.CoreIntrinsic) && not (hasFnFlag kFlags FnFlag.Lambda) && not (hasFnFlag kFlags FnFlag.GenericTmpl) && not (hasFnFlag kFlags FnFlag.LocalErased) then
                 let kModTag = (kFlags >>> 16) &&& 4095
                 let kModH = if kModTag > 0 && kModTag - 1 < modCntLim then modNameH.[kModTag - 1] else 0
                 let kPCnt = _sFn.ParamCnt.[kfI]
@@ -2318,7 +2318,7 @@ let checkContractsIncrementalSharded
             let dkShard = if dn >= 0 then (int ast.Kind.[dn]) else -1
             let isErasedShard = dkShard = (int NodeKind.DeclProve) || dkShard = (int NodeKind.DeclRequire) || dkShard = (int NodeKind.DeclRequireLet) || dkShard = (int NodeKind.DeclProveLet)
             let shardSkipFn = shardCnt > 1 && not isErasedShard && partitions.[fi + 1] <> shardIdx
-            if shardCnt > 1 && isErasedShard && shardIdx > 0 && dn >= 0 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) then
+            if shardCnt > 1 && isErasedShard && shardIdx > 0 && dn >= 0 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.CoreIntrinsic) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) then
                 // Non-zero shard: register rewrite/auto lemmas from erased declarations so shard proofs match shard 0, without duplicating verification or phgCts!
                 let bodyNSh = ast.F5.[dn]
                 let pStartSh = _sFn.ParamStart.[fo]
@@ -2334,7 +2334,7 @@ let checkContractsIncrementalSharded
                 if dkShard = (int NodeKind.DeclProve) && (flags &&& (int FnFlag.LawSchema)) = 0 && cCnts.[ccntSlot ClauseCntSlot.Req] = 1 && cCnts.[ccntSlot ClauseCntSlot.Ens] = 1 && pCntSh = 1 then
                     let _ = ccRegisterAutoLemma fi ast.F2.[reqList.[0]].Idx ast.F2.[ensList.[0]].Idx pStartSh src tok ast ex ccPool
                     ()
-            elif not shardSkipFn && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 then
+            elif not shardSkipFn && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.CoreIntrinsic) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 then
                 let bodyN = ast.F5.[dn]
                 let pStart = _sFn.ParamStart.[fo]
                 let pCnt = _sFn.ParamCnt.[fo]

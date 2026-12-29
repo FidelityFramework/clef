@@ -3766,6 +3766,70 @@ let ccImmutableBool (nid: int) (ast: AstSoA) (subCnt: int) : bool =
          || ast.Kind.[decl] = NodeKind.ProveLet
          || (ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0))
 
+/// True iff `nid` is a local bool binding tracked in `fEnv` (immutable OR non-escaping stack-local `let mutable`).
+/// Mutable bools are invalidated soundly by `feDropVar` on every write and loop havoc.
+let ccTrackedBoolVar (nid: int) (ast: AstSoA) (subCnt: int) : bool =
+    require (subCnt >= 0)
+    if subCnt <> 0 || nid < 0 || nid >= ast.Kind.Length || ast.Kind.[nid] <> NodeKind.Var ||
+       ast.Ty.[nid].Idx <> int PrimType.Bool || ast.F4.[nid].Idx <> int VarKind.Local then false
+    else
+        let decl = ast.Definition.[nid].Idx - 1
+        decl >= 0 && decl < ast.Kind.Length &&
+        (ast.Kind.[decl] = NodeKind.Param
+         || ast.Kind.[decl] = NodeKind.Ensure
+         || ast.Kind.[decl] = NodeKind.PatVar
+         || ast.Kind.[decl] = NodeKind.RequireLet
+         || ast.Kind.[decl] = NodeKind.ProveLet
+         || (ast.Kind.[decl] = NodeKind.Let && not ast.Escapes.[decl]))
+
+/// Canonical symbolic key for a 1-arg parametric HOF predicate call `pred arg0` (`fEnv`-aware index/alias canonicalization).
+let ccParametricPredAtomKey (nid: int) (useCanon: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    if not (ccIsParametricPredCall nid ast ex) then 0
+    else
+        let cal = ast.F1.[nid].Idx
+        let predH = pkTokenKey src tok ast.F1.[cal].Idx
+        let arg0 = ex.[ast.F2.[nid].Idx]
+        if predH = 0 || arg0 < 0 then 0
+        else
+            if ast.Kind.[arg0] = NodeKind.Index then
+                let arrH = ccKeyHash ast.F1.[arg0].Idx src tok ast subParamH subArgNode subCnt 0
+                if arrH = 0 then 0
+                else
+                    let predArrH = phgInternValue ast.Values (-31) (int PrimType.Bool) predH arrH
+                    if not useCanon then
+                        let idxH = ccKeyHash ast.F2.[arg0].Idx src tok ast subParamH subArgNode subCnt 0
+                        if idxH <> 0 then pkIndexSym ast.Values predArrH idxH
+                        else phgInternValue ast.Values (-31) (int PrimType.Bool) predH (ccKeyHash arg0 src tok ast subParamH subArgNode subCnt 0)
+                    else
+                        let idxB : int array = Array.zeroCreate 8
+                        ccEvalArith ast.F2.[arg0].Idx src tok ast fEnv fMeta subParamH subArgNode subCnt idxB 0
+                        if idxB.[abSlot ArithBoundSlot.HasLo] <> 0 && idxB.[abSlot ArithBoundSlot.HasHi] <> 0 && idxB.[abSlot ArithBoundSlot.Lo] = idxB.[abSlot ArithBoundSlot.Hi] then
+                            pkIndexConst ast.Values predArrH idxB.[abSlot ArithBoundSlot.Lo]
+                        elif idxB.[abSlot ArithBoundSlot.BaseH] <> 0 then
+                            let mutable bh = idxB.[abSlot ArithBoundSlot.BaseH]
+                            let mutable bo = idxB.[abSlot ArithBoundSlot.BaseOff]
+                            let bi = feFind fEnv fMeta bh
+                            if bi >= 0 && fEnv.Var.EqBase.[bi] > 0 && pkMagnitudeWithin bo PK_SAFE_SUM && pkMagnitudeWithin fEnv.Var.EqOff.[bi] PK_SAFE_SUM then
+                                bh <- fEnv.Var.EqBase.[bi]
+                                bo <- bo + fEnv.Var.EqOff.[bi]
+                            if bo = 0 then pkIndexSym ast.Values predArrH bh
+                            else pkIndexOffset ast.Values predArrH bh bo
+                        else
+                            let idxH = ccKeyHash ast.F2.[arg0].Idx src tok ast subParamH subArgNode subCnt 0
+                            if idxH <> 0 then pkIndexSym ast.Values predArrH idxH
+                            else phgInternValue ast.Values (-31) (int PrimType.Bool) predH (ccKeyHash arg0 src tok ast subParamH subArgNode subCnt 0)
+            else
+                let rawH = ccKeyHash arg0 src tok ast subParamH subArgNode subCnt 0
+                let argH =
+                    if not useCanon || rawH = 0 then rawH
+                    else
+                        let ri = feFind fEnv fMeta rawH
+                        if ri >= 0 && fEnv.Var.EqBase.[ri] > 0 && fEnv.Var.EqOff.[ri] = 0 then fEnv.Var.EqBase.[ri]
+                        else rawH
+                if argH = 0 then 0
+                else phgInternValue ast.Values (-31) (int PrimType.Bool) predH argH
+
 /// Interval facts, common affine bases and checked relational paths all
 /// constrain one order. Apply the operator only after combining premises.
 /// @spec-rule: rule.premise.only-what-holds@0033, rule.arithmetic.integer-exact@0044
@@ -3882,7 +3946,7 @@ let rec ccQuickEvalAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             let subN = ccResolveSubVar o src tok ast subParamH subArgNode subCnt
             if subN >= 0 then
                 ccQuickEvalAtom subN src tok ast ex fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
-            elif ccImmutableBool o ast 0 then
+            elif ccTrackedBoolVar o ast 0 then
                 let key = ccKeyHash o src tok ast subParamH subArgNode 0 0
                 let row = feFind fEnv fMeta key
                 let fv = fEnv.Var
@@ -3890,6 +3954,19 @@ let rec ccQuickEvalAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 elif fv.Lo.[row] = 1 then int ProofOutcome.Proved
                 elif fv.Lo.[row] = 0 then int ProofOutcome.Refuted
                 else int ProofOutcome.Unsettled
+            else int ProofOutcome.Unsettled
+        elif k = int NodeKind.Call && ast.Ty.[o].Idx = int PrimType.Bool && ccIsParametricPredCall o ast ex then
+            let fv = fEnv.Var
+            let k1 = ccParametricPredAtomKey o true src tok ast ex fEnv fMeta subParamH subArgNode subCnt
+            let r1 = if k1 <> 0 then feFind fEnv fMeta k1 else -1
+            let row =
+                if r1 >= 0 && feHasLo fv r1 <> 0 && feHasHi fv r1 <> 0 && fv.Lo.[r1] = fv.Hi.[r1] then r1
+                else
+                    let k0 = ccParametricPredAtomKey o false src tok ast ex fEnv fMeta subParamH subArgNode subCnt
+                    if k0 <> 0 && k0 <> k1 then feFind fEnv fMeta k0 else -1
+            if row < 0 || feHasLo fv row = 0 || feHasHi fv row = 0 || fv.Lo.[row] <> fv.Hi.[row] then int ProofOutcome.Unsettled
+            elif fv.Lo.[row] = 1 then int ProofOutcome.Proved
+            elif fv.Lo.[row] = 0 then int ProofOutcome.Refuted
             else int ProofOutcome.Unsettled
         elif k = int NodeKind.Field && ast.Ty.[o].Idx = int PrimType.Bool then
             let red = ccReduceRecFieldExpr o src tok ast ex fEnv fMeta subParamH subArgNode subCnt 0
@@ -4281,6 +4358,557 @@ let rec ccClonePredWithSub (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                     else -1
             else -1
         | _ -> -1
+
+/// Find the first `NodeKind.Var` node in `nid` matching token key `vh` (for linking `ast.FirstUse` on cloned `Forall`).
+let rec ccFindFirstVarByKey (nid: int) (vh: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : int =
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length || vh = 0 then -1
+    else
+        match toNodeKind (int ast.Kind.[nid]) with
+        | NodeKind.Var ->
+            let vt = ast.F1.[nid].Idx
+            if vt >= 0 && pkTokenKey src tok vt = vh then nid else -1
+        | NodeKind.Unary | NodeKind.TyAnnot ->
+            ccFindFirstVarByKey (if ast.Kind.[nid] = NodeKind.Unary then ast.F2.[nid].Idx else ast.F1.[nid].Idx) vh src tok ast ex (depth + 1)
+        | NodeKind.Field | NodeKind.ArrLength ->
+            ccFindFirstVarByKey ast.F1.[nid].Idx vh src tok ast ex (depth + 1)
+        | NodeKind.EnumCast ->
+            ccFindFirstVarByKey ast.F3.[nid].Idx vh src tok ast ex (depth + 1)
+        | NodeKind.Binop | NodeKind.Index ->
+            let f1 = if ast.Kind.[nid] = NodeKind.Binop then ast.F2.[nid].Idx else ast.F1.[nid].Idx
+            let f2 = if ast.Kind.[nid] = NodeKind.Binop then ast.F3.[nid].Idx else ast.F2.[nid].Idx
+            let r1 = ccFindFirstVarByKey f1 vh src tok ast ex (depth + 1)
+            if r1 >= 0 then r1 else ccFindFirstVarByKey f2 vh src tok ast ex (depth + 1)
+        | NodeKind.If ->
+            let r1 = ccFindFirstVarByKey ast.F1.[nid].Idx vh src tok ast ex (depth + 1)
+            if r1 >= 0 then r1
+            else
+                let r2 = ccFindFirstVarByKey ast.F2.[nid].Idx vh src tok ast ex (depth + 1)
+                if r2 >= 0 then r2 else ccFindFirstVarByKey ast.F3.[nid].Idx vh src tok ast ex (depth + 1)
+        | NodeKind.Call ->
+            let aS = ast.F2.[nid].Idx
+            let aC = ast.F3.[nid].Idx
+            let mutable hit = -1
+            let mutable i = 0
+            while i < aC && hit < 0 && aS + i >= 0 && aS + i < ex.Length do
+                hit <- ccFindFirstVarByKey ex.[aS + i] vh src tok ast ex (depth + 1)
+                i <- i + 1
+            hit
+        | _ -> -1
+
+/// Unwrap transparent access-narrowing view wrappers (`View.asReadOnly v` / `View.ofArray a`) for quantifier element identity.
+let rec ccUnwrapViewIdentity (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 8)
+    decreases (8 - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= 8 then nid
+    elif ast.Kind.[nid] = NodeKind.Call &&
+         (ast.F4.[nid].Idx = int CallKind.ViewAsRo || ast.F4.[nid].Idx = int CallKind.ViewOfArray) &&
+         ast.F3.[nid].Idx >= 1 && ast.F2.[nid].Idx >= 0 && ast.F2.[nid].Idx < ex.Length then
+        ccUnwrapViewIdentity ex.[ast.F2.[nid].Idx] ast ex (depth + 1)
+    else nid
+
+/// General capture-avoiding AST instantiation with higher-order lambda & pure-function beta-reduction.
+/// Instantiates `for i in 0 .. arr.Length - 1 -> pred arr.[i]` with `[pred := fun x -> x >= 1, arr := a]`
+/// directly into `for i in 0 .. a.Length - 1 -> a.[i] >= 1` (zero hardcoded function names!).
+/// @spec-rule: rule.ensure.premise@0038, rule.saturation.equivalence@0239
+let rec ccCloneExprBetaSub (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (boundH: int array) (boundCnt: int) (depth: int) : int =
+    require (subCnt >= 0 && boundCnt >= 0 && 0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if subCnt > subParamH.Length || subCnt > subArgNode.Length || boundCnt > boundH.Length || nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then -1
+    else
+        match toNodeKind (int ast.Kind.[nid]) with
+        | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Float | NodeKind.Str ->
+            nid
+        | NodeKind.Var ->
+            let vt = ast.F1.[nid].Idx
+            if vt < 0 then nid
+            else
+                let vh = pkTokenKey src tok vt
+                let mutable hit = -1
+                let mutable si = 0
+                while si < subCnt && hit < 0 do
+                    invariant (0 <= si && si <= subCnt && -1 <= hit && hit < subCnt)
+                    decreases (subCnt - si)
+                    if subParamH.[si] = vh then hit <- si
+                    si <- si + 1
+                if hit < 0 || hit >= subArgNode.Length then
+                    let mutable isBound = false
+                    let mutable bi = 0
+                    while bi < boundCnt && not isBound do
+                        invariant (0 <= bi && bi <= boundCnt)
+                        decreases (boundCnt - bi)
+                        if boundH.[bi] = vh then isBound <- true
+                        bi <- bi + 1
+                    if isBound then
+                        let freshB = astAllocWorkRow ast st (int NodeKind.Var) vt 0 0 ast.F4.[nid].Idx ast.F5.[nid]
+                        if freshB >= 0 then
+                            ast.Ty.[freshB] <- nodeIndex (ast.Ty.[nid].Idx)
+                            ast.Aux.[freshB] <- ast.Aux.[nid]
+                            ast.Pure.[freshB] <- true
+                            ast.StorageEffects.[freshB] <- 0
+                            freshB
+                        else -1
+                    else nid
+                else
+                    let rawArg = subArgNode.[hit]
+                    let argN = ccUnwrapViewIdentity rawArg ast ex 0
+                    if argN < 0 || argN >= ast.Kind.Length then -1
+                    elif ast.Kind.[argN] = NodeKind.Var then
+                        let freshN = astAllocWorkRow ast st (int NodeKind.Var) ast.F1.[argN].Idx 0 0 ast.F4.[argN].Idx ast.F5.[argN]
+                        if freshN >= 0 then
+                            ast.Ty.[freshN] <- nodeIndex (ast.Ty.[argN].Idx)
+                            ast.Aux.[freshN] <- ast.Aux.[argN]
+                            ast.Definition.[freshN] <- ast.Definition.[argN]
+                            ast.Pure.[freshN] <- true
+                            ast.StorageEffects.[freshN] <- 0
+                            freshN
+                        else -1
+                    else argN
+        | NodeKind.Unary ->
+            let cInn = ccCloneExprBetaSub ast.F2.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+            if cInn < 0 then -1
+            else
+                let fn = astAllocWorkRow ast st (int NodeKind.Unary) ast.F1.[nid].Idx cInn ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                if fn >= 0 then
+                    ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                    ast.Aux.[fn] <- ast.Aux.[nid]
+                    ast.Pure.[fn] <- true
+                    ast.StorageEffects.[fn] <- 0
+                    fn
+                else -1
+        | NodeKind.Binop ->
+            let cL = ccCloneExprBetaSub ast.F2.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+            if cL < 0 then -1
+            else
+                let cR = ccCloneExprBetaSub ast.F3.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+                if cR < 0 then -1
+                else
+                    let fn = astAllocWorkRow ast st (int NodeKind.Binop) ast.F1.[nid].Idx cL cR ast.F4.[nid].Idx ast.F5.[nid]
+                    if fn >= 0 then
+                        ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                        ast.Aux.[fn] <- ast.Aux.[nid]
+                        ast.Pure.[fn] <- true
+                        ast.StorageEffects.[fn] <- 0
+                        fn
+                    else -1
+        | NodeKind.Field | NodeKind.ArrLength ->
+            let cObj = ccCloneExprBetaSub ast.F1.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+            if cObj < 0 then -1
+            else
+                let fn = astAllocWorkRow ast st (int ast.Kind.[nid]) cObj ast.F2.[nid].Idx ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                if fn >= 0 then
+                    ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                    ast.Aux.[fn] <- ast.Aux.[nid]
+                    ast.Pure.[fn] <- true
+                    ast.StorageEffects.[fn] <- 0
+                    fn
+                else -1
+        | NodeKind.Index ->
+            let cArr = ccCloneExprBetaSub ast.F1.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+            if cArr < 0 then -1
+            else
+                let cIdx = ccCloneExprBetaSub ast.F2.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+                if cIdx < 0 then -1
+                else
+                    let fn = astAllocWorkRow ast st (int NodeKind.Index) cArr cIdx ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                    if fn >= 0 then
+                        ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                        ast.Aux.[fn] <- ast.Aux.[nid]
+                        ast.Pure.[fn] <- true
+                        ast.StorageEffects.[fn] <- 0
+                        fn
+                    else -1
+        | NodeKind.If ->
+            let cC = ccCloneExprBetaSub ast.F1.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+            if cC < 0 then -1
+            else
+                let cT = ccCloneExprBetaSub ast.F2.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+                if cT < 0 then -1
+                else
+                    let cE = if ast.F3.[nid].Idx >= 0 then ccCloneExprBetaSub ast.F3.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1) else -1
+                    if ast.F3.[nid].Idx >= 0 && cE < 0 then -1
+                    else
+                        let fn = astAllocWorkRow ast st (int NodeKind.If) cC cT cE ast.F4.[nid].Idx ast.F5.[nid]
+                        if fn >= 0 then
+                            ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                            ast.Aux.[fn] <- ast.Aux.[nid]
+                            ast.Pure.[fn] <- true
+                            ast.StorageEffects.[fn] <- 0
+                            fn
+                        else -1
+        | NodeKind.EnumCast ->
+            let cInn = ccCloneExprBetaSub ast.F3.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+            if cInn < 0 then -1
+            else
+                let fn = astAllocWorkRow ast st (int NodeKind.EnumCast) ast.F1.[nid].Idx ast.F2.[nid].Idx cInn ast.F4.[nid].Idx ast.F5.[nid]
+                if fn >= 0 then
+                    ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                    ast.Aux.[fn] <- ast.Aux.[nid]
+                    ast.Pure.[fn] <- true
+                    ast.StorageEffects.[fn] <- 0
+                    fn
+                else -1
+        | NodeKind.TyAnnot ->
+            let cInn = ccCloneExprBetaSub ast.F1.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+            if cInn < 0 then -1
+            else
+                let fn = astAllocWorkRow ast st (int NodeKind.TyAnnot) cInn ast.F2.[nid].Idx ast.F3.[nid].Idx ast.F4.[nid].Idx ast.F5.[nid]
+                if fn >= 0 then
+                    ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                    ast.Aux.[fn] <- ast.Aux.[nid]
+                    ast.Pure.[fn] <- true
+                    ast.StorageEffects.[fn] <- 0
+                    fn
+                else -1
+        | NodeKind.Block ->
+            let inner = pkBodyExprNode nid ast ex
+            if inner >= 0 && inner <> nid then
+                ccCloneExprBetaSub inner src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+            else -1
+        | NodeKind.Forall ->
+            let vTok = ast.F1.[nid].Idx
+            let cDom = ccCloneExprBetaSub ast.F2.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+            if cDom < 0 then -1
+            else
+                let cHi = if ast.F3.[nid].Idx >= 0 then ccCloneExprBetaSub ast.F3.[nid].Idx src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1) else -1
+                if ast.F3.[nid].Idx >= 0 && cHi < 0 then -1
+                else
+                    let cStep = if ast.F5.[nid] > 0 then ccCloneExprBetaSub (ast.F5.[nid] - 1) src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1) else -1
+                    if ast.F5.[nid] > 0 && cStep < 0 then -1
+                    else
+                        let vh = if vTok >= 0 then pkTokenKey src tok vTok else 0
+                        let fSubP : int array = Array.zeroCreate (subCnt + 1)
+                        let fSubA : int array = Array.zeroCreate (subCnt + 1)
+                        let mutable fCnt = 0
+                        let mutable si = 0
+                        while si < subCnt do
+                            invariant (0 <= si && si <= subCnt && 0 <= fCnt && fCnt <= si)
+                            decreases (subCnt - si)
+                            if vh = 0 || subParamH.[si] <> vh then
+                                fSubP.[fCnt] <- subParamH.[si]
+                                fSubA.[fCnt] <- subArgNode.[si]
+                                fCnt <- fCnt + 1
+                            si <- si + 1
+                        let nBnd : int array = Array.zeroCreate (boundCnt + 1)
+                        let mutable bi = 0
+                        while bi < boundCnt do
+                            invariant (0 <= bi && bi <= boundCnt)
+                            decreases (boundCnt - bi)
+                            nBnd.[bi] <- boundH.[bi]
+                            bi <- bi + 1
+                        if vh <> 0 then nBnd.[boundCnt] <- vh
+                        let nBndCnt = if vh <> 0 then boundCnt + 1 else boundCnt
+                        let cPred = ccCloneExprBetaSub ast.F4.[nid].Idx src tok ast ex sym st fSubP fSubA fCnt nBnd nBndCnt (depth + 1)
+                        if cPred < 0 then -1
+                        else
+                            let fn = astAllocWorkRow ast st (int NodeKind.Forall) vTok cDom cHi cPred (if cStep >= 0 then cStep + 1 else 0)
+                            if fn >= 0 then
+                                ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                                ast.Aux.[fn] <- ast.Aux.[nid]
+                                ast.Pure.[fn] <- true
+                                ast.StorageEffects.[fn] <- 0
+                                if vh <> 0 then
+                                    let firstVar = ccFindFirstVarByKey cPred vh src tok ast ex 0
+                                    if firstVar >= st.[stSlotIdx StateSlot.AstCnt] && firstVar < ast.Kind.Length then
+                                        ast.FirstUse.[fn] <- firstVar
+                                        ast.Definition.[firstVar] <- nodeIndex (fn + 1)
+                                fn
+                            else -1
+        | NodeKind.Call ->
+            let ck = ast.F4.[nid].Idx
+            if ck = int CallKind.CastInt && ast.F5.[nid] >= 0 then
+                let cInn = ccCloneExprBetaSub ast.F5.[nid] src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+                if cInn < 0 then -1
+                else
+                    let fn = astAllocWorkRow ast st (int NodeKind.Call) ast.F1.[nid].Idx ast.F2.[nid].Idx ast.F3.[nid].Idx ck cInn
+                    if fn >= 0 then
+                        ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                        ast.Aux.[fn] <- ast.Aux.[nid]
+                        ast.Pure.[fn] <- true
+                        ast.StorageEffects.[fn] <- 0
+                        fn
+                    else -1
+            elif (ck = int CallKind.ArrLen || ck = int CallKind.ViewLength || ck = int CallKind.ListLen) && ast.F5.[nid] >= 0 then
+                let cInn = ccCloneExprBetaSub ast.F5.[nid] src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+                if cInn < 0 then -1
+                else
+                    let fn = astAllocWorkRow ast st (int NodeKind.Call) ast.F1.[nid].Idx ast.F2.[nid].Idx ast.F3.[nid].Idx ck cInn
+                    if fn >= 0 then
+                        ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                        ast.Aux.[fn] <- ast.Aux.[nid]
+                        ast.Pure.[fn] <- true
+                        ast.StorageEffects.[fn] <- 0
+                        fn
+                    else -1
+            else
+                let aS = ast.F2.[nid].Idx
+                let aC = ast.F3.[nid].Idx
+                let cal = ast.F1.[nid].Idx
+                let mutable fnArg = -1
+                if ck = int CallKind.FnIndirect && cal >= 0 && cal < ast.Kind.Length && ast.Kind.[cal] = NodeKind.Var then
+                    let ct = ast.F1.[cal].Idx
+                    if ct >= 0 then
+                        let ch = pkTokenKey src tok ct
+                        let mutable si = 0
+                        while si < subCnt && fnArg < 0 do
+                            invariant (0 <= si && si <= subCnt)
+                            decreases (subCnt - si)
+                            if subParamH.[si] = ch then fnArg <- subArgNode.[si]
+                            si <- si + 1
+                if fnArg >= 0 && fnArg < ast.Kind.Length && aC >= 0 && aS >= 0 && aS + aC <= ex.Length then
+                    let cArgs : int array = Array.create (if aC > 0 then aC else 1) (-1)
+                    let mutable okArgs = true
+                    let mutable ai = 0
+                    while ai < aC && okArgs do
+                        invariant (0 <= ai && ai <= aC)
+                        decreases (aC - ai)
+                        let ca = ccCloneExprBetaSub ex.[aS + ai] src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+                        if ca < 0 then okArgs <- false else cArgs.[ai] <- ca
+                        ai <- ai + 1
+                    if not okArgs then -1
+                    elif ast.Kind.[fnArg] = NodeKind.Lambda && ast.F2.[fnArg].Idx = aC then
+                        let lpStart = ast.F1.[fnArg].Idx
+                        let lBody = pkBodyExprNode ast.F3.[fnArg].Idx ast ex
+                        if lBody < 0 || lpStart < 0 || lpStart + aC > ex.Length then -1
+                        else
+                            let lSubP : int array = Array.zeroCreate (if aC > 0 then aC else 1)
+                            let lSubA : int array = Array.zeroCreate (if aC > 0 then aC else 1)
+                            let mutable li = 0
+                            while li < aC do
+                                invariant (0 <= li && li <= aC)
+                                decreases (aC - li)
+                                let lpn = ex.[lpStart + li]
+                                let lpt = if lpn >= 0 && lpn < ast.Kind.Length then ast.F1.[lpn].Idx else -1
+                                lSubP.[li] <- if lpt >= 0 then pkTokenKey src tok lpt else 0
+                                lSubA.[li] <- cArgs.[li]
+                                li <- li + 1
+                            // Fail-closed capture guard: reject if lambda body references an outer free variable shadowed by an enclosing Forall binder.
+                            let mutable capRisk = false
+                            let mutable bi = 0
+                            while bi < boundCnt && not capRisk do
+                                invariant (0 <= bi && bi <= boundCnt)
+                                decreases (boundCnt - bi)
+                                let bh = boundH.[bi]
+                                let mutable isLamParam = false
+                                let mutable pi = 0
+                                while pi < aC && not isLamParam do
+                                    if lSubP.[pi] = bh then isLamParam <- true
+                                    pi <- pi + 1
+                                if not isLamParam && bh <> 0 then
+                                    let tmpB : int array = Array.create 1 bh
+                                    if ccExprMentionsAny lBody src tok ast ex tmpB 1 0 then capRisk <- true
+                                bi <- bi + 1
+                            if capRisk then -1
+                            else ccCloneExprBetaSub lBody src tok ast ex sym st lSubP lSubA aC boundH boundCnt (depth + 1)
+                    elif (ast.Kind.[fnArg] = NodeKind.Var && ast.F4.[fnArg].Idx = int VarKind.FnRef) ||
+                         (ast.Kind.[fnArg] = NodeKind.Field && ast.F4.[fnArg].Idx = int FieldKind.ModFnRef) ||
+                         (ast.Kind.[fnArg] = NodeKind.Var && ast.F4.[fnArg].Idx = int VarKind.Local && ast.Aux.[fnArg] > 0) then
+                        let cfi =
+                            if ast.Kind.[fnArg] = NodeKind.Var && ast.F4.[fnArg].Idx = int VarKind.Local then ast.Aux.[fnArg] - 1
+                            else ast.F5.[fnArg]
+                        let fnCnt = st.[stSlotIdx StateSlot.FnCnt]
+                        if cfi < 0 || cfi >= fnCnt || not (isObservationallyPureFn cfi sym) then -1
+                        else
+                            let cdn = sym.Core.Fn.DeclNode.[cfi]
+                            let cpStart = sym.Core.Fn.ParamStart.[cfi]
+                            let cpCnt = sym.Core.Fn.ParamCnt.[cfi]
+                            let cBodyRaw = ccFnBodyNode cfi ast sym
+                            let cBody = if cBodyRaw >= 0 then pkBodyExprNode cBodyRaw ast ex else -1
+                            let canInlinePure =
+                                cdn >= 0 && cdn < ast.Kind.Length && ast.Pure.[cdn] &&
+                                cBody >= 0 && cBody < ast.Kind.Length && cpCnt >= 0 && cpCnt = aC &&
+                                cpStart >= 0 && cpStart + cpCnt <= ex.Length &&
+                                not (hasFnFlag sym.Core.Fn.Flags.[cfi] FnFlag.Rec)
+                            if cpCnt >= 0 && canInlinePure then
+                                let fSubP : int array = Array.zeroCreate (if cpCnt > 0 then cpCnt else 1)
+                                let mutable pi = 0
+                                while pi < cpCnt do
+                                    invariant (0 <= pi && pi <= cpCnt)
+                                    decreases (cpCnt - pi)
+                                    let pnt = ast.F1.[ex.[cpStart + pi]].Idx
+                                    fSubP.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
+                                    pi <- pi + 1
+                                ccCloneExprBetaSub cBody src tok ast ex sym st fSubP cArgs cpCnt boundH boundCnt (depth + 1)
+                            else
+                                let basePos = astAllocWorkEx ast ex st aC
+                                if basePos < 0 || basePos > ex.Length - aC then -1
+                                else
+                                    let mutable ci = 0
+                                    while ci < aC do
+                                        invariant (0 <= ci && ci <= aC)
+                                        decreases (aC - ci)
+                                        ex.[basePos + ci] <- cArgs.[ci]
+                                        ci <- ci + 1
+                                    let fn = astAllocWorkRow ast st (int NodeKind.Call) (-1) basePos aC (int CallKind.User) cfi
+                                    if fn >= 0 then
+                                        ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                                        ast.Aux.[fn] <- ast.Aux.[nid]
+                                        ast.Target.[fn] <- cfi
+                                        ast.Pure.[fn] <- true
+                                        ast.StorageEffects.[fn] <- 0
+                                        fn
+                                    else -1
+                    elif ast.Kind.[fnArg] = NodeKind.Var then
+                        // Forwarding a formal HOF parameter (e.g. `ReadOnlyView.forall` calling `View.forall predicate v`,
+                        // or recursive `List.forall` calling `forall predicate t`): emit a cloned `FnIndirect` preserving `Definition`!
+                        let freshCal = astAllocWorkRow ast st (int NodeKind.Var) ast.F1.[fnArg].Idx 0 0 ast.F4.[fnArg].Idx ast.F5.[fnArg]
+                        if freshCal < 0 then -1
+                        else
+                            ast.Ty.[freshCal] <- nodeIndex (ast.Ty.[fnArg].Idx)
+                            ast.Aux.[freshCal] <- ast.Aux.[fnArg]
+                            ast.Definition.[freshCal] <- ast.Definition.[fnArg]
+                            ast.Pure.[freshCal] <- true
+                            ast.StorageEffects.[freshCal] <- 0
+                            let basePos = astAllocWorkEx ast ex st aC
+                            if basePos < 0 || basePos > ex.Length - aC then -1
+                            else
+                                let mutable ci = 0
+                                while ci < aC do
+                                    invariant (0 <= ci && ci <= aC)
+                                    decreases (aC - ci)
+                                    ex.[basePos + ci] <- cArgs.[ci]
+                                    ci <- ci + 1
+                                let fn = astAllocWorkRow ast st (int NodeKind.Call) freshCal basePos aC (int CallKind.FnIndirect) ast.F5.[nid]
+                                if fn >= 0 then
+                                    ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                                    ast.Aux.[fn] <- ast.Aux.[nid]
+                                    ast.Pure.[fn] <- true
+                                    ast.StorageEffects.[fn] <- 0
+                                    fn
+                                else -1
+                    else -1
+                elif aC >= 0 && aS >= 0 && aS + aC <= ex.Length then
+                    let cArgs : int array = Array.create (if aC > 0 then aC else 1) (-1)
+                    let mutable okArgs = true
+                    let mutable ai = 0
+                    while ai < aC && okArgs do
+                        invariant (0 <= ai && ai <= aC)
+                        decreases (aC - ai)
+                        let ca = ccCloneExprBetaSub ex.[aS + ai] src tok ast ex sym st subParamH subArgNode subCnt boundH boundCnt (depth + 1)
+                        if ca < 0 then okArgs <- false else cArgs.[ai] <- ca
+                        ai <- ai + 1
+                    if not okArgs then -1
+                    else
+                        let basePos = astAllocWorkEx ast ex st aC
+                        if basePos < 0 || basePos > ex.Length - aC then -1
+                        else
+                            let mutable ci = 0
+                            while ci < aC do
+                                invariant (0 <= ci && ci <= aC)
+                                decreases (aC - ci)
+                                ex.[basePos + ci] <- cArgs.[ci]
+                                ci <- ci + 1
+                            let fn = astAllocWorkRow ast st (int NodeKind.Call) ast.F1.[nid].Idx basePos aC ck ast.F5.[nid]
+                            if fn >= 0 then
+                                ast.Ty.[fn] <- nodeIndex (ast.Ty.[nid].Idx)
+                                ast.Aux.[fn] <- ast.Aux.[nid]
+                                ast.Target.[fn] <- ast.Target.[nid]
+                                ast.Pure.[fn] <- ast.Pure.[nid]
+                                ast.StorageEffects.[fn] <- 0
+                                fn
+                            else -1
+                else -1
+        | _ -> -1
+
+/// Extract a biconditional `r = Q` / `Q = r` / `r <> Q` / `Q <> r` from an `ensure fun r -> ePred` formula.
+/// Writes `outNode.[0] <- Q`, `outNeg.[0] <- 0 (Eq) | 1 (Neq)`.
+let rec ccExtractEnsureBiconditional (ePred: int) (rh: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (outNode: int array) (outNeg: int array) (depth: int) : bool =
+    require (outNode.Length >= 1 && outNeg.Length >= 1 && 0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if ePred < 0 || ePred >= ast.Kind.Length || depth >= ast.Kind.Length || rh = 0 then false
+    elif ast.Kind.[ePred] <> NodeKind.Binop then false
+    else
+        let op = ast.F1.[ePred].Idx
+        let lN = ast.F2.[ePred].Idx
+        let rN = ast.F3.[ePred].Idx
+        if op = int TokenKind.And then
+            ccExtractEnsureBiconditional lN rh src tok ast outNode outNeg (depth + 1) ||
+            ccExtractEnsureBiconditional rN rh src tok ast outNode outNeg (depth + 1)
+        elif op = int TokenKind.Eq || op = int TokenKind.Neq then
+            let lIsR = lN >= 0 && lN < ast.Kind.Length && ast.Kind.[lN] = NodeKind.Var && ast.F1.[lN].Idx >= 0 && pkTokenKey src tok ast.F1.[lN].Idx = rh
+            let rIsR = rN >= 0 && rN < ast.Kind.Length && ast.Kind.[rN] = NodeKind.Var && ast.F1.[rN].Idx >= 0 && pkTokenKey src tok ast.F1.[rN].Idx = rh
+            if lIsR && not rIsR && rN >= 0 then
+                outNode.[0] <- rN
+                outNeg.[0] <- if op = int TokenKind.Neq then 1 else 0
+                true
+            elif rIsR && not lIsR && lN >= 0 then
+                outNode.[0] <- lN
+                outNeg.[0] <- if op = int TokenKind.Neq then 1 else 0
+                true
+            else false
+        else false
+
+/// Fast O(1) check whether function `fi` carries any `ensure` clause (bit 1024 in `sym.Writes.Summary.Bits` once bit 512 is populated).
+let ccFnHasEnsureSummary (fi: int) (sym: SymStore) : bool =
+    if fi >= 0 && fi < sym.Writes.Summary.Bits.Length && (sym.Writes.Summary.Bits.[fi] &&& 512) <> 0 then
+        (sym.Writes.Summary.Bits.[fi] &&& 1024) <> 0
+    else true
+
+/// Scan leading `ensure fun r -> ...` clauses of function `fi` for a biconditional `r = Q` specification.
+let ccFindEnsureBiconditionalForFn (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outNode: int array) (outNeg: int array) : bool =
+    require (outNode.Length >= 1 && outNeg.Length >= 1)
+    if not (ccFnHasEnsureSummary fi sym) then false
+    else
+    let bodyN = ccFnBodyNode fi ast sym
+    if bodyN < 0 || bodyN >= ast.Kind.Length then false
+    elif ast.Kind.[bodyN] = NodeKind.Ensure then
+        let rTok = ast.F3.[bodyN].Idx
+        if rTok >= 0 then ccExtractEnsureBiconditional ast.F2.[bodyN].Idx (pkTokenKey src tok rTok) src tok ast outNode outNeg 0
+        else false
+    elif ast.Kind.[bodyN] = NodeKind.Block then
+        let bS = ast.F1.[bodyN].Idx
+        let bCRaw = ast.F2.[bodyN].Idx
+        let bC = if bCRaw < 0 then 0 else bCRaw
+        let mutable hit = false
+        let mutable keep = true
+        let mutable i = 0
+        while i < bC && keep && not hit && bS + i >= 0 && bS + i < ex.Length do
+            invariant (0 <= i && i <= bC)
+            decreases (bC - i)
+            let sn = ex.[bS + i]
+            if sn >= 0 && sn < ast.Kind.Length then
+                match toNodeKind (int ast.Kind.[sn]) with
+                | NodeKind.Ensure ->
+                    let rTok = ast.F3.[sn].Idx
+                    if rTok >= 0 && ccExtractEnsureBiconditional ast.F2.[sn].Idx (pkTokenKey src tok rTok) src tok ast outNode outNeg 0 then
+                        hit <- true
+                | NodeKind.Require | NodeKind.Decreases | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.DeclRequireLet | NodeKind.DeclProveLet -> ()
+                | _ -> keep <- false
+            else keep <- false
+            i <- i + 1
+        hit
+    else false
+
+/// True iff predicate AST `nid` contains a `NodeKind.Forall` or `CallKind.FnIndirect` (needs beta-instantiation).
+let rec ccPredHasForallOrHof (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
+    else
+        match toNodeKind (int ast.Kind.[nid]) with
+        | NodeKind.Forall -> true
+        | NodeKind.Call ->
+            if ast.F4.[nid].Idx = int CallKind.FnIndirect then true
+            else
+                let aS = ast.F2.[nid].Idx
+                let aC = ast.F3.[nid].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < aC && not hit && aS + i >= 0 && aS + i < ex.Length do
+                    if ccPredHasForallOrHof ex.[aS + i] ast ex (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.Binop ->
+            ccPredHasForallOrHof ast.F2.[nid].Idx ast ex (depth + 1) ||
+            ccPredHasForallOrHof ast.F3.[nid].Idx ast ex (depth + 1)
+        | NodeKind.Unary ->
+            ccPredHasForallOrHof ast.F2.[nid].Idx ast ex (depth + 1)
+        | NodeKind.If ->
+            ccPredHasForallOrHof ast.F1.[nid].Idx ast ex (depth + 1) ||
+            ccPredHasForallOrHof ast.F2.[nid].Idx ast ex (depth + 1) ||
+            ccPredHasForallOrHof ast.F3.[nid].Idx ast ex (depth + 1)
+        | _ -> false
 
 /// Only a translation by a literal has the same free storage as the binder.
 /// @spec-rule: rule.saturation.dependencies@0239
@@ -4754,6 +5382,27 @@ let ccConflictHolds (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (
                               (sR = lhs && ccConflictConstant lN 0 src tok ast fEnv fMeta))))
             else false
 
+/// True iff `nid` is an observationally-pure predicate expression (erased contract clause,
+/// parametric HOF call, or call to an observationally-pure function with pure HOF args) whose
+/// internal stack-local mutations must not suppress premise recording.
+let rec ccIsObsPurePredNode (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
+    elif ast.Erased.[nid] || not (phgMayWrite ast nid) then true
+    elif ast.Kind.[nid] = NodeKind.Unary && ast.F1.[nid].Idx = int TokenKind.Not then
+        ccIsObsPurePredNode ast.F2.[nid].Idx ast ex sym st (depth + 1)
+    elif ast.Kind.[nid] = NodeKind.Binop &&
+         (ast.F1.[nid].Idx = int TokenKind.And || ast.F1.[nid].Idx = int TokenKind.Or ||
+          ast.F1.[nid].Idx = int TokenKind.Eq || ast.F1.[nid].Idx = int TokenKind.Neq) then
+        ccIsObsPurePredNode ast.F2.[nid].Idx ast ex sym st (depth + 1) &&
+        ccIsObsPurePredNode ast.F3.[nid].Idx ast ex sym st (depth + 1)
+    elif ccIsParametricPredCall nid ast ex then true
+    elif ast.Kind.[nid] = NodeKind.Call && (ast.F4.[nid].Idx = int CallKind.User || ast.F4.[nid].Idx = int CallKind.FnLambda) then
+        let fi = ast.F5.[nid]
+        fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] && isObservationallyPureFn fi sym && ccCallHofArgsObsPure nid ast ex sym st
+    else false
+
 /// @spec-rule: rule.premise.only-what-holds@0033, rule.require.premise@0038, rule.prove.premise@0039, rule.premise.arm.pattern-matched@0033, rule.premise.arm.guard-true@0033, rule.premise.arm.earlier-not-selected@0033
 /// @spec-rule: rule.index.required@0062
 let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : unit =
@@ -4766,7 +5415,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
     // read into any fact store (including the e-graph) at a later version.
     // Only AND-success and OR-failure guarantee evaluation of both operands.
     // @spec-rule: rule.shortcut.and@0030, rule.shortcut.or@0030, rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
-    elif phgMayWrite ast nid then
+    elif phgMayWrite ast nid && not (ccIsObsPurePredNode nid ast ex sym st 0) then
         if ast.Kind.[nid] = NodeKind.Binop then
             let op = ast.F1.[nid].Idx
             if (truth && op = int TokenKind.And) || (not truth && op = int TokenKind.Or) then
@@ -4805,13 +5454,13 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
             let subN = ccResolveSubVar o src tok ast subParamH subArgNode subCnt
             if subN >= 0 then
                 ccAssumePred subN truth src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
-            elif ccImmutableBool o ast 0 then
+            elif ccTrackedBoolVar o ast 0 then
                 let decl = ast.Definition.[o].Idx - 1
                 let key = ccKeyHash o src tok ast subParamH subArgNode 0 0
                 let value = if truth then 1 else 0
                 feAddLo fEnv fMeta key value
                 feAddHi fEnv fMeta key value
-                if decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Let then
+                if ccImmutableBool o ast 0 && decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Let then
                     let rhs = ast.F4.[decl].Idx
                     if ccTransparentGuard rhs ast true then
                         ccAssumePred rhs truth src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
@@ -4850,6 +5499,30 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                         let arrH = ccKeyHash domN src tok ast subParamH subArgNode subCnt 0
                         if arrH <> 0 then
                             feAddQFact fEnv relEnv fMeta QFactKind.Coll vh arrH domN (-1) predN subParamH subArgNode subCnt
+                            // Structural list law: `(for x in (h :: t) -> P x) => P h && (for x in t -> P x)`.
+                            let consPat = feFindConsPat relEnv fMeta arrH ast
+                            if consPat >= 0 && consPat < ast.Kind.Length && ast.Kind.[consPat] = NodeKind.PatCons then
+                                let hPat = ast.F1.[consPat].Idx
+                                let tPat = ast.F2.[consPat].Idx
+                                if hPat >= 0 && hPat < ast.Kind.Length && ast.Kind.[hPat] = NodeKind.PatVar then
+                                    let hRef = ccBinderRef hPat ast sym st
+                                    if hRef >= 0 then
+                                        let hSubP : int array = Array.zeroCreate (subCnt + 1)
+                                        let hSubA : int array = Array.zeroCreate (subCnt + 1)
+                                        let mutable si = 0
+                                        while si < subCnt do
+                                            hSubP.[si] <- subParamH.[si]
+                                            hSubA.[si] <- subArgNode.[si]
+                                            si <- si + 1
+                                        hSubP.[subCnt] <- vh
+                                        hSubA.[subCnt] <- hRef
+                                        ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta hSubP hSubA (subCnt + 1) (depth + 1)
+                                if tPat >= 0 && tPat < ast.Kind.Length && ast.Kind.[tPat] = NodeKind.PatVar then
+                                    let tRef = ccBinderRef tPat ast sym st
+                                    if tRef >= 0 then
+                                        let tH = ccKeyHash tRef src tok ast subParamH subArgNode subCnt 0
+                                        if tH <> 0 then
+                                            feAddQFact fEnv relEnv fMeta QFactKind.Coll vh tH tRef (-1) predN subParamH subArgNode subCnt
                     else
                         let loB : int array = Array.zeroCreate 8
                         let hiB : int array = Array.zeroCreate 8
@@ -4951,6 +5624,22 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                             let nSc = ccWitnessSub pvh pNode subParamH subArgNode subCnt nSubP nSubA
                             ccAssumePred pBody true src tok ast ex sym st fEnv relEnv fMeta nSubP nSubA nSc (depth + 1)
                             let _ = ccRecordDomainConflict fEnv relEnv fMeta nid
+                elif not truth && ast.F3.[o].Idx >= 2 then
+                    // `not (Array.exists pred xs)` / `not (List.exists pred xs)` => `for x in xs -> not (pred x)`!
+                    let predLam = ex.[ast.F2.[o].Idx]
+                    let xsN = ccUnwrapViewIdentity ex.[ast.F2.[o].Idx + 1] ast ex 0
+                    let arrH = ccKeyHash xsN src tok ast subParamH subArgNode subCnt 0
+                    if arrH <> 0 && predLam >= 0 && ast.Kind.[predLam] = NodeKind.Lambda && ast.F2.[predLam].Idx = 1 then
+                        let pNode = ex.[ast.F1.[predLam].Idx]
+                        let pBody = pkBodyExprNode ast.F3.[predLam].Idx ast ex
+                        let pTok = if pNode >= 0 then ast.F1.[pNode].Idx else -1
+                        if pTok >= 0 && pBody >= 0 then
+                            let notP = astAllocWorkRow ast st (int NodeKind.Unary) (int TokenKind.Not) pBody 0 0 0
+                            if notP >= 0 then
+                                ast.Ty.[notP] <- nodeIndex (int PrimType.Bool)
+                                ast.Pure.[notP] <- true
+                                ast.StorageEffects.[notP] <- 0
+                                feAddQFact fEnv relEnv fMeta QFactKind.Coll (pkTokenKey src tok pTok) arrH xsN (-1) notP subParamH subArgNode subCnt
             | CallKind.ViewDisjoint ->
                 if truth && ast.F3.[o].Idx >= 2 then
                     let aStartD = ast.F2.[o].Idx
@@ -5013,12 +5702,114 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                             ccAssumePred (if guard then guardN else ast.F5.[dn]) truth src tok ast ex sym st fEnv relEnv fMeta nSubP nSubA pCnt (depth + 1)
                         if fEnv.Raw.[(feSlot FeRegion.OrCnt)] = orCntBefore then
                             astSetWorkAstCnt ast st savedAstCnt
-                elif ast.Ty.[o].Idx = int PrimType.Bool then
-                    let key = pkStableBoolAtom o src tok ast ex subParamH subArgNode subCnt
-                    if key <> 0 then
-                        let value = if truth then 1 else 0
-                        feAddLo fEnv fMeta key value
-                        feAddHi fEnv fMeta key value
+                else
+                    // Compositional `ensure` biconditional instantiation (e.g. `require (myForall (fun x -> x >= 1) a)`,
+                    // `require (Array.forall ...)`, `require (List.forall ...)`, `require (Seq.forall ...)`):
+                    // ZERO hardcoded function names!
+                    let mutable instantiatedEns = false
+                    if fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] && ccFnHasEnsureSummary fi sym && isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st then
+                        let ensQ : int array = Array.create 1 (-1)
+                        let ensNeg : int array = Array.zeroCreate 1
+                        if ccFindEnsureBiconditionalForFn fi src tok ast ex sym ensQ ensNeg then
+                            let pStart = _sFn.ParamStart.[fo]
+                            let pCnt = _sFn.ParamCnt.[fo]
+                            let aStart = phgValueArgs ast o
+                            let aCnt = ast.F3.[o].Idx
+                            if pCnt >= 0 && pCnt = aCnt && pStart >= 0 && pStart + pCnt <= ex.Length && aStart >= 0 && aStart + aCnt <= ex.Length then
+                                let nSubP : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
+                                let nSubA : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
+                                let mutable pi = 0
+                                while pi < pCnt do
+                                    let pnt = ast.F1.[ex.[pStart + pi]].Idx
+                                    nSubP.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
+                                    let rawArg = ex.[aStart + pi]
+                                    let unwrappedArg = ccUnwrapViewIdentity rawArg ast ex 0
+                                    let mutable mappedArg = unwrappedArg
+                                    if subCnt > 0 && unwrappedArg >= 0 && ast.Kind.[unwrappedArg] = NodeKind.Var then
+                                        let rh = pkTokenKey src tok ast.F1.[unwrappedArg].Idx
+                                        let mutable oi = 0
+                                        while oi < subCnt do
+                                            if subParamH.[oi] = rh then mappedArg <- subArgNode.[oi]
+                                            oi <- oi + 1
+                                    nSubA.[pi] <- mappedArg
+                                    pi <- pi + 1
+                                let effTruth = if ensNeg.[0] <> 0 then not truth else truth
+                                if ccPredHasForallOrHof ensQ.[0] ast ex 0 then
+                                    let instN = ccCloneExprBetaSub ensQ.[0] src tok ast ex sym st nSubP nSubA pCnt fMeta 0 0
+                                    if instN >= 0 then
+                                        instantiatedEns <- true
+                                        ccAssumePred instN effTruth src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 (depth + 1)
+                                else
+                                    instantiatedEns <- true
+                                    ccAssumePred ensQ.[0] effTruth src tok ast ex sym st fEnv relEnv fMeta nSubP nSubA pCnt (depth + 1)
+                    if not instantiatedEns && ast.Ty.[o].Idx = int PrimType.Bool then
+                        let key = pkStableBoolAtom o src tok ast ex subParamH subArgNode subCnt
+                        if key <> 0 then
+                            let value = if truth then 1 else 0
+                            feAddLo fEnv fMeta key value
+                            feAddHi fEnv fMeta key value
+            | CallKind.FnLambda ->
+                let fi = ast.F5.[o]
+                if fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] && ccFnHasEnsureSummary fi sym && isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st then
+                    let ensQ : int array = Array.create 1 (-1)
+                    let ensNeg : int array = Array.zeroCreate 1
+                    if ccFindEnsureBiconditionalForFn fi src tok ast ex sym ensQ ensNeg then
+                        let pStart = _sFn.ParamStart.[fi]
+                        let pCnt = _sFn.ParamCnt.[fi]
+                        let aStart = phgValueArgs ast o
+                        let aCnt = ast.F3.[o].Idx
+                        if pCnt >= 0 && pCnt = aCnt && pStart >= 0 && pStart + pCnt <= ex.Length && aStart >= 0 && aStart + aCnt <= ex.Length then
+                            let nSubP : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
+                            let nSubA : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
+                            let mutable pi = 0
+                            while pi < pCnt do
+                                let pnt = ast.F1.[ex.[pStart + pi]].Idx
+                                nSubP.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
+                                nSubA.[pi] <- ex.[aStart + pi]
+                                pi <- pi + 1
+                            let instN = ccCloneExprBetaSub ensQ.[0] src tok ast ex sym st nSubP nSubA pCnt fMeta 0 0
+                            if instN >= 0 then
+                                let effTruth = if ensNeg.[0] <> 0 then not truth else truth
+                                ccAssumePred instN effTruth src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 (depth + 1)
+            | CallKind.FnIndirect ->
+                if ccIsParametricPredCall o ast ex then
+                    let value = if truth then 1 else 0
+                    let kRaw = ccParametricPredAtomKey o false src tok ast ex fEnv fMeta subParamH subArgNode subCnt
+                    let kCan = ccParametricPredAtomKey o true src tok ast ex fEnv fMeta subParamH subArgNode subCnt
+                    let arg0 = ex.[ast.F2.[o].Idx]
+                    let isIdxArg = arg0 >= 0 && arg0 < ast.Kind.Length && ast.Kind.[arg0] = NodeKind.Index
+                    let arrH = if isIdxArg then ccKeyHash ast.F1.[arg0].Idx src tok ast subParamH subArgNode subCnt 0 else 0
+                    let predH = pkTokenKey src tok ast.F1.[ast.F1.[o].Idx].Idx
+                    let predArrH = if isIdxArg && arrH <> 0 && predH <> 0 then phgInternValue ast.Values (-31) (int PrimType.Bool) predH arrH else 0
+                    let mutable idxKind = int IdxKeyKind.Const
+                    let mutable idxVal = -1
+                    let mutable idxOff = 0
+                    if isIdxArg && predArrH <> 0 then
+                        let idxB : int array = Array.zeroCreate 8
+                        ccEvalArith ast.F2.[arg0].Idx src tok ast fEnv fMeta subParamH subArgNode subCnt idxB 0
+                        if idxB.[abSlot ArithBoundSlot.HasLo] <> 0 && idxB.[abSlot ArithBoundSlot.HasHi] <> 0 && idxB.[abSlot ArithBoundSlot.Lo] = idxB.[abSlot ArithBoundSlot.Hi] then
+                            idxKind <- int IdxKeyKind.Const
+                            idxVal <- idxB.[abSlot ArithBoundSlot.Lo]
+                        elif idxB.[abSlot ArithBoundSlot.BaseH] <> 0 then
+                            idxKind <- int IdxKeyKind.Sym
+                            idxVal <- idxB.[abSlot ArithBoundSlot.BaseH]
+                            idxOff <- idxB.[abSlot ArithBoundSlot.BaseOff]
+                    if kRaw <> 0 then
+                        feAddLo fEnv fMeta kRaw value
+                        feAddHi fEnv fMeta kRaw value
+                        if isIdxArg && predArrH <> 0 then
+                            let ki = feFind fEnv fMeta kRaw
+                            if ki >= 0 then fv.EqBase.[ki] <- -2
+                            let rawIdxH = ccKeyHash ast.F2.[arg0].Idx src tok ast subParamH subArgNode subCnt 0
+                            if rawIdxH <> 0 then feRecordIdxMeta fEnv kRaw predArrH (int IdxKeyKind.Sym) rawIdxH 0
+                            else feRecordIdxMeta fEnv kRaw predArrH (int IdxKeyKind.Const) (-1) 0
+                    if kCan <> 0 && kCan <> kRaw then
+                        feAddLo fEnv fMeta kCan value
+                        feAddHi fEnv fMeta kCan value
+                        if isIdxArg && predArrH <> 0 then
+                            let ki = feFind fEnv fMeta kCan
+                            if ki >= 0 then fv.EqBase.[ki] <- -2
+                            feRecordIdxMeta fEnv kCan predArrH idxKind idxVal idxOff
             | _ -> ()
         | NodeKind.Binop ->
             let rawOp = ast.F1.[o].Idx
@@ -5030,6 +5821,22 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                 let operand = if literalN = lN then rN else lN
                 let expected = (truth = (rawOp = int TokenKind.Eq)) = (ast.F1.[literalN].Idx <> 0)
                 ccAssumePred operand expected src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+            elif equality && lN >= 0 && rN >= 0 && lN < ast.Ty.Length && rN < ast.Ty.Length &&
+                 ast.Ty.[lN].Idx = int PrimType.Bool && ast.Ty.[rN].Idx = int PrimType.Bool then
+                let lv = ccQuickEvalAtom lN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                let rv = ccQuickEvalAtom rN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                let effEq = truth = (rawOp = int TokenKind.Eq)
+                if lv = int ProofOutcome.Proved || lv = int ProofOutcome.Refuted then
+                    let expR = (lv = int ProofOutcome.Proved) = effEq
+                    ccAssumePred rN expR src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                elif rv = int ProofOutcome.Proved || rv = int ProofOutcome.Refuted then
+                    let expL = (rv = int ProofOutcome.Proved) = effEq
+                    ccAssumePred lN expL src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                elif truth then
+                    if subCnt = 0 then feAddClause fEnv nid 0
+                    else
+                        let instEq = ccCloneExprBetaSub nid src tok ast ex sym st subParamH subArgNode subCnt fMeta 0 0
+                        if instEq >= 0 then feAddClause fEnv instEq 0
             elif rawOp = (int TokenKind.And) && truth then
                 if lN >= 0 && lN < ast.Kind.Length && (int ast.Kind.[lN]) = (int NodeKind.Binop) && ast.F1.[lN].Idx = (int TokenKind.And) then
                     let spine = ccConjuncts nid ast

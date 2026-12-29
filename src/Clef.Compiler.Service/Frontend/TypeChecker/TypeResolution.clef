@@ -2354,7 +2354,35 @@ let tcLamCapturesMutable (lfi: int) (sym: SymStore) : bool =
             ci <- ci + 1
         mutCap
 
-/// Enforce strict static-pure & total callback gate for collection HOFs under `InContract >= 1` (`CCS8480`/`CCS8486`/`CCS8485`).
+/// True iff `tokIdx` names an immutable formal parameter of the enclosing `DeclFn` while checking an `ensure` or `invariant` clause.
+/// Permits parametric specifications like `ensure (fun r -> r = (for k in 0 .. a.Length - 1 -> pred a.[k]))` while keeping
+/// `require (g x)` and `prove` law schemas strictly fail-closed (`CCS8480`).
+/// @spec-rule: rule.contract.pure@0031, rule.ensure.premise@0038
+let tcIsCurrentFnImmutableParam (tokIdx: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    if tokIdx < 0 || tokIdx >= tok.Start.Length || sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] = 0 then false
+    else
+        let curFnI = st.[(stSlotIdx StateSlot.CurFn)]
+        if curFnI < 0 || curFnI >= st.[(stSlotIdx StateSlot.FnCnt)] then false
+        else
+            let curDn = sym.Core.Fn.DeclNode.[curFnI]
+            if curDn < 0 || curDn >= ast.Kind.Length || ast.Kind.[curDn] <> NodeKind.DeclFn then false
+            else
+                let pStart = sym.Core.Fn.ParamStart.[curFnI]
+                let pCnt = sym.Core.Fn.ParamCnt.[curFnI]
+                let ns = tokStart tok tokIdx
+                let nl = tokLen tok tokIdx
+                let mutable matched = false
+                let mutable pi = 0
+                while pi < pCnt && not matched && pStart + pi >= 0 && pStart + pi < ex.Length do
+                    let pn = ex.[pStart + pi]
+                    if pn >= 0 && pn < ast.Kind.Length then
+                        let pt = ast.F1.[pn].Idx
+                        if pt >= 0 && pt < tok.Start.Length && tokLen tok pt = nl && bytesEq src (tokStart tok pt) nl src ns nl then
+                            matched <- true
+                    pi <- pi + 1
+                matched
+
+/// Enforce strict static-pure & total callback gate for collection and user HOFs under `InContract >= 1` (`CCS8480`/`CCS8486`/`CCS8485`).
 /// @spec-rule: rule.contract.pure@0031, rule.recursive.decreases-in-contract@0037
 /// @spec-diag: CLEF5001@0231, CLEF5003@0031, CLEF5005@0037
 let tcCheckHofCallbackInContract (cbN: int) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
@@ -2406,8 +2434,33 @@ let tcCheckHofCallbackInContract (cbN: int) (errOff: int) (errLen: int) (src: in
                         reportOblDiagAt "CCS8480 [ContractImpureExpression]: impure local function callback is forbidden inside erased contracts" errOff errLen (int DiagKind.ContractImpure) sym st
                     elif not (hasFnFlag lfl FnFlag.Erased) && ldn >= 0 && (int ast.Kind.[ldn]) = (int NodeKind.Lambda) && (ast.Aux.[ldn] &&& 1) <> 0 && not (tcBodyHasDecreases ast.F3.[ldn].Idx ast ex) then
                         reportOblDiagAt "CCS8486 [LemmaNotTotal]: recursive local function callback inside contract must declare a decreases measure" errOff errLen (int DiagKind.LemmaTotal) sym st
+            elif cbK = (int NodeKind.Var) && tcIsCurrentFnImmutableParam ast.F1.[cbN].Idx src tok ast ex sym st then
+                ()
             else
                 reportOblDiagAt "CCS8480 [ContractImpureExpression]: opaque HOF callback is forbidden inside erased contracts (must be a statically pure, total lambda or named function)" errOff errLen (int DiagKind.ContractImpure) sym st
+
+/// Enforce static observational purity & totality on every function-typed argument passed to ANY user/stdlib HOF inside a contract.
+/// @spec-rule: rule.contract.pure@0031, rule.recursive.decreases-in-contract@0037
+let tcCheckCallHofArgsInContract (argStart: int) (argCnt: int) (pStart: int) (pCnt: int) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+        let mutable ai = 0
+        while ai < argCnt && argStart + ai >= 0 && argStart + ai < ex.Length do
+            let argN = ex.[argStart + ai]
+            let argTy = if argN >= 0 && argN < ast.Ty.Length then ast.Ty.[argN].Idx else (int PrimType.Unknown)
+            let paramTy =
+                if ai < pCnt && pStart + ai >= 0 && pStart + ai < ex.Length then
+                    let pn = ex.[pStart + ai]
+                    if pn >= 0 && pn < ast.Ty.Length then ast.Ty.[pn].Idx else (int PrimType.Unknown)
+                else (int PrimType.Unknown)
+            let isFnArg =
+                (argTy >= (int TypeRange.FnBase) && argTy < (int TypeRange.TvarBase)) ||
+                (paramTy >= (int TypeRange.FnBase) && paramTy < (int TypeRange.TvarBase))
+            if isFnArg then
+                let at = if argN >= 0 then tcAstTok ast argN 0 else -1
+                let aOff = if at >= 0 then tokStart tok at else errOff
+                let aLen = if at >= 0 then tokLen tok at else errLen
+                tcCheckHofCallbackInContract argN aOff aLen src tok ast ex sym st
+            ai <- ai + 1
 
 let classifyCastName (src: int array) (tok: TokenSoA) (t: int) : int =
     if tokEqLit src tok t "int" then (int CallKind.CastInt)
