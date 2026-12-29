@@ -3021,11 +3021,12 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
             let mutable tArgCnt = 0
             let ltTokV = curTok st
             if curKind tok st = (int TokenKind.Lt) && tokStart tok ltTokV = tokStart tok t + tokLen tok t then
+                let tokLimV = st.[(stSlotIdx StateSlot.TokCnt)]
                 let mutable scanPos = curTok st + 1
                 let mutable depthLt = 1
                 let mutable looksOk = true
                 let mutable steps = 0
-                while depthLt > 0 && looksOk && steps < 32 do
+                while depthLt > 0 && looksOk && scanPos < tokLimV do
                     match toTokenKind (tokKind tok scanPos) with
                     | TokenKind.Lt -> depthLt <- depthLt + 1
                     | TokenKind.Gt -> depthLt <- depthLt - 1
@@ -3375,11 +3376,12 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     if isMeasureConvert && convStop > ltTok + 1 && convStop < tok.Kind.Length && tokKind tok convStop = (int TokenKind.Gt) then
                         st.[stSlotIdx StateSlot.Pos] <- convStop + 1
                     elif curKind tok st = (int TokenKind.Lt) && tokStart tok ltTok = tokStart tok fTok + tokLen tok fTok then
+                        let tokLimF = st.[(stSlotIdx StateSlot.TokCnt)]
                         let mutable scanPos = curTok st + 1
                         let mutable depthLt = 1
                         let mutable looksOk = true
                         let mutable steps = 0
-                        while depthLt > 0 && looksOk && steps < 32 do
+                        while depthLt > 0 && looksOk && scanPos < tokLimF do
                             match toTokenKind (tokKind tok scanPos) with
                             | TokenKind.Lt -> depthLt <- depthLt + 1
                             | TokenKind.Gt -> depthLt <- depthLt - 1

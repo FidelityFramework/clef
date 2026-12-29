@@ -46,7 +46,12 @@ let rec tcTypeDisallowsFracAlloc (ty: int) (src: int array) (sym: SymStore) (dep
     require (0 <= depth && depth <= 16)
     decreases (16 - depth)
     if depth >= 16 || ty <= 0 || ty = (int PrimType.Unknown) then false
-    elif isAnyArrTy ty || isAnyViewTy ty || ty = (int PrimType.Arena) then true
+    elif isAnyArrTy ty || isAnyViewTy ty ||
+         ty = (int PrimType.Arena) || ty = (int PrimType.JsValue) || ty = (int PrimType.ParseError) ||
+         ty = (int PrimType.OctetArr) || ty = (int PrimType.OctetView) || ty = (int PrimType.OctetRoView) ||
+         (ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax)) ||
+         (ty >= (int TypeRange.InRefBase) && ty <= (int TypeRangeMax.RoJsRefMax)) ||
+         (ty >= (int TypeRange.CHandleBase) && ty <= (int TypeRangeMax.FnPtrMax)) then true
     elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then true
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ri = ty - (int TypeRange.RecBase)
@@ -64,7 +69,7 @@ let rec tcTypeDisallowsFracAlloc (ty: int) (src: int array) (sym: SymStore) (dep
                         bad <- true
                     i <- i + 1
                 bad
-    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.EnumBase) then
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
         let di = ty - (int TypeRange.DuBase)
         if di < 0 || di >= sym.Core.Du.Flags.Length then false
         else

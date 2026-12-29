@@ -951,6 +951,110 @@ let fkLowerFormRangeToEmitted
     let rowMap : NodeIndex array = Array.create rowCap (nodeIndex (-1))
     fkLowerFormRangeToEmittedInto f facts cb formWidthCert formCheckCert startRow endRow em rowMap realOut boundOut errOut
 
+/// Stage 4: Build an `emittedVerifyFull`-verified `EmittedSoA` populated with real `certVerifyBoundOne`-verified
+/// 1-byte `ProvenWidth` + `ProvenCertIdx` certificates directly from frozen `FormSoA` for ALL project sizes:
+/// - Full `Form` lowering when `fRows <= 65536`;
+/// - Compact proven-width site lowering when `fRows > 65536` (so large self-hosted builds like `Composer.fidproj`
+///   still carry real verified `EmittedSoA.ProvenWidth`/`ProvenCertIdx` into `BackendEmitCtx` at minimal RAM cost).
+let fkBuildVerifiedEmittedCtx (f: FormSoA) (errOut: int array) : EmittedSoA =
+    require (f.Counts.Length = FC_COUNTS_LEN && errOut.Length >= 1)
+    ensure fun r -> r.Counts.Length = EC_LEN
+    errOut.[0] <- EMIT_VER_BAD_ARGS
+    let cr = f.Core
+    let fRows = formClampLim f.Counts.[FC_FORM] cr.Con.Length
+    if fRows <= 1 then
+        emittedSoaCreate 1 1
+    else
+        let facts = fkComputeFormFacts f
+        let ctxLedger = liveCertLedgerCreate 64 64
+        ctxLedger.Enabled.[0] <- 1
+        let premOut : int array = Array.zeroCreate 3
+        let sitePrems : int array = Array.zeroCreate 1
+        if fRows <= 65536 then
+            let formWidthCert : NodeIndex array = Array.create (fRows + 1) (nodeIndex (-1))
+            let formCheckCert : NodeIndex array = Array.create (fRows + 1) (nodeIndex (-1))
+            let mutable r = 1
+            while r < fRows do
+                invariant (1 <= r && r <= fRows)
+                decreases (fRows - r)
+                let c = cr.Con.[r].Val
+                if (c = FCON_TCONST || c = FCON_TPRIM_AS) && r < facts.Known.Length && facts.Known.[r].Val = 1 then
+                    let isIntRow =
+                        if c = FCON_TPRIM_AS then true
+                        else
+                            let ci = cr.Num.[r].Idx - 1
+                            ci >= 0 && ci < f.Counts.[FC_CONST] && ci < f.ConstTbl.Kind.Length && f.ConstTbl.Kind.[ci].Val = FCONST_INT
+                    let loV = facts.Lo.[r]
+                    let hiV = facts.Hi.[r]
+                    if isIntRow && loV >= -2147483648 && hiV >= loV && hiV <= 4294967295 then
+                        let pw = widthByteFromIntRange loV hiV WOVF_CHECKED
+                        let wb = fkNarrowIntWidthBits pw
+                        if wb > 0 then
+                            let isSigned = if pw.Signed then 1 else 0
+                            let wGoalH = certComputeGoalHash CGOAL_OBLIGATION r r (int ObligationKind.RangeBounds) wb
+                            let wcIdx = pkEmitBoundBits ctxLedger r r 0 CGOAL_OBLIGATION wGoalH CBITS_RLAW CBITS_LAW_WIDTH_FITS isSigned wb loV hiV premOut
+                            let hWidth = fkWidthSitePremise f facts r
+                            if wcIdx >= 0 && hWidth <> 0 then
+                                sitePrems.[0] <- hWidth
+                                if certVerifyBoundOne ctxLedger.Buf ctxLedger.Buf.Scratch wcIdx r r premOut.[0] wGoalH sitePrems 0 1 = CERT_VERDICT_ACCEPTED then
+                                    formWidthCert.[r] <- nodeIndex wcIdx
+                r <- r + 1
+            let realOut : int array = Array.zeroCreate 1
+            let boundOut : int array = Array.zeroCreate 2
+            fkLowerFormRangeToEmitted f facts ctxLedger.Buf formWidthCert formCheckCert 1 fRows realOut boundOut errOut
+        else
+            // Compact proven-width `EmittedSoA` for large multi-file projects (`fRows > 65536`):
+            // emits every site with a verified `CBITS_LAW_WIDTH_FITS` certificate bound to `OriginFormRow = r`.
+            let mutable narrowCnt = 0
+            let mutable r0 = 1
+            while r0 < fRows do
+                invariant (1 <= r0 && r0 <= fRows)
+                decreases (fRows - r0)
+                let c = cr.Con.[r0].Val
+                if (c = FCON_TCONST || c = FCON_TPRIM_AS) && r0 < facts.Known.Length && facts.Known.[r0].Val = 1 && cr.From.[r0].Idx >= 0 then
+                    let loV = facts.Lo.[r0]
+                    let hiV = facts.Hi.[r0]
+                    if loV >= -2147483648 && hiV >= loV && hiV <= 4294967295 then
+                        let pw = widthByteFromIntRange loV hiV WOVF_CHECKED
+                        if fkNarrowIntWidthBits pw > 0 then narrowCnt <- narrowCnt + 1
+                r0 <- r0 + 1
+            let rowCap = if narrowCnt > 0 then narrowCnt else 1
+            let em = emittedSoaCreate rowCap 1
+            let mutable r = 1
+            while r < fRows do
+                invariant (1 <= r && r <= fRows)
+                decreases (fRows - r)
+                let c = cr.Con.[r].Val
+                if (c = FCON_TCONST || c = FCON_TPRIM_AS) && r < facts.Known.Length && facts.Known.[r].Val = 1 && cr.From.[r].Idx >= 0 then
+                    let isIntRow =
+                        if c = FCON_TPRIM_AS then true
+                        else
+                            let ci = cr.Num.[r].Idx - 1
+                            ci >= 0 && ci < f.Counts.[FC_CONST] && ci < f.ConstTbl.Kind.Length && f.ConstTbl.Kind.[ci].Val = FCONST_INT
+                    let loV = facts.Lo.[r]
+                    let hiV = facts.Hi.[r]
+                    if isIntRow && loV >= -2147483648 && hiV >= loV && hiV <= 4294967295 then
+                        let pw = widthByteFromIntRange loV hiV WOVF_CHECKED
+                        let wb = fkNarrowIntWidthBits pw
+                        if wb > 0 then
+                            let isSigned = if pw.Signed then 1 else 0
+                            let wGoalH = certComputeGoalHash CGOAL_OBLIGATION r r (int ObligationKind.RangeBounds) wb
+                            let wcIdx = pkEmitBoundBits ctxLedger r r 0 CGOAL_OBLIGATION wGoalH CBITS_RLAW CBITS_LAW_WIDTH_FITS isSigned wb loV hiV premOut
+                            let hWidth = fkWidthSitePremise f facts r
+                            if wcIdx >= 0 && hWidth <> 0 then
+                                sitePrems.[0] <- hWidth
+                                if certVerifyBoundOne ctxLedger.Buf ctxLedger.Buf.Scratch wcIdx r r premOut.[0] wGoalH sitePrems 0 1 = CERT_VERDICT_ACCEPTED then
+                                    let ek = if c = FCON_TPRIM_AS then EKIND_PRIM else EKIND_CONST
+                                    let eFlags = if c = FCON_TPRIM_AS then EFLAG_PARTIAL_OP else 0
+                                    let tyId = cr.Ty.[r].Idx
+                                    let emRow = emittedAppendNode em ek eFlags r 0 tyId 0 0 pw pw false false
+                                    if emRow >= 0 then
+                                        emittedBindCerts em emRow wcIdx (-1)
+                r <- r + 1
+            let errRow : int array = Array.create 1 (-1)
+            errOut.[0] <- emittedVerifyFull em f ctxLedger.Buf errRow
+            em
+
 // -------------------------------------------------------------------------
 // 5. Stage 3: `DemandHoudiniSoA` + `VersionCheck.form_ok` `form_hint` Emission
 // -------------------------------------------------------------------------

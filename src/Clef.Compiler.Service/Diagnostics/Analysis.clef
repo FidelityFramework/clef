@@ -489,26 +489,28 @@ let isQNamePair (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (mLit:
             tokEqLit src tok ast.F1.[ast.F1.[o].Idx].Idx mLit && tokEqLit src tok ast.F2.[o].Idx fLit
         else false
 
-// Neg/Frac tracking table: Arena-backed CacheLine StructOfArrays (Hash, Kind: 1=Neg 2=FracSplit 3=FracDebt 4=AdjointFn, Rem, AllocNode, UseCnt)
+// Neg/Frac tracking table: Arena-backed CacheLine StructOfArrays (Hash, Kind: 1=Neg 2=FracSplit 3=FracDebt 4=AdjointFn 5=FracResult, Rem, AllocNode, AllocValHash, UseCnt)
 type LinTblSoA : struct(alignment = CacheLine) =
     { Hash: View<int>
       Kind: View<SmallCount>
       Rem: View<NodeIndex>
       AllocNode: View<NodeIndex>
+      AllocValHash: View<int>
       UseCnt: View<SmallCount> }
-    invariant (Kind.Length = Hash.Length && Rem.Length = Hash.Length && AllocNode.Length = Hash.Length && UseCnt.Length = Hash.Length && View.disjoint Hash Kind && View.disjoint Hash Rem && View.disjoint Hash AllocNode && View.disjoint Hash UseCnt && View.disjoint Kind Rem && View.disjoint Kind AllocNode && View.disjoint Kind UseCnt && View.disjoint Rem AllocNode && View.disjoint Rem UseCnt && View.disjoint AllocNode UseCnt)
+    invariant (Kind.Length = Hash.Length && Rem.Length = Hash.Length && AllocNode.Length = Hash.Length && AllocValHash.Length = Hash.Length && UseCnt.Length = Hash.Length && View.disjoint Hash Kind && View.disjoint Hash Rem && View.disjoint Hash AllocNode && View.disjoint Hash AllocValHash && View.disjoint Hash UseCnt && View.disjoint Kind Rem && View.disjoint Kind AllocNode && View.disjoint Kind AllocValHash && View.disjoint Kind UseCnt && View.disjoint Rem AllocNode && View.disjoint Rem AllocValHash && View.disjoint Rem UseCnt && View.disjoint AllocNode AllocValHash && View.disjoint AllocNode UseCnt && View.disjoint AllocValHash UseCnt)
 
-let literal LINEAR_MAX_ROWS = (ARENA_MAX_WORDS - 40) / 4
+let literal LINEAR_MAX_ROWS = (ARENA_MAX_WORDS - 48) / 5
 
 let linTblSoaCreate (cap: int) : LinTblSoA =
     let n = if cap > LINEAR_MAX_ROWS then 0 elif cap > 0 then cap else 1
-    let a = Arena.create (n * 4 + 40)
+    let a = Arena.create (n * 5 + 48)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<SmallCount> = Arena.alloc a n
     let c2 : View<NodeIndex> = Arena.alloc a n
     let c3 : View<NodeIndex> = Arena.alloc a n
-    let c4 : View<SmallCount> = Arena.alloc a n
-    { Hash = c0; Kind = c1; Rem = c2; AllocNode = c3; UseCnt = c4 }
+    let c4 : View<int> = Arena.alloc a n
+    let c5 : View<SmallCount> = Arena.alloc a n
+    { Hash = c0; Kind = c1; Rem = c2; AllocNode = c3; AllocValHash = c4; UseCnt = c5 }
 
 let linFind (tbl: LinTblSoA) (cnt: int) (h: int) : int =
     let lim = if cnt > tbl.Hash.Length then tbl.Hash.Length else cnt
@@ -526,10 +528,11 @@ let linAdd (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (valInit: i
         tbl.Kind.[idx] <- smallCount kind
         tbl.Rem.[idx] <- nodeIndex valInit
         tbl.AllocNode.[idx] <- nodeIndex (-1)
+        tbl.AllocValHash.[idx] <- 0
         tbl.UseCnt.[idx] <- smallCount 0
         cntBox.[0] <- idx + 1
 
-let linAddCheckedEx (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (valInit: int) (allocN: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
+let linAddCheckedFull (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (valInit: int) (allocN: int) (allocValHash: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
     if h <> 0 then
         if cntBox.[0] >= 0 && cntBox.[0] < tbl.Hash.Length then
             let idx = cntBox.[0]
@@ -537,14 +540,18 @@ let linAddCheckedEx (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (v
             tbl.Kind.[idx] <- smallCount kind
             tbl.Rem.[idx] <- nodeIndex valInit
             tbl.AllocNode.[idx] <- nodeIndex allocN
+            tbl.AllocValHash.[idx] <- allocValHash
             tbl.UseCnt.[idx] <- smallCount 0
             cntBox.[0] <- idx + 1
         else
             let dk = if kind = 2 then (int DiagKind.FracLeak) else (int DiagKind.LinearInverseMultiplicity)
             reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: linear inverse tracking capacity exceeded" off len dk sym st
 
+let linAddCheckedEx (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (valInit: int) (allocN: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
+    linAddCheckedFull tbl cntBox h kind valInit allocN 0 off len sym st
+
 let linAddChecked (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (valInit: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
-    linAddCheckedEx tbl cntBox h kind valInit (-1) off len sym st
+    linAddCheckedFull tbl cntBox h kind valInit (-1) 0 off len sym st
 
 /// Set 0214 (`rule.fractional.alloc-type`, `CLEF7055` / `diag.fractional.not-comparable`):
 /// Return true iff type `ty` lacks `=` (including `noEquality` / functions / `Neg` / `Frac` / `Arena`),
@@ -552,7 +559,11 @@ let linAddChecked (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (val
 /// @spec-rule: rule.negative-fractional.optional-nominal@0214, rule.fractional.tiered-discharge@0214
 let rec linTypeDisallowsFracAlloc (ty: int) (src: int array) (sym: SymStore) (depth: int) : bool =
     if depth > 16 || ty <= 0 || ty = (int PrimType.Unknown) then false
-    elif ty = (int PrimType.Arena) || ty = (int PrimType.ParseError) then true
+    elif ty = (int PrimType.Arena) || ty = (int PrimType.JsValue) || ty = (int PrimType.ParseError) ||
+         ty = (int PrimType.OctetArr) || ty = (int PrimType.OctetView) || ty = (int PrimType.OctetRoView) ||
+         (ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax)) ||
+         (ty >= (int TypeRange.InRefBase) && ty <= (int TypeRangeMax.RoJsRefMax)) ||
+         (ty >= (int TypeRange.CHandleBase) && ty <= (int TypeRangeMax.FnPtrMax)) then true
     elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then true
     elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then true
     elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then true
@@ -574,7 +585,7 @@ let rec linTypeDisallowsFracAlloc (ty: int) (src: int array) (sym: SymStore) (de
                             bad <- true
                     fi <- fi + 1
                 bad
-    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.EnumBase) then
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
         let di = ty - (int TypeRange.DuBase)
         if di < 0 || di >= sym.Core.Du.Flags.Length then false
         else
@@ -630,29 +641,51 @@ let linTypeIsResultWithFracErr (ty: int) (src: int array) (sym: SymStore) : bool
         else false
     else false
 
-/// Bind any live linear `Frac<'A>` debt carried by an `Error <pat>` pattern when matching on `Frac.discharge` / `Result<_, Frac<'A>>`.
-/// Rejects `| Error _ -> ...` wildcard drops fail-closed with `CCS8475` (`rule.fractional.discharge-result@0214`).
-let linBindFracErrorArmPat (patN: int) (origAllocN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (linTbl: LinTblSoA) (linCnt: int array) (sym: SymStore) (st: int array) : unit =
-    if patN >= 0 && patN < ast.Kind.Length && (int ast.Kind.[patN]) = (int NodeKind.PatCtor) then
-        let isErrPat =
-            (toPatCtorKind ast.F4.[patN].Idx = PatCtorKind.ResultCase && ast.F5.[patN] = 1) ||
-            (ast.F1.[patN].Idx >= 0 && tokEqLit src tok ast.F1.[patN].Idx "Error")
-        if isErrPat && ast.F3.[patN].Idx >= 1 then
-            let subP = ex.[ast.F2.[patN].Idx]
-            if subP >= 0 && subP < ast.Kind.Length then
-                let sk = int ast.Kind.[subP]
-                if sk = (int NodeKind.PatVar) then
-                    let pTok = ast.F1.[subP].Idx
-                    if pTok >= 0 then
-                        let ph = tokHashSynth src tok pTok
-                        linAddCheckedEx linTbl linCnt ph 3 1 origAllocN (tokStart tok pTok) (tokLen tok pTok) sym st
-                elif sk = (int NodeKind.PatWild) then
-                    let wt = tcAstTok ast subP 0
-                    let pt = if wt >= 0 then wt else ast.F1.[patN].Idx
-                    reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: Frac.discharge Error arm drops live Frac<'A> debt via wildcard pattern" (if pt >= 0 then tokStart tok pt else 0) (if pt >= 0 then tokLen tok pt else 1) (int DiagKind.LinearInverseMultiplicity) sym st
+/// Bind any live linear `Frac<'A>` debt (or whole `Result<_, Frac<'A>>`) carried by a match arm pattern
+/// when matching on `Frac.discharge` / `Result<_, Frac<'A>>` (`rule.fractional.discharge-result@0214`).
+/// Rejects `| Error _ -> ...`, `| Error (FracDebt _) -> ...`, and catch-all `| _ -> ...` wildcard drops fail-closed with `CCS8475`.
+/// Returns `true` iff this arm explicitly matched the `Error` constructor.
+let linBindFracErrorArmPat (patN: int) (origAllocN: int) (origValHash: int) (sawErrorArm: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (linTbl: LinTblSoA) (linCnt: int array) (sym: SymStore) (st: int array) : bool =
+    if patN < 0 || patN >= ast.Kind.Length then false
+    else
+        let pk = int ast.Kind.[patN]
+        if pk = (int NodeKind.PatCtor) then
+            let isErrPat =
+                (toPatCtorKind ast.F4.[patN].Idx = PatCtorKind.ResultCase && ast.F5.[patN] = 1) ||
+                (ast.F1.[patN].Idx >= 0 && tokEqLit src tok ast.F1.[patN].Idx "Error")
+            if isErrPat then
+                if ast.F3.[patN].Idx >= 1 then
+                    let subP = ex.[ast.F2.[patN].Idx]
+                    if subP >= 0 && subP < ast.Kind.Length then
+                        let sk = int ast.Kind.[subP]
+                        if sk = (int NodeKind.PatVar) then
+                            let pTok = ast.F1.[subP].Idx
+                            if pTok >= 0 then
+                                let ph = tokHashSynth src tok pTok
+                                linAddCheckedFull linTbl linCnt ph 3 1 origAllocN origValHash (tokStart tok pTok) (tokLen tok pTok) sym st
+                        else
+                            let wt = tcAstTok ast subP 0
+                            let pt = if wt >= 0 then wt else ast.F1.[patN].Idx
+                            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: Frac.discharge Error arm drops or destructures live Frac<'A> debt without binding it" (if pt >= 0 then tokStart tok pt else 0) (if pt >= 0 then tokLen tok pt else 1) (int DiagKind.LinearInverseMultiplicity) sym st
+                else
+                    let pt = ast.F1.[patN].Idx
+                    reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: Frac.discharge Error arm drops live Frac<'A> debt" (if pt >= 0 then tokStart tok pt else 0) (if pt >= 0 then tokLen tok pt else 1) (int DiagKind.LinearInverseMultiplicity) sym st
+                true
+            else false
+        elif pk = (int NodeKind.PatWild) && not sawErrorArm then
+            let wt = tcAstTok ast patN 0
+            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: wildcard match arm drops live Frac<'A> debt from Frac.discharge Result" (if wt >= 0 then tokStart tok wt else 0) (if wt >= 0 then tokLen tok wt else 1) (int DiagKind.LinearInverseMultiplicity) sym st
+            false
+        elif pk = (int NodeKind.PatVar) && not sawErrorArm then
+            let pTok = ast.F1.[patN].Idx
+            if pTok >= 0 then
+                let ph = tokHashSynth src tok pTok
+                linAddCheckedFull linTbl linCnt ph 5 1 origAllocN origValHash (tokStart tok pTok) (tokLen tok pTok) sym st
+            false
+        else false
 
-/// If a match arm's tail expression returns/propagates a live `Frac<'A>` binding (directly or wrapped in `Error debt`),
-/// mark that arm-local linear binding as transferred to the caller rather than dropped.
+/// If a tail expression returns/propagates a live `Frac<'A>` (`Kind = 3`) or `Result<_, Frac<'A>>` (`Kind = 5`) binding
+/// (directly or wrapped in `Error debt`), mark that linear binding as transferred to the caller rather than dropped.
 let rec linMarkPropagatedFracTail (exprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (linTbl: LinTblSoA) (startIdx: int) (endIdx: int) (depth: int) : unit =
     if exprN < 0 || exprN >= ast.Kind.Length || depth > 16 then ()
     elif not (tcTypeContainsNegOrFrac ast.Ty.[exprN].Idx src sym 0) then ()
@@ -664,7 +697,7 @@ let rec linMarkPropagatedFracTail (exprN: int) (src: int array) (tok: TokenSoA) 
                 let vh = tokHashSynth src tok vt
                 let mutable li = endIdx - 1
                 while li >= startIdx && li >= 0 do
-                    if li < linTbl.Hash.Length && linTbl.Hash.[li] = vh && linTbl.Kind.[li].N = 3 && linTbl.Rem.[li].Idx > 0 then
+                    if li < linTbl.Hash.Length && linTbl.Hash.[li] = vh && (linTbl.Kind.[li].N = 3 || linTbl.Kind.[li].N = 5) && linTbl.Rem.[li].Idx > 0 then
                         linTbl.Rem.[li] <- nodeIndex 0
                     li <- li - 1
         | NodeKind.Call ->
@@ -677,6 +710,19 @@ let rec linMarkPropagatedFracTail (exprN: int) (src: int array) (tok: TokenSoA) 
             let bC = ast.F2.[exprN].Idx
             if bC >= 1 && bS + bC - 1 >= 0 && bS + bC - 1 < ex.Length then
                 linMarkPropagatedFracTail ex.[bS + bC - 1] src tok ast ex sym linTbl startIdx endIdx (depth + 1)
+        | NodeKind.If ->
+            linMarkPropagatedFracTail ast.F2.[exprN].Idx src tok ast ex sym linTbl startIdx endIdx (depth + 1)
+            if ast.F3.[exprN].Idx >= 0 then
+                linMarkPropagatedFracTail ast.F3.[exprN].Idx src tok ast ex sym linTbl startIdx endIdx (depth + 1)
+        | NodeKind.Match ->
+            let aS = ast.F2.[exprN].Idx
+            let aC = ast.F3.[exprN].Idx
+            let mutable ai = 0
+            while ai < aC do
+                let armN = ex.[aS + ai]
+                if armN >= 0 && armN < ast.Kind.Length then
+                    linMarkPropagatedFracTail ast.F3.[armN].Idx src tok ast ex sym linTbl startIdx endIdx (depth + 1)
+                ai <- ai + 1
         | _ -> ()
 
 /// Evaluate a static constant integer/bool expression for tiered `Frac.discharge` refutation (`CCS8477`, Set 0214).
@@ -725,6 +771,70 @@ let rec linTryEvalConst (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         | _ ->
             outKind.[0] <- 0
             0
+
+/// True iff variable hash `vh` is not bound as `mutable` in `accEnv`.
+let linVarIsImmutable (accEnv: AccEnvSoA) (accCnt: int) (vh: int) : bool =
+    if accCnt <= 0 || accCnt > accEnv.Hash.Length then true
+    else
+        let idx = accFind accEnv accCnt vh
+        if idx < 0 then true
+        else (accEnv.Val.[idx] &&& 4) = 0
+
+/// True iff `Frac.discharge wArg debt` is statically proved `Always` equal (Tier 0: `v = w`, `Error` arm unreachable).
+let linIsStaticTier0Discharge (wArg: int) (allocN: int) (allocValHash: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (accEnv: AccEnvSoA) (accCnt: int) : bool =
+    if wArg < 0 || wArg >= ast.Kind.Length then false
+    else
+        let mutable tier0 = false
+        if allocN >= 0 && allocN < ast.Kind.Length then
+            let wk : int array = Array.zeroCreate 1
+            let ak : int array = Array.zeroCreate 1
+            let wv = linTryEvalConst wArg src tok ast wk 0
+            let av = linTryEvalConst allocN src tok ast ak 0
+            if wk.[0] <> 0 && wk.[0] = ak.[0] && wv = av then
+                tier0 <- true
+        if not tier0 && (int ast.Kind.[wArg]) = (int NodeKind.Var) then
+            let wt = ast.F1.[wArg].Idx
+            if wt >= 0 then
+                let wh = tokHashSynth src tok wt
+                if linVarIsImmutable accEnv accCnt wh then
+                    if allocValHash <> 0 && wh = allocValHash then
+                        tier0 <- true
+                    elif allocN >= 0 && allocN < ast.Kind.Length && (int ast.Kind.[allocN]) = (int NodeKind.Var) && ast.F1.[allocN].Idx >= 0 then
+                        let ah = tokHashSynth src tok ast.F1.[allocN].Idx
+                        if wh = ah then tier0 <- true
+        tier0
+
+/// Inspect `exprN` BEFORE linear consumption to determine if it yields a live (non-Tier-0) `Result<_, Frac<'A>>`.
+/// Writes `[isLiveFracRes (0|1); origAllocN; origValHash]` into `outMeta` (length >= 3).
+let linInspectFracResultExpr (exprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (accEnv: AccEnvSoA) (accCnt: int) (linTbl: LinTblSoA) (linCnt: int) (outMeta: int array) : unit =
+    outMeta.[0] <- 0
+    outMeta.[1] <- -1
+    outMeta.[2] <- 0
+    if exprN >= 0 && exprN < ast.Kind.Length then
+        let ek = int ast.Kind.[exprN]
+        if ek = (int NodeKind.Call) then
+            let cN = ast.F1.[exprN].Idx
+            let aS = ast.F2.[exprN].Idx
+            let aC = ast.F3.[exprN].Idx
+            if cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Frac" "discharge" && aC >= 1 then
+                let fArg = if aC >= 2 then ex.[aS + 1] else ex.[aS]
+                let wArg = if aC >= 2 then ex.[aS] else -1
+                let mutable allocN = -1
+                let mutable allocVH = 0
+                if fArg >= 0 && fArg < ast.Kind.Length && (int ast.Kind.[fArg]) = (int NodeKind.Var) then
+                    let fli = linFind linTbl linCnt (pkTokenKey src tok ast.F1.[fArg].Idx)
+                    if fli >= 0 then
+                        allocN <- linTbl.AllocNode.[fli].Idx
+                        allocVH <- linTbl.AllocValHash.[fli]
+                outMeta.[1] <- allocN
+                outMeta.[2] <- allocVH
+                if not (linIsStaticTier0Discharge wArg allocN allocVH src tok ast accEnv accCnt) then
+                    outMeta.[0] <- 1
+            elif linTypeIsResultWithFracErr ast.Ty.[exprN].Idx src sym then
+                outMeta.[0] <- 1
+        elif ek <> (int NodeKind.Let) && ek <> (int NodeKind.LetTup) && ek <> (int NodeKind.Block) && ek <> (int NodeKind.While) && ek <> (int NodeKind.For) && ek <> (int NodeKind.Var) then
+            if linTypeIsResultWithFracErr ast.Ty.[exprN].Idx src sym then
+                outMeta.[0] <- 1
 
 let linIsFloatTy (ty: int) : bool =
     ty = (int PrimType.Float) || (ty >= (int TypeRange.FloatDimBase) && ty <= (int TypeRangeMax.FloatDimMax))
@@ -1327,6 +1437,8 @@ let linCheckScopeExit (linTbl: LinTblSoA) (startIdx: int) (endIdx: int) (off: in
             reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: linear Neg<T> inverse leaked without Neg.eps cancellation" off len (int DiagKind.LinearInverseMultiplicity) sym st
         elif lKind = 3 && rem <> 0 then
             reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: linear Frac<T> inverse leaked without Frac.discharge cancellation" off len (int DiagKind.LinearInverseMultiplicity) sym st
+        elif lKind = 5 && rem <> 0 then
+            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: linear Result<_, Frac<T>> from Frac.discharge dropped without handling Error debt" off len (int DiagKind.LinearInverseMultiplicity) sym st
         elif lKind = 2 && rem <> 0 then
             reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: Frac<T> shares leaked without Frac.join" off len (int DiagKind.FracLeak) sym st
         li <- li + 1
@@ -1354,26 +1466,41 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let savedAcc = accCnt.[0]
             let bStart = ast.F1.[o].Idx
             let bCnt = ast.F2.[o].Idx
+            let stmtFracMeta : int array = Array.zeroCreate 3
             let mutable i = 0
             while i < bCnt do
-                checkAccessAndLinearExpr ex.[bStart + i] inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                let stmtN = ex.[bStart + i]
+                if i < bCnt - 1 && stmtN >= 0 && stmtN < ast.Kind.Length then
+                    linInspectFracResultExpr stmtN src tok ast ex sym accEnv accCnt.[0] linTbl linCnt.[0] stmtFracMeta
+                    if stmtFracMeta.[0] <> 0 then
+                        let stT = tcAstTok ast stmtN 0
+                        reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: discarded Frac.discharge Result<unit, Frac<'A>> drops live fractional debt" (if stT >= 0 then tokStart tok stT else 0) (if stT >= 0 then tokLen tok stT else 1) (int DiagKind.LinearInverseMultiplicity) sym st
+                checkAccessAndLinearExpr stmtN inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 i <- i + 1
             accCnt.[0] <- savedAcc
         | NodeKind.Let ->
             let vTok = ast.F1.[o].Idx
             let isMut = ast.F2.[o].Idx
             let rhsN = ast.F4.[o].Idx
+            let letFracMeta : int array = Array.zeroCreate 3
+            linInspectFracResultExpr rhsN src tok ast ex sym accEnv accCnt.[0] linTbl linCnt.[0] letFracMeta
             checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            let isWildLet = vTok = -1 || (vTok >= 0 && tokEqLit src tok vTok "_")
+            if letFracMeta.[0] <> 0 && isWildLet then
+                let ltT = if vTok >= 0 then vTok else tcAstTok ast rhsN 0
+                reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: discarding Tier 1 Frac.discharge Result<unit, Frac<'A>> drops live fractional debt" (if ltT >= 0 then tokStart tok ltT else 0) (if ltT >= 0 then tokLen tok ltT else 1) (int DiagKind.LinearInverseMultiplicity) sym st
             if vTok <> -1 then
                 let vh = tokHashSynth src tok vTok
                 let rhsMask = if accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then accExprMask rhsN src tok ast ex sym fnRetAcc accEnv accCnt.[0] 0 else (int AccessPerm.ReadWrite)
                 let permMask = if (ast.Aux.[o] &&& (int DeclAttrFlag.ReadOnly)) <> 0 then (int AccessPerm.ReadOnly) elif isMut = 0 && ast.F5.[o] = (int PrimType.Int) then (int AccessPerm.ReadOnly) else rhsMask
                 let bindMask = (permMask &&& 3) ||| (if isMut <> 0 then 4 else 0)
                 accPush accEnv accCnt vh bindMask
-                if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
+                let vOff = if vTok >= 0 then tokStart tok vTok else 0
+                let vLen = if vTok >= 0 then tokLen tok vTok else 1
+                if letFracMeta.[0] <> 0 && not isWildLet then
+                    linAddCheckedFull linTbl linCnt vh 5 1 letFracMeta.[1] letFracMeta.[2] vOff vLen sym st
+                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
                     let cN = ast.F1.[rhsN].Idx
-                    let vOff = if vTok >= 0 then tokStart tok vTok else 0
-                    let vLen = if vTok >= 0 then tokLen tok vTok else 1
                     if cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) then
                         if isQNamePair cN src tok ast "Neg" "eta" || isQNamePair cN src tok ast "Neg" "alloc" then
                             linAddChecked linTbl linCnt vh 1 1 vOff vLen sym st
@@ -1402,11 +1529,13 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                         let nh = tokHashSynth src tok nTok
                         linAddChecked linTbl linCnt nh 1 1 (if nTok >= 0 then tokStart tok nTok else 0) (if nTok >= 0 then tokLen tok nTok else 1) sym st
                 elif isQNamePair cN src tok ast "Frac" "alloc" && vCnt >= 2 then
+                    let valTok = ex.[vStart]
                     let fTok = ex.[vStart + 1]
                     if fTok <> -1 then
                         let fh = tokHashSynth src tok fTok
+                        let valH = if valTok >= 0 && not (tokEqLit src tok valTok "_") then tokHashSynth src tok valTok else 0
                         let vArgN = if ast.F3.[rhsN].Idx >= 1 then ex.[ast.F2.[rhsN].Idx] else -1
-                        linAddCheckedEx linTbl linCnt fh 3 1 vArgN (if fTok >= 0 then tokStart tok fTok else 0) (if fTok >= 0 then tokLen tok fTok else 1) sym st
+                        linAddCheckedFull linTbl linCnt fh 3 1 vArgN valH (if fTok >= 0 then tokStart tok fTok else 0) (if fTok >= 0 then tokLen tok fTok else 1) sym st
                 elif isQNamePair cN src tok ast "Frac" "split" && vCnt >= 2 then
                     let t0 = ex.[vStart]
                     let t1 = ex.[vStart + 1]
@@ -1422,7 +1551,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                         reportOblDiagAt "CCS8021 [WriteOnlyRead]: cannot read from a WriteOnly parameter" (if nt >= 0 then tokStart tok nt else 0) (if nt >= 0 then tokLen tok nt else 1) (int DiagKind.AccessWriteOnly) sym st
                 if linCnt.[0] > 0 then
                     let lIdx = linFind linTbl linCnt.[0] vh
-                    if lIdx >= 0 && (linTbl.Kind.[lIdx].N = 1 || linTbl.Kind.[lIdx].N = 3) then
+                    if lIdx >= 0 && (linTbl.Kind.[lIdx].N = 1 || linTbl.Kind.[lIdx].N = 3 || linTbl.Kind.[lIdx].N = 5) then
                         if linTbl.Rem.[lIdx].Idx <= 0 || linTbl.UseCnt.[lIdx].N >= 1 then
                             reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: linear Neg<'A>/Frac<'A> value duplicated (multiplicity > 1) or used after cancellation" (if nt >= 0 then tokStart tok nt else 0) (if nt >= 0 then tokLen tok nt else 1) (int DiagKind.LinearInverseMultiplicity) sym st
                         else
@@ -1467,11 +1596,14 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                         reportOblDiagAt "CCS8020 [ImmutableMutation]: cannot mutate ReadOnly binding" (if vTok >= 0 then tokStart tok vTok else 0) (if vTok >= 0 then tokLen tok vTok else 1) (int DiagKind.AccessImmut) sym st
         | NodeKind.If ->
             checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            let ifReturnsFrac = tcTypeContainsNegOrFrac ast.Ty.[o].Idx src sym 0
             let savedAcc = accCnt.[0]
             let preCnt0 = linCnt.[0]
             let preCnt = if preCnt0 < 0 then 0 elif preCnt0 > linTbl.Hash.Length then linTbl.Hash.Length else preCnt0
             if preCnt = 0 then
                 checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                if ifReturnsFrac && linCnt.[0] > 0 then
+                    linMarkPropagatedFracTail ast.F2.[o].Idx src tok ast ex sym linTbl 0 linCnt.[0] 0
                 accCnt.[0] <- savedAcc
                 if linCnt.[0] > 0 then
                     let it0 = tcAstTok ast o 0
@@ -1479,6 +1611,8 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     linCnt.[0] <- 0
                 if ast.F3.[o].Idx >= 0 then
                     checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    if ifReturnsFrac && linCnt.[0] > 0 then
+                        linMarkPropagatedFracTail ast.F3.[o].Idx src tok ast ex sym linTbl 0 linCnt.[0] 0
                     accCnt.[0] <- savedAcc
                     if linCnt.[0] > 0 then
                         let it1 = tcAstTok ast o 0
@@ -1486,15 +1620,20 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                         linCnt.[0] <- 0
             else
                 let preRem : int array = Array.zeroCreate preCnt
+                let preUse : int array = Array.zeroCreate preCnt
                 let thenRem : int array = Array.zeroCreate preCnt
+                let thenUse : int array = Array.zeroCreate preCnt
                 let mutable li = 0
                 while li < preCnt do
                     preRem.[li] <- linTbl.Rem.[li].Idx
+                    preUse.[li] <- linTbl.UseCnt.[li].N
                     li <- li + 1
                 let ifTok = tcAstTok ast o 0
                 let ifOff = if ifTok >= 0 then tokStart tok ifTok else 0
                 let ifLen = if ifTok >= 0 then tokLen tok ifTok else 1
                 checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                if ifReturnsFrac && linCnt.[0] > 0 then
+                    linMarkPropagatedFracTail ast.F2.[o].Idx src tok ast ex sym linTbl 0 linCnt.[0] 0
                 accCnt.[0] <- savedAcc
                 if linCnt.[0] > preCnt then
                     linCheckScopeExit linTbl preCnt linCnt.[0] ifOff ifLen sym st
@@ -1502,10 +1641,14 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                 li <- 0
                 while li < preCnt do
                     thenRem.[li] <- linTbl.Rem.[li].Idx
+                    thenUse.[li] <- linTbl.UseCnt.[li].N
                     linTbl.Rem.[li] <- nodeIndex preRem.[li]
+                    linTbl.UseCnt.[li] <- smallCount preUse.[li]
                     li <- li + 1
                 if ast.F3.[o].Idx >= 0 then
                     checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    if ifReturnsFrac && linCnt.[0] > 0 then
+                        linMarkPropagatedFracTail ast.F3.[o].Idx src tok ast ex sym linTbl 0 linCnt.[0] 0
                     accCnt.[0] <- savedAcc
                     if linCnt.[0] > preCnt then
                         linCheckScopeExit linTbl preCnt linCnt.[0] ifOff ifLen sym st
@@ -1519,16 +1662,27 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                         else
                             reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: unbalanced Neg<T>/Frac<T> inverse cancellation across if/else branches" ifOff ifLen (int DiagKind.LinearInverseMultiplicity) sym st
                         linTbl.Rem.[li] <- { Idx = 0 }
+                    elif thenUse.[li] > linTbl.UseCnt.[li].N then
+                        linTbl.UseCnt.[li] <- smallCount thenUse.[li]
                     li <- li + 1
         | NodeKind.Match ->
             let scrutN = ast.F1.[o].Idx
-            // Set 0214 (`rule.fractional.discharge-result`): detect `Frac.discharge` or `Result<_, Frac<'A>>` scrutinee BEFORE consuming `debt` so `Error debt` inherits `origAllocN` & `CCS8475` linearity!
+            // Set 0214 (`rule.fractional.discharge-result`): detect `Frac.discharge` or `Result<_, Frac<'A>>` scrutinee BEFORE consuming `debt`/`res` so `Error debt` inherits `origAllocN` & `origValHash` and enforces `CCS8475` linearity!
             let mutable isFracResScrut = false
             let mutable fracOrigAllocN = -1
+            let mutable fracOrigValHash = 0
+            let mutable scrutResLinIdx = -1
             if scrutN >= 0 && scrutN < ast.Kind.Length then
                 if linTypeIsResultWithFracErr ast.Ty.[scrutN].Idx src sym then
                     isFracResScrut <- true
-                if (int ast.Kind.[scrutN]) = (int NodeKind.Call) then
+                if (int ast.Kind.[scrutN]) = (int NodeKind.Var) && ast.F1.[scrutN].Idx >= 0 then
+                    let sLi = linFind linTbl linCnt.[0] (pkTokenKey src tok ast.F1.[scrutN].Idx)
+                    if sLi >= 0 && linTbl.Kind.[sLi].N = 5 then
+                        isFracResScrut <- true
+                        fracOrigAllocN <- linTbl.AllocNode.[sLi].Idx
+                        fracOrigValHash <- linTbl.AllocValHash.[sLi]
+                        scrutResLinIdx <- sLi
+                elif (int ast.Kind.[scrutN]) = (int NodeKind.Call) then
                     let scC = ast.F1.[scrutN].Idx
                     let scAC = ast.F3.[scrutN].Idx
                     if scC >= 0 && (int ast.Kind.[scC]) = (int NodeKind.Field) && isQNamePair scC src tok ast "Frac" "discharge" && scAC >= 1 then
@@ -1536,14 +1690,19 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                         let fArgS = if scAC >= 2 then ex.[ast.F2.[scrutN].Idx + 1] else ex.[ast.F2.[scrutN].Idx]
                         if fArgS >= 0 && (int ast.Kind.[fArgS]) = (int NodeKind.Var) then
                             let fLiS = linFind linTbl linCnt.[0] (pkTokenKey src tok ast.F1.[fArgS].Idx)
-                            if fLiS >= 0 then fracOrigAllocN <- linTbl.AllocNode.[fLiS].Idx
+                            if fLiS >= 0 then
+                                fracOrigAllocN <- linTbl.AllocNode.[fLiS].Idx
+                                fracOrigValHash <- linTbl.AllocValHash.[fLiS]
             checkAccessAndLinearExpr scrutN inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            if scrutResLinIdx >= 0 && scrutResLinIdx < linTbl.Rem.Length then
+                linTbl.Rem.[scrutResLinIdx] <- nodeIndex 0
             let scrutMask = if accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then accExprMask scrutN src tok ast ex sym fnRetAcc accEnv accCnt.[0] 0 else (int AccessPerm.ReadWrite)
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
             let preCnt0 = linCnt.[0]
             let preCnt = if preCnt0 < 0 then 0 elif preCnt0 > linTbl.Hash.Length then linTbl.Hash.Length else preCnt0
             if preCnt = 0 then
+                let mutable sawErrArm0 = false
                 let mutable ai = 0
                 while ai < aCnt do
                     let armN = ex.[aStart + ai]
@@ -1551,7 +1710,8 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     if armN >= 0 then
                         accBindPat ast.F1.[armN].Idx scrutMask src tok ast ex accEnv accCnt 0
                         if isFracResScrut then
-                            linBindFracErrorArmPat ast.F1.[armN].Idx fracOrigAllocN src tok ast ex linTbl linCnt sym st
+                            if linBindFracErrorArmPat ast.F1.[armN].Idx fracOrigAllocN fracOrigValHash sawErrArm0 src tok ast ex linTbl linCnt sym st then
+                                sawErrArm0 <- true
                         if ast.F2.[armN].Idx >= 0 then
                             checkAccessAndLinearExpr ast.F2.[armN].Idx inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                         checkAccessAndLinearExpr ast.F3.[armN].Idx inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
@@ -1565,15 +1725,20 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     ai <- ai + 1
             else
                 let preRem : int array = Array.zeroCreate preCnt
+                let preUse : int array = Array.zeroCreate preCnt
                 let firstRem : int array = Array.zeroCreate preCnt
+                let maxUse : int array = Array.zeroCreate preCnt
                 let diverged : int array = Array.zeroCreate preCnt
                 let mutable li = 0
                 while li < preCnt do
                     preRem.[li] <- linTbl.Rem.[li].Idx
+                    preUse.[li] <- linTbl.UseCnt.[li].N
+                    maxUse.[li] <- preUse.[li]
                     li <- li + 1
                 let mTok = tcAstTok ast o 0
                 let mOff = if mTok >= 0 then tokStart tok mTok else 0
                 let mLen = if mTok >= 0 then tokLen tok mTok else 1
+                let mutable sawErrArm = false
                 let mutable ai = 0
                 while ai < aCnt do
                     let armN = ex.[aStart + ai]
@@ -1581,11 +1746,13 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     li <- 0
                     while li < preCnt do
                         linTbl.Rem.[li] <- nodeIndex preRem.[li]
+                        linTbl.UseCnt.[li] <- smallCount preUse.[li]
                         li <- li + 1
                     if armN >= 0 then
                         accBindPat ast.F1.[armN].Idx scrutMask src tok ast ex accEnv accCnt 0
                         if isFracResScrut then
-                            linBindFracErrorArmPat ast.F1.[armN].Idx fracOrigAllocN src tok ast ex linTbl linCnt sym st
+                            if linBindFracErrorArmPat ast.F1.[armN].Idx fracOrigAllocN fracOrigValHash sawErrArm src tok ast ex linTbl linCnt sym st then
+                                sawErrArm <- true
                         if ast.F2.[armN].Idx >= 0 then
                             checkAccessAndLinearExpr ast.F2.[armN].Idx inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                         checkAccessAndLinearExpr ast.F3.[armN].Idx inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
@@ -1598,6 +1765,8 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     li <- 0
                     while li < preCnt do
                         let curR = linTbl.Rem.[li].Idx
+                        let curU = linTbl.UseCnt.[li].N
+                        if curU > maxUse.[li] then maxUse.[li] <- curU
                         if ai = 0 then firstRem.[li] <- curR
                         elif curR <> firstRem.[li] then diverged.[li] <- 1
                         li <- li + 1
@@ -1614,6 +1783,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                             linTbl.Rem.[li] <- { Idx = 0 }
                         else
                             linTbl.Rem.[li] <- nodeIndex firstRem.[li]
+                            linTbl.UseCnt.[li] <- smallCount maxUse.[li]
                         li <- li + 1
         | NodeKind.Check ->
             let effPred = astEffCheckPred ast o
@@ -1775,6 +1945,17 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let callFi = if isUserCall then ast.F5.[o] else -1
             let callPStart = if callFi >= 0 && callFi < sym.Core.Fn.ParamStart.Length then sym.Core.Fn.ParamStart.[callFi] else -1
             let callPCnt = if callFi >= 0 && callFi < sym.Core.Fn.ParamCnt.Length then sym.Core.Fn.ParamCnt.[callFi] else 0
+            let isIgnoreCall = cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Var) && ast.F1.[cN].Idx >= 0 && tokEqLit src tok ast.F1.[cN].Idx "ignore" && aCnt >= 1
+            if isIgnoreCall then
+                let igArg = ex.[aStart]
+                let igMeta : int array = Array.zeroCreate 3
+                linInspectFracResultExpr igArg src tok ast ex sym accEnv accCnt.[0] linTbl linCnt.[0] igMeta
+                let igIsTrackedRes =
+                    igArg >= 0 && igArg < ast.Kind.Length && (int ast.Kind.[igArg]) = (int NodeKind.Var) && ast.F1.[igArg].Idx >= 0 &&
+                    (let igLi = linFind linTbl linCnt.[0] (pkTokenKey src tok ast.F1.[igArg].Idx) in igLi >= 0 && (linTbl.Kind.[igLi].N = 3 || linTbl.Kind.[igLi].N = 5))
+                if igMeta.[0] <> 0 || igIsTrackedRes then
+                    let igT = tcAstTok ast o 0
+                    reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: ignore cannot discard linear Frac<'A> or Tier 1 Frac.discharge Result" (if igT >= 0 then tokStart tok igT else 0) (if igT >= 0 then tokLen tok igT else 1) (int DiagKind.LinearInverseMultiplicity) sym st
             let isNegEpsCall = cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Neg" "eps" && aCnt >= 2
             let isFracDisCall = cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Frac" "discharge" && aCnt >= 1
             let isNegAdjCall = cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Neg" "adjoint" && aCnt >= 1
@@ -4824,6 +5005,8 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
             wave4dCheckFn bodyN src tok ast ex sym st
             // Check uncancelled Neg<T> or unbalanced Frac<T> leaks on scope exit
             if not boundaryResidual then
+                if not isClosedBoundary && linCnt.[0] > 0 && tcTypeContainsNegOrFrac sym.Core.Fn.RetTy.[fo] src sym 0 then
+                    linMarkPropagatedFracTail bodyN src tok ast ex sym linTbl 0 linCnt.[0] 0
                 linCheckScopeExit linTbl 0 linCnt.[0] sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] sym st
         fi <- fi + 1
     if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then

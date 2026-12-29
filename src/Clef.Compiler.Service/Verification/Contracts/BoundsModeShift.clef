@@ -2838,7 +2838,6 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
         if site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.ArrBounds &&
            (ast.Kind.[site] = NodeKind.Index || ast.Kind.[site] = NodeKind.AssignIdx) then
             let wkB = ast.Work.[0]
-            if site < wkB.Extent.Length then wkB.Extent.[site] <- -1
             if site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- false
             if phgObs.Status.[oi] = ObligationStatus.Pending then
                 ccExtentDemand w ast.F1.[site].Idx
@@ -3018,7 +3017,6 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
             let cyclic = a >= 0 && a < n && w.Need.[a] > 0 && floor.[a] >= 0
             let extent = if cyclic then floor.[a] elif a >= 0 && a < n then w.Size.[a] else -1
             if cyclic || (a >= 0 && a < n && w.Need.[a] = 0 && extent >= 0 && w.Stable.[a] <> 0) then
-                if not cyclic && not w.Minimum.[a] && site < wkB.Extent.Length then wkB.Extent.[site] <- w.Size.[a]
                 let inference = if cyclic then PhgInference.RecursiveExtent elif w.Minimum.[a] then PhgInference.MinimumExtent else PhgInference.Extent
                 phgRecord sym.Journal inference site a ast.F2.[site].Idx extent
                 let idx = ast.F2.[site].Idx

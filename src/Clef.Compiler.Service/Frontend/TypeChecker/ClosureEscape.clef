@@ -398,7 +398,7 @@ let rec tcCollectTypeVarsInNode (tyNode: int) (tpStart: int) (tpCntRef: int arra
                         let tpo = tpStart + i
                         if bytesEq src sym.Ext.TParam.Off.[tpo] sym.Ext.TParam.Len.[tpo] src ns nl then dup <- true
                         i <- i + 1
-                    if not dup && tpStart + cur >= 0 && cur < 255 then
+                    if not dup && tpStart + cur >= 0 && cur < TYPE_RANGE_STRIDE then
                         symEnsureTParamCap sym (tpStart + cur + 1)
                         let tpo = tpStart + cur
                         sym.Ext.TParam.Off.[tpo] <- ns
