@@ -291,7 +291,8 @@ let ccExtractStableRecPath (arrN: int) (fi: int) (src: int array) (tok: TokenSoA
                 cur <- ast.F1.[cur].Idx
                 depth <- depth + 1
             else ok <- false
-        if not ok || depth <= 0 || cur < 0 || cur >= ast.Kind.Length || (int ast.Kind.[cur]) <> (int NodeKind.Var) then false
+        if not ok || depth <= 0 || cur < 0 || cur >= ast.Kind.Length || (int ast.Kind.[cur]) <> (int NodeKind.Var) ||
+           isByRefTy ast.Ty.[cur].Idx || isOutRefTy ast.Ty.[cur].Idx then false
         else
             let rH = ccKeyHash cur src tok ast fMeta fMeta 0 0
             if rH = 0 || feIsMutHash fEnv fMeta rH then false
@@ -924,7 +925,7 @@ let ccCondEvalPremiseInCaller (kind: int) (arrArgN: int) (argAN: int) (argBN: in
             if aB.[abSlot ArithBoundSlot.HasLo] <> 0 && rgWeightInRange aB.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM && aB.[abSlot ArithBoundSlot.Lo] + cOff >= 0 then true
             else
                 tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1; tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- cOff; tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-                pkAccumLinear argAN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tTerms tMeta (Array.zeroCreate 0) 0
+                pkAccumLinear argAN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tTerms tMeta relEnv.AuditScratch.EmptyArr0 0
                 tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Ge) fEnv relEnv fMeta = (int ProofOutcome.Proved)
     elif kind = (int CondPremKind.ArrMinLen) || (kind = (int CondPremKind.RecFldLtLen) && argAN < 0) then
         if arrArgN < 0 then false
@@ -939,7 +940,11 @@ let ccCondEvalPremiseInCaller (kind: int) (arrArgN: int) (argAN: int) (argBN: in
             if lenH = 0 then false
             else
                 let lenIdx = feFind fEnv fMeta lenH
-                lenIdx >= 0 && feHasLo fv lenIdx <> 0 && fv.Lo.[lenIdx] >= cOff
+                if lenIdx >= 0 && feHasLo fv lenIdx <> 0 && fv.Lo.[lenIdx] >= cOff then true
+                else
+                    tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1; tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- (0 - cOff); tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
+                    pkAddTerm tTerms tMeta lenH 1
+                    tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Ge) fEnv relEnv fMeta = (int ProofOutcome.Proved)
     elif kind = (int CondPremKind.LtLen) || kind = (int CondPremKind.LeLen) || kind = (int CondPremKind.RecFldLtLen) then
         if arrArgN < 0 || argAN < 0 then false
         else
@@ -968,7 +973,7 @@ let ccCondEvalPremiseInCaller (kind: int) (arrArgN: int) (argAN: int) (argBN: in
                     true
                 else
                     tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1; tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- rhsC; tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-                    pkAccumLinear argAN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tTerms tMeta (Array.zeroCreate 0) 0
+                    pkAccumLinear argAN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tTerms tMeta relEnv.AuditScratch.EmptyArr0 0
                     pkAddTerm tTerms tMeta lenH (-1)
                     tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Le) fEnv relEnv fMeta = (int ProofOutcome.Proved)
     elif kind = (int CondPremKind.SumLeLen) || kind = (int CondPremKind.RecFldSumLeLen) then

@@ -416,7 +416,9 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                 if mayWrite then ccHavocAssigned rhsN src tok ast ex sym fEnv relEnv fMeta ccPool 0
                 else ccEvalArith rhsN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
                 let rhsSafeL = not mayWrite && (not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0)
-                if feFind fEnv fMeta vh >= 0 then feDropVar fEnv relEnv fMeta vh
+                if feFind fEnv fMeta vh >= 0 then
+                    feDropVar fEnv relEnv fMeta vh
+                    feDropDefsDependingOn fEnv fMeta vh src tok ast ex
                 if ast.Kind.[rhsN] = NodeKind.Bool then
                     let bv = if ast.F1.[rhsN].Idx <> 0 then 1 else 0
                     feAddLo fEnv fMeta vh bv
@@ -692,6 +694,28 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                 if armCnt <= 0 || armStart < 0 || armStart + armCnt > ex.Length then false
                 elif not (ccSynthStepBody scrutN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)) then false
                 else
+                    // Soundness pre-pass over all arm `when` guards BEFORE `spM`:
+                    // a `when` guard on arm `i` executes BEFORE arm `i + 1` on fallthrough!
+                    // Fail closed if any guard directly writes a scalar (`WriteCount <> 0`, matching `NodeKind.If`);
+                    // conservatively havoc any heap/call-writing guard BEFORE `spM` so every subsequent arm sees it.
+                    let mutable guardsOk = true
+                    let mutable gi = 0
+                    while gi < armCnt && guardsOk do
+                        invariant (0 <= gi && gi <= armCnt)
+                        decreases (armCnt - gi)
+                        let gArmN = ex.[armStart + gi]
+                        if gArmN < 0 || gArmN >= ast.Kind.Length then
+                            guardsOk <- false
+                        else
+                            let gN = ast.F2.[gArmN].Idx
+                            if gN >= 0 then
+                                if gN >= ast.Kind.Length || ast.WriteCount.[gN] <> 0 then
+                                    guardsOk <- false
+                                elif phgMayWrite ast gN || (ast.StorageEffects.[gN] >>> STORAGE_WRITE_SHIFT) <> 0 then
+                                    ccHavocAssigned gN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                        gi <- gi + 1
+                    if not guardsOk then false
+                    else
                     let spM = ccPoolPush ccPool fEnv relEnv fMeta
                     if spM < 0 then false
                     else
@@ -717,9 +741,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                             else
                                 let guardN = ast.F2.[armN].Idx
                                 let bodyArmN = ast.F3.[armN].Idx
-                                if guardN >= 0 && phgMayWrite ast guardN then
-                                    ccHavocAssigned guardN src tok ast ex sym fEnv relEnv fMeta ccPool 0
-                                if guardN >= 0 && not (phgMayWrite ast guardN) then
+                                if guardN >= 0 && not (phgMayWrite ast guardN) && (ast.StorageEffects.[guardN] >>> STORAGE_WRITE_SHIFT) = 0 then
                                     ccAssumePred guardN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                                 if not (ccSynthStepBody bodyArmN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)) then
                                     allArmsOk <- false

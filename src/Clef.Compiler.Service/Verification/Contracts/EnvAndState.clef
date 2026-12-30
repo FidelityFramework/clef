@@ -2503,13 +2503,16 @@ let feAddDef (fEnv: FEnvStore) (fMeta: int array) (h: int) (exprN: int) (ast: As
             else
                 feRecordSat fEnv (int SatMaskBit.Aux)
 
-/// Returns `true` iff expression `nid` references local/param variable hash `varH` (for selective `Def` invalidation on shadowing).
+/// Returns `true` iff expression `nid` may reference local/param variable hash `varH` (fail-closed for selective `Def` invalidation on shadowing).
 let rec feExprUsesVarHash (nid: int) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
-    if nid < 0 || nid >= ast.Kind.Length || varH = 0 || depth >= ast.Kind.Length then false
+    if nid < 0 || varH = 0 then false
+    elif nid >= ast.Kind.Length || depth >= ast.Kind.Length then true
     else
         match ast.Kind.[nid] with
+        | NodeKind.Int | NodeKind.Bool | NodeKind.Float | NodeKind.Str | NodeKind.Unit | NodeKind.Qname ->
+            false
         | NodeKind.Var ->
             let nt = ast.F1.[nid].Idx
             nt >= 0 && pkTokenKey src tok nt = varH
@@ -2518,17 +2521,39 @@ let rec feExprUsesVarHash (nid: int) (varH: int) (src: int array) (tok: TokenSoA
             feExprUsesVarHash ast.F3.[nid].Idx varH src tok ast ex (depth + 1)
         | NodeKind.Unary ->
             feExprUsesVarHash ast.F2.[nid].Idx varH src tok ast ex (depth + 1)
-        | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot ->
+        | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.Eager ->
             feExprUsesVarHash ast.F1.[nid].Idx varH src tok ast ex (depth + 1)
         | NodeKind.EnumCast ->
             feExprUsesVarHash ast.F3.[nid].Idx varH src tok ast ex (depth + 1)
         | NodeKind.Index ->
             feExprUsesVarHash ast.F1.[nid].Idx varH src tok ast ex (depth + 1) ||
             feExprUsesVarHash ast.F2.[nid].Idx varH src tok ast ex (depth + 1)
+        | NodeKind.Slice ->
+            feExprUsesVarHash ast.F1.[nid].Idx varH src tok ast ex (depth + 1) ||
+            feExprUsesVarHash ast.F2.[nid].Idx varH src tok ast ex (depth + 1) ||
+            feExprUsesVarHash ast.F3.[nid].Idx varH src tok ast ex (depth + 1)
         | NodeKind.If ->
             feExprUsesVarHash ast.F1.[nid].Idx varH src tok ast ex (depth + 1) ||
             feExprUsesVarHash ast.F2.[nid].Idx varH src tok ast ex (depth + 1) ||
             feExprUsesVarHash ast.F3.[nid].Idx varH src tok ast ex (depth + 1)
+        | NodeKind.Let ->
+            feExprUsesVarHash ast.F4.[nid].Idx varH src tok ast ex (depth + 1) ||
+            feExprUsesVarHash ast.F5.[nid] varH src tok ast ex (depth + 1)
+        | NodeKind.LetTup ->
+            feExprUsesVarHash ast.F3.[nid].Idx varH src tok ast ex (depth + 1)
+        | NodeKind.Match ->
+            let aS = ast.F2.[nid].Idx
+            let aC = ast.F3.[nid].Idx
+            let mutable hit = feExprUsesVarHash ast.F1.[nid].Idx varH src tok ast ex (depth + 1)
+            let mutable ai = 0
+            while ai < aC && not hit do
+                if aS + ai >= 0 && aS + ai < ex.Length then
+                    let armN = ex.[aS + ai]
+                    if armN >= 0 && armN < ast.Kind.Length then
+                        hit <- feExprUsesVarHash ast.F2.[armN].Idx varH src tok ast ex (depth + 1) ||
+                               feExprUsesVarHash ast.F3.[armN].Idx varH src tok ast ex (depth + 1)
+                ai <- ai + 1
+            hit
         | NodeKind.Call ->
             let aS = ast.F2.[nid].Idx
             let aC = ast.F3.[nid].Idx
@@ -2539,7 +2564,7 @@ let rec feExprUsesVarHash (nid: int) (varH: int) (src: int array) (tok: TokenSoA
                     hit <- feExprUsesVarHash ex.[aS + ai] varH src tok ast ex (depth + 1)
                 ai <- ai + 1
             hit
-        | NodeKind.Tuple | NodeKind.Block ->
+        | NodeKind.Tuple | NodeKind.Block | NodeKind.ArrLit ->
             let s = ast.F1.[nid].Idx
             let c = ast.F2.[nid].Idx
             let mutable hit = false
@@ -2552,14 +2577,14 @@ let rec feExprUsesVarHash (nid: int) (varH: int) (src: int array) (tok: TokenSoA
         | NodeKind.Record ->
             let s = ast.F1.[nid].Idx
             let c = ast.F2.[nid].Idx
-            let mutable hit = false
+            let mutable hit = feExprUsesVarHash ast.F3.[nid].Idx varH src tok ast ex (depth + 1)
             let mutable i = 0
             while i < c && not hit do
                 if s + i * 2 + 1 >= 0 && s + i * 2 + 1 < ex.Length then
                     hit <- feExprUsesVarHash ex.[s + i * 2 + 1] varH src tok ast ex (depth + 1)
                 i <- i + 1
             hit
-        | _ -> false
+        | _ -> true
 
 /// Soundly drops every `fEnv.Def` entry whose key is `varH`, is a sub-path of `varH`, or whose RHS references
 /// `varH` (transitively across chained `let` definitions) when `varH` is shadowed by a new `let` binding.

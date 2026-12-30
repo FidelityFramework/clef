@@ -4194,9 +4194,13 @@ let ccIsDirectImmFieldLen (n: int) (ast: AstSoA) (ex: int array) (sym: SymStore)
             let obj = if (int ast.Kind.[recv]) = (int NodeKind.Field) then ast.F1.[recv].Idx else -1
             ccStableField recv ast sym && isContiguousTy ast.Ty.[recv].Idx && obj >= 0 && obj < ast.Kind.Length && (int ast.Kind.[obj]) = (int NodeKind.Var)
 
-let ccIsInvConstInt (n: int) (ast: AstSoA) : bool =
-    n >= 0 && n < ast.Kind.Length &&
-    ((int ast.Kind.[n]) = (int NodeKind.Int) || ((int ast.Kind.[n]) = (int NodeKind.Var) && ast.F4.[n].Idx = (int VarKind.ConstLit)))
+let ccIsInvConstInt (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+    if n < 0 || n >= ast.Kind.Length then false
+    elif (int ast.Kind.[n]) = (int NodeKind.Int) then
+        ast.F1.[n].Idx >= 0 && parseIntVal src tok ast.F1.[n].Idx >= 0
+    elif (int ast.Kind.[n]) = (int NodeKind.Var) && ast.F4.[n].Idx = (int VarKind.ConstLit) && ast.Ty.[n].Idx = (int PrimType.Int) then
+        ast.Aux.[n] >= 0
+    else false
 
 let ccIsDirectImmFieldLenDelta1 (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
     if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Binop) then false
@@ -4230,13 +4234,13 @@ let rec ccSoaPredIsPure (predN: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 (lLen && rLen) ||
                 (lLen && ccIsDirectImmFieldLenDelta1 rN src tok ast ex sym) ||
                 (ccIsDirectImmFieldLenDelta1 lN src tok ast ex sym && rLen) ||
-                (lLen && ccIsInvConstInt rN ast) ||
-                (ccIsInvConstInt lN ast && rLen)
+                (lLen && ccIsInvConstInt rN src tok ast) ||
+                (ccIsInvConstInt lN src tok ast && rLen)
             elif op = (int TokenKind.Ge) || op = (int TokenKind.Gt) || op = (int TokenKind.Le) || op = (int TokenKind.Lt) then
                 let lN = ast.F2.[predN].Idx
                 let rN = ast.F3.[predN].Idx
-                (ccIsDirectImmFieldLen lN ast ex sym && ccIsInvConstInt rN ast) ||
-                (ccIsInvConstInt lN ast && ccIsDirectImmFieldLen rN ast ex sym)
+                (ccIsDirectImmFieldLen lN ast ex sym && ccIsInvConstInt rN src tok ast) ||
+                (ccIsInvConstInt lN src tok ast && ccIsDirectImmFieldLen rN ast ex sym)
             else false
         elif allowDisjoint && k = (int NodeKind.Call) && ast.F4.[predN].Idx = (int CallKind.ViewDisjoint) then true
         else false
@@ -4286,22 +4290,52 @@ let ccLinkRecColLenByKey (baseH: int) (baseTy: int) (fldIdx: int) (colH: int) (s
                     let cHi1 = lr.ConstHiPlus1.[gFld]
                     if cLo > 0 then feAddLo fEnv fMeta ciLH cLo
                     if cHi1 > 0 then feAddHi fEnv fMeta ciLH (cHi1 - 1)
-                    let anc1 = lr.AnchorFldPlus1.[gFld]
-                    if anc1 > 0 then
-                        let ancIdx = anc1 - 1
-                        let gAnc = sFStart + ancIdx
-                        if ancIdx <> fldIdx && ancIdx >= 0 && ancIdx < sFCnt && gAnc >= 0 && gAnc < sym.Core.RecFld.NameOff.Length then
-                            let ancH = pkFieldKey ast.Values baseH src sym.Core.RecFld.NameOff.[gAnc] sym.Core.RecFld.NameLen.[gAnc]
-                            if ancH <> 0 && ancH <> colH then
-                                let ancLH = pkProjection ast.Values ancH ".Length"
-                                let d = lr.Delta.[gFld]
-                                if not (feCheckRelLe relEnv fMeta ciLH ancLH d && feCheckRelLe relEnv fMeta ancLH ciLH (0 - d)) then
-                                    feAddLo fEnv fMeta ancLH 0
-                                    if gAnc < lr.ConstLo.Length && lr.ConstLo.[gAnc] > 0 then feAddLo fEnv fMeta ancLH lr.ConstLo.[gAnc]
-                                    if gAnc < lr.ConstHiPlus1.Length && lr.ConstHiPlus1.[gAnc] > 0 then feAddHi fEnv fMeta ancLH (lr.ConstHiPlus1.[gAnc] - 1)
-                                    feAddEq fEnv fMeta ciLH ancLH d
-                                    feAddRelLe relEnv fMeta ciLH ancLH d
-                                    feAddRelLe relEnv fMeta ancLH ciLH (0 - d)
+                    if lr.AnchorFldPlus1.[gFld] > 0 then
+                        // Walk strictly decreasing anchor chain (`ancIdx < curFld`) so multi-hop invariants
+                        // (e.g., `B.Length = A.Length + 1 && C.Length = B.Length + 1`) link transitively!
+                        let mutable curFld = fldIdx
+                        let mutable curH = colH
+                        let mutable curLH = ciLH
+                        let mutable totDelta = 0
+                        let mutable keepWalk = true
+                        while keepWalk && curFld > 0 && curFld < sFCnt do
+                            invariant (0 <= curFld && curFld < sFCnt)
+                            decreases curFld
+                            let curG = sFStart + curFld
+                            let anc1 = if curG >= 0 && curG < lr.AnchorFldPlus1.Length then lr.AnchorFldPlus1.[curG] else 0
+                            let ancIdx = anc1 - 1
+                            if anc1 > 0 && ancIdx >= 0 && ancIdx < curFld then
+                                let gAnc = sFStart + ancIdx
+                                if gAnc >= 0 && gAnc < sym.Core.RecFld.NameOff.Length && not (isRecFldMutable sym gAnc) then
+                                    let ancH = pkFieldKey ast.Values baseH src sym.Core.RecFld.NameOff.[gAnc] sym.Core.RecFld.NameLen.[gAnc]
+                                    if ancH <> 0 && ancH <> curH then
+                                        let ancLH = pkProjection ast.Values ancH ".Length"
+                                        let d = lr.Delta.[curG]
+                                        if not (feCheckRelLe relEnv fMeta curLH ancLH d && feCheckRelLe relEnv fMeta ancLH curLH (0 - d)) then
+                                            feAddLo fEnv fMeta ancLH 0
+                                            if gAnc < lr.ConstLo.Length && lr.ConstLo.[gAnc] > 0 then feAddLo fEnv fMeta ancLH lr.ConstLo.[gAnc]
+                                            if gAnc < lr.ConstHiPlus1.Length && lr.ConstHiPlus1.[gAnc] > 0 then feAddHi fEnv fMeta ancLH (lr.ConstHiPlus1.[gAnc] - 1)
+                                            feAddEq fEnv fMeta curLH ancLH d
+                                            feAddRelLe relEnv fMeta curLH ancLH d
+                                            feAddRelLe relEnv fMeta ancLH curLH (0 - d)
+                                        if pkMagnitudeWithin totDelta PK_SAFE_SUM && pkMagnitudeWithin d PK_SAFE_SUM then
+                                            totDelta <- totDelta + d
+                                            if curFld <> fldIdx && ancLH <> ciLH && pkMagnitudeWithin totDelta PK_SAFE_SUM &&
+                                               not (feCheckRelLe relEnv fMeta ciLH ancLH totDelta && feCheckRelLe relEnv fMeta ancLH ciLH (0 - totDelta)) then
+                                                feAddRelLe relEnv fMeta ciLH ancLH totDelta
+                                                feAddRelLe relEnv fMeta ancLH ciLH (0 - totDelta)
+                                        curFld <- ancIdx
+                                        curH <- ancH
+                                        curLH <- ancLH
+                                    else
+                                        curFld <- 0
+                                        keepWalk <- false
+                                else
+                                    curFld <- 0
+                                    keepWalk <- false
+                            else
+                                curFld <- 0
+                                keepWalk <- false
                     elif isSoa && sFCnt >= 2 && fldIdx > 0 then
                         let c0H = pkFieldKey ast.Values baseH src sym.Core.RecFld.NameOff.[sFStart] sym.Core.RecFld.NameLen.[sFStart]
                         if c0H <> 0 && colH <> c0H then

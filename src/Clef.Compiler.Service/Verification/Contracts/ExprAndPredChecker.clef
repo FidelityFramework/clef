@@ -5566,6 +5566,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ccDischargeZeroInitInv ast.Ty.[o].Idx nid ownerNid src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgCts
             elif ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo) then
                 ccRecordLetViewProv (1371784000000 ^^^ (nid + 1)) nid src tok ast ex sym st fEnv relEnv fMeta
+            elif (ck = (int CallKind.ArrLen) || ck = (int CallKind.ViewLength)) && aCnt >= 1 && aStart >= 0 && aStart < ex.Length then
+                ccLinkSoaColLen ex.[aStart] src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
         | NodeKind.Record | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.Unary | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield ->
             let count = phgValueOperandCount ast o
             let mutable i = 0
@@ -5573,7 +5575,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let child = phgValueOperand ast ex o i
                 ccCheckExpr child ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                 i <- i + 1
-            if ast.Kind.[o] = NodeKind.Record && tyDirectInvBlk sym ast.Ty.[o].Idx >= 0 then
+            if ast.Kind.[o] = NodeKind.ArrLength then
+                ccLinkSoaColLen ast.F1.[o].Idx src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
+            elif ast.Kind.[o] = NodeKind.Record && tyDirectInvBlk sym ast.Ty.[o].Idx >= 0 then
                 ccDischargeRecordIntroInv nid ownerNid src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgCts
         | NodeKind.Eager ->
             ccCheckExpr ast.F1.[o].Idx ownerNid isRetPos ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)

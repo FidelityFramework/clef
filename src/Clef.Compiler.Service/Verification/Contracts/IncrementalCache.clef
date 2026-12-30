@@ -1355,7 +1355,8 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                                 let packV = if rawPack >= 0 && rawPack <= 8 then rawPack else 0
                                 let flgV = (prevMeta >>> 20) &&& 15
                                 let allowDisj = tierV = (int SoaTier.DisjointColumns)
-                                let pureBit = if hasAnyLenRel && ccSoaInvIsPure src tok sym rTy ast ex allowDisj then REC_META_LAZY_LEN_INV else 0
+                                let envClean = relEnv.Raw.[relSlot RelRegion.RelContradiction] = 0 && relEnv.Raw.[egHdrIdx EgHeaderSlot.Contradiction] = 0 && fEnv.Raw.[feSlot FeRegion.Ovf] = 0
+                                let pureBit = if hasAnyLenRel && envClean && ccSoaInvIsPure src tok sym rTy ast ex allowDisj then REC_META_LAZY_LEN_INV else 0
                                 let lenRelBit = if hasAnyLenRel then REC_META_HAS_LEN_REL else 0
                                 let rawCols = if tierV > 0 then fCnt else ((prevMeta >>> 12) &&& 255)
                                 let effCols = if rawCols >= 0 && rawCols <= 64 then rawCols else 0
