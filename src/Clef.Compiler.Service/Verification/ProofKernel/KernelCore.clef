@@ -981,21 +981,24 @@ let rec pkAccumLinearRec (nid: int) (scale: int) (src: int array) (tok: TokenSoA
                         dMeta.[2] <- 0
                         dMeta.[3] <- if meta.Length >= 4 then meta.[3] else 0
                         pkAccumLinearRec defN scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode foundDef dTerms dMeta active budget (depth + 1)
+                        // Recursion may have grown the buffers. Check and consume the same returned columns.
+                        let dKeys = dTerms.Keys
+                        let dCoeffs = dTerms.Coeffs
                         let keepVarForOpaqueDef =
                             dMeta.[3] = 0 && dMeta.[0] <> 0 && dMeta.[1] = 0 && dMeta.[2] = 1 &&
-                            dTerms.Coeffs.Length > 0 && dTerms.Keys.Length > 0 && dTerms.Coeffs.[0] = scale &&
+                            dCoeffs.Length > 0 && dKeys.Length > 0 && dCoeffs.[0] = scale &&
                             defN >= 0 && defN < ast.Kind.Length &&
                             (ast.Kind.[defN] = NodeKind.If || ast.Kind.[defN] = NodeKind.Binop || ast.Kind.[defN] = NodeKind.Call) &&
-                            (let ak = pkStableAtom defN src tok ast ex subParamH subArgNode 0 in ak <> 0 && dTerms.Keys.[0] = ak)
-                        if not keepVarForOpaqueDef && dMeta.[0] <> 0 && dMeta.[2] >= 0 && dMeta.[2] <= dTerms.Keys.Length && dMeta.[2] <= dTerms.Coeffs.Length then
+                            (let ak = pkStableAtom defN src tok ast ex subParamH subArgNode 0 in ak <> 0 && dKeys.[0] = ak)
+                        if not keepVarForOpaqueDef && dMeta.[0] <> 0 && dMeta.[2] >= 0 && dMeta.[2] <= dKeys.Length && dMeta.[2] <= dCoeffs.Length then
                             let nSum = meta.[1] + dMeta.[1]
                             if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
                             else
                                 meta.[1] <- nSum
                                 let mutable ti = 0
                                 while ti < dMeta.[2] && meta.[0] <> 0 do
-                                    if ti >= dTerms.Keys.Length || ti >= dTerms.Coeffs.Length then meta.[0] <- 0
-                                    else pkAddTerm terms meta dTerms.Keys.[ti] dTerms.Coeffs.[ti]
+                                    if ti >= dKeys.Length || ti >= dCoeffs.Length then meta.[0] <- 0
+                                    else pkAddTerm terms meta dKeys.[ti] dCoeffs.[ti]
                                     ti <- ti + 1
                         else
                             // Opaque/recursive/branching `let` binding (e.g. `let s = sumTo (n - 1)`): retain `vh` as a constrained linear variable!

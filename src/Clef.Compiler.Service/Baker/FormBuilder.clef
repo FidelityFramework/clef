@@ -3674,8 +3674,12 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
                     if endNode >= 1 then
                         let _ = formAppendChain f endNode 1 uid FSTATED_FALSE (-1) 0
                         ()
-                let _ = formEndUnit f uid
-                ()
+                // Unit emission can mutate the form. Validate the current slab before closing the unit.
+                if uid < f.Units.StartRow.Length && uid < f.Units.EndRow.Length && uid < f.Units.Digest3.Length then
+                    let _ = formEndUnit f uid
+                    ()
+                else
+                    f.Counts.[FC_OVERFLOW] <- 1
             u <- u + 1
 
     let mutable pk = 0
