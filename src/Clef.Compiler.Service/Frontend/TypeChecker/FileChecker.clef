@@ -1721,10 +1721,12 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 if sRows.[sr * CS_MAX_TP + tiS] < 0 then
                                     let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                     let tpo = sTpStart2 + tiS
+                                    let sortS1 = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
+                                    let witS1 = tcWitnessForSort sortS1 tiS sigWTys sym st
                                     sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
                                     sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                    sym.Ext.TSub.ConcreteTy.[so] <- sigWTys.[tiS]
-                                    sRowConc.[tiS] <- sigWTys.[tiS]
+                                    sym.Ext.TSub.ConcreteTy.[so] <- witS1
+                                    sRowConc.[tiS] <- witS1
                                     sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                                 tiS <- tiS + 1
                             // Pass 2: resolve & push constrained typars with unconstrained outer typars already in `SYM_TSUB`!
@@ -1800,9 +1802,10 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         while tiS2 < sTpCnt2 do
                             let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                             let tpo = sTpStart2 + tiS2
+                            let sortS2 = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
                             sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
                             sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                            sym.Ext.TSub.ConcreteTy.[so] <- sigWTys.[tiS2]
+                            sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortS2 tiS2 sigWTys sym st
                             sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                             tiS2 <- tiS2 + 1
                         pushedSigW <- true
@@ -2098,7 +2101,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 symEnsureTSubCap sym (savedSubW + tpCntW)
                 if true then
                     let mutable tiW = 0
-                    while tiW < tpCntW && tiW < CS_MAX_TP do
+                    while tiW < tpCntW && tiW < SYM_DIM_WIT_SLOTS do
                         let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                         let tpo = tpStartW + tiW
                         sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
@@ -2320,7 +2323,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     if mRows.[mr * CS_MAX_TP + mti] < 0 then
                                         let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                         let tpo = oTpStart + mti
-                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- wTys.[mti]
+                                        let sortM1 = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
+                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortM1 mti wTys sym st
                                         sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                                     mti <- mti + 1
                                 mti <- 0
@@ -2370,8 +2374,10 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     if abRows.[ar * CS_MAX_TP + ati] < 0 then
                                         let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                         let tpo = tpSL + ati
-                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- wTys.[ati]
-                                        abRowConc.[ati] <- wTys.[ati]
+                                        let sortA1 = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
+                                        let witA1 = tcWitnessForSort sortA1 ati wTys sym st
+                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- witA1
+                                        abRowConc.[ati] <- witA1
                                         sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                                     ati <- ati + 1
                                 ati <- 0
@@ -2398,7 +2404,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             while ati < tpCL do
                                 let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                 let tpo = tpSL + ati
-                                sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- wTys.[ati]
+                                let sortA2 = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
+                                sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortA2 ati wTys sym st
                                 sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                                 ati <- ati + 1
                             let _ = resolveTypeNode rhsL src tok ast ex sym st

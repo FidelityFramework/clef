@@ -334,7 +334,7 @@ let gfDimIdOfFloat (g: MeasureGraphStore) (fTy: int) (sym: SymStore) (st: int ar
         let d : int array = Array.zeroCreate MS_VEC_STRIDE
         if mgEvalDimOfMeasVec g u 0 d 0 then internDimVec d sym st
         else
-            let witLo = SYM_DIM_STRIDE - 16
+            let witLo = SYM_DIM_USER_SLOTS
             let genCnt = g.Meta.[MG_META_GEN_CNT]
             let mutable hasWit = false
             let mutable okW = true
@@ -354,6 +354,70 @@ let gfDimIdOfFloat (g: MeasureGraphStore) (fTy: int) (sym: SymStore) (st: int ar
                 k <- k + 1
             if okW && hasWit then internDimVec d sym st else -1
 
+/// Evaluates a `Multivector<A, P>` measure/dimension argument directly in dimension space when any typar
+/// in `ma` is bound to `SORT_TAG_EFFDIM`. Returns `effDimId + 1` (`>= 0`), or `-1` to fall through.
+let gfEvalMvEffDimArg (ma: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if ma < 0 || (int ast.Kind.[ma]) <> (int NodeKind.TyNamed) then -1
+    else
+        let nt = ast.F1.[ma].Idx
+        let isSpan = ast.F4.[ma].Idx = 1 && ast.F3.[ma].Idx > 0
+        let sStart = if isSpan then ast.F2.[ma].Idx else nt
+        let sCnt = if isSpan then ast.F3.[ma].Idx else 1
+        if sStart < 0 then -1
+        elif sCnt = 1 && tokKind tok sStart = (int TokenKind.Typar) then
+            let sub = lookupTypeSub src sym (tokStart tok sStart) (tokLen tok sStart)
+            if isSortTagKind sub SORT_TAG_EFFDIM then sortTagVal sub else -1
+        elif sCnt > 1 then
+            let mutable hasEffSub = false
+            let mutable si = 0
+            while si < sCnt && not hasEffSub do
+                invariant (0 <= si && si <= sCnt)
+                decreases (sCnt - si)
+                let ti = sStart + si
+                if tokKind tok ti = (int TokenKind.Typar) && isSortTagKind (lookupTypeSub src sym (tokStart tok ti) (tokLen tok ti)) SORT_TAG_EFFDIM then
+                    hasEffSub <- true
+                si <- si + 1
+            if not hasEffSub then -1
+            else
+                let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+                let powers = mcFactorPowers sStart sCnt src tok
+                let outD : int array = Array.zeroCreate MS_VEC_STRIDE
+                let tmpD : int array = Array.zeroCreate MS_VEC_STRIDE
+                let tmpU : int array = Array.zeroCreate MS_VEC_STRIDE
+                let mutable okD = true
+                let mutable i = 0
+                while i < sCnt && okD do
+                    invariant (0 <= i && i <= sCnt)
+                    decreases (sCnt - i)
+                    let ti = sStart + i
+                    let tk = tokKind tok ti
+                    let e = if i < powers.Length then powers.[i] else 0
+                    if e <> 0 then
+                        if tk = (int TokenKind.Typar) then
+                            let sub = lookupTypeSub src sym (tokStart tok ti) (tokLen tok ti)
+                            if isSortTagKind sub SORT_TAG_EFFDIM && sortTagVal sub > 0 && e >= 0 - MS_EXP_LIM && e <= MS_EXP_LIM then
+                                mbLoadMeasVec (sortTagVal sub - 1) sym tmpD
+                                if not (mgVecAxpy e tmpD 0 outD 0) then okD <- false
+                            elif (isFloatTy sub || isIntDimType sub) && e >= 0 - MS_EXP_LIM && e <= MS_EXP_LIM then
+                                let fSub = if isFloatTy sub then sub else (int TypeRange.FloatDimBase) + (sub - (int TypeRange.IntDimBase))
+                                let dSub = gfDimIdOfFloat g fSub sym st
+                                if dSub >= 0 then
+                                    mbLoadMeasVec dSub sym tmpD
+                                    if not (mgVecAxpy e tmpD 0 outD 0) then okD <- false
+                                else okD <- false
+                            else okD <- false
+                        elif tk = (int TokenKind.Ident) && not (i + 1 < sCnt && tokKind tok (ti + 1) = (int TokenKind.Dot)) then
+                            let mi = findMeasure src sym st (tokStart tok ti) (tokLen tok ti)
+                            if mi >= 0 && mi * 4 + 2 < sym.Aux.Meas.Length && e >= 0 - MS_EXP_LIM && e <= MS_EXP_LIM then
+                                mbLoadMeasVec sym.Aux.Meas.[mi * 4 + 2] sym tmpU
+                                if mgEvalDimOfMeasVec g tmpU 0 tmpD 0 then
+                                    if not (mgVecAxpy e tmpD 0 outD 0) then okD <- false
+                                else okD <- false
+                            else okD <- false
+                    i <- i + 1
+                if okD then (internDimVec outD sym st) + 1 else 0
+        else -1
+
 /// Resolves `Vector<F, U>`, `Transform<A -> B>` and `Multivector<A, P>`; `Unknown` for any other named type.
 let gfResolveGeoTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let nt = ast.F1.[tn].Idx
@@ -372,15 +436,18 @@ let gfResolveGeoTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
         else gfXformTy (if a > 0 then a else 0) (if b > 0 then b else 0) nt src tok sym st
     elif tokEqLit src tok nt "Multivector" then
         let a = gfResolveAlgArg ex.[aStart] src tok ast ex sym st
-        let pTy = gfResolveMeasArg ex.[aStart + 1] src tok ast sym st
         if a < 0 then (int PrimType.Unknown)
         else
+            let directEff = gfEvalMvEffDimArg ex.[aStart + 1] src tok ast ex sym st
             let effTag =
-                if isSortTagKind pTy SORT_TAG_EFFDIM then sortTagVal pTy
+                if directEff >= 0 then directEff
                 else
-                    let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
-                    let eff = gfDimIdOfFloat g pTy sym st
-                    if eff >= 0 then eff + 1 else 0
+                    let pTy = gfResolveMeasArg ex.[aStart + 1] src tok ast sym st
+                    if isSortTagKind pTy SORT_TAG_EFFDIM then sortTagVal pTy
+                    else
+                        let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+                        let eff = gfDimIdOfFloat g pTy sym st
+                        if eff >= 0 then eff + 1 else 0
             gfMvTy (if a > 0 then a else 0) effTag nt src tok sym st
     else (int PrimType.Unknown)
 

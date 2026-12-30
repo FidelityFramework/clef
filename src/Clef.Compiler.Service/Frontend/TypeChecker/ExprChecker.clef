@@ -3797,6 +3797,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 if argCnt <> 1 || not hasSpan || ty = (int PrimType.Unknown) then
                     reportOblDiagAt "CCS0001 [TypeMismatch]: Measure.convert<'V> expects an explicit target measure and one measured int or float argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                     ty <- aTy
+                else
+                    tcCheckGenericMeasureConvert aTy ty (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
             elif laIsBehaviorSpawn o callee src tok ast sym st then
                 // `Actor.spawn behavior` of an `ActorBehavior<'Msg>`: checked here, then typed as the state-passing spawn.
                 let behB = ex.[argStart]
@@ -5743,7 +5745,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                                 let mutable allB0 = true
                                                 let mutable k0 = 0
                                                 while k0 < tpCntG && k0 < CS_MAX_TP && allB0 do
-                                                    if (needM0 &&& (1 <<< k0)) <> 0 && (inferred.[k0] = (int PrimType.Unknown) || isUnresolvedEmptyContainer inferred.[k0] sym) then
+                                                    if (needM0 &&& (1 <<< k0)) <> 0 && (inferred.[k0] = (int PrimType.Unknown) || isUnresolvedEmptyContainer inferred.[k0] sym || isSortTagKind inferred.[k0] SORT_TAG_EFFDIM) then
                                                         allB0 <- false
                                                     k0 <- k0 + 1
                                                 let savedSub0M = sym.Raw.[(symSlot SymRegion.TSubCnt)]
@@ -6012,7 +6014,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                                 else
                                                     argTys.[ci3] <- tcTryRefinePartialResCtor ex.[argStart + ci3] argTys.[ci3] expArgTy ast sym
                                                 let atTok = tcAstTok ast ex.[argStart + ci3] 0
-                                                checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
+                                                if expArgTy <> argTys.[ci3] && naIsNamedTy sym expArgTy && naIsNamedTy sym argTys.[ci3] then
+                                                    let _ = naSettleAt ex.[argStart + ci3] expArgTy argTys.[ci3] src tok ast ex sym st
+                                                    ()
+                                                else
+                                                    checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
                                                 if argTys.[ci3] >= (int TypeRange.FnBase) && argTys.[ci3] < (int TypeRange.TvarBase) then
                                                     tcMarkEscapeExpr ex.[argStart + ci3] ast ex sym st 0
                                                 ci3 <- ci3 + 1
@@ -6033,13 +6039,20 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                                 else
                                                     argTys.[ci3] <- tcTryRefinePartialResCtor ex.[argStart + ci3] argTys.[ci3] expArgTy ast sym
                                                 let atTok = tcAstTok ast ex.[argStart + ci3] 0
-                                                checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
+                                                if expArgTy <> argTys.[ci3] && naIsNamedTy sym expArgTy && naIsNamedTy sym argTys.[ci3] then
+                                                    let _ = naSettleAt ex.[argStart + ci3] expArgTy argTys.[ci3] src tok ast ex sym st
+                                                    ()
+                                                else
+                                                    checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
                                                 if argTys.[ci3] >= (int TypeRange.FnBase) && argTys.[ci3] < (int TypeRange.TvarBase) then
                                                     tcMarkEscapeExpr ex.[argStart + ci3] ast ex sym st 0
                                                 ci3 <- ci3 + 1
                                         tcCheckCallHofArgsInContract argStart argCnt cpStart cpCnt (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
                                         let rawRet = if extRetG <> (int PrimType.Unknown) && not (tcTypeContainsTvar extRetG sym 0) then extRetG else sym.Core.Fn.RetTy.[cfo]
-                                        ty <- if rawRet = (int PrimType.Unknown) then (int PrimType.Int) else rawRet
+                                        ty <-
+                                            if rawRet = (int PrimType.Unknown) then (int PrimType.Int)
+                                            elif naIsTensorTy sym rawRet then naBindTailCall o cpStart cpCnt argStart argCnt rawRet src tok ast ex sym st
+                                            else rawRet
                         else
                             if ast.Aux.[callee] > 0 then
                                 recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeAppNoList) sym st
@@ -6908,7 +6921,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                                         let mutable allB0 = true
                                                         let mutable k0 = 0
                                                         while k0 < tpCntG && k0 < CS_MAX_TP && allB0 do
-                                                            if (needU0 &&& (1 <<< k0)) <> 0 && (inferred.[k0] = (int PrimType.Unknown) || isUnresolvedEmptyContainer inferred.[k0] sym) then
+                                                            if (needU0 &&& (1 <<< k0)) <> 0 && (inferred.[k0] = (int PrimType.Unknown) || isUnresolvedEmptyContainer inferred.[k0] sym || isSortTagKind inferred.[k0] SORT_TAG_EFFDIM) then
                                                                 allB0 <- false
                                                             k0 <- k0 + 1
                                                         let savedSub0U = sym.Raw.[(symSlot SymRegion.TSubCnt)]
@@ -7181,7 +7194,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                                     else
                                                         argTys.[ci3] <- tcTryRefinePartialResCtor ex.[argStart + ci3] argTys.[ci3] expArgTy ast sym
                                                     let atTok = tcAstTok ast ex.[argStart + ci3] 0
-                                                    checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
+                                                    if expArgTy <> argTys.[ci3] && naIsNamedTy sym expArgTy && naIsNamedTy sym argTys.[ci3] then
+                                                        let _ = naSettleAt ex.[argStart + ci3] expArgTy argTys.[ci3] src tok ast ex sym st
+                                                        ()
+                                                    else
+                                                        checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
                                                     if argTys.[ci3] >= (int TypeRange.FnBase) && argTys.[ci3] < (int TypeRange.TvarBase) then
                                                         tcMarkEscapeExpr ex.[argStart + ci3] ast ex sym st 0
                                                     ci3 <- ci3 + 1
@@ -7202,13 +7219,20 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                                     else
                                                         argTys.[ci3] <- tcTryRefinePartialResCtor ex.[argStart + ci3] argTys.[ci3] expArgTy ast sym
                                                     let atTok = tcAstTok ast ex.[argStart + ci3] 0
-                                                    checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
+                                                    if expArgTy <> argTys.[ci3] && naIsNamedTy sym expArgTy && naIsNamedTy sym argTys.[ci3] then
+                                                        let _ = naSettleAt ex.[argStart + ci3] expArgTy argTys.[ci3] src tok ast ex sym st
+                                                        ()
+                                                    else
+                                                        checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
                                                     if argTys.[ci3] >= (int TypeRange.FnBase) && argTys.[ci3] < (int TypeRange.TvarBase) then
                                                         tcMarkEscapeExpr ex.[argStart + ci3] ast ex sym st 0
                                                     ci3 <- ci3 + 1
                                             tcCheckCallHofArgsInContract argStart argCnt cpStart cpCnt nns nnl src tok ast ex sym st
                                             let rawRet = if extRetGU <> (int PrimType.Unknown) && not (tcTypeContainsTvar extRetGU sym 0) then extRetGU else sym.Core.Fn.RetTy.[cfo]
-                                            ty <- if rawRet = (int PrimType.Unknown) then (int PrimType.Int) else rawRet
+                                            ty <-
+                                                if rawRet = (int PrimType.Unknown) then (int PrimType.Int)
+                                                elif naIsTensorTy sym rawRet then naBindTailCall o cpStart cpCnt argStart argCnt rawRet src tok ast ex sym st
+                                                else rawRet
                                 elif sym.Core.Fn.ParamCnt.[fo] = 0 && argCnt > 0 && sym.Core.Fn.RetTy.[fo] >= (int TypeRange.FnBase) && sym.Core.Fn.RetTy.[fo] < (int TypeRange.TvarBase) then
                                     let fnTy = sym.Core.Fn.RetTy.[fo]
                                     let sigId = fnTy - (int TypeRange.FnBase)

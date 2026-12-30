@@ -97,7 +97,7 @@ let internDimVec (vec: int array) (sym: SymStore) (st: int array) : int =
 // [nameOff; nameLen; interned M-vector id; kind]. Generator `j` owns M-vector slot `j`, which is
 // also generator `j` of the per-file `MeasureGraphStore` replayed in the same declaration order.
 prove registry_matches_graph_measure_width =
-    ensure (SYM_DIM_STRIDE = MS_VEC_STRIDE)
+    ensure (SYM_DIM_STRIDE = MS_VEC_STRIDE && SYM_DIM_USER_SLOTS = MS_USER_GEN_SLOTS && SYM_DIM_USER_SLOTS + SYM_DIM_WIT_SLOTS = SYM_DIM_STRIDE)
 
 let literal MEAS_KIND_ABBREV = 0
 let literal MEAS_KIND_GEN = 1
@@ -470,13 +470,13 @@ let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (
     if (flags &&& MSP_FLAG_VAR) <> 0 then -2
     else internDimVec vec sym st
 
-/// Allocate a distinct witness measure `float<'W_slot>` in the high witness slots `[SYM_DIM_STRIDE - 16 .. SYM_DIM_STRIDE - 1]`
+/// Allocate a distinct witness measure `float<'W_slot>` in the disjoint witness lanes `[SYM_DIM_USER_SLOTS .. SYM_DIM_STRIDE - 1]`
 /// for definition-site algebraic checking of `<measure 'U>` generic parameters.
 let tcWitnessMeasureTy (slotIdx: int) (sym: SymStore) (st: int array) : int =
     let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
-    let s = if slotIdx >= 0 then slotIdx % 16 else 0
-    let idx = SYM_DIM_STRIDE - 1 - s
-    if idx >= 0 && idx < SYM_DIM_STRIDE then vec.[idx] <- 1
+    let s = if slotIdx >= 0 then slotIdx % SYM_DIM_WIT_SLOTS else 0
+    let idx = SYM_DIM_USER_SLOTS + s
+    if idx >= SYM_DIM_USER_SLOTS && idx < SYM_DIM_STRIDE then vec.[idx] <- 1
     let did = internDimVec vec sym st
     (int TypeRange.FloatDimBase) + did
 
@@ -661,7 +661,7 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
                     reportOblDiagAt "CCS8040 [UnitMismatch]: measure registry capacity exceeded" ns nl (int DiagKind.UnitMismatch) sym st
         elif findMeasure src sym st ns nl < 0 && mcMeasureIsGenerator dn src tok ast sym st vec info then
             let slot = measureGenCount sym st
-            if slot >= 0 && slot < SYM_DIM_STRIDE then
+            if slot >= 0 && slot < SYM_DIM_USER_SLOTS then
                 let unit : int array = Array.zeroCreate SYM_DIM_STRIDE
                 unit.[slot] <- 1
                 if not (addRegistryEntry sym st ns nl (internDimVec unit sym st) MEAS_KIND_GEN) then

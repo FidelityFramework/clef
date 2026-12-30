@@ -374,7 +374,7 @@ let packMonoFnKey (tmplFi: int) (ac: int) (a0: int) (a1: int) (a2: int) : int =
     let h3 = (h2 ^^^ (a2 + 397)) * 16777619
     if h3 = 0 then 1 else h3
 
-/// Collect distinct `'T` type-parameter names from a type AST node into `sym.Ext.TParam` (skips float measure spans `o+4 = 1`).
+/// Collect distinct `'T` type-parameter names (and implicit measure `'u` typars in measure spans) into `sym.Ext.TParam`.
 let rec tcCollectTypeVarsInNode (tyNode: int) (tpStart: int) (tpCntRef: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : unit =
     require (0 <= depth && depth <= 11 && tpCntRef.Length >= 1)
     decreases (11 - depth)
@@ -382,7 +382,37 @@ let rec tcCollectTypeVarsInNode (tyNode: int) (tpStart: int) (tpCntRef: int arra
         let o = tyNode
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.TyNamed ->
-            if ast.F4.[o].Idx <> 1 then
+            if ast.F4.[o].Idx = 1 then
+                let mStart = ast.F2.[o].Idx
+                let mCnt = ast.F3.[o].Idx
+                let mutable mi = 0
+                while mi < mCnt do
+                    invariant (0 <= mi)
+                    decreases (mCnt - mi)
+                    let mt = mStart + mi
+                    if mt >= 0 && mt < tok.Kind.Length && tokKind tok mt = (int TokenKind.Typar) && tokLen tok mt >= 2 then
+                        let ns = tokStart tok mt
+                        let nl = tokLen tok mt
+                        let cur = tpCntRef.[0]
+                        let mutable dup = false
+                        let mutable i = 0
+                        while i < cur && not dup do
+                            invariant (0 <= i)
+                            decreases (cur - i)
+                            let tpo = tpStart + i
+                            if bytesEq src sym.Ext.TParam.Off.[tpo] sym.Ext.TParam.Len.[tpo] src ns nl then dup <- true
+                            i <- i + 1
+                        if not dup && tpStart + cur >= 0 && cur < TYPE_RANGE_STRIDE then
+                            symEnsureTParamCap sym (tpStart + cur + 1)
+                            let tpo = tpStart + cur
+                            sym.Ext.TParam.Off.[tpo] <- ns
+                            sym.Ext.TParam.Len.[tpo] <- nl
+                            sym.Ext.TParam.Sort.[tpo] <- (int TyparSort.Measure)
+                            sym.Ext.TParam.BoundStart.[tpo] <- 0
+                            sym.Ext.TParam.BoundCnt.[tpo] <- 0
+                            tpCntRef.[0] <- cur + 1
+                    mi <- mi + 1
+            else
                 let nt = ast.F1.[o].Idx
                 let aStart = ast.F2.[o].Idx
                 let aCnt = ast.F3.[o].Idx

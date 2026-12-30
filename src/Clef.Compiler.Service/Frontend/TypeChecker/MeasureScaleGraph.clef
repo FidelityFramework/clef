@@ -35,7 +35,8 @@ let literal MS_EXP_LIM = 100000
 let literal MS_FLOAT_EXACT_LIM = 9007199254740992
 
 // ---- Store geometry (vector stride; dim/meas/term tables grow on demand) ----
-let literal MS_VEC_STRIDE = 64
+let literal MS_USER_GEN_SLOTS = 64
+let literal MS_VEC_STRIDE = 96
 let literal MG_INIT_DIM = 32
 let literal MG_INIT_MEAS = 64
 let literal MG_INIT_TERM = 128
@@ -948,7 +949,7 @@ let mgNewGenerator (g: MeasureGraphStore) (measId: int) (dimVec: int array) (dOf
     require (mgStoreShape g && 0 <= dOff && dOff + MS_VEC_STRIDE <= dimVec.Length)
     ensure (fun r -> mgStoreShape g && r >= -1 && r < MS_VEC_STRIDE)
     let k = g.Meta.[MG_META_GEN_CNT]
-    if k < 0 || k >= MS_VEC_STRIDE then -1
+    if k < 0 || k >= MS_USER_GEN_SLOTS || k >= MS_VEC_STRIDE then -1
     else
         g.Meta.[MG_META_GEN_CNT] <- k + 1
         g.GenMeas.[k] <- measId

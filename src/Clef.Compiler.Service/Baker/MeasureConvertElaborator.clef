@@ -243,7 +243,7 @@ let bakeMeasureConverts (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                     mbLoadMeasVec uId sym u
                     mbLoadMeasVec vId sym v
                     let mutable hasWitM = false
-                    let mutable wj = SYM_DIM_STRIDE - 16
+                    let mutable wj = SYM_DIM_USER_SLOTS
                     while wj < SYM_DIM_STRIDE && wj < u.Length && wj < v.Length && not hasWitM do
                         if u.[wj] <> 0 || v.[wj] <> 0 then hasWitM <- true
                         wj <- wj + 1
