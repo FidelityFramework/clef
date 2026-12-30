@@ -321,6 +321,172 @@ let rec tcRefineEmptyContainerNode (nid: int) (targetTy: int) (ast: AstSoA) (ex:
                     tcRefineEmptyContainerNode ast.F3.[o].Idx targetTy ast ex sym (depth + 1)
             | _ -> ()
 
+/// Return a distinct definition-site witness for generic parameter `slotIdx` according to its `TyparSort`.
+let tcWitnessForSort (sort: int) (slotIdx: int) (wTys: int array) (sym: SymStore) (st: int array) : int =
+    let s = if slotIdx >= 0 then slotIdx % 256 else 0
+    if sort = (int TyparSort.Measure) then tcWitnessMeasureTy s sym st
+    elif sort = (int TyparSort.Frame) then makeSortTag SORT_TAG_FRAME (SORT_TAG_WIT_BASE + s)
+    elif sort = (int TyparSort.Algebra) then makeSortTag SORT_TAG_ALGEBRA (SORT_TAG_WIT_BASE + s)
+    elif sort = (int TyparSort.Basis) then makeSortTag SORT_TAG_BASIS (SORT_TAG_WIT_BASE + s)
+    elif sort = (int TyparSort.Axis) then makeSortTag SORT_TAG_AXIS (SORT_TAG_WIT_BASE + s)
+    elif sort = (int TyparSort.Dimension) then makeSortTag SORT_TAG_DIM (SORT_TAG_WIT_BASE + s)
+    elif slotIdx >= 0 && slotIdx < wTys.Length then wTys.[slotIdx]
+    elif wTys.Length > 0 then wTys.[0]
+    else (int PrimType.Int)
+
+/// Resolve a non-`Type` explicit type argument (`measure`, `frame`, `algebra`, `basis`, `axis`, `dimension`) into
+/// either a `FloatDim` (for measures) or a `SORT_TAG_*` value.
+let rec resolveSortNonTypeArg (sort: int) (argNode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 8)
+    decreases (8 - depth)
+    if argNode < 0 || depth >= 8 then (int PrimType.Unknown)
+    elif sort = (int TyparSort.Measure) then
+        if (int ast.Kind.[argNode]) = (int NodeKind.TyTup) then
+            let eStart = ast.F1.[argNode].Idx
+            let eCnt = ast.F2.[argNode].Idx
+            let mutable acc = (int PrimType.Float)
+            let mutable ei = 0
+            while ei < eCnt do
+                invariant (0 <= ei)
+                decreases (eCnt - ei)
+                let part = resolveSortNonTypeArg sort ex.[eStart + ei] src tok ast ex sym st (depth + 1)
+                if isFloatTy part then acc <- combineNumericDim acc part 1 sym st
+                ei <- ei + 1
+            acc
+        else
+            gfResolveMeasArg argNode src tok ast sym st
+    elif sort = (int TyparSort.Frame) then
+        let ft = gfResolveFrameArg argNode src tok ast ex sym st
+        if ft > 0 && ft < SORT_TAG_STRIDE then makeSortTag SORT_TAG_FRAME ft else (int PrimType.Unknown)
+    elif sort = (int TyparSort.Algebra) then
+        let at = gfResolveAlgArg argNode src tok ast ex sym st
+        if at > 0 && at < SORT_TAG_STRIDE then makeSortTag SORT_TAG_ALGEBRA at else (int PrimType.Unknown)
+    elif sort = (int TyparSort.Basis) then
+        if (int ast.Kind.[argNode]) <> (int NodeKind.TyNamed) then
+            let tBad = tcAstTok ast argNode 0
+            reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected a `basis`" (if tBad >= 0 then tokStart tok tBad else 0) (if tBad >= 0 then tokLen tok tBad else 1) (int DiagKind.BasisSortMismatch) sym st
+            (int PrimType.Unknown)
+        else
+            let nt = ast.F1.[argNode].Idx
+            if nt < 0 then (int PrimType.Unknown)
+            elif tokKind tok nt = (int TokenKind.Typar) then
+                let sub = lookupTypeSub src sym (tokStart tok nt) (tokLen tok nt)
+                if isSortTagKind sub SORT_TAG_BASIS then sub
+                elif sub <> (int PrimType.Unknown) then
+                    reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected a `basis` type parameter" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BasisSortMismatch) sym st
+                    (int PrimType.Unknown)
+                else (int PrimType.Unknown)
+            else
+                let bd = gfLookupDecl (int NodeKind.DeclBasis) nt (gfTyQual argNode ast) src tok ast ex st
+                if bd >= 0 && bd + 1 < SORT_TAG_STRIDE then makeSortTag SORT_TAG_BASIS (bd + 1)
+                else
+                    reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected a `basis`" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BasisSortMismatch) sym st
+                    (int PrimType.Unknown)
+    elif sort = (int TyparSort.Axis) then
+        if (int ast.Kind.[argNode]) <> (int NodeKind.TyNamed) then
+            let tBad = tcAstTok ast argNode 0
+            naDiagTok "CCS8560 [AxisMismatch]: expected an `axis` declaration" (if tBad >= 0 then tBad else 0) (int DiagKind.AxisMismatch) tok sym st
+            (int PrimType.Unknown)
+        else
+            let nt = ast.F1.[argNode].Idx
+            if nt < 0 then (int PrimType.Unknown)
+            elif tokKind tok nt = (int TokenKind.Typar) then
+                let sub = lookupTypeSub src sym (tokStart tok nt) (tokLen tok nt)
+                if isSortTagKind sub SORT_TAG_AXIS then sub
+                elif sub <> (int PrimType.Unknown) then
+                    naDiagTok "CCS8560 [AxisMismatch]: expected an `axis` type parameter" nt (int DiagKind.AxisMismatch) tok sym st
+                    (int PrimType.Unknown)
+                else (int PrimType.Unknown)
+            else
+                let axTag = naAxisTagOf nt (gfTyQual argNode ast) src tok ast ex st
+                if axTag > 0 && axTag < SORT_TAG_STRIDE then makeSortTag SORT_TAG_AXIS axTag
+                else
+                    naDiagTok "CCS8560 [AxisMismatch]: expected an `axis` declaration" nt (int DiagKind.AxisMismatch) tok sym st
+                    (int PrimType.Unknown)
+    elif sort = (int TyparSort.Dimension) then
+        if (int ast.Kind.[argNode]) <> (int NodeKind.TyNamed) then
+            let tBad = tcAstTok ast argNode 0
+            reportOblDiagAt "CCS8045 [MeasureSortMismatch]: expected a `dimension`" (if tBad >= 0 then tokStart tok tBad else 0) (if tBad >= 0 then tokLen tok tBad else 1) (int DiagKind.MeasureSortMismatch) sym st
+            (int PrimType.Unknown)
+        else
+            let nt = ast.F1.[argNode].Idx
+            let isSpan = ast.F4.[argNode].Idx = 1 && ast.F3.[argNode].Idx > 0
+            let sStart = if isSpan then ast.F2.[argNode].Idx else nt
+            let sCnt = if isSpan then ast.F3.[argNode].Idx else 1
+            if sStart < 0 then (int PrimType.Unknown)
+            elif sCnt = 1 && tokKind tok sStart = (int TokenKind.Typar) then
+                let sub = lookupTypeSub src sym (tokStart tok sStart) (tokLen tok sStart)
+                if isSortTagKind sub SORT_TAG_DIM then sub
+                elif sub <> (int PrimType.Unknown) then
+                    reportOblDiagAt "CCS8045 [MeasureSortMismatch]: expected a `dimension` type parameter" (tokStart tok sStart) (tokLen tok sStart) (int DiagKind.MeasureSortMismatch) sym st
+                    (int PrimType.Unknown)
+                else (int PrimType.Unknown)
+            else
+                let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+                if mcEvalDimSpan g sStart sCnt false src tok sym st then
+                    let did = internDimVec g.ScrD1 sym st
+                    if did >= 0 && did + 1 < SORT_TAG_STRIDE then makeSortTag SORT_TAG_DIM (did + 1) else (int PrimType.Unknown)
+                else
+                    reportOblDiagAt "CCS8045 [MeasureSortMismatch]: expected a `dimension`" (tokStart tok sStart) (tokLen tok sStart) (int DiagKind.MeasureSortMismatch) sym st
+                    (int PrimType.Unknown)
+    else (int PrimType.Unknown)
+
+/// Enforce `<measure 'U : Bound>` and `<dimension 'D, measure 'U : 'D, measure 'V : 'D>` constraints at a generic instantiation site.
+/// Quick-exits in O(tpCnt) with zero allocations when no measure parameter carries a dimension bound.
+let tcCheckMeasureDimBounds (tpStart: int) (tpCnt: int) (inferred: int array) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let lim = if tpCnt <= 0 then 0 elif tpCnt > inferred.Length then inferred.Length else tpCnt
+    let mutable hasBound = false
+    let mutable j0 = 0
+    while j0 < lim && not hasBound do
+        invariant (0 <= j0 && j0 <= lim)
+        decreases (lim - j0)
+        let tpo0 = tpStart + j0
+        if tpo0 >= 0 && tpo0 < sym.Ext.TParam.Sort.Length &&
+           sym.Ext.TParam.Sort.[tpo0] = (int TyparSort.Measure) && sym.Ext.TParam.BoundCnt.[tpo0] > 0 then
+            hasBound <- true
+        j0 <- j0 + 1
+    if hasBound then
+        let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+        let dimVarBound : int array = Array.zeroCreate lim
+        let mutable di0 = 0
+        while di0 < lim do
+            invariant (0 <= di0 && di0 <= lim)
+            decreases (lim - di0)
+            if isSortTagKind inferred.[di0] SORT_TAG_DIM then
+                dimVarBound.[di0] <- sortTagVal inferred.[di0]
+            di0 <- di0 + 1
+        let u : int array = Array.zeroCreate MS_VEC_STRIDE
+        let actD : int array = Array.zeroCreate MS_VEC_STRIDE
+        let mutable j = 0
+        while j < lim do
+            invariant (0 <= j && j <= lim)
+            decreases (lim - j)
+            let tpo = tpStart + j
+            if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length &&
+               sym.Ext.TParam.Sort.[tpo] = (int TyparSort.Measure) && sym.Ext.TParam.BoundCnt.[tpo] > 0 then
+                let mTy = inferred.[j]
+                if isFloatTy mTy || isIntDimType mTy then
+                    let mId = measuredTypeDimId mTy
+                    if mId >= 0 && mId * SYM_DIM_STRIDE < sym.Aux.Dim.Length then
+                        mbLoadMeasVec mId sym u
+                        if mgEvalDimOfMeasVec g u 0 actD 0 then
+                            let bs = sym.Ext.TParam.BoundStart.[tpo]
+                            let bc = sym.Ext.TParam.BoundCnt.[tpo]
+                            if bc = 1 && bs >= 0 && bs < tok.Kind.Length && tokKind tok bs = (int TokenKind.Typar) then
+                                let dIdx = csFindTpIdx tpStart lim src sym (tokStart tok bs) (tokLen tok bs)
+                                if dIdx >= 0 && dIdx < lim then
+                                    let actDimId = internDimVec actD sym st
+                                    if dimVarBound.[dIdx] = 0 then
+                                        dimVarBound.[dIdx] <- actDimId + 1
+                                        if inferred.[dIdx] = (int PrimType.Unknown) && actDimId + 1 < SORT_TAG_STRIDE then
+                                            inferred.[dIdx] <- makeSortTag SORT_TAG_DIM (actDimId + 1)
+                                    elif dimVarBound.[dIdx] <> actDimId + 1 then
+                                        reportOblDiagAt "CCS8040 [UnitMismatch]: measure argument does not share the same dimension as dimension variable" errOff errLen (int DiagKind.UnitMismatch) sym st
+                            elif bc > 0 && not (mbSpanHasTypar bs bc tok) then
+                                if mcEvalDimSpan g bs bc false src tok sym st && not (mgVecEq g.ScrD1 0 actD 0) then
+                                    reportOblDiagAt "CCS8040 [UnitMismatch]: measure argument violates declared dimension bound" errOff errLen (int DiagKind.UnitMismatch) sym st
+            j <- j + 1
+
 /// @spec-rule: rule.type.syntactic-is-converted@0023, rule.numeric.no-width-named-type@0024, rule.type.named.definition-exists@0026, rule.type.named.same-type@0132, rule.constraint.closed-set.member-required@0027
 /// @spec-rule: rule.numeric.unwritten-measure-is-one@0024, rule.numeric.definitions-take-a-measure@0026, rule.type.named.argument-count@0026, rule.type.tuple.same-type@0026, rule.type.function.same-type@0026, rule.option.alias-supplied@0058, rule.list.alias-supplied@0059
 /// @spec-diag: CLEF3023@0026, CLEF3024@0026, CLEF3026@0027, CLEF3049@0183, CLEF4002@0150, CLEF6012@0162
@@ -992,13 +1158,17 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.TypeMismatch) sym st
                         (int PrimType.Int)
                     else
+                        let gTpStartN = sym.Ext.GType.TpStart.[gtId]
                         let effAc = if aCnt > 0 then aCnt else gTpCnt
                         if effAc > 3 then
                             let fullArgs : int array = Array.create effAc (int PrimType.Unknown)
                             let mutable aiG = 0
                             while aiG < effAc do
-                                fullArgs.[aiG] <- if aiG < aCnt then resolveTypeNodeRec 0 ex.[aStart + aiG] 0 0 0 0 src tok ast ex sym st else (int PrimType.Unknown)
+                                if aiG < aCnt then
+                                    let sG = if gTpStartN + aiG < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[gTpStartN + aiG] else (int TyparSort.Type)
+                                    fullArgs.[aiG] <- if sG = (int TyparSort.Type) then resolveTypeNodeRec 0 ex.[aStart + aiG] 0 0 0 0 src tok ast ex sym st else resolveSortNonTypeArg sG ex.[aStart + aiG] src tok ast ex sym st 0
                                 aiG <- aiG + 1
+                            tcCheckMeasureDimBounds gTpStartN effAc fullArgs (tokStart tok nt) (tokLen tok nt) src tok ast ex sym st
                             let savedSubM2 = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                             if savedSubM2 >= 0 then symEnsureTSubCap sym (savedSubM2 + effAc + gTpCnt)
                             let gTpStart = sym.Ext.GType.TpStart.[gtId]
@@ -1016,9 +1186,18 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                             sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM2
                             resTyM2
                         else
-                            let ta0 = if aCnt >= 1 then resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st else (int PrimType.Unknown)
-                            let ta1 = if aCnt >= 2 then resolveTypeNodeRec 0 ex.[aStart + 1] 0 0 0 0 src tok ast ex sym st else (int PrimType.Unknown)
-                            let ta2 = if aCnt >= 3 then resolveTypeNodeRec 0 ex.[aStart + 2] 0 0 0 0 src tok ast ex sym st else (int PrimType.Unknown)
+                            let s0 = if gTpStartN < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[gTpStartN] else (int TyparSort.Type)
+                            let s1 = if gTpStartN + 1 < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[gTpStartN + 1] else (int TyparSort.Type)
+                            let s2 = if gTpStartN + 2 < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[gTpStartN + 2] else (int TyparSort.Type)
+                            let ta0 = if aCnt >= 1 then (if s0 = (int TyparSort.Type) then resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st else resolveSortNonTypeArg s0 ex.[aStart] src tok ast ex sym st 0) else (int PrimType.Unknown)
+                            let ta1 = if aCnt >= 2 then (if s1 = (int TyparSort.Type) then resolveTypeNodeRec 0 ex.[aStart + 1] 0 0 0 0 src tok ast ex sym st else resolveSortNonTypeArg s1 ex.[aStart + 1] src tok ast ex sym st 0) else (int PrimType.Unknown)
+                            let ta2 = if aCnt >= 3 then (if s2 = (int TyparSort.Type) then resolveTypeNodeRec 0 ex.[aStart + 2] 0 0 0 0 src tok ast ex sym st else resolveSortNonTypeArg s2 ex.[aStart + 2] src tok ast ex sym st 0) else (int PrimType.Unknown)
+                            if effAc > 0 then
+                                let chkArgs : int array = Array.create 3 (int PrimType.Unknown)
+                                chkArgs.[0] <- ta0
+                                chkArgs.[1] <- ta1
+                                chkArgs.[2] <- ta2
+                                tcCheckMeasureDimBounds gTpStartN effAc chkArgs (tokStart tok nt) (tokLen tok nt) src tok ast ex sym st
                             resolveTypeNodeRec 1 gtId effAc ta0 ta1 ta2 src tok ast ex sym st
                 else
                     let ri =
@@ -1193,6 +1372,10 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
 let resolveTypeNode (tnid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     resolveTypeNodeRec 0 tnid 0 0 0 0 src tok ast ex sym st
 
+let resolveTypeArgBySort (sort: int) (argNode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if sort = (int TyparSort.Type) then resolveTypeNode argNode src tok ast ex sym st
+    else resolveSortNonTypeArg sort argNode src tok ast ex sym st 0
+
 let instantiateGenericType (gtId: int) (ac: int) (a0: int) (a1: int) (a2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     resolveTypeNodeRec 1 gtId ac a0 a1 a2 src tok ast ex sym st
 
@@ -1232,10 +1415,115 @@ let instantiateGenericTypeArr (gtId: int) (tpCnt: int) (inferred: int array) (er
         sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
         resTy
 
+/// Bind typar token `tokIdx` into `inferred.[j]` if unbound.
+let tcBindTyparTok (tokIdx: int) (valTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: TokenSoA) (sym: SymStore) : unit =
+    if tokIdx >= 0 && tokIdx < tok.Kind.Length && (tokKind tok tokIdx = (int TokenKind.Typar) || (tokLen tok tokIdx >= 2 && src.[tokStart tok tokIdx] = 39)) then
+        let ns = tokStart tok tokIdx
+        let nl = tokLen tok tokIdx
+        let mutable j = 0
+        while j < tpCnt && j < inferred.Length do
+            invariant (0 <= j && j <= inferred.Length)
+            decreases (inferred.Length - j)
+            let tpo = tpStart + j
+            if bytesEq src sym.Ext.TParam.Off.[tpo] sym.Ext.TParam.Len.[tpo] src ns nl then
+                if inferred.[j] = (int PrimType.Unknown) then inferred.[j] <- valTy
+            j <- j + 1
+
+/// Unify a measure token span `[mStart .. mStart + mCnt)` against concrete measured numeric type `actMeasTy`.
+/// Solves both single-typar (`'U`) and single-unknown compound equations (`'L / 'T`, `'U * 'V`, `'U^2`).
+let tcUnifyMeasureSpan (mStart: int) (mCnt: int) (actMeasTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =
+    let isValidAct = isFloatTy actMeasTy || actMeasTy = (int PrimType.Int) || isIntDimType actMeasTy
+    if mStart >= 0 && mCnt > 0 && isValidAct then
+        let actDid = if actMeasTy = (int PrimType.Int) then 0 else measuredTypeDimId actMeasTy
+        let actFloatTy = if actDid >= 0 then (int TypeRange.FloatDimBase) + actDid else (int PrimType.Float)
+        if mCnt = 1 && mStart < tok.Kind.Length && tokKind tok mStart = (int TokenKind.Typar) then
+            tcBindTyparTok mStart actFloatTy tpStart tpCnt inferred src tok sym
+        elif mCnt > 1 && st.Length >= 64 then
+            let powers = mcFactorPowers mStart mCnt src tok
+            let knownVec : int array = Array.zeroCreate SYM_DIM_STRIDE
+            let dimArr = sym.Aux.Dim
+            let mutable unkIdx = -1
+            let mutable unkExp = 0
+            let mutable tooMany = false
+            let mutable i = 0
+            while i < mCnt && not tooMany do
+                invariant (0 <= i && i <= mCnt)
+                decreases (mCnt - i)
+                let ti = mStart + i
+                let tk = tokKind tok ti
+                let e = if i < powers.Length then powers.[i] else 0
+                if e <> 0 then
+                    if tk = (int TokenKind.Typar) || (tk = (int TokenKind.Ident) && tokLen tok ti >= 2 && src.[tokStart tok ti] = 39) then
+                        let ns = tokStart tok ti
+                        let nl = tokLen tok ti
+                        let mutable matchJ = -1
+                        let mutable j = 0
+                        while j < tpCnt && j < inferred.Length && matchJ < 0 do
+                            invariant (0 <= j && j <= inferred.Length)
+                            decreases (inferred.Length - j)
+                            let tpo = tpStart + j
+                            if bytesEq src sym.Ext.TParam.Off.[tpo] sym.Ext.TParam.Len.[tpo] src ns nl then matchJ <- j
+                            j <- j + 1
+                        if matchJ >= 0 && matchJ < inferred.Length then
+                            let curB = inferred.[matchJ]
+                            if curB <> (int PrimType.Unknown) && (isFloatTy curB || isIntDimType curB) then
+                                let bDid = measuredTypeDimId curB
+                                if bDid > 0 && bDid * SYM_DIM_STRIDE + SYM_DIM_STRIDE <= dimArr.Length then
+                                    let bOff = bDid * SYM_DIM_STRIDE
+                                    let mutable d = 0
+                                    while d < SYM_DIM_STRIDE do
+                                        invariant (0 <= d && d <= SYM_DIM_STRIDE)
+                                        decreases (SYM_DIM_STRIDE - d)
+                                        knownVec.[d] <- ratExpAdd knownVec.[d] (ratExpMulPacked dimArr.[bOff + d] e) 1
+                                        d <- d + 1
+                            elif curB = (int PrimType.Unknown) then
+                                if unkIdx < 0 then
+                                    unkIdx <- matchJ
+                                    unkExp <- e
+                                elif unkIdx = matchJ then
+                                    unkExp <- unkExp + e
+                                else
+                                    tooMany <- true
+                    elif tk = (int TokenKind.Ident) && not (i + 1 < mCnt && tokKind tok (ti + 1) = (int TokenKind.Dot)) then
+                        let mi = findMeasure src sym st (tokStart tok ti) (tokLen tok ti)
+                        if mi >= 0 && mi * 4 + 2 < sym.Aux.Meas.Length then
+                            let mDim = sym.Aux.Meas.[mi * 4 + 2]
+                            if mDim > 0 && mDim * SYM_DIM_STRIDE + SYM_DIM_STRIDE <= dimArr.Length then
+                                let mOff = mDim * SYM_DIM_STRIDE
+                                let mutable d = 0
+                                while d < SYM_DIM_STRIDE do
+                                    invariant (0 <= d && d <= SYM_DIM_STRIDE)
+                                    decreases (SYM_DIM_STRIDE - d)
+                                    knownVec.[d] <- ratExpAdd knownVec.[d] (ratExpMulPacked dimArr.[mOff + d] e) 1
+                                    d <- d + 1
+                i <- i + 1
+            if not tooMany && unkIdx >= 0 && unkIdx < inferred.Length && unkExp <> 0 then
+                let solVec : int array = Array.zeroCreate SYM_DIM_STRIDE
+                let aOff = actDid * SYM_DIM_STRIDE
+                let hasAct = actDid > 0 && aOff + SYM_DIM_STRIDE <= dimArr.Length
+                let mutable d = 0
+                while d < SYM_DIM_STRIDE do
+                    invariant (0 <= d && d <= SYM_DIM_STRIDE)
+                    decreases (SYM_DIM_STRIDE - d)
+                    let av = if hasAct then dimArr.[aOff + d] else 0
+                    let diff = ratExpAdd av knownVec.[d] (-1)
+                    solVec.[d] <- ratExpMul diff 1 unkExp
+                    d <- d + 1
+                let solDid = internDimVec solVec sym st
+                inferred.[unkIdx] <- (int TypeRange.FloatDimBase) + solDid
+
+/// Unify a measure type-argument AST node (`'U` or compound span `'L / 'T`) against `actMeasTy`.
+let tcUnifyMeasureArgNode (argN: int) (actMeasTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    if argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.TyNamed) then
+        let isSpan = ast.F4.[argN].Idx = 1 && ast.F3.[argN].Idx > 0
+        let sStart = if isSpan then ast.F2.[argN].Idx else ast.F1.[argN].Idx
+        let sCnt = if isSpan then ast.F3.[argN].Idx else 1
+        tcUnifyMeasureSpan sStart sCnt actMeasTy tpStart tpCnt inferred src tok sym st
+
 /// Recursive type-pattern unifier (shared by Phase B generic ctor/record inference AND Phase C generic function monomorphization).
-/// Binds `'T, 'U, ...` in `SYM_TPARAM_BASE + (tpStart + j) * 2` into `inferred.[j]` from concrete `actTy`.
+/// Binds `'T, 'U, 'F, 'G, 'A, ...` in `sym.Ext.TParam` into `inferred.[j]` from concrete `actTy`.
 /// @spec-rule: rule.unification.makes-same@0119, rule.unification.one-for-every-place@0115
-let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : unit =
+let rec tcUnifyTypePatternSt (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 9)
     decreases (9 - depth)
     if tyNode >= 0 && actTy <> (int PrimType.Unknown) && not (isTyVarTy actTy) && depth <= 8 then
@@ -1245,18 +1533,11 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
             let nt = ast.F1.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
-            let varTok = if ast.F4.[o].Idx = 1 && aCnt = 1 && tokKind tok aStart = (int TokenKind.Typar) then aStart else nt
-            if tokLen tok varTok >= 2 && src.[tokStart tok varTok] = 39 then
-                let ns = tokStart tok varTok
-                let nl = tokLen tok varTok
-                let mutable j = 0
-                while j < tpCnt && j < inferred.Length do
-                    invariant (0 <= j && j <= inferred.Length)
-                    decreases (inferred.Length - j)
-                    let tpo = tpStart + j
-                    if bytesEq src sym.Ext.TParam.Off.[tpo] sym.Ext.TParam.Len.[tpo] src ns nl then
-                        if inferred.[j] = (int PrimType.Unknown) then inferred.[j] <- actTy
-                    j <- j + 1
+            if ast.F4.[o].Idx = 1 && aCnt > 0 then
+                if (tokEqLit src tok nt "float" && isFloatTy actTy) || (tokEqLit src tok nt "int" && (actTy = (int PrimType.Int) || isIntDimType actTy)) then
+                    tcUnifyMeasureSpan aStart aCnt actTy tpStart tpCnt inferred src tok sym st
+            elif tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
+                tcBindTyparTok nt actTy tpStart tpCnt inferred src tok sym
             elif ast.F5.[o] = 0 && csFindAbbrevForNamed tyNode src tok ast ex sym >= 0 then
                 // Abbreviation application in type pattern (both bare RHS `Num<'T> = 'T` AND constructed RHS `OptNum<'T> = Option<'T>`)
                 let abId = csFindAbbrevForNamed tyNode src tok ast ex sym
@@ -1269,71 +1550,119 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                     if bareRhs >= 0 && abTpCnt > 0 then
                         let rIdx = csFindTpIdx abTpStart abTpCnt src sym (tokStart tok bareRhs) (tokLen tok bareRhs)
                         if rIdx >= 0 && rIdx < aCnt then
-                            tcUnifyTypePattern ex.[aStart + rIdx] actTy tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                            tcUnifyTypePatternSt ex.[aStart + rIdx] actTy tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
                     elif abTpCnt = 0 then
                         let savedScU0 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csAbbrevLexScope sym.Cs.Abbrev.Owner.[abId]
-                        tcUnifyTypePattern rhsN actTy tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                        tcUnifyTypePatternSt rhsN actTy tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU0
                     elif abTpCnt > 0 && abTpCnt <= CS_MAX_TP then
                         let abInf : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
                         let savedScU1 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csAbbrevLexScope sym.Cs.Abbrev.Owner.[abId]
-                        tcUnifyTypePattern rhsN actTy abTpStart abTpCnt abInf src tok ast ex sym (depth + 1)
+                        tcUnifyTypePatternSt rhsN actTy abTpStart abTpCnt abInf src tok ast ex sym st (depth + 1)
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU1
                         let mutable ai = 0
                         while ai < abTpCnt && ai < aCnt do
                             invariant (0 <= ai && ai <= CS_MAX_TP)
                             decreases (CS_MAX_TP - ai)
                             if abInf.[ai] <> (int PrimType.Unknown) then
-                                tcUnifyTypePattern ex.[aStart + ai] abInf.[ai] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                                tcUnifyTypePatternSt ex.[aStart + ai] abInf.[ai] tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
                             ai <- ai + 1
             elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 && actTy >= (int TypeRange.OptBase) && actTy < (int TypeRange.ResBase) then
-                tcUnifyTypePattern ex.[aStart] sym.Aux.Opt.[actTy - (int TypeRange.OptBase)] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] sym.Aux.Opt.[actTy - (int TypeRange.OptBase)] tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "ref" && aCnt >= 1 && isRefRecTy sym actTy then
-                tcUnifyTypePattern ex.[aStart] (refRecElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (refRecElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif (tokEqLit src tok nt "Result" || tokEqLit src tok nt "result") && aCnt >= 2 && actTy >= (int TypeRange.ResBase) && actTy < (int TypeRange.FnBase) then
                 let ro = actTy - (int TypeRange.ResBase)
-                tcUnifyTypePattern ex.[aStart] sym.Core.Res.OkTy.[ro] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
-                tcUnifyTypePattern ex.[aStart + 1] sym.Core.Res.ErrTy.[ro] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] sym.Core.Res.OkTy.[ro] tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart + 1] sym.Core.Res.ErrTy.[ro] tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "Vector" && aCnt = 2 && gfGeoKind sym actTy = GF_KIND_VEC then
-                // RFC 0012: `'F` binds the vector itself as its frame witness (only its frame tag is read), `'U` the component measure.
                 let fa = ex.[aStart]
                 let ft = if fa >= 0 && (int ast.Kind.[fa]) = (int NodeKind.TyNamed) then ast.F1.[fa].Idx else -1
-                if ft >= 0 && tokKind tok ft = (int TokenKind.Typar) && gfTagA sym actTy > 0 then
-                    let ns = tokStart tok ft
-                    let nl = tokLen tok ft
-                    let mutable j = 0
-                    while j < tpCnt && j < inferred.Length do
-                        let tpo = tpStart + j
-                        if bytesEq src sym.Ext.TParam.Off.[tpo] sym.Ext.TParam.Len.[tpo] src ns nl && inferred.[j] = (int PrimType.Unknown) then
-                            inferred.[j] <- actTy
-                        j <- j + 1
-                tcUnifyTypePattern ex.[aStart + 1] (gfCompTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                if ft >= 0 && gfTagA sym actTy > 0 then
+                    tcBindTyparTok ft (makeSortTag SORT_TAG_FRAME (gfTagA sym actTy)) tpStart tpCnt inferred src tok sym
+                tcUnifyMeasureArgNode ex.[aStart + 1] (gfCompTy sym actTy) tpStart tpCnt inferred src tok ast sym st
+            elif tokEqLit src tok nt "Transform" && aCnt = 2 && gfGeoKind sym actTy = GF_KIND_XFORM then
+                let fa0 = ex.[aStart]
+                let ft0 = if fa0 >= 0 && (int ast.Kind.[fa0]) = (int NodeKind.TyNamed) then ast.F1.[fa0].Idx else -1
+                if ft0 >= 0 && gfTagA sym actTy > 0 then
+                    tcBindTyparTok ft0 (makeSortTag SORT_TAG_FRAME (gfTagA sym actTy)) tpStart tpCnt inferred src tok sym
+                let fa1 = ex.[aStart + 1]
+                let ft1 = if fa1 >= 0 && (int ast.Kind.[fa1]) = (int NodeKind.TyNamed) then ast.F1.[fa1].Idx else -1
+                if ft1 >= 0 && gfTagB sym actTy > 0 then
+                    tcBindTyparTok ft1 (makeSortTag SORT_TAG_FRAME (gfTagB sym actTy)) tpStart tpCnt inferred src tok sym
+            elif tokEqLit src tok nt "Multivector" && aCnt = 2 && gfGeoKind sym actTy = GF_KIND_MV then
+                let aa0 = ex.[aStart]
+                let at0 = if aa0 >= 0 && (int ast.Kind.[aa0]) = (int NodeKind.TyNamed) then ast.F1.[aa0].Idx else -1
+                if at0 >= 0 && gfTagA sym actTy > 0 then
+                    tcBindTyparTok at0 (makeSortTag SORT_TAG_ALGEBRA (gfTagA sym actTy)) tpStart tpCnt inferred src tok sym
+                let ma1 = ex.[aStart + 1]
+                let mt1 = if ma1 >= 0 && (int ast.Kind.[ma1]) = (int NodeKind.TyNamed) && ast.F4.[ma1].Idx = 0 then ast.F1.[ma1].Idx else -1
+                if mt1 >= 0 && gfTagB sym actTy > 0 then
+                    tcBindTyparTok mt1 (makeSortTag SORT_TAG_EFFDIM (gfTagB sym actTy)) tpStart tpCnt inferred src tok sym
+            elif sbTensorClsOfName nt aCnt src tok >= 0 && sbIsPackedTy sym actTy then
+                let fa0 = ex.[aStart]
+                let ft0 = if fa0 >= 0 && (int ast.Kind.[fa0]) = (int NodeKind.TyNamed) then ast.F1.[fa0].Idx else -1
+                let rTagS = sbRowTagOf sym actTy
+                if ft0 >= 0 && rTagS > 0 && rTagS < SORT_TAG_STRIDE then
+                    tcBindTyparTok ft0 (makeSortTag SORT_TAG_FRAME rTagS) tpStart tpCnt inferred src tok sym
+                if aCnt = 2 then
+                    let fa1 = ex.[aStart + 1]
+                    let ft1 = if fa1 >= 0 && (int ast.Kind.[fa1]) = (int NodeKind.TyNamed) then ast.F1.[fa1].Idx else -1
+                    let cTagS = sbColTagOf sym actTy
+                    if ft1 >= 0 && cTagS > 0 && cTagS < SORT_TAG_STRIDE then
+                        tcBindTyparTok ft1 (makeSortTag SORT_TAG_FRAME cTagS) tpStart tpCnt inferred src tok sym
+            elif naTyConOf nt aCnt aStart src tok ast ex = 1 && naIsSignalTy sym actTy then
+                let ax0 = ex.[aStart]
+                let at0 = if ax0 >= 0 && (int ast.Kind.[ax0]) = (int NodeKind.TyNamed) then ast.F1.[ax0].Idx else -1
+                let sigAx = naSigAxis sym actTy
+                if at0 >= 0 && sigAx > 0 && sigAx < SORT_TAG_STRIDE then
+                    tcBindTyparTok at0 (makeSortTag SORT_TAG_AXIS sigAx) tpStart tpCnt inferred src tok sym
+                tcUnifyMeasureArgNode ex.[aStart + 1] (naSigStepTy sym actTy) tpStart tpCnt inferred src tok ast sym st
+                tcUnifyMeasureArgNode ex.[aStart + 2] (naSigValTy sym actTy) tpStart tpCnt inferred src tok ast sym st
+            elif naTyConOf nt aCnt aStart src tok ast ex = 2 && naIsTensorTy sym actTy then
+                tcUnifyTypePatternSt ex.[aStart] (naElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
+                let ln = ex.[aStart + 1]
+                if ln >= 0 && (int ast.Kind.[ln]) = (int NodeKind.TyAxisList) then
+                    let actRoles : int array = Array.zeroCreate NA_MAX_RANK
+                    let actAxes : int array = Array.zeroCreate NA_MAX_RANK
+                    let actRank = naLoadSlots sym actTy ex actRoles actAxes
+                    let sStart = ast.F1.[ln].Idx
+                    let sCnt = ast.F2.[ln].Idx
+                    let mutable si = 0
+                    while si < sCnt && si < actRank && si < NA_MAX_RANK do
+                        invariant (0 <= si && si <= NA_MAX_RANK)
+                        decreases (NA_MAX_RANK - si)
+                        let sl = ex.[sStart + si]
+                        let axS = actAxes.[si]
+                        if sl >= 0 && ast.F4.[sl].Idx = 0 && ast.F2.[sl].Idx = 1 && axS > 0 && axS < SORT_TAG_STRIDE then
+                            tcBindTyparTok ast.F1.[sl].Idx (makeSortTag SORT_TAG_AXIS axS) tpStart tpCnt inferred src tok sym
+                        si <- si + 1
             elif tokEqLit src tok nt "inref" && aCnt = 1 && (isInRefTy actTy || isByRefTy actTy) then
-                tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "outref" && aCnt = 1 && (isOutRefTy actTy || isByRefTy actTy) then
-                tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "byref" && aCnt = 1 && (isByRefTy actTy) then
-                tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "WriteOnlyView" && aCnt = 1 && (isWoViewTy actTy || isViewTy actTy || isAnyArrTy actTy) then
-                tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "ReadOnlyJsRef" && aCnt = 1 && (isRoJsRefTy actTy || classifyType actTy = TypeKind.JsRef) then
-                tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "JsRef" && aCnt >= 1 && actTy >= (int TypeRange.JsRefBase) && actTy <= (int TypeRangeMax.JsRefMax) then
-                tcUnifyTypePattern ex.[aStart] sym.Aux.JsRef.[actTy - (int TypeRange.JsRefBase)] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] sym.Aux.JsRef.[actTy - (int TypeRange.JsRefBase)] tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "CHandle" && aCnt = 1 && isCHandleTy actTy then
-                tcUnifyTypePattern ex.[aStart] (chandleInnerTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (chandleInnerTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "FnPtr" && aCnt = 1 && isFnPtrTy actTy then
-                tcUnifyTypePattern ex.[aStart] (fnptrInnerTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (fnptrInnerTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "array" && aCnt >= 1 && isAnyArrTy actTy then
-                tcUnifyTypePattern ex.[aStart] (arrElemTy actTy sym) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (arrElemTy actTy sym) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "View" && aCnt >= 1 && isViewTy actTy then
-                tcUnifyTypePattern ex.[aStart] (contiguousElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (contiguousElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "ReadOnlyView" && aCnt >= 1 && (isRoViewTy actTy || isViewTy actTy || isAnyArrTy actTy) then
-                tcUnifyTypePattern ex.[aStart] (contiguousElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (contiguousElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif (tokEqLit src tok nt "list" || tokEqLit src tok nt "List") && aCnt >= 1 && isBuiltinListTy actTy then
-                tcUnifyTypePattern ex.[aStart] (builtinListElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] (builtinListElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif aCnt >= 1 && actTy >= (int TypeRange.RecBase) && actTy < (int TypeRange.TupBase) then
                 let cOwnerTagU = ast.Aux.[o]
                 let qTokU1 = ast.Ty.[o].Idx
@@ -1413,20 +1742,20 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                                 if mac <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mo ai
                                 elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Length then sym.Aux.CsMonoArg.[extraOff + ai]
                                 else (int PrimType.Unknown)
-                            tcUnifyTypePattern ex.[aStart + ai] aTy tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                            tcUnifyTypePatternSt ex.[aStart + ai] aTy tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
                             ai <- ai + 1
         | NodeKind.TyArr ->
             if isAnyArrTy actTy then
-                tcUnifyTypePattern ast.F1.[o].Idx (arrElemTy actTy sym) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ast.F1.[o].Idx (arrElemTy actTy sym) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
         | NodeKind.TyOpt ->
             if actTy >= (int TypeRange.OptBase) && actTy < (int TypeRange.ResBase) then
-                tcUnifyTypePattern ast.F1.[o].Idx sym.Aux.Opt.[actTy - (int TypeRange.OptBase)] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ast.F1.[o].Idx sym.Aux.Opt.[actTy - (int TypeRange.OptBase)] tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
         | NodeKind.TyWild ->
             let jW = ast.F2.[o].Idx
             if jW >= 0 && jW < tpCnt && jW < inferred.Length then
                 if inferred.[jW] = (int PrimType.Unknown) then inferred.[jW] <- actTy
         | NodeKind.TyNamedFld ->
-            tcUnifyTypePattern ast.F2.[o].Idx actTy tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            tcUnifyTypePatternSt ast.F2.[o].Idx actTy tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
         | NodeKind.TyAnonRec ->
             if actTy >= (int TypeRange.RecBase) && actTy < (int TypeRange.DuBase) then
                 let riA = actTy - (int TypeRange.RecBase)
@@ -1440,7 +1769,7 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                         let fTok = ast.F1.[fn].Idx
                         let fIdx = findRecField src sym riA (tokStart tok fTok) (tokLen tok fTok)
                         if fIdx >= 0 then
-                            tcUnifyTypePattern ast.F2.[fn].Idx sym.Core.RecFld.Ty.[rfStart + fIdx] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                            tcUnifyTypePatternSt ast.F2.[fn].Idx sym.Core.RecFld.Ty.[rfStart + fIdx] tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
                         i <- i + 1
         | NodeKind.TyTup ->
             if actTy >= (int TypeRange.TupBase) && actTy < (int TypeRange.OptBase) then
@@ -1455,7 +1784,7 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                     while i < cnt && i < ar do
                         invariant (0 <= i)
                         decreases (cnt - i)
-                        tcUnifyTypePattern ex.[eStart + i] (phgTupElemTy sym toff i) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                        tcUnifyTypePatternSt ex.[eStart + i] (phgTupElemTy sym toff i) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
                         i <- i + 1
         | NodeKind.TyFn ->
             if actTy >= (int TypeRange.FnBase) && actTy < (int TypeRange.TvarBase) then
@@ -1470,17 +1799,21 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                 while i < limC do
                     invariant (0 <= i && i <= limC)
                     decreases (limC - i)
-                    tcUnifyTypePattern ex.[pStart + i] (phgFnParamTy sym so i) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                    tcUnifyTypePatternSt ex.[pStart + i] (phgFnParamTy sym so i) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
                     i <- i + 1
-                tcUnifyTypePattern rNode sym.Core.FnSig.RetTy.[so] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt rNode sym.Core.FnSig.RetTy.[so] tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
         | NodeKind.TyRfn ->
             if actTy >= (int TypeRange.FnBase) && actTy < (int TypeRange.TvarBase) then
-                tcUnifyTypePattern ast.F1.[o].Idx actTy tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePatternSt ast.F1.[o].Idx actTy tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
         | _ -> ()
 
-/// Unify a generic call argument expression `argN` of type `actTy` against parameter pattern `tyNode`.
-/// For bare `Ok x` / `Error e` constructors whose sibling `Result` slot defaulted to `int`, unify only the known payload slot so the unconstrained sibling stays free for return-first/lambda inference.
-let tcUnifyCallArgPattern (argN: int) (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
+let tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : unit =
+    require (0 <= depth && depth <= 9)
+    let noSt : int array = Array.zeroCreate 0
+    tcUnifyTypePatternSt tyNode actTy tpStart tpCnt inferred src tok ast ex sym noSt depth
+
+/// Unify a generic call argument expression `argN` of type `actTy` against parameter pattern `tyNode` (with `st` for compound measure solving).
+let tcUnifyCallArgPatternSt (argN: int) (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let isPartialOk = argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Call) && ast.F4.[argN].Idx = (int CallKind.CtorOk)
     let isPartialErr = argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Call) && ast.F4.[argN].Idx = (int CallKind.CtorErr)
     if (isPartialOk || isPartialErr) && tyNode >= 0 && (int ast.Kind.[tyNode]) = (int NodeKind.TyNamed) && ast.F3.[tyNode].Idx >= 2 &&
@@ -1489,11 +1822,16 @@ let tcUnifyCallArgPattern (argN: int) (tyNode: int) (actTy: int) (tpStart: int) 
         let aStart = ast.F2.[tyNode].Idx
         let ro = actTy - (int TypeRange.ResBase)
         if isPartialOk then
-            tcUnifyTypePattern ex.[aStart] sym.Core.Res.OkTy.[ro] tpStart tpCnt inferred src tok ast ex sym 1
+            tcUnifyTypePatternSt ex.[aStart] sym.Core.Res.OkTy.[ro] tpStart tpCnt inferred src tok ast ex sym st 1
         else
-            tcUnifyTypePattern ex.[aStart + 1] sym.Core.Res.ErrTy.[ro] tpStart tpCnt inferred src tok ast ex sym 1
+            tcUnifyTypePatternSt ex.[aStart + 1] sym.Core.Res.ErrTy.[ro] tpStart tpCnt inferred src tok ast ex sym st 1
     else
-        tcUnifyTypePattern tyNode actTy tpStart tpCnt inferred src tok ast ex sym 0
+        tcUnifyTypePatternSt tyNode actTy tpStart tpCnt inferred src tok ast ex sym st 0
+
+/// Unify a generic call argument expression `argN` of type `actTy` against parameter pattern `tyNode`.
+let tcUnifyCallArgPattern (argN: int) (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
+    let noSt : int array = Array.zeroCreate 0
+    tcUnifyCallArgPatternSt argN tyNode actTy tpStart tpCnt inferred src tok ast ex sym noSt
 
 /// Refine a bare `Ok x` / `Error e` argument node from its default `Result<ok, int>` / `Result<int, err>` type
 /// to contextual `expArgTy = Result<eOk, eErr>` when the known payload slot is compatible.

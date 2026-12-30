@@ -247,13 +247,22 @@ let gfTyQual (tn: int) (ast: AstSoA) : int =
 /// @spec-rule: rule.basis-frame.sort-mismatch@0174
 /// @spec-diag: CLEF3038@0174
 let gfResolveFrameArg (fa: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    if fa < 0 || (int ast.Kind.[fa]) <> (int NodeKind.TyNamed) then 0
+    if fa < 0 then 0
+    elif (int ast.Kind.[fa]) <> (int NodeKind.TyNamed) then
+        let tBad = tcAstTok ast fa 0
+        reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected a `frame`" (if tBad >= 0 then tokStart tok tBad else 0) (if tBad >= 0 then tokLen tok tBad else 1) (int DiagKind.BasisSortMismatch) sym st
+        -1
     else
         let nt = ast.F1.[fa].Idx
         if nt < 0 then 0
         elif tokKind tok nt = (int TokenKind.Typar) then
             let sub = lookupTypeSub src sym (tokStart tok nt) (tokLen tok nt)
-            if gfGeoKind sym sub = GF_KIND_VEC then gfTagA sym sub else 0
+            if isSortTagKind sub SORT_TAG_FRAME then sortTagVal sub
+            elif gfGeoKind sym sub = GF_KIND_VEC then gfTagA sym sub
+            elif sub <> (int PrimType.Unknown) then
+                reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected a `frame` type parameter" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BasisSortMismatch) sym st
+                -1
+            else 0
         else
             let fd = gfLookupDecl (int NodeKind.DeclFrame) nt (gfTyQual fa ast) src tok ast ex st
             if fd >= 0 then fd + 1
@@ -261,12 +270,23 @@ let gfResolveFrameArg (fa: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected a `frame`" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BasisSortMismatch) sym st
                 -1
 
-/// Algebra tag (`node + 1`) named by type argument `aa`; `0` for a type variable, `-1` after CCS8546.
+/// Algebra tag (`node + 1`) named by type argument `aa`; `0` for an unbound type variable, `-1` after CCS8546.
 let gfResolveAlgArg (aa: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    if aa < 0 || (int ast.Kind.[aa]) <> (int NodeKind.TyNamed) then 0
+    if aa < 0 then 0
+    elif (int ast.Kind.[aa]) <> (int NodeKind.TyNamed) then
+        let tBad = tcAstTok ast aa 0
+        reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected an `algebra`" (if tBad >= 0 then tokStart tok tBad else 0) (if tBad >= 0 then tokLen tok tBad else 1) (int DiagKind.BasisSortMismatch) sym st
+        -1
     else
         let nt = ast.F1.[aa].Idx
-        if nt < 0 || tokKind tok nt = (int TokenKind.Typar) then 0
+        if nt < 0 then 0
+        elif tokKind tok nt = (int TokenKind.Typar) then
+            let sub = lookupTypeSub src sym (tokStart tok nt) (tokLen tok nt)
+            if isSortTagKind sub SORT_TAG_ALGEBRA then sortTagVal sub
+            elif sub <> (int PrimType.Unknown) then
+                reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected an `algebra` type parameter" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BasisSortMismatch) sym st
+                -1
+            else 0
         else
             let ad = gfLookupDecl (int NodeKind.DeclAlgebra) nt (gfTyQual aa ast) src tok ast ex st
             if ad >= 0 then ad + 1
@@ -277,7 +297,11 @@ let gfResolveAlgArg (aa: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
 /// Float type carried by the measure type argument `ma` (`float<'U>` polymorphic for an unbound measure variable).
 let gfResolveMeasArg (ma: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     let polyF = (int TypeRange.TvarBase) + 250
-    if ma < 0 || (int ast.Kind.[ma]) <> (int NodeKind.TyNamed) then (int PrimType.Float)
+    if ma < 0 then (int PrimType.Float)
+    elif (int ast.Kind.[ma]) <> (int NodeKind.TyNamed) then
+        let tBad = tcAstTok ast ma 0
+        reportOblDiagAt "CCS8045 [MeasureSortMismatch]: a type is used where a measure is expected" (if tBad >= 0 then tokStart tok tBad else 0) (if tBad >= 0 then tokLen tok tBad else 1) (int DiagKind.MeasureSortMismatch) sym st
+        (int PrimType.Float)
     else
         let nt = ast.F1.[ma].Idx
         let isSpan = ast.F4.[ma].Idx = 1 && ast.F3.[ma].Idx > 0
@@ -286,7 +310,13 @@ let gfResolveMeasArg (ma: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
         if sStart < 0 then (int PrimType.Float)
         elif sCnt = 1 && tokKind tok sStart = (int TokenKind.Typar) then
             let sub = lookupTypeSub src sym (tokStart tok sStart) (tokLen tok sStart)
-            if isFloatTy sub then sub else polyF
+            if isFloatTy sub then sub
+            elif isIntDimType sub then (int TypeRange.FloatDimBase) + (sub - (int TypeRange.IntDimBase))
+            elif isSortTagKind sub SORT_TAG_EFFDIM then sub
+            elif sub <> (int PrimType.Unknown) then
+                reportOblDiagAt "CCS8045 [MeasureSortMismatch]: expected a `measure` type parameter" (tokStart tok sStart) (tokLen tok sStart) (int DiagKind.MeasureSortMismatch) sym st
+                (int PrimType.Float)
+            else polyF
         else
             let did = evalMeasureSpan sStart sCnt src tok sym st
             if did = -2 then polyF
@@ -302,7 +332,27 @@ let gfDimIdOfFloat (g: MeasureGraphStore) (fTy: int) (sym: SymStore) (st: int ar
         let u : int array = Array.zeroCreate MS_VEC_STRIDE
         mbLoadMeasVec mId sym u
         let d : int array = Array.zeroCreate MS_VEC_STRIDE
-        if mgEvalDimOfMeasVec g u 0 d 0 then internDimVec d sym st else -1
+        if mgEvalDimOfMeasVec g u 0 d 0 then internDimVec d sym st
+        else
+            let witLo = SYM_DIM_STRIDE - 16
+            let genCnt = g.Meta.[MG_META_GEN_CNT]
+            let mutable hasWit = false
+            let mutable okW = true
+            mgVecClear d 0
+            let mutable k = 0
+            while k < MS_VEC_STRIDE && okW do
+                invariant (0 <= k && k <= MS_VEC_STRIDE)
+                decreases (MS_VEC_STRIDE - k)
+                let e = u.[k]
+                if e <> 0 then
+                    if k >= witLo then
+                        hasWit <- true
+                        d.[k] <- e
+                    elif k < genCnt && e >= 0 - MS_EXP_LIM && e <= MS_EXP_LIM then
+                        if not (mgVecAxpy e g.GenDimVec (k * MS_VEC_STRIDE) d 0) then okW <- false
+                    else okW <- false
+                k <- k + 1
+            if okW && hasWit then internDimVec d sym st else -1
 
 /// Resolves `Vector<F, U>`, `Transform<A -> B>` and `Multivector<A, P>`; `Unknown` for any other named type.
 let gfResolveGeoTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
@@ -313,17 +363,25 @@ let gfResolveGeoTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     elif tokEqLit src tok nt "Vector" then
         let fr = gfResolveFrameArg ex.[aStart] src tok ast ex sym st
         let comp = gfResolveMeasArg ex.[aStart + 1] src tok ast sym st
-        gfVecTy (if fr > 0 then fr else 0) comp nt src tok sym st
+        if fr < 0 then (int PrimType.Unknown)
+        else gfVecTy (if fr > 0 then fr else 0) comp nt src tok sym st
     elif tokEqLit src tok nt "Transform" then
         let a = gfResolveFrameArg ex.[aStart] src tok ast ex sym st
         let b = gfResolveFrameArg ex.[aStart + 1] src tok ast ex sym st
-        gfXformTy (if a > 0 then a else 0) (if b > 0 then b else 0) nt src tok sym st
+        if a < 0 || b < 0 then (int PrimType.Unknown)
+        else gfXformTy (if a > 0 then a else 0) (if b > 0 then b else 0) nt src tok sym st
     elif tokEqLit src tok nt "Multivector" then
         let a = gfResolveAlgArg ex.[aStart] src tok ast ex sym st
         let pTy = gfResolveMeasArg ex.[aStart + 1] src tok ast sym st
-        let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
-        let eff = gfDimIdOfFloat g pTy sym st
-        gfMvTy (if a > 0 then a else 0) (if eff >= 0 then eff + 1 else 0) nt src tok sym st
+        if a < 0 then (int PrimType.Unknown)
+        else
+            let effTag =
+                if isSortTagKind pTy SORT_TAG_EFFDIM then sortTagVal pTy
+                else
+                    let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+                    let eff = gfDimIdOfFloat g pTy sym st
+                    if eff >= 0 then eff + 1 else 0
+            gfMvTy (if a > 0 then a else 0) effTag nt src tok sym st
     else (int PrimType.Unknown)
 
 // ---- Declaration replay into the GeometricFrameStore ---------------------

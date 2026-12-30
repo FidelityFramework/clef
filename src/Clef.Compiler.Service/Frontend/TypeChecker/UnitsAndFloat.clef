@@ -400,7 +400,10 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
             let binding = lookupTypeSub src sym (tokStart tok ti) (tokLen tok ti)
             let dim = if isFloatTy binding then binding - (int TypeRange.FloatDimBase) elif isIntDimType binding then binding - (int TypeRange.IntDimBase) else -1
             let dimArr = sym.Aux.Dim
-            if dim < 0 || dim * SYM_DIM_STRIDE + SYM_DIM_STRIDE > dimArr.Length then info.[MSP_FLAGS] <- info.[MSP_FLAGS] ||| MSP_FLAG_VAR
+            if binding <> (int PrimType.Unknown) && dim < 0 then
+                markBad MSP_FLAG_DIMNAME ti
+            elif dim < 0 || dim * SYM_DIM_STRIDE + SYM_DIM_STRIDE > dimArr.Length then
+                info.[MSP_FLAGS] <- info.[MSP_FLAGS] ||| MSP_FLAG_VAR
             elif dim > 0 then
                 let off = dim * SYM_DIM_STRIDE
                 let mutable j = 0
@@ -441,13 +444,16 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
                             j <- j + 1
                 elif findDimensionName src sym st ns nl >= 0 then markBad MSP_FLAG_DIMNAME ti
                 else markBad MSP_FLAG_UNKNOWN ti
+        elif tk = (int TokenKind.Star) || tk = (int TokenKind.Caret) || tk = (int TokenKind.Dot) then
+            i <- i + 1
         else
+            markBad MSP_FLAG_DIMNAME ti
             i <- i + 1
 
 /// Evaluate a raw measure token slice `[mStart .. mStart + mCnt)` into a canonical `dimId` (`0` = dimensionless, `-2` = measure variable `'u`).
 /// A dimension used where a measure is expected is a sort mismatch (`CCS8045`); a zero-denominator fraction exponent raises `CLEF3051`.
 /// @spec-rule: rule.argument.sort-matches@0026, rule.argument.read-by-parameter@0026, rule.measure.exponent-denominator@0125
-/// @spec-diag: CLEF3001@0132, CLEF3051@0125
+/// @spec-diag: CLEF3001@0132, CLEF3051@0125, CLEF3053@0127
 let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
     let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
     let info : int array = Array.zeroCreate MSP_LEN
@@ -456,11 +462,23 @@ let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (
     if (flags &&& MSP_FLAG_ZERO_DEN) <> 0 then
         reportOblDiagAt "CLEF3051 [MeasureExponentZeroDenominator]: measure exponent fraction cannot have denominator zero" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.MeasureExponentZeroDenominator) sym st
     if (flags &&& MSP_FLAG_DIMNAME) <> 0 then
-        reportOblDiagAt "CCS8045 [MeasureSortMismatch]: a dimension is used where a measure is expected" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.MeasureSortMismatch) sym st
+        reportOblDiagAt "CCS8045 [MeasureSortMismatch]: a dimension or non-measure is used where a measure is expected" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.MeasureSortMismatch) sym st
+    elif (flags &&& MSP_FLAG_UNKNOWN) <> 0 then
+        reportOblDiagAt "CLEF3053 [MeasureNotInScope]: no measure definition is in scope for this name" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.MeasureNotInScope) sym st
     if info.[MSP_NUM] <> 1 || info.[MSP_DEN] <> 1 then
         reportOblDiagAt "CCS8040 [UnitMismatch]: numeric factor is not a measure name (use parentheses for fractional exponents, e.g. m^(1/2))" (if info.[MSP_BAD_OFF] >= 0 then info.[MSP_BAD_OFF] else tokStart tok mStart) (if info.[MSP_BAD_LEN] > 0 then info.[MSP_BAD_LEN] else 1) (int DiagKind.UnitMismatch) sym st
     if (flags &&& MSP_FLAG_VAR) <> 0 then -2
     else internDimVec vec sym st
+
+/// Allocate a distinct witness measure `float<'W_slot>` in the high witness slots `[SYM_DIM_STRIDE - 16 .. SYM_DIM_STRIDE - 1]`
+/// for definition-site algebraic checking of `<measure 'U>` generic parameters.
+let tcWitnessMeasureTy (slotIdx: int) (sym: SymStore) (st: int array) : int =
+    let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+    let s = if slotIdx >= 0 then slotIdx % 16 else 0
+    let idx = SYM_DIM_STRIDE - 1 - s
+    if idx >= 0 && idx < SYM_DIM_STRIDE then vec.[idx] <- 1
+    let did = internDimVec vec sym st
+    (int TypeRange.FloatDimBase) + did
 
 /// @spec-rule: rule.numeric.kind-mismatch@0024, rule.numeric.same-type@0024
 let sameNumericCarrier (a: int) (b: int) : bool =

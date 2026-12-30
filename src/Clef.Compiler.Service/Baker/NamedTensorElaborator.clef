@@ -299,7 +299,11 @@ let naResolveSignalTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstS
         (int PrimType.Unknown)
     else
         let at = ast.F1.[a0].Idx
-        let tag = naAxisTagOf at (gfTyQual a0 ast) src tok ast ex st
+        let tag =
+            if tokKind tok at = (int TokenKind.Typar) then
+                let sub = lookupTypeSub src sym (tokStart tok at) (tokLen tok at)
+                if isSortTagKind sub SORT_TAG_AXIS then sortTagVal sub else 0
+            else naAxisTagOf at (gfTyQual a0 ast) src tok ast ex st
         if tag <= 0 then
             naDiagTok "CCS8560 [AxisMismatch]: expected an `axis` declaration" at (int DiagKind.AxisMismatch) tok sym st
             (int PrimType.Unknown)
@@ -337,7 +341,11 @@ let naResolveAxisList (ln: int) (roles: int array) (axes: int array) (tailOut: i
         else
             let nt = if tc > 0 then first + tc - 1 else first
             let qual = if tc >= 3 then first + tc - 3 else -1
-            let tag = naAxisTagOf nt qual src tok ast ex st
+            let tag =
+                if tc = 1 && tokKind tok first = (int TokenKind.Typar) then
+                    let sub = lookupTypeSub src sym (tokStart tok first) (tokLen tok first)
+                    if isSortTagKind sub SORT_TAG_AXIS then sortTagVal sub else 0
+                else naAxisTagOf nt qual src tok ast ex st
             if tag <= 0 then
                 naDiagTok "CCS8560 [AxisMismatch]: unknown `axis` in a tensor shape" nt (int DiagKind.AxisMismatch) tok sym st
                 bad <- true
@@ -1130,7 +1138,7 @@ let naCheckUnapplied (fTok: int) (tok: TokenSoA) (sym: SymStore) (st: int array)
 let naIsScalarTy (ty: int) : bool = isFloatTy ty || ty = (int PrimType.Unknown)
 
 /// Type of `lhs op rhs` where at least one operand is a signal or named tensor.
-let naCheckBinop (op: int) (lt: int) (rt: int) (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+let naCheckBinop (o: int) (op: int) (lt: int) (rt: int) (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let lT = naIsTensorTy sym lt
     let rT = naIsTensorTy sym rt
     let isElem = op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star)
@@ -1147,12 +1155,32 @@ let naCheckBinop (op: int) (lt: int) (rt: int) (lhsN: int) (rhsN: int) (src: int
             gfDiagAtNode "CCS8040 [UnitMismatch]: element-wise operands carry different element measures" lhsN (int DiagKind.UnitMismatch) tok ast sym st
             (int PrimType.Unknown)
         elif not (naCheckPlanExtents plan lhsN rhsN (naRank sym lt ex) (naRank sym rt ex) headTok src tok ast ex sym st) then (int PrimType.Unknown)
-        elif op = (int TokenKind.Star) && naElemTy sym lt <> naElemTy sym rt then
-            naTensorTy (naRank sym lt ex) oR oA (naTail sym lt ex) (combineNumericDim (naElemTy sym lt) (naElemTy sym rt) 1 sym st) headTok src tok ex sym st
-        else lt
+        else
+            let rL = naRank sym lt ex
+            let eaC : int array = Array.zeroCreate NA_MAX_RANK
+            let _ = naExtentsOf lhsN eaC src tok ast ex sym st (gfAstBound ast st) 0
+            let mutable allPosC = rL >= 1 && rL <= NA_MAX_RANK
+            let mutable dC = 0
+            while dC < rL && dC < NA_MAX_RANK do
+                if eaC.[dC] <= 0 then allPosC <- false
+                dC <- dC + 1
+            if allPosC && o >= 0 && o < ast.Aux.Length then ast.Aux.[o] <- 1
+            if op = (int TokenKind.Star) && naElemTy sym lt <> naElemTy sym rt then
+                naTensorTy rL oR oA (naTail sym lt ex) (combineNumericDim (naElemTy sym lt) (naElemTy sym rt) 1 sym st) headTok src tok ex sym st
+            else lt
     elif (lT && not rT && naIsScalarTy rt && (op = (int TokenKind.Star) || op = (int TokenKind.Slash))) || (rT && not lT && naIsScalarTy lt && op = (int TokenKind.Star)) then
         let tTy = if lT then lt else rt
+        let tN = if lT then lhsN else rhsN
         let sTy = if lT then rt else lt
+        let rT0 = naRank sym tTy ex
+        let eaS : int array = Array.zeroCreate NA_MAX_RANK
+        let _ = naExtentsOf tN eaS src tok ast ex sym st (gfAstBound ast st) 0
+        let mutable allPosS = rT0 >= 1 && rT0 <= NA_MAX_RANK
+        let mutable dS = 0
+        while dS < rT0 && dS < NA_MAX_RANK do
+            if eaS.[dS] <= 0 then allPosS <- false
+            dS <- dS + 1
+        if allPosS && o >= 0 && o < ast.Aux.Length then ast.Aux.[o] <- 1
         let e = naElemTy sym tTy
         let e2 = if isFloatTy sTy then combineNumericDim e sTy (if op = (int TokenKind.Slash) then -1 else 1) sym st else e
         if e2 = e then tTy
@@ -1307,6 +1335,24 @@ let naTbFromCall (pStart: int) (pCnt: int) (argStart: int) (argCnt: int) (tb: in
         i <- i + 1
     rc
 
+/// True iff tensor expression `argN` is statically known to have strictly positive extents along all axes
+/// (either directly via `naExtentsOf` or via a previously checked positive-extent binop / tail call).
+let naArgAllPos (argN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let v = naValNode argN ast sym st (gfAstBound ast st) 0
+    if v >= 0 && v < ast.Aux.Length && ast.Aux.[v] = 1 then true
+    else
+        let r = if v >= 0 then naRank sym ast.Ty.[v].Idx ex else 0
+        if r < 1 || r > NA_MAX_RANK then false
+        else
+            let ea : int array = Array.zeroCreate NA_MAX_RANK
+            let _ = naExtentsOf argN ea src tok ast ex sym st (gfAstBound ast st) 0
+            let mutable ok = true
+            let mutable d = 0
+            while d < r && d < NA_MAX_RANK do
+                if ea.[d] <= 0 then ok <- false
+                d <- d + 1
+            ok
+
 /// Call-site type of a call `o` to a function with parameters `ex.[pStart ..]` returning `retTy`: every row tail
 /// `..'Rest` bound by a tail-polymorphic parameter is substituted into the return type, so the call carries the
 /// exact concrete shape (`[Batch; ..'Rest]` applied to `[Batch; Height; Width]` returns `[Batch; Height; Width]`).
@@ -1325,6 +1371,17 @@ let naBindTailCall (o: int) (pStart: int) (pCnt: int) (argStart: int) (argCnt: i
             let r = naSubstTailTy retTy tb t src tok ex sym st
             if r = (int PrimType.Unknown) then
                 naDiagTok "CCS8561 [DuplicateBareAxis]: binding the row tail would repeat an axis or exceed 8 axes in the result" t (int DiagKind.DuplicateBareAxis) tok sym st
+            else
+                let mutable hasTArg = false
+                let mutable allPos = true
+                let mutable ai = 0
+                while ai < argCnt && ai < pCnt do
+                    let aN = ex.[argStart + ai]
+                    if aN >= 0 && naIsTensorTy sym ast.Ty.[aN].Idx then
+                        hasTArg <- true
+                        if not (naArgAllPos aN src tok ast ex sym st) then allPos <- false
+                    ai <- ai + 1
+                if hasTArg && allPos && o >= 0 && o < ast.Aux.Length then ast.Aux.[o] <- 1
             r
 
 // =========================================================================
@@ -1423,6 +1480,13 @@ let naMkIndex (arr: int) (i: int) (ty: int) (ast: AstSoA) (st: int array) : int 
     else
         let n = allocAst ast st (int NodeKind.Index) arr i 0 0 0
         ast.Ty.[n] <- nodeIndex (ty)
+        n
+
+let naMkArrLen (arr: int) (ast: AstSoA) (st: int array) : int =
+    if arr < 0 then -1
+    else
+        let n = allocAst ast st (int NodeKind.ArrLength) arr 0 0 0 0
+        ast.Ty.[n] <- nodeIndex ((int PrimType.Int))
         n
 
 let naMkStore (arr: int) (i: int) (v: int) (ast: AstSoA) (st: int array) : int =
@@ -1782,7 +1846,7 @@ let naOutDim (j: int) (plan: int array) (aT: int) (aTy: int) (bT: int) (bTy: int
 
 /// Elaborates the loop nest of a tensor operation into `stmts` and finishes `o` with the row-major output carrier.
 /// @spec-rule: rule.index.required@0062
-let naElabKernel (o: int) (mode: int) (op: int) (aT: int) (aTy: int) (bT: int) (bTy: int) (scT: int) (scTy: int) (scLeft: bool) (plan: int array) (loopR: int) (lSrc: int array) (lSlot: int array) (tmp: int array) (stmts: int array) (cnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+let naElabKernel (o: int) (mode: int) (op: int) (aT: int) (aTy: int) (bT: int) (bTy: int) (scT: int) (scTy: int) (scLeft: bool) (knownPos: bool) (plan: int array) (loopR: int) (lSrc: int array) (lSlot: int array) (tmp: int array) (stmts: int array) (cnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     let ty = ast.Ty.[o].Idx
     let fTy = (int PrimType.Float)
     let iTy = (int PrimType.Int)
@@ -1791,13 +1855,19 @@ let naElabKernel (o: int) (mode: int) (op: int) (aT: int) (aTy: int) (bT: int) (
     let rB = if bT >= 0 then naRank sym bTy ex else 0
     let outT = tmp.[NT_OUT]
     let hasRed = mode = NA_K_CONTRACT || mode = NA_K_MEAN
-    // Output buffer of prod(loop extents) elements, and the loop counters.
+    // Output buffer of prod(loop extents) elements (clamped >= 0 when extents are symbolic), and the loop counters.
     let mutable total = naLoopDim 0 lSrc lSlot aT aTy bT bTy src tok ast sym st
     let mutable l = 1
     while l < loopR do
         total <- naIntOp (int TokenKind.Star) total (naLoopDim l lSrc lSlot aT aTy bT bTy src tok ast sym st) ast st
         l <- l + 1
-    naPush stmts cnt (naMkLet outT 0 (naMkCall1 (int CallKind.ArrZero) total faTy ast ex st) faTy ast st)
+    if knownPos then
+        naPush stmts cnt (naMkLet outT 0 (naMkCall1 (int CallKind.ArrZero) total faTy ast ex st) faTy ast st)
+    else
+        let totT = if hasRed then tmp.[NT_SC] else tmp.[NT_K]
+        naPush stmts cnt (naMkLet totT 0 total iTy ast st)
+        let safeTotal = naMkIf (naCmp (int TokenKind.Gt) (naMkVar totT iTy ast st) (mbConstInt 0 ast st) ast st) (naMkVar totT iTy ast st) (mbConstInt 0 ast st) iTy ast st
+        naPush stmts cnt (naMkLet outT 0 (naMkCall1 (int CallKind.ArrZero) safeTotal faTy ast ex st) faTy ast st)
     l <- 0
     while l < loopR && l < NA_MAX_RANK do
         naPush stmts cnt (naMkLet tmp.[NT_I0 + l] 1 (mbConstInt 0 ast st) iTy ast st)
@@ -1811,10 +1881,10 @@ let naElabKernel (o: int) (mode: int) (op: int) (aT: int) (aTy: int) (bT: int) (
     while l < loopR do
         offOut <- naIntOp (int TokenKind.Plus) (naIntOp (int TokenKind.Star) offOut (naLoopDim l lSrc lSlot aT aTy bT bTy src tok ast sym st) ast st) (naCounter l tmp ast st) ast st
         l <- l + 1
-    let readA = naMkIndex (naDataOf aT aTy src tok ast sym st) (naOffsetOf aT aTy rA plan NA_PL_MAPA tmp src tok ast sym st) fTy ast st
-    let readB = if bT >= 0 then naMkIndex (naDataOf bT bTy src tok ast sym st) (naOffsetOf bT bTy rB plan NA_PL_MAPB tmp src tok ast sym st) fTy ast st else -1
     let mutable innermost = -1
     if hasRed then
+        let readA = naMkIndex (naDataOf aT aTy src tok ast sym st) (naOffsetOf aT aTy rA plan NA_PL_MAPA tmp src tok ast sym st) fTy ast st
+        let readB = if bT >= 0 then naMkIndex (naDataOf bT bTy src tok ast sym st) (naOffsetOf bT bTy rB plan NA_PL_MAPB tmp src tok ast sym st) fTy ast st else -1
         let accT = tmp.[NT_ACC]
         let term = if mode = NA_K_CONTRACT then naFMul readA readB ast st else readA
         let body = naMkAssign accT (naBinTy (int TokenKind.Plus) (naMkVar accT fTy ast st) term fTy ast st) ast st
@@ -1827,12 +1897,38 @@ let naElabKernel (o: int) (mode: int) (op: int) (aT: int) (aTy: int) (bT: int) (
         items.[2] <- naMkStore (naMkVar outT faTy ast st) offOut res ast st
         innermost <- naMkBlock items 3 (int PrimType.Unit) ast ex st
     else
+        let oOutT = tmp.[NT_ACC]
+        let oAT = tmp.[NT_ACC2]
+        let oBT = tmp.[NT_TH]
+        let offA = naOffsetOf aT aTy rA plan NA_PL_MAPA tmp src tok ast sym st
+        let offB = if bT >= 0 then naOffsetOf bT bTy rB plan NA_PL_MAPB tmp src tok ast sym st else -1
+        let gOut = naBinTy (int TokenKind.And) (naCmp (int TokenKind.Ge) (naMkVar oOutT iTy ast st) (mbConstInt 0 ast st) ast st) (naCmp (int TokenKind.Lt) (naMkVar oOutT iTy ast st) (naMkArrLen (naMkVar outT faTy ast st) ast st) ast st) (int PrimType.Bool) ast st
+        let gA = naBinTy (int TokenKind.And) (naCmp (int TokenKind.Ge) (naMkVar oAT iTy ast st) (mbConstInt 0 ast st) ast st) (naCmp (int TokenKind.Lt) (naMkVar oAT iTy ast st) (naMkArrLen (naDataOf aT aTy src tok ast sym st) ast st) ast st) (int PrimType.Bool) ast st
+        let mutable guard = naBinTy (int TokenKind.And) gOut gA (int PrimType.Bool) ast st
+        if bT >= 0 then
+            let gB = naBinTy (int TokenKind.And) (naCmp (int TokenKind.Ge) (naMkVar oBT iTy ast st) (mbConstInt 0 ast st) ast st) (naCmp (int TokenKind.Lt) (naMkVar oBT iTy ast st) (naMkArrLen (naDataOf bT bTy src tok ast sym st) ast st) ast st) (int PrimType.Bool) ast st
+            guard <- naBinTy (int TokenKind.And) guard gB (int PrimType.Bool) ast st
+        let readA = naMkIndex (naDataOf aT aTy src tok ast sym st) (naMkVar oAT iTy ast st) fTy ast st
+        let readB = if bT >= 0 then naMkIndex (naDataOf bT bTy src tok ast sym st) (naMkVar oBT iTy ast st) fTy ast st else -1
         let v =
             if mode = NA_K_ELEM then naBinTy op readA readB fTy ast st
             elif mode = NA_K_SCALE then
                 if scLeft then naBinTy op (naMkVar scT scTy ast st) readA fTy ast st else naBinTy op readA (naMkVar scT scTy ast st) fTy ast st
             else readA
-        innermost <- naMkStore (naMkVar outT faTy ast st) offOut v ast st
+        let stNode = naMkStore (naMkVar outT faTy ast st) (naMkVar oOutT iTy ast st) v ast st
+        let uNode = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+        ast.Ty.[uNode] <- nodeIndex ((int PrimType.Unit))
+        let guarded = naMkIf guard stNode uNode (int PrimType.Unit) ast st
+        let items : int array = Array.create 4 (-1)
+        items.[0] <- naMkLet oOutT 0 offOut iTy ast st
+        items.[1] <- naMkLet oAT 0 offA iTy ast st
+        if bT >= 0 then
+            items.[2] <- naMkLet oBT 0 offB iTy ast st
+            items.[3] <- guarded
+            innermost <- naMkBlock items 4 (int PrimType.Unit) ast ex st
+        else
+            items.[2] <- guarded
+            innermost <- naMkBlock items 3 (int PrimType.Unit) ast ex st
     // Wrap the loops innermost-out; each counter is reset on every outer iteration.
     let mutable body = innermost
     l <- loopR - 1
@@ -2006,7 +2102,7 @@ let naElabMaterializing (o: int) (code: int) (tmp: int array) (src: int array) (
                 plan.[NA_PL_MAPA + l] <- l
                 l <- l + 1
         let mode = if code = NA_IN_T_CONTRACT then NA_K_CONTRACT elif code = NA_IN_T_MEAN then NA_K_MEAN else NA_K_COPY
-        naElabKernel o mode 0 aT xTy bT yTy (-1) (int PrimType.Float) false plan loopR lSrc lSlot tmp stmts cnt src tok ast ex sym st
+        naElabKernel o mode 0 aT xTy bT yTy (-1) (int PrimType.Float) false true plan loopR lSrc lSlot tmp stmts cnt src tok ast ex sym st
 
 /// Elaborates pending tensor intrinsic `o` (code `code`); `false` on exhaustion.
 let naElabTensor (o: int) (code: int) (tmp: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
@@ -2042,7 +2138,7 @@ let naElabBinop (o: int) (tmp: int array) (src: int array) (tok: TokenSoA) (ast:
     let lSlot : int array = Array.zeroCreate NA_MAX_RANK
     let tTy = if lT then lt else rt
     let r = naRank sym tTy ex
-    if r < 1 || r > NA_MAX_RANK || not (naHasTmps tmp (NT_I0 + r)) then false
+    if r < 1 || r > NA_MAX_RANK || naTail sym tTy ex <> 0 || not (naHasTmps tmp (NT_I0 + r)) then false
     else
         let mutable l = 0
         while l < r do
@@ -2052,9 +2148,18 @@ let naElabBinop (o: int) (tmp: int array) (src: int array) (tok: TokenSoA) (ast:
             let rc = naPlanElemwise lt rt plan oR oA ex sym
             if rc <> NA_OK then false
             else
+                let mutable allPosB = o >= 0 && o < ast.Aux.Length && ast.Aux.[o] = 1
+                if not allPosB then
+                    let eaB : int array = Array.zeroCreate NA_MAX_RANK
+                    let _ = naExtentsOf lN eaB src tok ast ex sym st (gfAstBound ast st) 0
+                    allPosB <- true
+                    let mutable dB = 0
+                    while dB < r && dB < NA_MAX_RANK do
+                        if eaB.[dB] <= 0 then allPosB <- false
+                        dB <- dB + 1
                 naPush stmts cnt (naMkLet tmp.[NT_A] 0 lN lt ast st)
                 naPush stmts cnt (naMkLet tmp.[NT_B] 0 rN rt ast st)
-                naElabKernel o NA_K_ELEM op tmp.[NT_A] lt tmp.[NT_B] rt (-1) (int PrimType.Float) false plan r lSrc lSlot tmp stmts cnt src tok ast ex sym st
+                naElabKernel o NA_K_ELEM op tmp.[NT_A] lt tmp.[NT_B] rt (-1) (int PrimType.Float) false allPosB plan r lSrc lSlot tmp stmts cnt src tok ast ex sym st
         else
             let rc = naPlanIdentity tTy plan oR oA ex sym
             let tN = if lT then lN else rN
@@ -2062,9 +2167,18 @@ let naElabBinop (o: int) (tmp: int array) (src: int array) (tok: TokenSoA) (ast:
             let sTy = ast.Ty.[sN].Idx
             if rc <> NA_OK then false
             else
+                let mutable allPosS = o >= 0 && o < ast.Aux.Length && ast.Aux.[o] = 1
+                if not allPosS then
+                    let eaS : int array = Array.zeroCreate NA_MAX_RANK
+                    let _ = naExtentsOf tN eaS src tok ast ex sym st (gfAstBound ast st) 0
+                    allPosS <- true
+                    let mutable dS = 0
+                    while dS < r && dS < NA_MAX_RANK do
+                        if eaS.[dS] <= 0 then allPosS <- false
+                        dS <- dS + 1
                 naPush stmts cnt (naMkLet tmp.[NT_A] 0 tN tTy ast st)
                 naPush stmts cnt (naMkLet tmp.[NT_SC] 0 sN sTy ast st)
-                naElabKernel o NA_K_SCALE op tmp.[NT_A] tTy (-1) (int PrimType.Unknown) tmp.[NT_SC] sTy (not lT) plan r lSrc lSlot tmp stmts cnt src tok ast ex sym st
+                naElabKernel o NA_K_SCALE op tmp.[NT_A] tTy (-1) (int PrimType.Unknown) tmp.[NT_SC] sTy (not lT) allPosS plan r lSrc lSlot tmp stmts cnt src tok ast ex sym st
 
 // ---- Driver ------------------------------------------------------------------
 
@@ -2167,7 +2281,7 @@ let naValidateAxisDecls (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
 /// Post-check deep clone of expression `n` (fields verbatim) with every node type and `let` binding type passed
 /// through `naSubstTailTy`. Supports the expression forms a type-checked function body is built from; any other
 /// form (lambdas, matches, loops over sequences) clears `ok.[0]`. Recursion is bounded by the AST size.
-let rec naCloneSpec (n: int) (tb: int array) (headTok: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bound: int) (depth: int) : int =
+let rec naCloneSpec (n: int) (tb: int array) (headTok: int) (ok: int array) (allPos: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bound: int) (depth: int) : int =
     if n < 0 || ok.[0] = 0 then n
     elif depth >= bound then
         ok.[0] <- 0
@@ -2183,6 +2297,8 @@ let rec naCloneSpec (n: int) (tb: int array) (headTok: int) (ok: int array) (src
             let sTy = naSubstTailTy ast.Ty.[n].Idx tb headTok src tok ex sym st
             if sTy = (int PrimType.Unknown) && ast.Ty.[n].Idx <> (int PrimType.Unknown) then ok.[0] <- 0
             ast.Ty.[c] <- nodeIndex (sTy)
+            if allPos && (k = (int NodeKind.Binop) || k = (int NodeKind.Call)) && c >= 0 && c < ast.Aux.Length then
+                ast.Aux.[c] <- 1
             // Child fields of `n`: `f1` / `f2` / `f3` / `f4` = clone that field; a span `[spanAt, spanAt + spanCnt)` of `ex`.
             let leaf = k = (int NodeKind.Int) || k = (int NodeKind.Bool) || k = (int NodeKind.Unit) || k = (int NodeKind.Str) || k = (int NodeKind.Float) || k = (int NodeKind.Var)
             let f1 = k = (int NodeKind.Index) || k = (int NodeKind.While) || k = (int NodeKind.If) || k = (int NodeKind.AssignIdx) || k = (int NodeKind.ArrLength) || k = (int NodeKind.Field) || k = (int NodeKind.Call)
@@ -2193,11 +2309,11 @@ let rec naCloneSpec (n: int) (tb: int array) (headTok: int) (ok: int array) (src
             let spanAt = if isSeq then ast.F1.[n].Idx elif k = (int NodeKind.Call) then ast.F2.[n].Idx else -1
             let spanCnt = if isSeq then ast.F2.[n].Idx elif k = (int NodeKind.Call) then ast.F3.[n].Idx else 0
             if not (leaf || f1 || f2 || f4 || isSeq) then ok.[0] <- 0
-            if f1 then ast.F1.[c] <- nodeIndex (naCloneSpec ast.F1.[n].Idx tb headTok ok src tok ast ex sym st bound (depth + 1))
-            if f2 then ast.F2.[c] <- nodeIndex (naCloneSpec ast.F2.[n].Idx tb headTok ok src tok ast ex sym st bound (depth + 1))
-            if f3 then ast.F3.[c] <- nodeIndex (naCloneSpec ast.F3.[n].Idx tb headTok ok src tok ast ex sym st bound (depth + 1))
+            if f1 then ast.F1.[c] <- nodeIndex (naCloneSpec ast.F1.[n].Idx tb headTok ok allPos src tok ast ex sym st bound (depth + 1))
+            if f2 then ast.F2.[c] <- nodeIndex (naCloneSpec ast.F2.[n].Idx tb headTok ok allPos src tok ast ex sym st bound (depth + 1))
+            if f3 then ast.F3.[c] <- nodeIndex (naCloneSpec ast.F3.[n].Idx tb headTok ok allPos src tok ast ex sym st bound (depth + 1))
             if f4 then
-                ast.F4.[c] <- nodeIndex (naCloneSpec ast.F4.[n].Idx tb headTok ok src tok ast ex sym st bound (depth + 1))
+                ast.F4.[c] <- nodeIndex (naCloneSpec ast.F4.[n].Idx tb headTok ok allPos src tok ast ex sym st bound (depth + 1))
                 let bTy = naSubstTailTy ast.F5.[n] tb headTok src tok ex sym st
                 if bTy = (int PrimType.Unknown) && ast.F5.[n] <> (int PrimType.Unknown) then ok.[0] <- 0
                 ast.F5.[c] <- bTy
@@ -2207,7 +2323,7 @@ let rec naCloneSpec (n: int) (tb: int array) (headTok: int) (ok: int array) (src
                 else
                     let mutable i = 0
                     while ok.[0] <> 0 && i < spanCnt do
-                        ex.[at + i] <- naCloneSpec ex.[spanAt + i] tb headTok ok src tok ast ex sym st bound (depth + 1)
+                        ex.[at + i] <- naCloneSpec ex.[spanAt + i] tb headTok ok allPos src tok ast ex sym st bound (depth + 1)
                         i <- i + 1
                     if isSeq then ast.F1.[c] <- nodeIndex (at)
                     else ast.F2.[c] <- nodeIndex (at)
@@ -2260,8 +2376,9 @@ let naSpecializeTailCall (o: int) (fi: int) (tmp: int array) (src: int array) (t
             let pTy = naSubstTailTy ast.Ty.[pN].Idx tb headTok src tok ex sym st
             if pTok >= 0 then naPush stmts cnt (naMkLet pTok 0 (naMkVar tmp.[i] aTy ast st) pTy ast st)
             i <- i + 1
+        let callAllPos = o >= 0 && o < ast.Aux.Length && ast.Aux.[o] = 1
         let ok : int array = Array.create 1 1
-        let bodyC = naCloneSpec body tb headTok ok src tok ast ex sym st (gfAstBound ast st) 0
+        let bodyC = naCloneSpec body tb headTok ok callAllPos src tok ast ex sym st (gfAstBound ast st) 0
         if ok.[0] = 0 || bodyC < 0 then false
         elif naIsTensorTy sym ty && ast.Ty.[bodyC].Idx <> ty then false
         else naFinishBlock o stmts cnt bodyC ty ast ex st
@@ -2278,6 +2395,23 @@ let naSpecializeTailCalls (tmp: int array) (src: int array) (tok: TokenSoA) (ast
             if not (naSpecializeTailCall o fi tmp src tok ast ex sym st) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                 naDiagTok "CCS8560 [AxisMismatch]: this call to a row-tail polymorphic function cannot be specialized to its argument shapes (the callee must be non-recursive, fully applied, and built from let / if / while / operator / call expressions)" (tcAstTok ast o 0) (int DiagKind.AxisMismatch) tok sym st
         o <- o + 1
+    // Row-tail polymorphic functions are open templates specialized at every concrete call site; mark them unreachable so
+    // library modules without `[<EntryPoint>]` do not attempt to lower or demand closed-shape proofs on the open template.
+    let fnCntT = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable fiT = 0
+    while fiT < fnCntT && fiT < sym.Core.Fn.Flags.Length do
+        if not (hasAnyForeignFnFlag sym.Core.Fn.Flags.[fiT]) && not (hasFnFlag sym.Core.Fn.Flags.[fiT] FnFlag.Erased) then
+            let pS = sym.Core.Fn.ParamStart.[fiT]
+            let pC = sym.Core.Fn.ParamCnt.[fiT]
+            let mutable hasTailP = false
+            let mutable piT = 0
+            while not hasTailP && piT < pC do
+                let pN = ex.[pS + piT]
+                if pN >= 0 && naIsTensorTy sym ast.Ty.[pN].Idx && naTail sym ast.Ty.[pN].Idx ex <> 0 then hasTailP <- true
+                piT <- piT + 1
+            if hasTailP then
+                sym.Core.Fn.Flags.[fiT] <- sym.Core.Fn.Flags.[fiT] ||| (int FnFlag.Unreachable)
+        fiT <- fiT + 1
 
 /// RFC 0014 Baker pass: validates `axis` declarations, specializes row-tail polymorphic calls, then elaborates
 /// signal / named tensor intrinsics, element-wise operators and scaling into plain loops over the carrier fields.

@@ -1468,12 +1468,14 @@ let fkRunWholeKernelWithSiteFilterPreMono
             if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION then
                 cIdx <- pkEmitBoundMeasureDecl formLedger di di 0 CGOAL_DECL goalH 1 0 premOut
             elif sh = FDECL_NAME_AXIS then
-                let extV = let pc = dc.ParamCnt.[di].Idx in if pc >= 1 && pc <= CERT_SAFE_FAC then pc else 1
+                let pcA = dc.ParamCnt.[di].Idx
+                let extV = if pcA >= 1 && pcA <= CERT_SAFE_FAC then pcA else 1
                 cIdx <- pkEmitBoundAxisDecl formLedger di di 0 CGOAL_DECL goalH (di + 1) extV premOut
             elif sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME then
                 cIdx <- pkEmitBoundFrameDecl formLedger di di 0 CGOAL_DECL goalH (di + 1) (di + 1) premOut
             elif sh = FDECL_NAME_ALGEBRA then
-                let p = let pc = dc.ParamCnt.[di].Idx in if pc >= 1 && pc <= 6 then pc else 3
+                let pcG = dc.ParamCnt.[di].Idx
+                let p = if pcG >= 1 && pcG <= 6 then pcG else 3
                 cIdx <- pkEmitBoundAlgebraDecl formLedger di di 0 CGOAL_DECL goalH p 0 0 1 1 1 premOut
             if cIdx >= 0 then
                 let fpCnt = fkExtractDeclPremisesBuf f di formPremsBuf

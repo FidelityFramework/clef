@@ -3462,7 +3462,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 ty <- (int PrimType.Bool)
             elif naIsNamedTy sym lt || naIsNamedTy sym rt then
                 // RFC 0014 named tensor element-wise algebra and scalar scaling (CCS8562 / CCS8563 / CCS8040).
-                ty <- naCheckBinop op lt rt lhsN rhsN src tok ast ex sym st
+                ty <- naCheckBinop o op lt rt lhsN rhsN src tok ast ex sym st
             elif sbIsPackedTy sym lt || sbIsPackedTy sym rt then
                 // RFC 0013 packed tensor algebra (CCS8555 frames; class propagation on the symmetry lattice).
                 ty <- sbCheckBinop op lt rt lhsN rhsN src tok ast ex sym st
@@ -5663,7 +5663,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                 recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeAppArgCount) sym st
                             let mutable taiM = 0
                             while taiM < expTaCntM && taiM < tpCntG && taiM < inferred.Length do
-                                inferred.[taiM] <- resolveTypeNode ex.[expTaStartM + taiM] src tok ast ex sym st
+                                let sM = if tpStart + taiM < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpStart + taiM] else (int TyparSort.Type)
+                                inferred.[taiM] <- resolveTypeArgBySort sM ex.[expTaStartM + taiM] src tok ast ex sym st
                                 taiM <- taiM + 1
                             // §6.4: When calling a sealed module externally, enforce signature `val` constraints (`CsOwnerKind.SigElem`) for BOTH head-filtering & call verification!
                             let sigEi = tcFindSealedSigValElem modFi src sym st
@@ -5701,13 +5702,13 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                     let savedSmUR0 = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
                                     sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
-                                    tcUnifyTypePattern sigRetAstDefM expectedTy seTpSDefM seTpCDefM inferred src tok ast ex sym 0
+                                    tcUnifyTypePatternSt sigRetAstDefM expectedTy seTpSDefM seTpCDefM inferred src tok ast ex sym st 0
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR0
                                     sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmUR0
                                 elif ast.F4.[tdn].Idx >= 0 then
                                     let savedScUR0 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScM
-                                    tcUnifyTypePattern ast.F4.[tdn].Idx expectedTy tpStart tpCntG inferred src tok ast ex sym 0
+                                    tcUnifyTypePatternSt ast.F4.[tdn].Idx expectedTy tpStart tpCntG inferred src tok ast ex sym st 0
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR0
                             let mutable ai1 = 0
                             while ai1 < argCnt do
@@ -5774,28 +5775,52 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                         if useSigP1M then
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
                                             sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
-                                            tcUnifyCallArgPattern argN sigPNodesDefM.[ai1] at seTpSDefM seTpCDefM inferred src tok ast ex sym
+                                            tcUnifyCallArgPatternSt argN sigPNodesDefM.[ai1] at seTpSDefM seTpCDefM inferred src tok ast ex sym st
                                         else
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScM
-                                            tcUnifyCallArgPattern argN ast.F2.[ex.[pStart + ai1]].Idx at tpStart tpCntG inferred src tok ast ex sym
+                                            tcUnifyCallArgPatternSt argN ast.F2.[ex.[pStart + ai1]].Idx at tpStart tpCntG inferred src tok ast ex sym st
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU
                                         sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmU
                                 elif isNullaryGenCtor || isCsDeferred then
                                     deferredArg.[ai1] <- 1
                                 ai1 <- ai1 + 1
+                            // Second unification sweep for reversed-order compound measure equations (e.g. `(speed: float<'L/'T>) (dist: float<'L>)`)
+                            let mutable hasUnkM = false
+                            let mutable ukM = 0
+                            while ukM < tpCntG && ukM < inferred.Length && not hasUnkM do
+                                if inferred.[ukM] = (int PrimType.Unknown) then hasUnkM <- true
+                                ukM <- ukM + 1
+                            if hasUnkM then
+                                let mutable ai1b = 0
+                                while ai1b < argCnt && ai1b < pCnt do
+                                    let atb = argTys.[ai1b]
+                                    if atb <> (int PrimType.Unknown) && not (isUnresolvedEmptyContainer atb sym) then
+                                        let useSigP1Mb = sigElDefM >= 0 && seTpCDefM = tpCntG && ai1b < sigArDefM && sigPNodesDefM.[ai1b] >= 0
+                                        let savedScUb = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+                                        let savedSmUb = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                        if useSigP1Mb then
+                                            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
+                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                            tcUnifyCallArgPatternSt ex.[argStart + ai1b] sigPNodesDefM.[ai1b] atb seTpSDefM seTpCDefM inferred src tok ast ex sym st
+                                        else
+                                            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScM
+                                            tcUnifyCallArgPatternSt ex.[argStart + ai1b] ast.F2.[ex.[pStart + ai1b]].Idx atb tpStart tpCntG inferred src tok ast ex sym st
+                                        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUb
+                                        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmUb
+                                    ai1b <- ai1b + 1
                             if expectedTy <> (int PrimType.Unknown) then
                                 if sigElDefM >= 0 && seTpCDefM = tpCntG && sigRetAstDefM >= 0 then
                                     let savedScUR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                     let savedSmUR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
                                     sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
-                                    tcUnifyTypePattern sigRetAstDefM expectedTy seTpSDefM seTpCDefM inferred src tok ast ex sym 0
+                                    tcUnifyTypePatternSt sigRetAstDefM expectedTy seTpSDefM seTpCDefM inferred src tok ast ex sym st 0
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR
                                     sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmUR
                                 elif ast.F4.[tdn].Idx >= 0 then
                                     let savedScUR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScM
-                                    tcUnifyTypePattern ast.F4.[tdn].Idx expectedTy tpStart tpCntG inferred src tok ast ex sym 0
+                                    tcUnifyTypePatternSt ast.F4.[tdn].Idx expectedTy tpStart tpCntG inferred src tok ast ex sym st 0
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR
                             if modHasCs then
                                 tcInferRigidOuterClosedSetTypars csKindM csIdM csTpStartM csTpCntM inferred src tok ast ex sym st
@@ -5887,15 +5912,16 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                         if useSigParamM then
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
                                             sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
-                                            tcUnifyTypePattern sigPNodesDefM.[ai2] at seTpSDefM seTpCDefM inferred src tok ast ex sym 0
+                                            tcUnifyTypePatternSt sigPNodesDefM.[ai2] at seTpSDefM seTpCDefM inferred src tok ast ex sym st 0
                                         else
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScM
-                                            tcUnifyTypePattern ast.F2.[ex.[pStart + ai2]].Idx at tpStart tpCntG inferred src tok ast ex sym 0
+                                            tcUnifyTypePatternSt ast.F2.[ex.[pStart + ai2]].Idx at tpStart tpCntG inferred src tok ast ex sym st 0
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU2
                                         sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmU2
                                 ai2 <- ai2 + 1
                             if modHasCs then
                                 tcInferRigidOuterClosedSetTypars csKindM csIdM csTpStartM csTpCntM inferred src tok ast ex sym st
+                            tcCheckMeasureDimBounds tpStart tpCntG inferred (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
                             let csCallOk =
                                 if useSigCs then
                                     tcVerifyCallSiteClosedSetFor CsOwnerKind.SigElem sigEi csTpStartM csTpCntM inferred (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
@@ -6802,7 +6828,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                         recordTypeDiag nns nnl (int DiagKind.TypeAppArgCount) sym st
                                     let mutable tai = 0
                                     while tai < expTaCnt && tai < tpCntG && tai < inferred.Length do
-                                        inferred.[tai] <- resolveTypeNode ex.[expTaStart + tai] src tok ast ex sym st
+                                        let sU = if tpStart + tai < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpStart + tai] else (int TyparSort.Type)
+                                        inferred.[tai] <- resolveTypeArgBySort sU ex.[expTaStart + tai] src tok ast ex sym st
                                         tai <- tai + 1
                                     // 2. Check informative non-lambda, non-nullary-generic-ctor (and for closed sets, non-None/tuple/array) arguments first
                                     let sigEiU = tcFindSealedSigValElem fi src sym st
@@ -6840,13 +6867,13 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                             let savedSmUR0 = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
                                             sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
-                                            tcUnifyTypePattern sigRetAstDefU expectedTy seTpSDefU seTpCDefU inferred src tok ast ex sym 0
+                                            tcUnifyTypePatternSt sigRetAstDefU expectedTy seTpSDefU seTpCDefU inferred src tok ast ex sym st 0
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR0
                                             sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmUR0
                                         elif ast.F4.[tdn].Idx >= 0 then
                                             let savedScUR0 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScU
-                                            tcUnifyTypePattern ast.F4.[tdn].Idx expectedTy tpStart tpCntG inferred src tok ast ex sym 0
+                                            tcUnifyTypePatternSt ast.F4.[tdn].Idx expectedTy tpStart tpCntG inferred src tok ast ex sym st 0
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR0
                                     let mutable ai1 = 0
                                     while ai1 < argCnt do
@@ -6913,15 +6940,39 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                                 if useSigP1U then
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
-                                                    tcUnifyCallArgPattern argN sigPNodesDefU.[ai1] at seTpSDefU seTpCDefU inferred src tok ast ex sym
+                                                    tcUnifyCallArgPatternSt argN sigPNodesDefU.[ai1] at seTpSDefU seTpCDefU inferred src tok ast ex sym st
                                                 else
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScU
-                                                    tcUnifyCallArgPattern argN ast.F2.[ex.[pStart + ai1]].Idx at tpStart tpCntG inferred src tok ast ex sym
+                                                    tcUnifyCallArgPatternSt argN ast.F2.[ex.[pStart + ai1]].Idx at tpStart tpCntG inferred src tok ast ex sym st
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU1
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmU1
                                         elif isNullaryGenCtor || isCsDeferred then
                                             deferredArg.[ai1] <- 1
                                         ai1 <- ai1 + 1
+                                    // Second unification sweep for reversed-order compound measure equations
+                                    let mutable hasUnkU = false
+                                    let mutable ukU = 0
+                                    while ukU < tpCntG && ukU < inferred.Length && not hasUnkU do
+                                        if inferred.[ukU] = (int PrimType.Unknown) then hasUnkU <- true
+                                        ukU <- ukU + 1
+                                    if hasUnkU then
+                                        let mutable ai1b = 0
+                                        while ai1b < argCnt && ai1b < pCnt do
+                                            let atb = argTys.[ai1b]
+                                            if atb <> (int PrimType.Unknown) && not (isUnresolvedEmptyContainer atb sym) then
+                                                let useSigP1Ub = sigElDefU >= 0 && seTpCDefU = tpCntG && ai1b < sigArDefU && sigPNodesDefU.[ai1b] >= 0
+                                                let savedScU1b = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+                                                let savedSmU1b = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                                if useSigP1Ub then
+                                                    sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
+                                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
+                                                    tcUnifyCallArgPatternSt ex.[argStart + ai1b] sigPNodesDefU.[ai1b] atb seTpSDefU seTpCDefU inferred src tok ast ex sym st
+                                                else
+                                                    sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScU
+                                                    tcUnifyCallArgPatternSt ex.[argStart + ai1b] ast.F2.[ex.[pStart + ai1b]].Idx atb tpStart tpCntG inferred src tok ast ex sym st
+                                                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU1b
+                                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmU1b
+                                            ai1b <- ai1b + 1
                                     // 3. Bidirectional return-first (§3.3): unify expected return type BEFORE deferred lambdas / nullary ctors!
                                     if expectedTy <> (int PrimType.Unknown) then
                                         if sigElDefU >= 0 && seTpCDefU = tpCntG && sigRetAstDefU >= 0 then
@@ -6929,13 +6980,13 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                             let savedSmUR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
                                             sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
-                                            tcUnifyTypePattern sigRetAstDefU expectedTy seTpSDefU seTpCDefU inferred src tok ast ex sym 0
+                                            tcUnifyTypePatternSt sigRetAstDefU expectedTy seTpSDefU seTpCDefU inferred src tok ast ex sym st 0
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR
                                             sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmUR
                                         elif ast.F4.[tdn].Idx >= 0 then
                                             let savedScUR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScU
-                                            tcUnifyTypePattern ast.F4.[tdn].Idx expectedTy tpStart tpCntG inferred src tok ast ex sym 0
+                                            tcUnifyTypePatternSt ast.F4.[tdn].Idx expectedTy tpStart tpCntG inferred src tok ast ex sym st 0
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR
                                     // 3b. Head-directed syntactic filtering (§3.4) for remaining deferred lambda/ctor args on closed-set typars!
                                     if fnHasCs then
@@ -7029,15 +7080,16 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                                 if useSigParamU then
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
-                                                    tcUnifyTypePattern sigPNodesDefU.[ai2] at seTpSDefU seTpCDefU inferred src tok ast ex sym 0
+                                                    tcUnifyTypePatternSt sigPNodesDefU.[ai2] at seTpSDefU seTpCDefU inferred src tok ast ex sym st 0
                                                 else
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScU
-                                                    tcUnifyTypePattern ast.F2.[ex.[pStart + ai2]].Idx at tpStart tpCntG inferred src tok ast ex sym 0
+                                                    tcUnifyTypePatternSt ast.F2.[ex.[pStart + ai2]].Idx at tpStart tpCntG inferred src tok ast ex sym st 0
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU2
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmU2
                                         ai2 <- ai2 + 1
                                     if fnHasCs then
                                         tcInferRigidOuterClosedSetTypars csKindU csIdU csTpStartU csTpCntU inferred src tok ast ex sym st
+                                    tcCheckMeasureDimBounds tpStart tpCntG inferred nns nnl src tok ast ex sym st
                                     // 5. Enforce closed-set / relational membership at call site (CCS8502 / CCS8506) & specialize!
                                     let csCallOk =
                                         if useSigCsU then
@@ -7242,9 +7294,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                                             elif i = 1 then polyArg1Ty <- actArgTy
                                         else
                                             if not (naIsTensorTy sym expArgTy && naIsTensorTy sym actArgTy) then checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
-                                        if isFloatTy expArgTy && isFloatTy actArgTy && expArgTy <> actArgTy then
-                                            reportOblDiagAt "CCS8040 [UnitMismatch]: argument unit of measure does not match parameter" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) (int DiagKind.UnitMismatch) sym st
-                                        elif expArgTy = (int TypeRange.TvarBase) + 250 && isFloatTy actArgTy then
+                                        if expArgTy = (int TypeRange.TvarBase) + 250 && isFloatTy actArgTy then
                                             polyFloatTy <- actArgTy
                                         i <- i + 1
                                     tcCheckCallHofArgsInContract argStart argCnt pStart pCnt nns nnl src tok ast ex sym st
@@ -7355,8 +7405,6 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
             let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
             checkAccessCompat tyAnnot rhsTy (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) sym st
             tcCheckNoCopyImplicit rhsN rhsTy (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) ast sym st
-            if isFloatTy tyAnnot && isFloatTy rhsTy && tyAnnot <> rhsTy then
-                reportOblDiagAt "CCS8040 [UnitMismatch]: let binding unit of measure does not match annotation" (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) (int DiagKind.UnitMismatch) sym st
             let finalTy = if tyAnnot <> (int PrimType.Unknown) then tyAnnot else rhsTy
             ast.F5.[o] <- finalTy
             if nameTok >= 0 then

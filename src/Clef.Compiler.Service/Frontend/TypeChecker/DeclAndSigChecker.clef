@@ -61,12 +61,24 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                     let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
                     symEnsureGTypeCap sym (gCnt + 1)
                     symEnsureTParamCap sym (tpStart + tpCnt)
+                    let hasMetaG = tpExStart >= 3 * tpCnt
+                    let metaBaseG = if hasMetaG then tpExStart - 3 * tpCnt else 0
                     let mutable ti = 0
                     while ti < tpCnt do
                         let tpt = ex.[tpExStart + ti]
                         let tpo = tpStart + ti
                         sym.Ext.TParam.Off.[tpo] <- tokStart tok tpt
                         sym.Ext.TParam.Len.[tpo] <- tokLen tok tpt
+                        if hasMetaG then
+                            let mOff = metaBaseG + 3 * ti
+                            let sVal = ex.[mOff]
+                            sym.Ext.TParam.Sort.[tpo] <- if sVal >= 0 && sVal <= (int TyparSort.Algebra) then sVal else (int TyparSort.Type)
+                            sym.Ext.TParam.BoundStart.[tpo] <- ex.[mOff + 1]
+                            sym.Ext.TParam.BoundCnt.[tpo] <- ex.[mOff + 2]
+                        else
+                            sym.Ext.TParam.Sort.[tpo] <- (int TyparSort.Type)
+                            sym.Ext.TParam.BoundStart.[tpo] <- 0
+                            sym.Ext.TParam.BoundCnt.[tpo] <- 0
                         ti <- ti + 1
                     sym.Raw.[(symSlot SymRegion.TParamCnt)] <- tpStart + ti
                     let ns = tokStart tok nt
@@ -966,6 +978,8 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                         csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
                     let limTp = if hasCsOnFn then min cTpCnt CS_MAX_TP else cTpCnt
                     symEnsureTParamCap sym (tpStart + limTp)
+                    let hasMetaF = cTpStart >= 3 * cTpCnt
+                    let metaBaseF = if hasMetaF then cTpStart - 3 * cTpCnt else 0
                     let mutable ciTp = 0
                     while ciTp < limTp do
                         let tpt = ex.[cTpStart + ciTp]
@@ -976,6 +990,16 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                             symEnsureTParamCap sym (tpo + 1)
                             sym.Ext.TParam.Off.[tpo] <- tns
                             sym.Ext.TParam.Len.[tpo] <- tnl
+                            if hasMetaF then
+                                let mOffF = metaBaseF + 3 * ciTp
+                                let sValF = ex.[mOffF]
+                                sym.Ext.TParam.Sort.[tpo] <- if sValF >= 0 && sValF <= (int TyparSort.Algebra) then sValF else (int TyparSort.Type)
+                                sym.Ext.TParam.BoundStart.[tpo] <- ex.[mOffF + 1]
+                                sym.Ext.TParam.BoundCnt.[tpo] <- ex.[mOffF + 2]
+                            else
+                                sym.Ext.TParam.Sort.[tpo] <- (int TyparSort.Type)
+                                sym.Ext.TParam.BoundStart.[tpo] <- 0
+                                sym.Ext.TParam.BoundCnt.[tpo] <- 0
                             tpCntRef.[0] <- tpCntRef.[0] + 1
                         ciTp <- ciTp + 1
                 let mutable piG = 0
@@ -990,6 +1014,9 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                             symEnsureTParamCap sym (tpoI + 1)
                             sym.Ext.TParam.Off.[tpoI] <- tokStart tok pTok
                             sym.Ext.TParam.Len.[tpoI] <- tokLen tok pTok
+                            sym.Ext.TParam.Sort.[tpoI] <- (int TyparSort.Type)
+                            sym.Ext.TParam.BoundStart.[tpoI] <- 0
+                            sym.Ext.TParam.BoundCnt.[tpoI] <- 0
                             let wTyN = allocAst ast st (int NodeKind.TyWild) pTok tpCntRef.[0] 0 0 0
                             ast.F2.[pnG] <- nodeIndex wTyN
                             tpCntRef.[0] <- tpCntRef.[0] + 1

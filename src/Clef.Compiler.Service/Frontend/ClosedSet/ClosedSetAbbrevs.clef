@@ -459,6 +459,8 @@ let csRegisterAbbrev (dn: int) (ownerScope: int) (src: int array) (tok: TokenSoA
         let csCnt = ast.Aux.[o]
         let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
         if tpCnt > 0 && tpStart >= 0 then symEnsureTParamCap sym (tpStart + tpCnt)
+        let hasMetaA = tpExStart >= 3 * tpCnt
+        let metaBaseA = if hasMetaA then tpExStart - 3 * tpCnt else 0
         let mutable ti = 0
         while ti < tpCnt && (tpStart + ti) >= 0 && (tpStart + ti) < sym.Ext.TParam.Off.Length do
             invariant (0 <= ti)
@@ -467,6 +469,16 @@ let csRegisterAbbrev (dn: int) (ownerScope: int) (src: int array) (tok: TokenSoA
             let tpo = tpStart + ti
             sym.Ext.TParam.Off.[tpo] <- tokStart tok tpt
             sym.Ext.TParam.Len.[tpo] <- tokLen tok tpt
+            if hasMetaA then
+                let mOffA = metaBaseA + 3 * ti
+                let sValA = ex.[mOffA]
+                sym.Ext.TParam.Sort.[tpo] <- if sValA >= 0 && sValA <= (int TyparSort.Algebra) then sValA else (int TyparSort.Type)
+                sym.Ext.TParam.BoundStart.[tpo] <- ex.[mOffA + 1]
+                sym.Ext.TParam.BoundCnt.[tpo] <- ex.[mOffA + 2]
+            else
+                sym.Ext.TParam.Sort.[tpo] <- (int TyparSort.Type)
+                sym.Ext.TParam.BoundStart.[tpo] <- 0
+                sym.Ext.TParam.BoundCnt.[tpo] <- 0
             ti <- ti + 1
         sym.Raw.[(symSlot SymRegion.TParamCnt)] <- tpStart + ti
         let ao = cnt
@@ -1170,6 +1182,34 @@ let rec csCollectTpMask (tyN: int) (tpStart: int) (tpCnt: int) (src: int array) 
                     decreases (aCnt - i)
                     m <- m ||| csCollectTpMask ex.[aStart + i] tpStart tpCnt src tok ast ex sym (depth + 1)
                     i <- i + 1
+            elif ast.F4.[o].Idx = 1 && aCnt > 0 then
+                let mutable i = 0
+                while i < aCnt do
+                    invariant (0 <= i)
+                    decreases (aCnt - i)
+                    let t = aStart + i
+                    if t >= 0 && t < tok.Kind.Length && tokKind tok t = (int TokenKind.Typar) then
+                        let idx = csFindTpIdx tpStart tpCnt src sym (tokStart tok t) (tokLen tok t)
+                        if idx >= 0 && idx < 29 then m <- m ||| (1 <<< idx)
+                        else m <- m ||| (1 <<< 29)
+                    i <- i + 1
+            m
+        | NodeKind.TyAxisList ->
+            let sStart = ast.F1.[o].Idx
+            let sCnt = ast.F2.[o].Idx
+            let mutable m = 0
+            let mutable i = 0
+            while i < sCnt do
+                invariant (0 <= i)
+                decreases (sCnt - i)
+                let sl = ex.[sStart + i]
+                if sl >= 0 && ast.F4.[sl].Idx = 0 && ast.F2.[sl].Idx = 1 then
+                    let ft = ast.F1.[sl].Idx
+                    if ft >= 0 && ft < tok.Kind.Length && tokKind tok ft = (int TokenKind.Typar) then
+                        let idx = csFindTpIdx tpStart tpCnt src sym (tokStart tok ft) (tokLen tok ft)
+                        if idx >= 0 && idx < 29 then m <- m ||| (1 <<< idx)
+                        else m <- m ||| (1 <<< 29)
+                i <- i + 1
             m
         | NodeKind.TyArr | NodeKind.TyOpt -> csCollectTpMask ast.F1.[o].Idx tpStart tpCnt src tok ast ex sym (depth + 1)
         | NodeKind.TyTup ->

@@ -3007,8 +3007,8 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
                     ok
         elif (t1 >= (int TypeRange.RecBase) && t1 < (int TypeRange.TupBase)) || (t2 >= (int TypeRange.RecBase) && t2 < (int TypeRange.TupBase)) then false
         elif t1 = (int PrimType.Str) || t2 = (int PrimType.Str) then false
-        elif (t1 >= (int TypeRange.FloatDimBase) && t1 <= (int TypeRangeMax.FloatDimMax)) || (t2 >= (int TypeRange.FloatDimBase) && t2 <= (int TypeRangeMax.FloatDimMax)) then
-            (t1 >= (int TypeRange.FloatDimBase) && t1 <= (int TypeRangeMax.FloatDimMax)) && (t2 >= (int TypeRange.FloatDimBase) && t2 <= (int TypeRangeMax.FloatDimMax)) && not inTuple
+        elif isFloatTy t1 || isFloatTy t2 then false
+        elif isIntDimType t1 || isIntDimType t2 then false
         elif isEnumTy t1 || isEnumTy t2 then false
         elif t1 = int PrimType.Bool || t2 = int PrimType.Bool || t1 = int PrimType.Char || t2 = int PrimType.Char then false
         else not inTuple
@@ -3054,6 +3054,8 @@ let checkForeignCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: Sym
                 elif sc <> SB_OK then
                     let tmAux = ((expTy &&& 2147483647) <<< 31) ||| (actTy &&& 2147483647)
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible record or discriminated union type (generic types are invariant)" off len (int DiagKind.TypeMismatch) tmAux sym st
+            elif (isFloatTy expTy && isFloatTy actTy) || ((expTy = int PrimType.Int || isIntDimType expTy) && (actTy = int PrimType.Int || isIntDimType actTy) && (isIntDimType expTy || isIntDimType actTy)) then
+                reportOblDiagAt "CCS8040 [UnitMismatch]: incompatible units of measure" off len (int DiagKind.UnitMismatch) sym st
             elif not (tcTypesTupleCompat expTy actTy false sym 0) then
                 let tmAux = ((expTy &&& 2147483647) <<< 31) ||| (actTy &&& 2147483647)
                 reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible types" off len (int DiagKind.TypeMismatch) tmAux sym st

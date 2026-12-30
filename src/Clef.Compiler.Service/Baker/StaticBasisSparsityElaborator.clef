@@ -68,15 +68,17 @@ let sbIsSquareTy (sym: SymStore) (ty: int) : bool = sbIsPackedTy sym ty && sbRow
 
 /// Arity of the concrete `frame` declared at node `tag - 1` (counted up to `SB_MAX_ARITY + 1`), or `-1`.
 let sbFrameArity (tag: int) (tok: TokenSoA) (ast: AstSoA) (st: int array) : int =
-    let bound = gfAstBound ast st
-    let fd = tag - 1
-    if fd < 0 || fd >= bound then -1
-    elif (int ast.Kind.[fd]) <> (int NodeKind.DeclFrame) || ast.F3.[fd].Idx <= 0 then -1
+    if isWitSortVal tag then 3
     else
-        let nt : int array = Array.zeroCreate (SB_MAX_ARITY + 2)
-        let qt : int array = Array.zeroCreate (SB_MAX_ARITY + 2)
-        let sg : int array = Array.zeroCreate (SB_MAX_ARITY + 2)
-        gfFrameRowToks fd ast tok nt qt sg
+        let bound = gfAstBound ast st
+        let fd = tag - 1
+        if fd < 0 || fd >= bound then -1
+        elif (int ast.Kind.[fd]) <> (int NodeKind.DeclFrame) || ast.F3.[fd].Idx <= 0 then -1
+        else
+            let nt : int array = Array.zeroCreate (SB_MAX_ARITY + 2)
+            let qt : int array = Array.zeroCreate (SB_MAX_ARITY + 2)
+            let sg : int array = Array.zeroCreate (SB_MAX_ARITY + 2)
+            gfFrameRowToks fd ast tok nt qt sg
 
 /// Packed slot count of a `k1 × k2` tensor of class `cls` (`0` when not representable in Regime 1).
 let sbSlotCountOf (cls: int) (k1: int) (k2: int) : int =

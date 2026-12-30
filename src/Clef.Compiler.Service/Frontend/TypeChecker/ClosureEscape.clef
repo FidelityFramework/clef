@@ -403,6 +403,9 @@ let rec tcCollectTypeVarsInNode (tyNode: int) (tpStart: int) (tpCntRef: int arra
                         let tpo = tpStart + cur
                         sym.Ext.TParam.Off.[tpo] <- ns
                         sym.Ext.TParam.Len.[tpo] <- nl
+                        sym.Ext.TParam.Sort.[tpo] <- (int TyparSort.Type)
+                        sym.Ext.TParam.BoundStart.[tpo] <- 0
+                        sym.Ext.TParam.BoundCnt.[tpo] <- 0
                         tpCntRef.[0] <- cur + 1
                 else
                     let mutable ai = 0

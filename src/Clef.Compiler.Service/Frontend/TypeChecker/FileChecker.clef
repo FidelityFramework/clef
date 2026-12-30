@@ -1511,8 +1511,6 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         if ast.Kind.[dn] = NodeKind.DeclProve && bodyTy = int PrimType.Bool then int PrimType.Bool
                         else retTy
                     checkForeignCompat expectedBody bodyTy sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] sym st
-                    if isFloatTy retTy && isFloatTy bodyTy && retTy <> bodyTy then
-                        reportOblDiagAt "CCS8710 [UnitMismatch]: function return unit of measure does not match annotation" sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] (int DiagKind.UnitMismatch) sym st
                 if hasFnFlag flags FnFlag.ActivePat then
                     phgRequestPurity sym.PurityRequests PhgPurityUse.ActivePattern fi sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo]
                 if pCnt = 0 then
@@ -2105,7 +2103,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         let tpo = tpStartW + tiW
                         sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
                         sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                        sym.Ext.TSub.ConcreteTy.[so] <- wTys.[tiW]
+                        let sortW = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
+                        sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortW tiW wTys sym st
                         sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                         tiW <- tiW + 1
                     let prevFnCntW = st.[(stSlotIdx StateSlot.FnCnt)]
@@ -2160,7 +2159,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
                             sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
                             let wSlotG = if owG < CS_MAX_TP then owG else CS_MAX_TP - 1
-                            sym.Ext.TSub.ConcreteTy.[so] <- wTys.[wSlotG]
+                            let sortG = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
+                            sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortG wSlotG wTys sym st
                             sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                             owG <- owG + 1
                         gu <- gu + 1

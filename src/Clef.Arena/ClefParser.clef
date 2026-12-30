@@ -645,12 +645,17 @@ let parseAxisList (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
             let _ = advance tok st
             first <- expectAst tok ast st (int TokenKind.Typar)
             tail <- 1
+        elif curKind tok st = (int TokenKind.Typar) then
+            first <- advance tok st
         else
             first <- expectAst tok ast st (int TokenKind.Ident)
             if curKind tok st = (int TokenKind.Colon) then
                 let _ = advance tok st
                 role <- first + 1
-                first <- expectAst tok ast st (int TokenKind.Ident)
+                if curKind tok st = (int TokenKind.Typar) then
+                    first <- advance tok st
+                else
+                    first <- expectAst tok ast st (int TokenKind.Ident)
             while curKind tok st = (int TokenKind.Dot) do
                 let _ = advance tok st
                 let _ = expectAst tok ast st (int TokenKind.Ident)
@@ -860,14 +865,18 @@ let rec parseTypeRec (mode: TypeParseMode) (src: int array) (tok: TokenSoA) (ast
                         let argIndex = st.[stSlotIdx StateSlot.StkTop] - baseTop
                         let signalMeasure = (argIndex = 1 || argIndex = 2) && tokEqLit src tok nameT "Signal"
                         let isMeasureArg = signalMeasure || (argIndex = 1 && (tokEqLit src tok nameT "Vector" || tokEqLit src tok nameT "Multivector"))
-                        let spanEnd = if isMeasureArg then measureSpanEnd tok argTok true false else argTok
+                        let spanEnd = measureSpanEnd tok argTok true false
                         let mutable op = argTok
-                        while op < spanEnd && tok.Kind.[op] <> TokenKind.Slash && tok.Kind.[op] <> TokenKind.Star && tok.Kind.[op] <> TokenKind.Caret do
+                        while op < spanEnd && tok.Kind.[op] <> TokenKind.Slash && tok.Kind.[op] <> TokenKind.Caret && (not isMeasureArg || tok.Kind.[op] <> TokenKind.Star) do
                             op <- op + 1
+                        let isIntMeasureArg = curKind tok st = (int TokenKind.Int) && spanEnd > argTok
+                        let spanDelimOk =
+                            spanEnd < tok.Kind.Length &&
+                            (tok.Kind.[spanEnd] = TokenKind.Gt || tok.Kind.[spanEnd] = TokenKind.Shr || tok.Kind.[spanEnd] = TokenKind.ComposeR || tok.Kind.[spanEnd] = TokenKind.Comma)
                         let firstFrame = st.[stSlotIdx StateSlot.StkTop] = baseTop && tokEqLit src tok nameT "Transform"
                         let aTy =
                             if curKind tok st = (int TokenKind.Lbrack) then parseAxisList tok ast ex stk st
-                            elif op < spanEnd && spanEnd < tok.Kind.Length && (tok.Kind.[spanEnd] = TokenKind.Gt || tok.Kind.[spanEnd] = TokenKind.Shr || tok.Kind.[spanEnd] = TokenKind.ComposeR || (signalMeasure && tok.Kind.[spanEnd] = TokenKind.Comma)) then
+                            elif (op < spanEnd || isIntMeasureArg) && spanDelimOk then
                                 st.[stSlotIdx StateSlot.Pos] <- spanEnd
                                 allocAst ast st (int NodeKind.TyNamed) argTok argTok (spanEnd - argTok) 1 0
                             elif firstFrame then parseTypeRec TypeParseMode.Tuple src tok ast ex stk st
@@ -988,6 +997,7 @@ let parseGenericHeader (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
             elif tokEqLit src tok prefix "basis" then sort <- TyparSort.Basis
             elif tokEqLit src tok prefix "frame" then sort <- TyparSort.Frame
             elif tokEqLit src tok prefix "axis" then sort <- TyparSort.Axis
+            elif tokEqLit src tok prefix "algebra" then sort <- TyparSort.Algebra
             if sort <> TyparSort.Type then
                 let _ = advance tok st
                 ()
@@ -3022,6 +3032,8 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
             let ltTokV = curTok st
             if curKind tok st = (int TokenKind.Lt) && tokStart tok ltTokV = tokStart tok t + tokLen tok t then
                 let tokLimV = st.[(stSlotIdx StateSlot.TokCnt)]
+                let ltTokV = curTok st
+                let adjLtV = tokStart tok ltTokV = tokStart tok t + tokLen tok t
                 let mutable scanPos = curTok st + 1
                 let mutable depthLt = 1
                 let mutable looksOk = true
@@ -3033,6 +3045,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     | TokenKind.Shr -> depthLt <- depthLt - 3
                     | TokenKind.ComposeR -> depthLt <- depthLt - 2
                     | TokenKind.Ident | TokenKind.Typar | TokenKind.Dot | TokenKind.Comma | TokenKind.Star | TokenKind.Rarrow | TokenKind.Lparen | TokenKind.Rparen | TokenKind.Lbrack | TokenKind.Rbrack | TokenKind.LbraceBar | TokenKind.RbraceBar | TokenKind.Colon | TokenKind.Semi -> ()
+                    | TokenKind.Slash | TokenKind.Caret | TokenKind.Int -> if not adjLtV then looksOk <- false
                     | _ -> looksOk <- false
                     scanPos <- scanPos + 1
                     steps <- steps + 1
@@ -3048,7 +3061,20 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                         let taBase = st.[(stSlotIdx StateSlot.StkTop)]
                         let mutable moreTa = true
                         while moreTa && not (isTypeClose src tok (curTok st)) && curKind tok st <> (int TokenKind.Eof) do
-                            let aTy = parseType src tok ast ex stk st
+                            let argTokE = curTok st
+                            let spanEndE = measureSpanEnd tok argTokE true false
+                            let mutable opE = argTokE
+                            while opE < spanEndE && tok.Kind.[opE] <> TokenKind.Slash && tok.Kind.[opE] <> TokenKind.Caret do
+                                opE <- opE + 1
+                            let isIntMeasE = curKind tok st = (int TokenKind.Int) && spanEndE > argTokE
+                            let spanDelimE =
+                                spanEndE < tok.Kind.Length &&
+                                (tok.Kind.[spanEndE] = TokenKind.Gt || tok.Kind.[spanEndE] = TokenKind.Shr || tok.Kind.[spanEndE] = TokenKind.ComposeR || tok.Kind.[spanEndE] = TokenKind.Comma)
+                            let aTy =
+                                if (opE < spanEndE || isIntMeasE) && spanDelimE then
+                                    st.[stSlotIdx StateSlot.Pos] <- spanEndE
+                                    allocAst ast st (int NodeKind.TyNamed) argTokE argTokE (spanEndE - argTokE) 1 0
+                                else parseType src tok ast ex stk st
                             pushStk stk st aTy
                             if curKind tok st = (int TokenKind.Comma) then
                                 let _ = advance tok st
@@ -3388,6 +3414,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                             | TokenKind.Shr -> depthLt <- depthLt - 3
                             | TokenKind.ComposeR -> depthLt <- depthLt - 2
                             | TokenKind.Ident | TokenKind.Typar | TokenKind.Dot | TokenKind.Comma | TokenKind.Star | TokenKind.Rarrow | TokenKind.Lparen | TokenKind.Rparen | TokenKind.Lbrack | TokenKind.Rbrack | TokenKind.LbraceBar | TokenKind.RbraceBar | TokenKind.Colon | TokenKind.Semi -> ()
+                            | TokenKind.Slash | TokenKind.Caret | TokenKind.Int -> if tokStart tok ltTok <> tokStart tok fTok + tokLen tok fTok then looksOk <- false
                             | _ -> looksOk <- false
                             scanPos <- scanPos + 1
                             steps <- steps + 1
@@ -3404,7 +3431,20 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                                 let taBase = st.[(stSlotIdx StateSlot.StkTop)]
                                 let mutable moreTa = true
                                 while moreTa && not (isTypeClose src tok (curTok st)) && curKind tok st <> (int TokenKind.Eof) do
-                                    let aTy = parseType src tok ast ex stk st
+                                    let argTokF = curTok st
+                                    let spanEndF = measureSpanEnd tok argTokF true false
+                                    let mutable opF = argTokF
+                                    while opF < spanEndF && tok.Kind.[opF] <> TokenKind.Slash && tok.Kind.[opF] <> TokenKind.Caret do
+                                        opF <- opF + 1
+                                    let isIntMeasF = curKind tok st = (int TokenKind.Int) && spanEndF > argTokF
+                                    let spanDelimF =
+                                        spanEndF < tok.Kind.Length &&
+                                        (tok.Kind.[spanEndF] = TokenKind.Gt || tok.Kind.[spanEndF] = TokenKind.Shr || tok.Kind.[spanEndF] = TokenKind.ComposeR || tok.Kind.[spanEndF] = TokenKind.Comma)
+                                    let aTy =
+                                        if (opF < spanEndF || isIntMeasF) && spanDelimF then
+                                            st.[stSlotIdx StateSlot.Pos] <- spanEndF
+                                            allocAst ast st (int NodeKind.TyNamed) argTokF argTokF (spanEndF - argTokF) 1 0
+                                        else parseType src tok ast ex stk st
                                     pushStk stk st aTy
                                     if curKind tok st = (int TokenKind.Comma) then
                                         let _ = advance tok st
