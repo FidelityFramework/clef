@@ -265,9 +265,19 @@ let pkBridgeEqualityToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
     elif edgeCnt < 0 || edgeCnt > edges.Length / 3 then -1
     else
         let egCore = eg.EgCore
-        let head : int array = Array.create cnt (-1)
-        let next : int array = Array.zeroCreate cnt
+        let sc = eg.AuditScratch
+        sc.CongHead <- pkAuditEnsureInt sc.CongHead cnt
+        sc.CongNext <- pkAuditEnsureInt sc.CongNext cnt
+        let head = sc.CongHead
+        let next = sc.CongNext
         let mutable i = 0
+        while i < cnt do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            head.[i] <- -1
+            next.[i] <- 0
+            i <- i + 1
+        i <- 0
         while i < cnt do
             invariant (0 <= i && i <= cnt)
             decreases (cnt - i)
@@ -276,7 +286,15 @@ let pkBridgeEqualityToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
                 next.[i] <- head.[key]
                 head.[key] <- i
             i <- i + 1
-        let baseOk : int array = Array.zeroCreate (if edgeCnt > 0 then edgeCnt else 1)
+        let baseNeed = if edgeCnt > 0 then edgeCnt else 1
+        sc.CongBaseOk <- pkAuditEnsureInt sc.CongBaseOk baseNeed
+        let baseOk = sc.CongBaseOk
+        let mutable biClr = 0
+        while biClr < baseNeed do
+            invariant (0 <= biClr && biClr <= baseNeed)
+            decreases (baseNeed - biClr)
+            baseOk.[biClr] <- 0
+            biClr <- biClr + 1
         let mutable okEdges = true
         let mutable ei0 = 0
         while ei0 < edgeCnt && okEdges do
@@ -352,23 +370,50 @@ let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int
     elif edgeCnt < 0 || edgeCnt > edges.Length / 3 then false
     elif edgeCnt = 0 then lhs = rhs
     else
+        let sc = eg.AuditScratch
+        sc.CongPar <- pkAuditEnsureInt sc.CongPar cnt
+        sc.CongWt <- pkAuditEnsureInt sc.CongWt cnt
+        sc.CongFHead <- pkAuditEnsureInt sc.CongFHead cnt
+        sc.CongFNext <- pkAuditEnsureInt sc.CongFNext (8 * edgeCnt)
+        sc.CongReady <- pkAuditEnsureInt sc.CongReady edgeCnt
+        sc.CongQueued <- pkAuditEnsureBool sc.CongQueued edgeCnt
+        sc.CongDone <- pkAuditEnsureBool sc.CongDone edgeCnt
+        sc.CongHead <- pkAuditEnsureInt sc.CongHead cnt
+        sc.CongNext <- pkAuditEnsureInt sc.CongNext cnt
+        sc.CongTopo <- pkAuditEnsureInt sc.CongTopo (edgeCnt * 3)
         let forest : AuditForest =
-            { Parent = Array.zeroCreate cnt; Weight = Array.create cnt 1; Head = Array.create cnt (-1)
-              Next = Array.zeroCreate (8 * edgeCnt); Ready = Array.zeroCreate edgeCnt
-              Queued = Array.zeroCreate edgeCnt; Done = Array.zeroCreate edgeCnt }
-        let head : int array = Array.create cnt (-1)
-        let next : int array = Array.zeroCreate cnt
+            { Parent = sc.CongPar; Weight = sc.CongWt; Head = sc.CongFHead
+              Next = sc.CongFNext; Ready = sc.CongReady
+              Queued = sc.CongQueued; Done = sc.CongDone }
+        let head = sc.CongHead
+        let next = sc.CongNext
         let mutable i = 0
         while i < cnt do
             invariant (0 <= i && i <= cnt)
             decreases (cnt - i)
             forest.Parent.[i] <- i
+            forest.Weight.[i] <- 1
+            forest.Head.[i] <- -1
+            head.[i] <- -1
+            next.[i] <- 0
+            i <- i + 1
+        let mutable eiInit = 0
+        while eiInit < edgeCnt do
+            invariant (0 <= eiInit && eiInit <= edgeCnt)
+            decreases (edgeCnt - eiInit)
+            forest.Queued.[eiInit] <- false
+            forest.Done.[eiInit] <- false
+            eiInit <- eiInit + 1
+        i <- 0
+        while i < cnt do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
             let key = min eg.EgPf.PfSrc.[i] eg.EgPf.PfDst.[i]
             if key >= 0 && key < cnt && eg.EgPf.PfKind.[i] <> 2 && eg.EgU.Parent.[i] <> i then
                 next.[i] <- head.[key]
                 head.[key] <- i
             i <- i + 1
-        let topoEdges : int array = Array.zeroCreate (edgeCnt * 3)
+        let topoEdges = sc.CongTopo
         let mutable topoCnt = 0
         let mutable ok = true
         let mutable pending = 0
@@ -1265,7 +1310,7 @@ let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: in
 /// Independent naive unit-propagation RUP check on `cdcl` clauses `0 .. clauseLimit - 1`:
 /// Assumes every literal in `assumeClauseIdx` (if `>= 0`) is FALSE, runs pure scan unit propagation
 /// (ZERO trust in Kissat 2WL watches or solver trail!), and returns `true` iff a conflict is derived.
-let pkAuditCdclCheckRupClause (cdcl: CdclStore) (clauseLimit: int) (assumeClauseIdx: int) : bool =
+let pkAuditCdclCheckRupClause (sc: PkAuditScratch) (cdcl: CdclStore) (clauseLimit: int) (assumeClauseIdx: int) : bool =
     require (cdcl.Hdr.Length >= CDCL_HDR_LEN && 0 <= clauseLimit)
     let nVars = cdcl.Hdr.[CDCL_NVARS]
     let nCl = cdcl.Hdr.[CDCL_NCL]
@@ -1274,7 +1319,15 @@ let pkAuditCdclCheckRupClause (cdcl: CdclStore) (clauseLimit: int) (assumeClause
        cdcl.Hdr.[CDCL_HIT_CAP] <> 0 || nCl > pkCdclLiveRows cdcl.ClTbl cdcl.ClStart.Length ||
        arenaTop > pkCdclLiveRows cdcl.LitTbl cdcl.Lits.Length || assumeClauseIdx < -1 || assumeClauseIdx >= nCl then false
     else
-        let vals : int array = Array.zeroCreate (nVars + 1)
+        let vLim = if nVars > 0 && nVars <= CDCL_ADDRESSABLE_VARS then nVars + 1 else 0
+        sc.CdclVals <- pkAuditEnsureInt sc.CdclVals vLim
+        let vals = sc.CdclVals
+        let mutable vi0 = 0
+        while vi0 < vLim do
+            invariant (0 <= vi0 && vi0 <= vLim)
+            decreases (vLim - vi0)
+            vals.[vi0] <- 0
+            vi0 <- vi0 + 1
         let mutable confl = false
         let mutable valid = true
         if assumeClauseIdx >= 0 && assumeClauseIdx < nCl then
@@ -1342,7 +1395,7 @@ let pkAuditCdclCheckRupClause (cdcl: CdclStore) (clauseLimit: int) (assumeClause
 /// Compute exact LRAT unit-propagation hint clause IDs for deriving `assumeClauseIdx` (or `[]` when `-1`)
 /// over clauses `0 .. clauseLimit - 1`. Records every strictly-unit propagation clause followed by the
 /// final conflicting clause into `outHints`, returning hint count (`>= 0`) or `-1` on failure.
-let pkCdclComputeLratHints (cdcl: CdclStore) (clauseLimit: int) (assumeClauseIdx: int) (outHints: int array) : int =
+let pkCdclComputeLratHints (sc: PkAuditScratch) (cdcl: CdclStore) (clauseLimit: int) (assumeClauseIdx: int) (outHints: int array) : int =
     require (cdcl.Hdr.Length >= CDCL_HDR_LEN && 0 <= clauseLimit)
     let nVars = cdcl.Hdr.[CDCL_NVARS]
     let nCl = cdcl.Hdr.[CDCL_NCL]
@@ -1351,7 +1404,15 @@ let pkCdclComputeLratHints (cdcl: CdclStore) (clauseLimit: int) (assumeClauseIdx
        cdcl.Hdr.[CDCL_HIT_CAP] <> 0 || nCl > pkCdclLiveRows cdcl.ClTbl cdcl.ClStart.Length ||
        arenaTop > pkCdclLiveRows cdcl.LitTbl cdcl.Lits.Length || assumeClauseIdx < -1 || assumeClauseIdx >= nCl then -1
     else
-        let vals : int array = Array.zeroCreate (nVars + 1)
+        let vLim = if nVars > 0 && nVars <= CDCL_ADDRESSABLE_VARS then nVars + 1 else 0
+        sc.CdclVals <- pkAuditEnsureInt sc.CdclVals vLim
+        let vals = sc.CdclVals
+        let mutable vi0 = 0
+        while vi0 < vLim do
+            invariant (0 <= vi0 && vi0 <= vLim)
+            decreases (vLim - vi0)
+            vals.[vi0] <- 0
+            vi0 <- vi0 + 1
         let mutable confl = false
         let mutable valid = true
         let mutable hCnt = 0
@@ -1429,7 +1490,7 @@ let pkCdclComputeLratHints (cdcl: CdclStore) (clauseLimit: int) (assumeClauseIdx
 /// Bridge Family 5 (LRAT hint-indexed CDCL RUP refutation) from live `CdclStore` into `CertBufSoA` (`F5`).
 /// Emits exact per-clause `isOrig` flags in `BytePool` AND valid LRAT hint clause IDs for every learned clause
 /// and the final empty clause `[]`.
-let pkBridgeCdclRupToCertBuf (cb: CertBufSoA) (site: int) (owner: int) (cdcl: CdclStore) (isOrig: int array) : int =
+let pkBridgeCdclRupToCertBuf (sc: PkAuditScratch) (cb: CertBufSoA) (site: int) (owner: int) (cdcl: CdclStore) (isOrig: int array) : int =
     require (cdcl.Hdr.Length >= CDCL_HDR_LEN)
     ensure fun r -> r >= -1 && r < cb.CertFamily.Length
     let nVars = cdcl.Hdr.[CDCL_NVARS]
@@ -1483,13 +1544,14 @@ let pkBridgeCdclRupToCertBuf (cb: CertBufSoA) (site: int) (owner: int) (cdcl: Cd
                     let _ = certPushI32 cb lit
                     k <- k + 1
             ci <- ci + 1
-        let hintBuf : int array = Array.zeroCreate (nVars + 4)
+        sc.CdclHints <- pkAuditEnsureInt sc.CdclHints (nVars + 4)
+        let hintBuf = sc.CdclHints
         ci <- 0
         while ci < nCl && ok do
             invariant (0 <= ci && ci <= nCl)
             decreases (nCl - ci)
             if isOrig.[ci] = 0 then
-                let hc = pkCdclComputeLratHints cdcl ci ci hintBuf
+                let hc = pkCdclComputeLratHints sc cdcl ci ci hintBuf
                 if hc < 0 || hc > hintBuf.Length then ok <- false
                 else
                     let _ = certPushI32 cb hc
@@ -1501,7 +1563,7 @@ let pkBridgeCdclRupToCertBuf (cb: CertBufSoA) (site: int) (owner: int) (cdcl: Cd
                         hi <- hi + 1
             ci <- ci + 1
         if ok then
-            let hcEmpty = pkCdclComputeLratHints cdcl nCl (-1) hintBuf
+            let hcEmpty = pkCdclComputeLratHints sc cdcl nCl (-1) hintBuf
             if hcEmpty < 0 || hcEmpty > hintBuf.Length then ok <- false
             else
                 let _ = certPushI32 cb hcEmpty
@@ -1519,7 +1581,7 @@ let pkBridgeCdclRupToCertBuf (cb: CertBufSoA) (site: int) (owner: int) (cdcl: Cd
 /// into a premise/goal-bound `CFAM_LINEAR_CUT` certificate in `ledger.Buf`, verified fail-closed via `certVerifyBoundOne`.
 /// Extracts ONLY the backward-reachable minimal core from `cs.Hdr.[PK_CS_HDR_UNSAT_STEP]`.
 /// Writes `premOut.[0..2] = [premHash, sitePremOff, sitePremLen]` and returns `certIdx >= 0` or `-1` on failure.
-let pkBridgeCutSatDagToBoundCert (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int)
+let pkBridgeCutSatDagToBoundCert (sc: PkAuditScratch) (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int)
                                  (goalTag: int) (goalHash: int) (cs: CutSatStore) (premOut: int array) : int =
     require (cs.Hdr.Length = PK_CS_HDR_LEN && premOut.Length >= 3)
     if not (liveCertIsEnabled ledger) || cs.Hdr.[PK_CS_HDR_UNSAT] = 0 || cs.Hdr.[PK_CS_HDR_OVF] <> 0 then -1
@@ -1534,7 +1596,14 @@ let pkBridgeCutSatDagToBoundCert (ledger: LiveCertLedger) (needId: int) (site: i
         else
             let emitVars = if nVars >= 1 then nVars else 1
             // 1. Single backward pass from `unsatStep` marks the exact reachable core steps!
-            let usedStep : int array = Array.zeroCreate (unsatStep + 1)
+            sc.CsUsedStep <- pkAuditEnsureInt sc.CsUsedStep (unsatStep + 1)
+            let usedStep = sc.CsUsedStep
+            let mutable ui0 = 0
+            while ui0 <= unsatStep do
+                invariant (0 <= ui0 && ui0 <= unsatStep + 1)
+                decreases (unsatStep + 1 - ui0)
+                usedStep.[ui0] <- 0
+                ui0 <- ui0 + 1
             usedStep.[unsatStep] <- 1
             let mutable hasNeq = false
             let mutable okDag = true
@@ -1565,9 +1634,25 @@ let pkBridgeCutSatDagToBoundCert (ledger: LiveCertLedger) (needId: int) (site: i
             if not okDag || hasNeq then -1
             else
                 // 2. Compact reachable original input rows (`0 .. coreInCnt - 1`) and reachable steps (`0 .. coreStepCnt - 1`).
-                let origToCompact : int array = Array.create origCnt (-1)
-                let compactToOrig : int array = Array.zeroCreate origCnt
-                let stepMap : int array = Array.create (unsatStep + 1) (-1)
+                sc.CsOrigToComp <- pkAuditEnsureInt sc.CsOrigToComp origCnt
+                sc.CsCompToOrig <- pkAuditEnsureInt sc.CsCompToOrig origCnt
+                sc.CsStepMap <- pkAuditEnsureInt sc.CsStepMap (unsatStep + 1)
+                let origToCompact = sc.CsOrigToComp
+                let compactToOrig = sc.CsCompToOrig
+                let stepMap = sc.CsStepMap
+                let mutable oi0 = 0
+                while oi0 < origCnt do
+                    invariant (0 <= oi0 && oi0 <= origCnt)
+                    decreases (origCnt - oi0)
+                    origToCompact.[oi0] <- -1
+                    compactToOrig.[oi0] <- 0
+                    oi0 <- oi0 + 1
+                let mutable si0 = 0
+                while si0 <= unsatStep do
+                    invariant (0 <= si0 && si0 <= unsatStep + 1)
+                    decreases (unsatStep + 1 - si0)
+                    stepMap.[si0] <- -1
+                    si0 <- si0 + 1
                 let mutable coreInCnt = 0
                 let mutable coreStepCnt = 0
                 let mutable fi = 0
@@ -1837,15 +1922,15 @@ let pkAuditCdclRup (sc: PkAuditScratch) (cdcl: CdclStore) (isOrig: int array) : 
                     invariant (0 <= ci && ci <= nCl)
                     decreases (nCl - ci)
                     if isOrig.[ci] = 0 then
-                        if not (pkAuditCdclCheckRupClause cdcl ci ci) then ok <- false
+                        if not (pkAuditCdclCheckRupClause sc cdcl ci ci) then ok <- false
                     ci <- ci + 1
-                if not (ok && pkAuditCdclCheckRupClause cdcl nCl (-1)) then false
+                if not (ok && pkAuditCdclCheckRupClause sc cdcl nCl (-1)) then false
                 else
                     let hintBudget = if nCl <= 4096 && nVars <= 2048 then (nCl + 1) * (nVars + 3) else 65536
                     let rawNeed = 3 + nCl + (if arenaTop > 0 then arenaTop else 0) + hintBudget
                     let i32Need = if rawNeed < 16 then 16 else rawNeed
                     let cb = pkAuditScratchEnsureBuf sc 1 i32Need 1 nCl
-                    let cIdx = pkBridgeCdclRupToCertBuf cb 0 0 cdcl isOrig
+                    let cIdx = pkBridgeCdclRupToCertBuf sc cb 0 0 cdcl isOrig
                     cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
 
 // Pin trusted `certIsCommBinop` constants in `PhgCertEmitted` to live `EgNodeKind`/`TokenKind` enums (`I2`).

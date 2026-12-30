@@ -525,29 +525,40 @@ let ccMaterializeTriggered (allowNew: bool) (nid: int) (src: int array) (tok: To
     let qc0 = ccClampCnt (ccClampCnt fMeta.[fmSlot FMetaSlot.QFactCnt] (feTblCap relEnv.QfTbl / QF_STRIDE)) (feTblCap fEnv.QBndTbl)
     if qc0 <= 0 then false
     else
-    let count : int array = Array.zeroCreate 1
+    let sc = relEnv.AuditScratch
+    if sc.TrigCount1.Length < 1 then false
+    else
+    let count = sc.TrigCount1
+    count.[0] <- 0
     let seeds = ccTriggerNodes nid src tok ast ex subParamH subArgNode subCnt true true count
     let seedCnt = if count.[0] < 0 then 0 elif count.[0] > seeds.Length then seeds.Length else count.[0]
     if seedCnt <= 0 then false
     else
     let mutable queued = seedCnt
     let initialSize = if queued > 128 then queued else 128
-    let mutable queue : int array = Array.zeroCreate (initialSize * CC_TRIGGER_STRIDE)
+    let qNeed = initialSize * CC_TRIGGER_STRIDE
+    if qNeed < 0 then false
+    else
+    sc.TrigQueue <- pkAuditEnsureInt sc.TrigQueue qNeed
+    let mutable queue = sc.TrigQueue
     let mutable i = 0
     while i < queued do
         let n = seeds.[i]
         let row = i * CC_TRIGGER_STRIDE
         queue.[row] <- if n < 0 then -1 - n else n
+        queue.[row + 1] <- 0
         queue.[row + 2] <- if n < 0 then 0 else -1
+        queue.[row + 3] <- 0
+        queue.[row + 4] <- 0
         i <- i + 1
-    let mutable history : int array = Array.zeroCreate 384
+    let mutable history = sc.TrigHistory
     let mutable historyCnt = 0
-    let mutable seen : int array = Array.zeroCreate 1024
+    let mutable seen = sc.TrigSeen
     let mutable seenCnt = 0
-    let mutable bindings : int array = Array.zeroCreate 128
+    let mutable bindings = sc.TrigBindings
     let mutable used = 0
-    let mutable savedP : int array = Array.zeroCreate 8
-    let mutable savedA : int array = Array.zeroCreate 8
+    let mutable savedP = sc.TrigSavedP
+    let mutable savedA = sc.TrigSavedA
     let mutable progress = queued > 0
     let mutable projected = false
     while progress do
@@ -657,6 +668,7 @@ let ccMaterializeTriggered (allowNew: bool) (nid: int) (src: int array) (tok: To
                                                 queue.[dest + 1] <- historyCnt + 1
                                                 queue.[dest + 2] <- bodySc
                                                 queue.[dest + 3] <- start
+                                                queue.[dest + 4] <- 0
                                                 e <- e + 1
                                             queued <- firstQueued + expCnt
                         if matched && historyCnt >= 0 && historyCnt < CC_EMATCH_MAX_QUEUE then
@@ -669,6 +681,12 @@ let ccMaterializeTriggered (allowNew: bool) (nid: int) (src: int array) (tok: To
                 qi <- qi + 1
             ei <- ei + 1
         progress <- seenCnt > before && seenCnt < CC_EMATCH_MAX_INST
+    sc.TrigQueue <- queue
+    sc.TrigHistory <- history
+    sc.TrigSeen <- seen
+    sc.TrigBindings <- bindings
+    sc.TrigSavedP <- savedP
+    sc.TrigSavedA <- savedA
     projected || seenCnt > 0
 
 let ccMaterializeQFactsDepth2 (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
@@ -4092,6 +4110,52 @@ let ccClauseSpace (bodyN: int) (ast: AstSoA) : int =
     let count = if bodyN >= 0 && ast.Kind.[bodyN] = NodeKind.Block then ast.F2.[bodyN].Idx else 0
     let slots = count + 1
     if slots > 0 then slots else 1
+
+/// Count exact maximum of `require` / `ensure` clauses inside `bodyN` (`0` when none — avoids O(bodyStmts) per-call allocations!).
+let ccExactClauseSpace (bodyN: int) (ast: AstSoA) (ex: int array) : int =
+    ensure fun r -> r >= 0
+    if bodyN < 0 || bodyN >= ast.Kind.Length then 0
+    else
+        let bk = int ast.Kind.[bodyN]
+        if bk = int NodeKind.Block then
+            let bStart = ast.F1.[bodyN].Idx
+            let bCnt = ast.F2.[bodyN].Idx
+            let mutable rCnt = 0
+            let mutable eCnt = 0
+            let mutable i = 0
+            while i < bCnt && bStart >= 0 && bStart + i < ex.Length do
+                let sn = ex.[bStart + i]
+                if sn >= 0 && sn < ast.Kind.Length then
+                    let sk = int ast.Kind.[sn]
+                    if sk = int NodeKind.Require then rCnt <- rCnt + 1
+                    elif sk = int NodeKind.Ensure then eCnt <- eCnt + 1
+                i <- i + 1
+            if rCnt >= eCnt then rCnt else eCnt
+        elif bk = int NodeKind.Require || bk = int NodeKind.Ensure then 1
+        else 0
+
+/// Count exact leading loop header clauses (`invariant` / `decreases` / `require let` / `prove let`) in `bodyN` (>= 1).
+let ccExactLoopHeaderSpace (bodyN: int) (ast: AstSoA) (ex: int array) : int =
+    ensure fun r -> r >= 1
+    if bodyN < 0 || bodyN >= ast.Kind.Length then 1
+    else
+        let bk = int ast.Kind.[bodyN]
+        if bk = int NodeKind.Block then
+            let bStart = ast.F1.[bodyN].Idx
+            let bCnt = ast.F2.[bodyN].Idx
+            let mutable cnt = 0
+            let mutable keep = true
+            while cnt < bCnt && keep && bStart >= 0 && bStart + cnt < ex.Length do
+                invariant (0 <= cnt)
+                let sn = ex.[bStart + cnt]
+                let sk = if sn >= 0 && sn < ast.Kind.Length then int ast.Kind.[sn] else -1
+                if sk = int NodeKind.Invariant || sk = int NodeKind.Decreases ||
+                   sk = int NodeKind.RequireLet || sk = int NodeKind.ProveLet ||
+                   sk = int NodeKind.RequireLetTup || sk = int NodeKind.ProveLetTup then
+                    cnt <- cnt + 1
+                else keep <- false
+            if cnt >= 1 then cnt else 1
+        else 1
 
 /// Collect leading `require` and `ensure` clauses of a function body AST node into flat arrays.
 let ccCollectFnClauses (bodyN: int) (ast: AstSoA) (ex: int array) (reqOut: int array) (ensOut: int array) (counts: int array) : unit =

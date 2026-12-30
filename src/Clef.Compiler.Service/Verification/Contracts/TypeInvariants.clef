@@ -140,13 +140,13 @@ let ccAssumeTypeInvForNode (targetN: int) (ty: int) (src: int array) (tok: Token
     let invBlk = tyDirectInvBlk sym ty
     if targetN >= 0 && invBlk >= 0 && ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <> ty then
       let sRiFast = ty - (int TypeRange.RecBase)
-      let isPureSoa = isSoaTy sym ty && sRiFast >= 0 && sRiFast < sym.Ext.RecLayout.AlignAndMeta.Length && (sym.Ext.RecLayout.AlignAndMeta.[sRiFast] &&& 16777216) <> 0
-      if isPureSoa then
-        // Settled pure RFC 0007 `StructOfArrays`: column `.Length` equalities are linked lazily on demand
-        // via `ccLinkSoaColLen` (zero `fEnv`/`relEnv` saturation!). For Tier-2 `DisjointColumns`, seed
-        // `relEnv.Disj` on non-Field bindings (`Param`/`Let`) so frame preservation (`feAreAssumedDisjoint`) holds.
+      let isLazyLenInv = sRiFast >= 0 && sRiFast < sym.Ext.RecLayout.AlignAndMeta.Length && (sym.Ext.RecLayout.AlignAndMeta.[sRiFast] &&& REC_META_LAZY_LEN_INV) <> 0
+      if isLazyLenInv then
+        // Settled pure length-invariant record (struct or heap): column `.Length` relations & constant bounds are
+        // linked lazily on demand via `ccLinkSoaColLen` (zero `fEnv`/`relEnv` saturation!). For Tier-2 `DisjointColumns`,
+        // seed `relEnv.Disj` on non-Field bindings (`Param`/`Let`) so frame preservation (`feAreAssumedDisjoint`) holds.
         let sRi = sRiFast
-        if recLayoutSoaTier sym sRi = SoaTier.DisjointColumns && (int ast.Kind.[targetN]) <> (int NodeKind.Field) then
+        if isSoaTy sym ty && recLayoutSoaTier sym sRi = SoaTier.DisjointColumns && (int ast.Kind.[targetN]) <> (int NodeKind.Field) then
             let sFStart = sym.Core.Rec.FldStart.[sRi]
             let sFCnt = sym.Core.Rec.FldCnt.[sRi]
             let baseH = ccKeyHash targetN src tok ast ccPool.Raw ccPool.Raw 0 0
@@ -425,9 +425,14 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                                             feAddRelLe relEnv fMeta skFldH bFldH 0
                                             feAddRelLe relEnv fMeta bFldH skFldH 0
                                             if isContiguousTy _sRecFld.Ty.[fOff] then
+                                                ccLinkRecColLenByKey baseH rTy fi bFldH src ast sym fEnv relEnv fMeta
                                                 let skLenH = pkProjection ast.Values skFldH ".Length"
                                                 let bLenH = pkProjection ast.Values bFldH ".Length"
                                                 feAddLo fEnv fMeta skLenH 0
+                                                let blIdx = feFind fEnv fMeta bLenH
+                                                if blIdx >= 0 then
+                                                    if (feHasLo fv (blIdx)) <> 0 then feAddLo fEnv fMeta skLenH fv.Lo.[blIdx]
+                                                    if (feHasHi fv (blIdx)) <> 0 then feAddHi fEnv fMeta skLenH fv.Hi.[blIdx]
                                                 feAddEq fEnv fMeta skLenH bLenH 0
                                                 feAddRelLe relEnv fMeta skLenH bLenH 0
                                                 feAddRelLe relEnv fMeta bLenH skLenH 0

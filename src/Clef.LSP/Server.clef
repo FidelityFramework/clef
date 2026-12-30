@@ -1275,7 +1275,11 @@ let cmdLsp () : int =
             prefixSnap.Meta.[0] <- 0
         if ast.Kind.Length < needAst then
             let resized = astSoaCreate needAst
-            ast <- { resized with Values = ast.Values }
+            let prevVals = ast.Values
+            if prevVals.Length = 1 then
+                ast <- { resized with Values = prevVals }
+            else
+                ast <- resized
             prefixSnap.Meta.[0] <- 0
         if ex.Length < needEx then
             ex <- Array.zeroCreate needEx

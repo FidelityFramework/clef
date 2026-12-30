@@ -47,9 +47,15 @@ let ccReplayForest (relEnv: RelEnvStore) (lId: int) (rId: int) : bool =
     elif lId = rId then true
     elif egFind relEnv lId <> egFind relEnv rId then false
     else
-        let edges : int array = Array.zeroCreate (cnt * 3)
-        let count : int array = Array.zeroCreate 1
-        egExplainLca relEnv lId rId edges count && pkAuditCongruenceWitness relEnv lId rId edges count.[0]
+        let needEdges = cnt * 3
+        let sc = relEnv.AuditScratch
+        if sc.NegRevEdges.Length < needEdges then sc.NegRevEdges <- pkAuditEnsureInt sc.NegRevEdges needEdges
+        let edges = sc.NegRevEdges
+        let count = sc.CoreMask1
+        if edges.Length >= needEdges && count.Length >= 1 then
+            count.[0] <- 0
+            egExplainLca relEnv lId rId edges count && pkAuditCongruenceWitness relEnv lId rId edges count.[0]
+        else false
 
 let ccReplayEgEqual (relEnv: RelEnvStore) (lId: int) (rId: int) : bool =
     require (relEnv.Raw.Length >= EG_TOTAL_LEN)
@@ -378,14 +384,21 @@ let feExtractAndAuditNegCycle (relEnv: RelEnvStore) (fMeta: int array) : bool =
         if vCnt < 1 then
             false
         else
-            let dist : int array = Array.zeroCreate vCnt
-            let distStr : int array = Array.zeroCreate vCnt
-            let predV : int array = Array.zeroCreate vCnt
-            let predE : int array = Array.zeroCreate vCnt
+            let sc = relEnv.AuditScratch
+            sc.NegDist <- pkAuditEnsureInt sc.NegDist vCnt
+            sc.NegDistStr <- pkAuditEnsureInt sc.NegDistStr vCnt
+            sc.NegPredV <- pkAuditEnsureInt sc.NegPredV vCnt
+            sc.NegPredE <- pkAuditEnsureInt sc.NegPredE vCnt
+            let dist = sc.NegDist
+            let distStr = sc.NegDistStr
+            let predV = sc.NegPredV
+            let predE = sc.NegPredE
             let mutable vi = 0
             while vi < vCnt do
                 invariant (0 <= vi && vi <= vCnt)
                 decreases (vCnt - vi)
+                dist.[vi] <- 0
+                distStr.[vi] <- 0
                 predV.[vi] <- -1
                 predE.[vi] <- -1
                 vi <- vi + 1
@@ -439,8 +452,10 @@ let feExtractAndAuditNegCycle (relEnv: RelEnvStore) (fMeta: int array) : bool =
                 if x < 0 || x >= vCnt then
                     false
                 else
-                    let revEdges : int array = Array.zeroCreate vCnt
-                    let cycEdges : int array = Array.zeroCreate vCnt
+                    sc.NegRevEdges <- pkAuditEnsureInt sc.NegRevEdges vCnt
+                    sc.NegCycEdges <- pkAuditEnsureInt sc.NegCycEdges vCnt
+                    let revEdges = sc.NegRevEdges
+                    let cycEdges = sc.NegCycEdges
                     let mutable cycLen = 0
                     let mutable cur = x
                     let mutable closed = false
@@ -481,8 +496,10 @@ let rgCloseSource (relEnv: RelEnvStore) (srcV: int) (vCnt: int) (edgeLimit: int)
     let nodes = relEnv.RgNode
     phgOpenDistances paths vCnt limit
     let source = nodes.NodeHash.[srcV]
+    let curMutSeq = relEnv.Raw.[relSlot RelRegion.RelMutSeq]
     let cached = paths.Rows.[srcV].Words
-    if cached.Length > 0 then
+    if cached.Length >= PHG_PATH_HEADER && cached.[0] = paths.Graph && cached.[1] = srcV &&
+       cached.[2] = source && cached.[3] = edgeLimit && cached.[4] = limit && cached.[5] = curMutSeq then
         phgDistanceEvent paths PhgDistanceStep.Reuse source 0 source 0 0 0 0
         cached
     else
@@ -490,7 +507,8 @@ let rgCloseSource (relEnv: RelEnvStore) (srcV: int) (vCnt: int) (edgeLimit: int)
         let edges = relEnv.RgEdge
         let work = relEnv.RgWork
         let stamp = previous + 1
-        let mutable touched : int array = Array.zeroCreate 8
+        if paths.Touched.Length < 8 then paths.Touched <- Array.zeroCreate 16
+        let mutable touched = paths.Touched
         touched.[0] <- srcV
         let mutable count = 1
         relEnv.Raw.[relSlot RelRegion.RelQueryStamp] <- stamp
@@ -534,6 +552,7 @@ let rgCloseSource (relEnv: RelEnvStore) (srcV: int) (vCnt: int) (edgeLimit: int)
                                     let next : int array = Array.zeroCreate (count * 2)
                                     Array.blit touched 0 next 0 count
                                     touched <- next
+                                    paths.Touched <- next
                                 if count >= 0 && count < touched.Length then
                                     touched.[count] <- v
                                     count <- count + 1
@@ -557,13 +576,28 @@ let rgCloseSource (relEnv: RelEnvStore) (srcV: int) (vCnt: int) (edgeLimit: int)
         let mutable slots = 2
         while slots < count * 2 do
             slots <- slots * 2
-        let row : int array = Array.zeroCreate (PHG_PATH_HEADER + PHG_PATH_STRIDE * slots)
+        let needLen = PHG_PATH_HEADER + PHG_PATH_STRIDE * slots
+        let cachedSlots = if cached.Length >= PHG_PATH_HEADER then (cached.Length - PHG_PATH_HEADER) / PHG_PATH_STRIDE else 0
+        let reuseCached =
+            cached.Length >= needLen && cachedSlots > 0 && (cachedSlots &&& (cachedSlots - 1)) = 0 &&
+            PHG_PATH_HEADER + PHG_PATH_STRIDE * cachedSlots = cached.Length
+        let row : int array =
+            if reuseCached then
+                let mutable zi = 0
+                while zi < cached.Length do
+                    invariant (0 <= zi && zi <= cached.Length)
+                    decreases (cached.Length - zi)
+                    cached.[zi] <- 0
+                    zi <- zi + 1
+                cached
+            else
+                Array.zeroCreate (max PHG_PATH_HEADER needLen)
         row.[0] <- paths.Graph
         row.[1] <- srcV
         row.[2] <- source
         row.[3] <- edgeLimit
         row.[4] <- limit
-        row.[5] <- relEnv.Raw.[relSlot RelRegion.RelMutSeq]
+        row.[5] <- curMutSeq
         let mutable i = 0
         while i < count && i < touched.Length do
             let v = touched.[i]
@@ -581,9 +615,11 @@ let rgCloseSource (relEnv: RelEnvStore) (srcV: int) (vCnt: int) (edgeLimit: int)
                 journal.State.[7] <- 1
             i <- i + 1
         if settled && relEnv.Raw.[relSlot RelRegion.RelGraphSat] = 0 && relEnv.Raw.[relSlot RelRegion.RelContradiction] = 0 then
-            paths.Rows.[srcV] <- { Words = row }
+            if not reuseCached then paths.Rows.[srcV] <- { Words = row }
             phgDistanceEvent paths PhgDistanceStep.Closed source 0 source 0 0 0 0
-        else phgDistanceEvent paths PhgDistanceStep.Partial source 0 source 0 0 0 0
+        else
+            if reuseCached then paths.Rows.[srcV] <- phgEmptyDistanceBlock
+            phgDistanceEvent paths PhgDistanceStep.Partial source 0 source 0 0 0 0
         row
 
 /// Dense CSR + lazy potential difference-graph closure (`lhsH - rhsH <= needDelta`) over the live vertices.
@@ -1103,7 +1139,7 @@ let ccCutSatSolveUnsatDispatch (cs: CutSatStore) (vCnt: int) (coreMask: int arra
             premOut.[0] <- 0; premOut.[1] <- 0; premOut.[2] <- 0
             let goalH = certMix64 2023 (if vCnt > 0 then vCnt else 1)
             if liveCertIsEnabled relEnv.LiveCerts then
-                let cIdx = pkBridgeCutSatDagToBoundCert relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT goalH cs premOut
+                let cIdx = pkBridgeCutSatDagToBoundCert relEnv.AuditScratch relEnv.LiveCerts 0 0 0 CGOAL_CONTRACT goalH cs premOut
                 if cIdx >= 0 then 1 else 0
             else
                 let tmpL = relEnv.LiveCerts
@@ -1116,7 +1152,7 @@ let ccCutSatSolveUnsatDispatch (cs: CutSatStore) (vCnt: int) (coreMask: int arra
                     cb.Hdr.[CH_OVERFLOW] <- 0
                     liveCertResetLast tmpL
                     tmpL.Enabled.[0] <- 1
-                    let cIdx = pkBridgeCutSatDagToBoundCert tmpL 0 0 0 CGOAL_CONTRACT goalH cs premOut
+                    let cIdx = pkBridgeCutSatDagToBoundCert relEnv.AuditScratch tmpL 0 0 0 CGOAL_CONTRACT goalH cs premOut
                     tmpL.Enabled.[0] <- 0
                     cb.Hdr.[CH_CERT_CNT] <- 0
                     cb.Hdr.[CH_I32_TOP] <- 0
@@ -1133,9 +1169,14 @@ let ccCutSatSolveUnsatDispatch (cs: CutSatStore) (vCnt: int) (coreMask: int arra
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.delta@0239
 let ccCutSatRefutesSnapshot (cs: CutSatStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
     require (cs.Hdr.Length = PK_CS_HDR_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    let graph = ccCutSatComponents (Array.zeroCreate 0) 0 fEnv relEnv fMeta
-    let vars : int array = Array.zeroCreate (max 0 graph.Count)
-    let coreMask : int array = Array.zeroCreate 1
+    let sc = relEnv.AuditScratch
+    if sc.CoreMask1.Length < 1 then false
+    else
+    let graph = ccCutSatComponents sc.EmptyArr0 0 fEnv relEnv fMeta
+    sc.CutVars <- pkAuditEnsureInt sc.CutVars (max 0 graph.Count)
+    let vars = sc.CutVars
+    let coreMask = sc.CoreMask1
+    coreMask.[0] <- 0
     let mutable i = 0
     while i < graph.Count do
         graph.First.[i] <- -1
@@ -1167,7 +1208,10 @@ let ccCheckLiaCutSat (requireLinTouch: bool) (tVH: int array) (tVC: int array) (
     if tMeta.[ltmSlot LinTermMetaSlot.Valid] = 0 || tCnt <= 0 || tCnt > tVH.Length || tCnt > tVC.Length || not (pkMagnitudeWithin c0 PK_SAFE_SUM) then
         (int ProofOutcome.Unsettled)
     else
-        let vars : int array = Array.zeroCreate (max 1 tCnt)
+        let sc = relEnv.AuditScratch
+        let needVars = max 1 tCnt
+        sc.CutVars <- pkAuditEnsureInt sc.CutVars needVars
+        let vars = sc.CutVars
         let mutable seedCnt = 0
         let mutable i = 0
         while i < tCnt && seedCnt < vars.Length do
@@ -1177,14 +1221,17 @@ let ccCheckLiaCutSat (requireLinTouch: bool) (tVH: int array) (tVC: int array) (
             i <- i + 1
         let csBase = relEnv.CutSatBase
         let csWork = relEnv.CutSatWork
-        if seedCnt = 0 || csBase.Hdr.Length <> PK_CS_HDR_LEN || csWork.Hdr.Length <> PK_CS_HDR_LEN then (int ProofOutcome.Unsettled)
+        if seedCnt = 0 || seedCnt > vars.Length || sc.CoreMask1.Length < 1 || csBase.Hdr.Length <> PK_CS_HDR_LEN || csWork.Hdr.Length <> PK_CS_HDR_LEN then (int ProofOutcome.Unsettled)
         else
             let vCnt = ccPopulateCutSat requireLinTouch csBase vars seedCnt fEnv relEnv fMeta
             if vCnt <= 0 then (int ProofOutcome.Unsettled)
             else
-                let tIds : int array = Array.zeroCreate tCnt
-                let tPos : int array = Array.zeroCreate tCnt
-                let tNeg : int array = Array.zeroCreate tCnt
+                sc.CutIds <- pkAuditEnsureInt sc.CutIds tCnt
+                sc.CutPos <- pkAuditEnsureInt sc.CutPos tCnt
+                sc.CutNeg <- pkAuditEnsureInt sc.CutNeg tCnt
+                let tIds = sc.CutIds
+                let tPos = sc.CutPos
+                let tNeg = sc.CutNeg
                 let mutable mCnt = 0
                 let mutable k = 0
                 while k < tCnt do
@@ -1196,7 +1243,8 @@ let ccCheckLiaCutSat (requireLinTouch: bool) (tVH: int array) (tVC: int array) (
                             tNeg.[mCnt] <- 0 - tVC.[k]
                             mCnt <- mCnt + 1
                     k <- k + 1
-                let coreMask : int array = Array.zeroCreate 1
+                let coreMask = sc.CoreMask1
+                coreMask.[0] <- 0
                 if op = (int TokenKind.Le) || op = (int TokenKind.Lt) || op = (int TokenKind.Ge) || op = (int TokenKind.Gt) then
                     let mulPos = if op = (int TokenKind.Le) || op = (int TokenKind.Lt) then 1 else -1
                     let rhsPos =
@@ -1238,27 +1286,25 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
     else
         let fDef = fEnv.Def
         let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-        let tTerms = pkNewLinear ()
-        let tMeta : int array = Array.zeroCreate 4
+        let tTerms = relEnv.LinScratch
+        let tMeta = relEnv.AuditScratch.LinMeta4
         tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
         tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
         tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-        if fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 && dc <= fEnv.DefH.Length && dc <= fEnv.DefN.Length then
-            let mutable di = 0
-            while di < dc do
-                fEnv.DefH.[di] <- fDef.KeyH.[di]
-                fEnv.DefN.[di] <- fDef.AstN.[di]
-                di <- di + 1
-            pkAccumLinear eNode 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta (Array.zeroCreate 0) 0
+        let empty0 = relEnv.AuditScratch.EmptyArr0
+        if dc = 0 then
+            pkAccumLinear eNode 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta empty0 0
+        elif feFillDefScratch fEnv dc then
+            pkAccumLinear eNode 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta empty0 0
         else
-            let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-            let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let dH : int array = Array.zeroCreate dc
+            let dN : int array = Array.zeroCreate dc
             let mutable di = 0
             while di < dc do
                 dH.[di] <- fDef.KeyH.[di]
                 dN.[di] <- fDef.AstN.[di]
                 di <- di + 1
-            pkAccumLinear eNode 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta (Array.zeroCreate 0) 0
+            pkAccumLinear eNode 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta empty0 0
         let termKeys = tTerms.Keys
         let termCoeffs = tTerms.Coeffs
         let tCnt = tMeta.[ltmSlot LinTermMetaSlot.TermCnt]
@@ -1678,22 +1724,24 @@ let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: Token
         (int ProofOutcome.Unsettled)
     else
         let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-        let tTerms = pkNewLinear ()
-        let tMeta : int array = Array.zeroCreate 4
+        let sc = relEnv.AuditScratch
+        let tTerms = relEnv.LinScratch
+        let tMeta = sc.LinMeta4
+        let empty0 = sc.EmptyArr0
         tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
         tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
         tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
         if dc = 0 then
-            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta (Array.zeroCreate 0) 0
-            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta (Array.zeroCreate 0) 0
+            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta empty0 0
+            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta empty0 0
         elif fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 && dc <= fEnv.DefH.Length && dc <= fEnv.DefN.Length then
             let mutable di = 0
             while di < dc do
                 fEnv.DefH.[di] <- fDef.KeyH.[di]
                 fEnv.DefN.[di] <- fDef.AstN.[di]
                 di <- di + 1
-            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta (Array.zeroCreate 0) 0
-            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta (Array.zeroCreate 0) 0
+            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta empty0 0
+            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta empty0 0
         else
             let dH : int array = Array.zeroCreate dc
             let dN : int array = Array.zeroCreate dc
@@ -1702,13 +1750,15 @@ let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: Token
                 dH.[di] <- fDef.KeyH.[di]
                 dN.[di] <- fDef.AstN.[di]
                 di <- di + 1
-            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta (Array.zeroCreate 0) 0
-            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta (Array.zeroCreate 0) 0
+            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta empty0 0
+            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta empty0 0
         let auditOn = sym.Raw.[tcFlagIdx TcFlagSlot.AuditProofs]
         if auditOn = 0 then
             ccCheckLiaTermsCore tTerms.Keys tTerms.Coeffs tMeta op false true fEnv relEnv fMeta 0 fMeta
         else
-            let auditOut : int array = Array.zeroCreate 2
+            let auditOut = sc.AuditOut2
+            auditOut.[0] <- 0
+            auditOut.[1] <- 0
             let res = ccCheckLiaTermsCore tTerms.Keys tTerms.Coeffs tMeta op false true fEnv relEnv fMeta 1 auditOut
             if auditOut.[0] < 0 then
                 let _ = ccRecordAuditVerdict sym st false "lia-cutting-plane"
@@ -3631,7 +3681,7 @@ let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: Toke
                 if not (arrDisjoint || idxOutside) then
                     relEnv.QFact.[qo] <- 0
             qi <- qi + 1
-        fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
+        // Pure/local-only Defs (no array/mutable-field reads, gated by `feAddDef`) survive array element writes!
 
 /// Record the newly stored value bounds of `wArr.[wIdx] <- wVal` into `fEnv` and `FE_IDX_BASE`.
 let feRecordArrayWrite (wArrH: int) (wIdxN: int) (wValB: int array) (isFloatVal: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) : unit =
@@ -4129,9 +4179,40 @@ let rec ccExtractOrVarBounds (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                 elif op = (int TokenKind.Neq) && c = 0 then
                     outB.[obSlot OrBoundSlot.Neq0] <- 1
 
-/// True iff an invariant predicate AST consists solely of RFC 0007 SoA length equalities (`a.Length = b.Length`)
-/// and/or `View.disjoint` calls (no extra domain constraints like `X.Length >= 1`).
-let rec ccSoaPredIsPure (predN: int) (ast: AstSoA) (depth: int) : bool =
+/// True iff `n` is `.Length` / `Array.length` / `View.length` of a direct immutable contiguous record field (`self.F.Length`).
+let ccIsDirectImmFieldLen (n: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    if n < 0 || n >= ast.Kind.Length then false
+    else
+        let recv =
+            if (int ast.Kind.[n]) = (int NodeKind.ArrLength) then ast.F1.[n].Idx
+            elif (int ast.Kind.[n]) = (int NodeKind.Call) && (ast.F4.[n].Idx = (int CallKind.ArrLen) || ast.F4.[n].Idx = (int CallKind.ViewLength)) && ast.F3.[n].Idx >= 1 then
+                let s = ast.F2.[n].Idx
+                if s >= 0 && s < ex.Length then ex.[s] else -1
+            else -1
+        if recv < 0 || recv >= ast.Kind.Length then false
+        else
+            let obj = if (int ast.Kind.[recv]) = (int NodeKind.Field) then ast.F1.[recv].Idx else -1
+            ccStableField recv ast sym && isContiguousTy ast.Ty.[recv].Idx && obj >= 0 && obj < ast.Kind.Length && (int ast.Kind.[obj]) = (int NodeKind.Var)
+
+let ccIsInvConstInt (n: int) (ast: AstSoA) : bool =
+    n >= 0 && n < ast.Kind.Length &&
+    ((int ast.Kind.[n]) = (int NodeKind.Int) || ((int ast.Kind.[n]) = (int NodeKind.Var) && ast.F4.[n].Idx = (int VarKind.ConstLit)))
+
+let ccIsDirectImmFieldLenDelta1 (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Binop) then false
+    else
+        let op = ast.F1.[n].Idx
+        let a = ast.F2.[n].Idx
+        let b = ast.F3.[n].Idx
+        let bIsOne = b >= 0 && b < ast.Kind.Length && (int ast.Kind.[b]) = (int NodeKind.Int) && parseIntVal src tok ast.F1.[b].Idx = 1
+        let aIsOne = a >= 0 && a < ast.Kind.Length && (int ast.Kind.[a]) = (int NodeKind.Int) && parseIntVal src tok ast.F1.[a].Idx = 1
+        ((op = (int TokenKind.Plus) || op = (int TokenKind.Minus)) && ccIsDirectImmFieldLen a ast ex sym && bIsOne) ||
+        (op = (int TokenKind.Plus) && aIsOne && ccIsDirectImmFieldLen b ast ex sym)
+
+/// True iff an invariant predicate AST consists solely of pure immutable field-length relations
+/// (`f.Length = g.Length`, `f.Length = g.Length +/- 1`, `f.Length = K`, `f.Length >= K`, `f.Length <= K`)
+/// and (when `allowDisjoint`) `View.disjoint` calls — so `SymRecLenRelSoA` captures 100% of its information lazily!
+let rec ccSoaPredIsPure (predN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (allowDisjoint: bool) (depth: int) : bool =
     require (depth >= 0)
     if predN < 0 || predN >= ast.Kind.Length || depth > ast.Kind.Length then false
     else
@@ -4139,19 +4220,28 @@ let rec ccSoaPredIsPure (predN: int) (ast: AstSoA) (depth: int) : bool =
         if k = (int NodeKind.Binop) then
             let op = ast.F1.[predN].Idx
             if op = (int TokenKind.And) then
-                ccSoaPredIsPure ast.F2.[predN].Idx ast (depth + 1) &&
-                ccSoaPredIsPure ast.F3.[predN].Idx ast (depth + 1)
+                ccSoaPredIsPure ast.F2.[predN].Idx src tok ast ex sym allowDisjoint (depth + 1) &&
+                ccSoaPredIsPure ast.F3.[predN].Idx src tok ast ex sym allowDisjoint (depth + 1)
             elif op = (int TokenKind.Eq) then
                 let lN = ast.F2.[predN].Idx
                 let rN = ast.F3.[predN].Idx
-                let lOk = lN >= 0 && lN < ast.Kind.Length && ((int ast.Kind.[lN]) = (int NodeKind.ArrLength) || ((int ast.Kind.[lN]) = (int NodeKind.Call) && (ast.F4.[lN].Idx = (int CallKind.ArrLen) || ast.F4.[lN].Idx = (int CallKind.ViewLength))))
-                let rOk = rN >= 0 && rN < ast.Kind.Length && ((int ast.Kind.[rN]) = (int NodeKind.ArrLength) || ((int ast.Kind.[rN]) = (int NodeKind.Call) && (ast.F4.[rN].Idx = (int CallKind.ArrLen) || ast.F4.[rN].Idx = (int CallKind.ViewLength))))
-                lOk && rOk
+                let lLen = ccIsDirectImmFieldLen lN ast ex sym
+                let rLen = ccIsDirectImmFieldLen rN ast ex sym
+                (lLen && rLen) ||
+                (lLen && ccIsDirectImmFieldLenDelta1 rN src tok ast ex sym) ||
+                (ccIsDirectImmFieldLenDelta1 lN src tok ast ex sym && rLen) ||
+                (lLen && ccIsInvConstInt rN ast) ||
+                (ccIsInvConstInt lN ast && rLen)
+            elif op = (int TokenKind.Ge) || op = (int TokenKind.Gt) || op = (int TokenKind.Le) || op = (int TokenKind.Lt) then
+                let lN = ast.F2.[predN].Idx
+                let rN = ast.F3.[predN].Idx
+                (ccIsDirectImmFieldLen lN ast ex sym && ccIsInvConstInt rN ast) ||
+                (ccIsInvConstInt lN ast && ccIsDirectImmFieldLen rN ast ex sym)
             else false
-        elif k = (int NodeKind.Call) && ast.F4.[predN].Idx = (int CallKind.ViewDisjoint) then true
+        elif allowDisjoint && k = (int NodeKind.Call) && ast.F4.[predN].Idx = (int CallKind.ViewDisjoint) then true
         else false
 
-let ccSoaInvIsPure (sym: SymStore) (ty: int) (ast: AstSoA) (ex: int array) : bool =
+let ccSoaInvIsPure (src: int array) (tok: TokenSoA) (sym: SymStore) (ty: int) (ast: AstSoA) (ex: int array) (allowDisjoint: bool) : bool =
     let invBlk = tyDirectInvBlk sym ty
     if invBlk < 0 || invBlk >= ast.Kind.Length then false
     elif (int ast.Kind.[invBlk]) = (int NodeKind.Block) then
@@ -4165,17 +4255,66 @@ let ccSoaInvIsPure (sym: SymStore) (ty: int) (ast: AstSoA) (ex: int array) : boo
             decreases (cnt - i)
             let invN = ex.[s + i]
             if invN >= 0 && invN < ast.Kind.Length && (int ast.Kind.[invN]) = (int NodeKind.Invariant) then
-                if not (ccSoaPredIsPure ast.F2.[invN].Idx ast 0) then ok <- false
+                if not (ccSoaPredIsPure ast.F2.[invN].Idx src tok ast ex sym allowDisjoint 0) then ok <- false
             else ok <- false
             i <- i + 1
         ok
     elif (int ast.Kind.[invBlk]) = (int NodeKind.Invariant) then
-        ccSoaPredIsPure ast.F2.[invBlk].Idx ast 0
+        ccSoaPredIsPure ast.F2.[invBlk].Idx src tok ast ex sym allowDisjoint 0
     else false
 
-/// Lazily link `base.Col_i.Length = base.Col_0.Length` on demand when a column of a settled
-/// RFC 0007 `StructOfArrays` record is actually queried (`.Length`) or indexed (`.[i]`).
-/// Eliminates eager `O(K)` `fEnv`/`relEnv` pollution on unused columns of multi-SoA structs like `SymStore`.
+/// Lazily materialize `SymRecLenRelSoA` length relations (`AnchorFld + Delta`, `ConstLo`, `ConstHi`) for
+/// `(baseH, baseTy, fldIdx, colH)` into `(fEnv, relEnv, fMeta)` — shared by `ccLinkSoaColLen` and interprocedural B3!
+/// @spec-rule: rule.index.required@0062
+let ccLinkRecColLenByKey (baseH: int) (baseTy: int) (fldIdx: int) (colH: int) (src: int array) (ast: AstSoA) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let sRi = baseTy - (int TypeRange.RecBase)
+    if baseH <> 0 && colH <> 0 && sRi >= 0 && sRi < sym.Core.Rec.FldStart.Length && sRi < sym.Ext.RecLayout.AlignAndMeta.Length then
+        let meta = sym.Ext.RecLayout.AlignAndMeta.[sRi]
+        let hasLenRel = (meta &&& REC_META_HAS_LEN_REL) <> 0
+        let isSoa = isSoaTy sym baseTy
+        if hasLenRel || isSoa then
+            let sFStart = sym.Core.Rec.FldStart.[sRi]
+            let sFCnt = sym.Core.Rec.FldCnt.[sRi]
+            let gFld = sFStart + fldIdx
+            if fldIdx >= 0 && fldIdx < sFCnt && sFStart >= 0 && gFld >= 0 && gFld < sym.Core.RecFld.NameOff.Length && not (isRecFldMutable sym gFld) then
+                let ciLH = pkProjection ast.Values colH ".Length"
+                feAddLo fEnv fMeta ciLH 0
+                let lr = sym.Ext.RecLenRel
+                if gFld < lr.AnchorFldPlus1.Length then
+                    let cLo = lr.ConstLo.[gFld]
+                    let cHi1 = lr.ConstHiPlus1.[gFld]
+                    if cLo > 0 then feAddLo fEnv fMeta ciLH cLo
+                    if cHi1 > 0 then feAddHi fEnv fMeta ciLH (cHi1 - 1)
+                    let anc1 = lr.AnchorFldPlus1.[gFld]
+                    if anc1 > 0 then
+                        let ancIdx = anc1 - 1
+                        let gAnc = sFStart + ancIdx
+                        if ancIdx <> fldIdx && ancIdx >= 0 && ancIdx < sFCnt && gAnc >= 0 && gAnc < sym.Core.RecFld.NameOff.Length then
+                            let ancH = pkFieldKey ast.Values baseH src sym.Core.RecFld.NameOff.[gAnc] sym.Core.RecFld.NameLen.[gAnc]
+                            if ancH <> 0 && ancH <> colH then
+                                let ancLH = pkProjection ast.Values ancH ".Length"
+                                let d = lr.Delta.[gFld]
+                                if not (feCheckRelLe relEnv fMeta ciLH ancLH d && feCheckRelLe relEnv fMeta ancLH ciLH (0 - d)) then
+                                    feAddLo fEnv fMeta ancLH 0
+                                    if gAnc < lr.ConstLo.Length && lr.ConstLo.[gAnc] > 0 then feAddLo fEnv fMeta ancLH lr.ConstLo.[gAnc]
+                                    if gAnc < lr.ConstHiPlus1.Length && lr.ConstHiPlus1.[gAnc] > 0 then feAddHi fEnv fMeta ancLH (lr.ConstHiPlus1.[gAnc] - 1)
+                                    feAddEq fEnv fMeta ciLH ancLH d
+                                    feAddRelLe relEnv fMeta ciLH ancLH d
+                                    feAddRelLe relEnv fMeta ancLH ciLH (0 - d)
+                    elif isSoa && sFCnt >= 2 && fldIdx > 0 then
+                        let c0H = pkFieldKey ast.Values baseH src sym.Core.RecFld.NameOff.[sFStart] sym.Core.RecFld.NameLen.[sFStart]
+                        if c0H <> 0 && colH <> c0H then
+                            let c0LH = pkProjection ast.Values c0H ".Length"
+                            if not (feCheckRelLe relEnv fMeta ciLH c0LH 0 && feCheckRelLe relEnv fMeta c0LH ciLH 0) then
+                                feAddLo fEnv fMeta c0LH 0
+                                feAddEq fEnv fMeta ciLH c0LH 0
+                                feAddRelLe relEnv fMeta ciLH c0LH 0
+                                feAddRelLe relEnv fMeta c0LH ciLH 0
+
+/// Lazily link `base.Col_i.Length = base.Anchor.Length + delta` and constant length bounds on demand when a column
+/// of ANY settled record (struct or heap) carrying `SymRecLenRelSoA` is queried (`.Length`) or indexed (`.[i]`).
+/// Eliminates eager `O(K)` `fEnv`/`relEnv` pollution on unused columns of large SoA records like `AstSoA`/`SymStore`.
 /// @spec-rule: rule.index.required@0062
 let ccLinkSoaColLen (arrN0: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (suppressTy: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && subCnt >= 0)
@@ -4210,38 +4349,49 @@ let ccLinkSoaColLen (arrN0: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                     if bhit >= 0 then resolvedBase <- bhit
             let rbK = if resolvedBase >= 0 && resolvedBase < ast.Kind.Length then (int ast.Kind.[resolvedBase]) else -1
             let baseTy = ast.Ty.[baseN].Idx
-            if baseTy <> suppressTy && rbK <> (int NodeKind.Param) && rbK <> (int NodeKind.Invariant) && rbK <> (int NodeKind.Record) && isSoaTy sym baseTy then
-                let sRi = baseTy - (int TypeRange.RecBase)
-                let sFStart = sym.Core.Rec.FldStart.[sRi]
-                let sFCnt = sym.Core.Rec.FldCnt.[sRi]
-                if sFCnt >= 2 && sFStart >= 0 && sFStart < sym.Core.RecFld.NameOff.Length then
-                    let baseH = ccKeyHash baseN src tok ast subParamH subArgNode effSubCnt 0
-                    let colH = ccKeyHash arrN src tok ast subParamH subArgNode effSubCnt 0
-                    if baseH <> 0 && colH <> 0 then
-                        let c0H = pkFieldKey ast.Values baseH src sym.Core.RecFld.NameOff.[sFStart] sym.Core.RecFld.NameLen.[sFStart]
-                        if colH <> c0H then
-                            let c0LH = pkProjection ast.Values c0H ".Length"
-                            let ciLH = pkProjection ast.Values colH ".Length"
-                            if not (feCheckRelLe relEnv fMeta ciLH c0LH 0 && feCheckRelLe relEnv fMeta c0LH ciLH 0) then
-                                feAddLo fEnv fMeta c0LH 0
-                                feAddLo fEnv fMeta ciLH 0
-                                feAddEq fEnv fMeta ciLH c0LH 0
-                                feAddRelLe relEnv fMeta ciLH c0LH 0
-                                feAddRelLe relEnv fMeta c0LH ciLH 0
+            let sRi = baseTy - (int TypeRange.RecBase)
+            let hasLenMeta = isSoaTy sym baseTy || (sRi >= 0 && sRi < sym.Ext.RecLayout.AlignAndMeta.Length && (sym.Ext.RecLayout.AlignAndMeta.[sRi] &&& REC_META_HAS_LEN_REL) <> 0)
+            if baseTy <> suppressTy && rbK <> (int NodeKind.Param) && rbK <> (int NodeKind.Invariant) && rbK <> (int NodeKind.Record) && hasLenMeta then
+                let fldIdx = ast.F5.[arrN]
+                let baseH = ccKeyHash baseN src tok ast subParamH subArgNode effSubCnt 0
+                let colH = ccKeyHash arrN src tok ast subParamH subArgNode effSubCnt 0
+                ccLinkRecColLenByKey baseH baseTy fldIdx colH src ast sym fEnv relEnv fMeta
 
 let rec ccLinkSoaLenInExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (suppressTy: int) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && subCnt >= 0 && depth >= 0)
     if nid >= 0 && nid < ast.Kind.Length && depth <= ast.Kind.Length then
         let k = (int ast.Kind.[nid])
         if k = (int NodeKind.ArrLength) then
-            ccLinkSoaColLen ast.F1.[nid].Idx src tok ast sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy
+            let rN = ast.F1.[nid].Idx
+            ccLinkSoaColLen rN src tok ast sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy
+            if rN >= 0 && rN < ast.Kind.Length && subCnt <= subParamH.Length && subCnt <= subArgNode.Length then
+                let rH = ccKeyHash rN src tok ast subParamH subArgNode subCnt 0
+                if rH <> 0 then feAddLo fEnv fMeta (pkProjection ast.Values rH ".Length") 0
         elif k = (int NodeKind.Call) && (ast.F4.[nid].Idx = (int CallKind.ArrLen) || ast.F4.[nid].Idx = (int CallKind.ViewLength)) && ast.F3.[nid].Idx >= 1 then
-            ccLinkSoaColLen ex.[ast.F2.[nid].Idx] src tok ast sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy
+            let aS = ast.F2.[nid].Idx
+            if aS >= 0 && aS < ex.Length then
+                let rN = ex.[aS]
+                ccLinkSoaColLen rN src tok ast sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy
+                if rN >= 0 && rN < ast.Kind.Length && subCnt <= subParamH.Length && subCnt <= subArgNode.Length then
+                    let rH = ccKeyHash rN src tok ast subParamH subArgNode subCnt 0
+                    if rH <> 0 then feAddLo fEnv fMeta (pkProjection ast.Values rH ".Length") 0
         elif k = (int NodeKind.Binop) then
             ccLinkSoaLenInExpr ast.F2.[nid].Idx src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy (depth + 1)
             ccLinkSoaLenInExpr ast.F3.[nid].Idx src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy (depth + 1)
         elif k = (int NodeKind.Unary) then
             ccLinkSoaLenInExpr ast.F2.[nid].Idx src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy (depth + 1)
+        elif k = (int NodeKind.If) then
+            ccLinkSoaLenInExpr ast.F1.[nid].Idx src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy (depth + 1)
+            ccLinkSoaLenInExpr ast.F2.[nid].Idx src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy (depth + 1)
+            if ast.F3.[nid].Idx >= 0 then
+                ccLinkSoaLenInExpr ast.F3.[nid].Idx src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy (depth + 1)
+        elif k = (int NodeKind.Block) then
+            let bStart = ast.F1.[nid].Idx
+            let bCnt = ast.F2.[nid].Idx
+            if bStart >= 0 && bCnt > 0 && bStart + bCnt <= ex.Length then
+                ccLinkSoaLenInExpr ex.[bStart + bCnt - 1] src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy (depth + 1)
+        elif k = (int NodeKind.TyAnnot) then
+            ccLinkSoaLenInExpr ast.F1.[nid].Idx src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy (depth + 1)
 
 /// Clone predicate AST `nid` substituting `subParamH.[i] -> subArgNode.[i]` so callee `ensure` disjunctions
 /// (`A || B`) can be stored permanently in `fEnv.Or` without referencing transient `NodeKind.Let` swaps.
@@ -5960,7 +6110,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                         ccAssumePred lN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
                     elif lv <> int ProofOutcome.Refuted && rv <> int ProofOutcome.Refuted then
                         // Retain the signed clause. Its And head means both literals are negated.
-                        if subCnt = 0 then feAddClause fEnv nid (if feScalarClause ast ex nid then 2 else 0)
+                        if subCnt = 0 then feAddClause fEnv nid (if feScalarClause ast ex sym nid then 2 else 0)
                         else
                             let instantiated = ccClonePredWithSub nid src tok ast ex st subParamH subArgNode subCnt 0
                             if instantiated >= 0 then feAddOrPred fEnv instantiated
@@ -6000,7 +6150,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                                         feRecordIdxMeta fEnv orVH oArrH (int IdxKeyKind.Sym) oiB.[abSlot ArithBoundSlot.BaseH] oiB.[abSlot ArithBoundSlot.BaseOff]
                                     else
                                         fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Idx)
-                        if subCnt = 0 then feAddClause fEnv nid (if feScalarClause ast ex nid then 2 else 0)
+                        if subCnt = 0 then feAddClause fEnv nid (if feScalarClause ast ex sym nid then 2 else 0)
                         else
                             let instOr = ccClonePredWithSub nid src tok ast ex st subParamH subArgNode subCnt 0
                             if instOr >= 0 then feAddOrPred fEnv instOr
@@ -6399,41 +6549,55 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                                dB.[abSlot ArithBoundSlot.Lo] >= 2 && dB.[abSlot ArithBoundSlot.Lo] <= PK_SAFE_LIM then
                                 let divD = dB.[abSlot ArithBoundSlot.Lo]
                                 let numNode = ast.F2.[modSide].Idx
-                                let mTerms = pkNewLinear ()
-                                let mMeta : int array = Array.zeroCreate 4
-                                let dcM = fmGetNonNeg fMeta FMetaSlot.DefCnt
-                                let dHM : int array = Array.zeroCreate (if dcM > 0 then dcM else 1)
-                                let dNM : int array = Array.zeroCreate (if dcM > 0 then dcM else 1)
-                                let mutable diM = 0
-                                while diM < dcM do
-                                    dHM.[diM] <- fDef.KeyH.[diM]
-                                    dNM.[diM] <- fDef.AstN.[diM]
-                                    diM <- diM + 1
+                                let mTerms = relEnv.LinScratch
+                                let mMeta = relEnv.AuditScratch.LinMeta4
+                                let empty0M = relEnv.AuditScratch.EmptyArr0
                                 mMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
                                 mMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
                                 mMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-                                pkAccumLinear numNode 1 src tok ast ex sym st subParamH subArgNode subCnt dHM dNM dcM mTerms mMeta (Array.zeroCreate 0) 0
+                                let dcM = fmGetNonNeg fMeta FMetaSlot.DefCnt
+                                if dcM = 0 then
+                                    pkAccumLinear numNode 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 mTerms mMeta empty0M 0
+                                elif feFillDefScratch fEnv dcM then
+                                    pkAccumLinear numNode 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dcM mTerms mMeta empty0M 0
+                                else
+                                    let dHM : int array = Array.zeroCreate dcM
+                                    let dNM : int array = Array.zeroCreate dcM
+                                    let mutable diM = 0
+                                    while diM < dcM do
+                                        dHM.[diM] <- fDef.KeyH.[diM]
+                                        dNM.[diM] <- fDef.AstN.[diM]
+                                        diM <- diM + 1
+                                    pkAccumLinear numNode 1 src tok ast ex sym st subParamH subArgNode subCnt dHM dNM dcM mTerms mMeta empty0M 0
                                 let mvc = mMeta.[ltmSlot LinTermMetaSlot.TermCnt]
                                 let mc0 = mMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
                                 if mMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && mvc >= 1 && pkMagnitudeWithin mc0 PK_SAFE_SUM then
                                     feAddLinearFact ast relEnv fMeta mTerms.Keys mTerms.Coeffs mvc (0 - mc0) divD
                     // Record multi-variable linear constraints (`2*x + y <= 10`, `x + y = 10`, `x - y >= 2`) in `linEnv`!
                     if (op = (int TokenKind.Le) || op = (int TokenKind.Lt) || op = (int TokenKind.Ge) || op = (int TokenKind.Gt) || op = (int TokenKind.Eq)) && needsLinear then
-                        let lTerms = pkNewLinear ()
-                        let lMeta : int array = Array.zeroCreate 4
-                        let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-                        let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-                        let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-                        let mutable di = 0
-                        while di < dc do
-                            dH.[di] <- fDef.KeyH.[di]
-                            dN.[di] <- fDef.AstN.[di]
-                            di <- di + 1
+                        let lTerms = relEnv.LinScratch
+                        let lMeta = relEnv.AuditScratch.LinMeta4
+                        let empty0L = relEnv.AuditScratch.EmptyArr0
                         lMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
                         lMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
                         lMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-                        pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc lTerms lMeta (Array.zeroCreate 0) 0
-                        pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc lTerms lMeta (Array.zeroCreate 0) 0
+                        let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
+                        if dc = 0 then
+                            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 lTerms lMeta empty0L 0
+                            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 lTerms lMeta empty0L 0
+                        elif feFillDefScratch fEnv dc then
+                            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc lTerms lMeta empty0L 0
+                            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc lTerms lMeta empty0L 0
+                        else
+                            let dH : int array = Array.zeroCreate dc
+                            let dN : int array = Array.zeroCreate dc
+                            let mutable di = 0
+                            while di < dc do
+                                dH.[di] <- fDef.KeyH.[di]
+                                dN.[di] <- fDef.AstN.[di]
+                                di <- di + 1
+                            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc lTerms lMeta empty0L 0
+                            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc lTerms lMeta empty0L 0
                         let linKeys = lTerms.Keys
                         let linCoeffs = lTerms.Coeffs
                         let vc = lMeta.[ltmSlot LinTermMetaSlot.TermCnt]

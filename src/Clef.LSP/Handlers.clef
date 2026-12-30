@@ -2629,6 +2629,39 @@ let lspEmitCondPremiseOne (fi: int) (pIdx: int) (ccPool: CcPoolStore) (workBuf: 
             bufEmitStr dst pos (if pk = (int CondPremKind.LtLen) then " < " else " <= ")
             lspEmitParamName fi arrP workBuf tok ast ex sym dst pos
             bufEmitStr dst pos ".Length"
+        elif pk = (int CondPremKind.ArrMinLen) then
+            lspEmitParamName fi arrP workBuf tok ast ex sym dst pos
+            bufEmitStr dst pos ".Length >= "
+            bufEmitInt dst pos cOff
+        elif pk = (int CondPremKind.RecFldLtLen) then
+            if pA < 0 then
+                lspEmitParamName fi arrP workBuf tok ast ex sym dst pos
+                bufEmitStr dst pos ".fld.Length >= "
+                bufEmitInt dst pos cOff
+            else
+                lspEmitParamName fi pA workBuf tok ast ex sym dst pos
+                if cOff > 0 then
+                    bufEmitStr dst pos " + "
+                    bufEmitInt dst pos cOff
+                elif cOff < 0 then
+                    bufEmitStr dst pos " - "
+                    bufEmitInt dst pos (0 - cOff)
+                bufEmitStr dst pos " < "
+                lspEmitParamName fi arrP workBuf tok ast ex sym dst pos
+                bufEmitStr dst pos ".fld.Length"
+        elif pk = (int CondPremKind.RecFldSumLeLen) then
+            lspEmitParamName fi pA workBuf tok ast ex sym dst pos
+            bufEmitStr dst pos " + "
+            lspEmitParamName fi pB workBuf tok ast ex sym dst pos
+            if cOff > 0 then
+                bufEmitStr dst pos " + "
+                bufEmitInt dst pos cOff
+            elif cOff < 0 then
+                bufEmitStr dst pos " - "
+                bufEmitInt dst pos (0 - cOff)
+            bufEmitStr dst pos " <= "
+            lspEmitParamName fi (arrP >>> 16) workBuf tok ast ex sym dst pos
+            bufEmitStr dst pos ".fld.Length"
 
 let lspEmitCondPremiseList (fi: int) (ccPool: CcPoolStore) (workBuf: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (dst: int array) (pos: int array) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && pos.Length >= 1)

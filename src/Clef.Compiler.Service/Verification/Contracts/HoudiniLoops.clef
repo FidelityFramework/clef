@@ -247,35 +247,79 @@ let rec ccSynthCollectCondCands (condN: int) (asgnV: int array) (asgnCnt: int) (
             ccEvalArith loN src tok ast fEnv fMeta fMeta fMeta 0 loB 0
             ccEvalArith hiN src tok ast fEnv fMeta fMeta fMeta 0 hiB 0
             let isLe = op = (int TokenKind.Le) || op = (int TokenKind.Ge)
-            // Pattern A: `v < bound` / `v <= bound` -> candidate `v <= bound` (and `v <= bound + 1` for `<=`) if holds at entry!
+            // Ensure `.Length` RHS has its non-negative lower bound visible at entry (`hiN = r.A.Length >= 0`)!
+            if hiN >= 0 && hiN < ast.Kind.Length &&
+               ((int ast.Kind.[hiN]) = (int NodeKind.ArrLength) ||
+                ((int ast.Kind.[hiN]) = (int NodeKind.Call) && (ast.F4.[hiN].Idx = (int CallKind.ArrLen) || ast.F4.[hiN].Idx = (int CallKind.ViewLength)))) &&
+               hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] = 0 then
+                hiB.[abSlot ArithBoundSlot.HasLo] <- 1
+                hiB.[abSlot ArithBoundSlot.Lo] <- 0
+            // Pattern A: `v < bound` / `v <= bound` AND strided `v + k < bound` / `v + k <= bound`!
+            let mutable candVarN = -1
+            let mutable candStrideK = 0
             if loN >= 0 && (int ast.Kind.[loN]) = (int NodeKind.Var) then
-                let vh = ccKeyHash loN src tok ast fMeta fMeta 0 0
+                candVarN <- loN
+                candStrideK <- 0
+            elif loN >= 0 && (int ast.Kind.[loN]) = (int NodeKind.Binop) && ast.F1.[loN].Idx = (int TokenKind.Plus) then
+                let laN = ast.F2.[loN].Idx
+                let rbN = ast.F3.[loN].Idx
+                if laN >= 0 && (int ast.Kind.[laN]) = (int NodeKind.Var) && rbN >= 0 && (int ast.Kind.[rbN]) = (int NodeKind.Int) then
+                    let kv = parseIntVal src tok ast.F1.[rbN].Idx
+                    if kv > 0 && kv < PK_SAFE_SUM then
+                        candVarN <- laN
+                        candStrideK <- kv
+                elif rbN >= 0 && (int ast.Kind.[rbN]) = (int NodeKind.Var) && laN >= 0 && (int ast.Kind.[laN]) = (int NodeKind.Int) then
+                    let kv = parseIntVal src tok ast.F1.[laN].Idx
+                    if kv > 0 && kv < PK_SAFE_SUM then
+                        candVarN <- rbN
+                        candStrideK <- kv
+            if candVarN >= 0 then
+                let vh = ccKeyHash candVarN src tok ast fMeta fMeta 0 0
                 if vh <> 0 && ccSynthHashInSet vh asgnV asgnCnt then
+                    let vB : int array = Array.zeroCreate 8
+                    if candStrideK = 0 then
+                        Array.blit loB 0 vB 0 8
+                    else
+                        ccEvalArith candVarN src tok ast fEnv fMeta fMeta fMeta 0 vB 0
                     if hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && hiB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.Lo] = hiB.[abSlot ArithBoundSlot.Hi] then
-                        let bVal = hiB.[abSlot ArithBoundSlot.Lo]
-                        if loB.[abSlot ArithBoundSlot.HasHi] <> 0 && loB.[abSlot ArithBoundSlot.Hi] <= bVal then
-                            ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 2 bVal 0
-                        if isLe && bVal < PK_SAFE_SUM && loB.[abSlot ArithBoundSlot.HasHi] <> 0 && loB.[abSlot ArithBoundSlot.Hi] <= bVal + 1 then
-                            ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 2 (bVal + 1) 0
+                        let rawBVal = hiB.[abSlot ArithBoundSlot.Lo]
+                        if pkMagnitudeWithin rawBVal PK_SAFE_SUM then
+                            let bVal = rawBVal - candStrideK
+                            if vB.[abSlot ArithBoundSlot.HasHi] <> 0 && vB.[abSlot ArithBoundSlot.Hi] <= bVal then
+                                ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 2 bVal 0
+                            if isLe && bVal < PK_SAFE_SUM && vB.[abSlot ArithBoundSlot.HasHi] <> 0 && vB.[abSlot ArithBoundSlot.Hi] <= bVal + 1 then
+                                ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 2 (bVal + 1) 0
+                            if candStrideK > 0 && vB.[abSlot ArithBoundSlot.HasHi] <> 0 && vB.[abSlot ArithBoundSlot.Hi] <= rawBVal then
+                                ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 2 rawBVal 0
                     elif hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && not (ccSynthHashInSet hiB.[abSlot ArithBoundSlot.BaseH] asgnV asgnCnt) then
                         let rhsH = hiB.[abSlot ArithBoundSlot.BaseH]
-                        let rhsOff = hiB.[abSlot ArithBoundSlot.BaseOff]
-                        let entryOk =
-                            (loB.[abSlot ArithBoundSlot.BaseH] = rhsH && loB.[abSlot ArithBoundSlot.BaseOff] <= rhsOff) ||
-                            (loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo]) ||
-                            (loB.[abSlot ArithBoundSlot.BaseH] <> 0 && pkMagnitudeWithin rhsOff PK_SAFE_SUM && pkMagnitudeWithin loB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM && feCheckRelLe relEnv fMeta loB.[abSlot ArithBoundSlot.BaseH] rhsH (rhsOff - loB.[abSlot ArithBoundSlot.BaseOff])) ||
-                            feCheckRelLe relEnv fMeta vh rhsH rhsOff
-                        if entryOk then
-                            ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 3 rhsH rhsOff
-                        if isLe && rhsOff < PK_SAFE_SUM then
-                            let rhsOff1 = rhsOff + 1
-                            let entryOk1 =
-                                (loB.[abSlot ArithBoundSlot.BaseH] = rhsH && loB.[abSlot ArithBoundSlot.BaseOff] <= rhsOff1) ||
-                                (loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo] + 1) ||
-                                (loB.[abSlot ArithBoundSlot.BaseH] <> 0 && pkMagnitudeWithin rhsOff1 PK_SAFE_SUM && pkMagnitudeWithin loB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM && feCheckRelLe relEnv fMeta loB.[abSlot ArithBoundSlot.BaseH] rhsH (rhsOff1 - loB.[abSlot ArithBoundSlot.BaseOff])) ||
-                                feCheckRelLe relEnv fMeta vh rhsH rhsOff1
-                            if entryOk1 then
-                                ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 3 rhsH rhsOff1
+                        let rawRhsOff = hiB.[abSlot ArithBoundSlot.BaseOff]
+                        if pkMagnitudeWithin rawRhsOff PK_SAFE_SUM then
+                            let rhsOff = rawRhsOff - candStrideK
+                            let entryOk =
+                                (vB.[abSlot ArithBoundSlot.BaseH] = rhsH && vB.[abSlot ArithBoundSlot.BaseOff] <= rhsOff) ||
+                                (vB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && pkMagnitudeWithin hiB.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM && vB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo] - candStrideK) ||
+                                (vB.[abSlot ArithBoundSlot.BaseH] <> 0 && pkMagnitudeWithin rhsOff PK_SAFE_SUM && pkMagnitudeWithin vB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM && feCheckRelLe relEnv fMeta vB.[abSlot ArithBoundSlot.BaseH] rhsH (rhsOff - vB.[abSlot ArithBoundSlot.BaseOff])) ||
+                                feCheckRelLe relEnv fMeta vh rhsH rhsOff
+                            if entryOk then
+                                ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 3 rhsH rhsOff
+                            if candStrideK > 0 then
+                                let entryOkRaw =
+                                    (vB.[abSlot ArithBoundSlot.BaseH] = rhsH && vB.[abSlot ArithBoundSlot.BaseOff] <= rawRhsOff) ||
+                                    (vB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && vB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo]) ||
+                                    (vB.[abSlot ArithBoundSlot.BaseH] <> 0 && pkMagnitudeWithin rawRhsOff PK_SAFE_SUM && pkMagnitudeWithin vB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM && feCheckRelLe relEnv fMeta vB.[abSlot ArithBoundSlot.BaseH] rhsH (rawRhsOff - vB.[abSlot ArithBoundSlot.BaseOff])) ||
+                                    feCheckRelLe relEnv fMeta vh rhsH rawRhsOff
+                                if entryOkRaw then
+                                    ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 3 rhsH rawRhsOff
+                            if isLe && rhsOff < PK_SAFE_SUM then
+                                let rhsOff1 = rhsOff + 1
+                                let entryOk1 =
+                                    (vB.[abSlot ArithBoundSlot.BaseH] = rhsH && vB.[abSlot ArithBoundSlot.BaseOff] <= rhsOff1) ||
+                                    (vB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && pkMagnitudeWithin hiB.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM && vB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo] - candStrideK + 1) ||
+                                    (vB.[abSlot ArithBoundSlot.BaseH] <> 0 && pkMagnitudeWithin rhsOff1 PK_SAFE_SUM && pkMagnitudeWithin vB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM && feCheckRelLe relEnv fMeta vB.[abSlot ArithBoundSlot.BaseH] rhsH (rhsOff1 - vB.[abSlot ArithBoundSlot.BaseOff])) ||
+                                    feCheckRelLe relEnv fMeta vh rhsH rhsOff1
+                                if entryOk1 then
+                                    ccSynthAddCand cVarH cKind cVal cOff cAct cCnt vh 3 rhsH rhsOff1
             // Pattern B: `c < v` / `v > c` / `v >= c` -> candidate `v >= c` (and `v >= c - 1` for `>=`) if holds at entry!
             if hiN >= 0 && (int ast.Kind.[hiN]) = (int NodeKind.Var) then
                 let vh = ccKeyHash hiN src tok ast fMeta fMeta 0 0
@@ -413,13 +457,18 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                         hop <- 4
                 let isSelfStep = rhsSafe && (effBaseH = vh || (hasPre && effBaseH = preH)) && effOff >= -PK_SAFE_SUM && effOff <= PK_SAFE_SUM
                 let rLim = ccClampCnt fMeta.[fmSlot FMetaSlot.RelCnt] (feTblCap relEnv.EdgeTbl)
-                let svRhs : int array = Array.zeroCreate rLim
-                let svOff : int array = Array.zeroCreate rLim
+                let scH = relEnv.AuditScratch
                 let mutable svCnt = 0
-                let inLhs : int array = Array.zeroCreate rLim
-                let inOff : int array = Array.zeroCreate rLim
                 let mutable inCnt = 0
-                if isSelfStep then
+                if isSelfStep && rLim > 0 then
+                    if rLim > scH.FmInU.Length then scH.FmInU <- pkAuditEnsureInt scH.FmInU rLim
+                    if rLim > scH.FmInD.Length then scH.FmInD <- pkAuditEnsureInt scH.FmInD rLim
+                    if rLim > scH.FmOutW.Length then scH.FmOutW <- pkAuditEnsureInt scH.FmOutW rLim
+                    if rLim > scH.FmOutD.Length then scH.FmOutD <- pkAuditEnsureInt scH.FmOutD rLim
+                    let svRhs = scH.FmInU
+                    let svOff = scH.FmInD
+                    let inLhs = scH.FmOutW
+                    let inOff = scH.FmOutD
                     let step = effOff
                     let mutable ri = 0
                     while ri < rLim do
@@ -427,13 +476,13 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                         decreases (rLim - ri)
                         if rEdge.Tag.[ri] = 1 || rEdge.Tag.[ri] = 3 then
                             let baseOff = if rEdge.Tag.[ri] = 3 && rEdge.Delta.[ri] > PHG_NO_COMPONENT then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
-                            if rEdge.Lhs.[ri] = vh && svCnt < rLim then
+                            if rEdge.Lhs.[ri] = vh && svCnt < rLim && svCnt < svRhs.Length && svCnt < svOff.Length then
                                 let uRhs = rEdge.Rhs.[ri]
                                 if uRhs <> 0 && uRhs <> vh && pkMagnitudeWithin baseOff PK_SAFE_SUM then
                                     svRhs.[svCnt] <- uRhs
                                     svOff.[svCnt] <- baseOff + step
                                     svCnt <- svCnt + 1
-                            elif rEdge.Rhs.[ri] = vh && inCnt < rLim then
+                            elif rEdge.Rhs.[ri] = vh && inCnt < rLim && inCnt < inLhs.Length && inCnt < inOff.Length then
                                 let uLhs = rEdge.Lhs.[ri]
                                 if uLhs <> 0 && uLhs <> vh && pkMagnitudeWithin baseOff PK_SAFE_SUM then
                                     inLhs.[inCnt] <- uLhs
@@ -457,19 +506,23 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                     elif rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseH] <> vh && not (ccSynthHashInSet rB.[abSlot ArithBoundSlot.BaseH] asgnV asgnCnt) && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM then
                         feAddRelLe relEnv fMeta vh rB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseOff]
                         feAddRelLe relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] vh (-rB.[abSlot ArithBoundSlot.BaseOff])
-                    let svLim = if svCnt < 0 then 0 elif svCnt > rLim then rLim else svCnt
+                    let svRhs2 = scH.FmInU
+                    let svOff2 = scH.FmInD
+                    let inLhs2 = scH.FmOutW
+                    let inOff2 = scH.FmOutD
+                    let svLim = if svCnt < 0 then 0 elif svCnt <= svRhs2.Length && svCnt <= svOff2.Length then svCnt else 0
                     let mutable si = 0
                     while si < svLim do
                         invariant (0 <= si && si <= svLim)
                         decreases (svLim - si)
-                        feAddRelLe relEnv fMeta vh svRhs.[si] svOff.[si]
+                        feAddRelLe relEnv fMeta vh svRhs2.[si] svOff2.[si]
                         si <- si + 1
-                    let inLim = if inCnt < 0 then 0 elif inCnt > rLim then rLim else inCnt
+                    let inLim = if inCnt < 0 then 0 elif inCnt <= inLhs2.Length && inCnt <= inOff2.Length then inCnt else 0
                     let mutable ii2 = 0
                     while ii2 < inLim do
                         invariant (0 <= ii2 && ii2 <= inLim)
                         decreases (inLim - ii2)
-                        feAddRelLe relEnv fMeta inLhs.[ii2] vh inOff.[ii2]
+                        feAddRelLe relEnv fMeta inLhs2.[ii2] vh inOff2.[ii2]
                         ii2 <- ii2 + 1
             rhsN >= 0 && ast.WriteCount.[rhsN] = 0
         | NodeKind.If ->
@@ -628,8 +681,130 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                                 vj <- vj + 1
                             vi <- vi + 1
                         true
-        | NodeKind.While | NodeKind.For | NodeKind.Match ->
-            false
+        | NodeKind.Match ->
+            if not (ccSynthHasAssignVar nid ast) then
+                ccHavocAssigned nid src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                true
+            else
+                let scrutN = ast.F1.[o].Idx
+                let armStart = ast.F2.[o].Idx
+                let armCnt = ast.F3.[o].Idx
+                if armCnt <= 0 || armStart < 0 || armStart + armCnt > ex.Length then false
+                elif not (ccSynthStepBody scrutN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)) then false
+                else
+                    let spM = ccPoolPush ccPool fEnv relEnv fMeta
+                    if spM < 0 then false
+                    else
+                        let jHasLo : int array = Array.create asgnCnt 1
+                        let jLo : int array = Array.zeroCreate asgnCnt
+                        let jHasHi : int array = Array.create asgnCnt 1
+                        let jHi : int array = Array.zeroCreate asgnCnt
+                        let fJoinCntM = if forIdxH <> 0 then asgnCnt else 0
+                        let jForOk : int array = Array.create (if fJoinCntM > 0 then asgnCnt else 1) 1
+                        let jForOff : int array = Array.zeroCreate (if fJoinCntM > 0 then asgnCnt else 1)
+                        let pLimM = asgnCnt
+                        let jRelOk : int array = Array.create (if pLimM > 0 then pLimM * pLimM else 1) 1
+                        let jRelOff : int array = Array.zeroCreate (if pLimM > 0 then pLimM * pLimM else 1)
+                        let mutable allArmsOk = true
+                        let mutable ai = 0
+                        while ai < armCnt && allArmsOk do
+                            invariant (0 <= ai && ai <= armCnt)
+                            decreases (armCnt - ai)
+                            if ai > 0 then ccPoolRestore ccPool spM fEnv relEnv fMeta
+                            let armN = ex.[armStart + ai]
+                            if armN < 0 || armN >= ast.Kind.Length then
+                                allArmsOk <- false
+                            else
+                                let guardN = ast.F2.[armN].Idx
+                                let bodyArmN = ast.F3.[armN].Idx
+                                if guardN >= 0 && phgMayWrite ast guardN then
+                                    ccHavocAssigned guardN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                                if guardN >= 0 && not (phgMayWrite ast guardN) then
+                                    ccAssumePred guardN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                                if not (ccSynthStepBody bodyArmN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)) then
+                                    allArmsOk <- false
+                                else
+                                    let mutable vi = 0
+                                    while vi < asgnCnt do
+                                        invariant (0 <= vi && vi <= asgnCnt)
+                                        decreases (asgnCnt - vi)
+                                        let fi = feFind fEnv fMeta asgnV.[vi]
+                                        if fi >= 0 && feHasLo fv fi <> 0 then
+                                            if ai = 0 || fv.Lo.[fi] < jLo.[vi] then jLo.[vi] <- fv.Lo.[fi]
+                                        else jHasLo.[vi] <- 0
+                                        if fi >= 0 && feHasHi fv fi <> 0 then
+                                            if ai = 0 || fv.Hi.[fi] > jHi.[vi] then jHi.[vi] <- fv.Hi.[fi]
+                                        else jHasHi.[vi] <- 0
+                                        if fJoinCntM > 0 && vi < fJoinCntM then
+                                            if feCheckRelLe relEnv fMeta asgnV.[vi] forIdxH 0 then
+                                                if ai = 0 then jForOff.[vi] <- 0
+                                            elif feCheckRelLe relEnv fMeta asgnV.[vi] forIdxH 1 then
+                                                if ai = 0 || 1 > jForOff.[vi] then jForOff.[vi] <- 1
+                                            else jForOk.[vi] <- 0
+                                        vi <- vi + 1
+                                    vi <- 0
+                                    while vi < pLimM do
+                                        invariant (0 <= vi && vi <= pLimM && pLimM <= asgnCnt)
+                                        decreases (pLimM - vi)
+                                        let mutable vj = 0
+                                        while vj < pLimM do
+                                            invariant (0 <= vj && vj <= pLimM && pLimM <= asgnCnt)
+                                            decreases (pLimM - vj)
+                                            if vi <> vj then
+                                                let idxP = vi * pLimM + vj
+                                                if feCheckRelLe relEnv fMeta asgnV.[vi] asgnV.[vj] 0 then
+                                                    if ai = 0 then jRelOff.[idxP] <- 0
+                                                elif feCheckRelLe relEnv fMeta asgnV.[vi] asgnV.[vj] 1 then
+                                                    if ai = 0 || 1 > jRelOff.[idxP] then jRelOff.[idxP] <- 1
+                                                else jRelOk.[idxP] <- 0
+                                            vj <- vj + 1
+                                        vi <- vi + 1
+                            ai <- ai + 1
+                        ccPoolPop ccPool spM fEnv relEnv fMeta
+                        if not allArmsOk then false
+                        else
+                            ccHavocAssigned nid src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                            let mutable vi = 0
+                            while vi < asgnCnt do
+                                invariant (0 <= vi && vi <= asgnCnt)
+                                decreases (asgnCnt - vi)
+                                if jHasLo.[vi] <> 0 then feAddLo fEnv fMeta asgnV.[vi] jLo.[vi]
+                                if jHasHi.[vi] <> 0 then feAddHi fEnv fMeta asgnV.[vi] jHi.[vi]
+                                if fJoinCntM > 0 && vi < fJoinCntM && jForOk.[vi] <> 0 then
+                                    feAddRelLe relEnv fMeta asgnV.[vi] forIdxH jForOff.[vi]
+                                vi <- vi + 1
+                            vi <- 0
+                            while vi < pLimM do
+                                invariant (0 <= vi && vi <= pLimM && pLimM <= asgnCnt)
+                                decreases (pLimM - vi)
+                                let mutable vj = 0
+                                while vj < pLimM do
+                                    invariant (0 <= vj && vj <= pLimM && pLimM <= asgnCnt)
+                                    decreases (pLimM - vj)
+                                    if vi <> vj then
+                                        let idxP = vi * pLimM + vj
+                                        if jRelOk.[idxP] <> 0 then
+                                            feAddRelLe relEnv fMeta asgnV.[vi] asgnV.[vj] jRelOff.[idxP]
+                                    vj <- vj + 1
+                                vi <- vi + 1
+                            true
+        | NodeKind.While | NodeKind.For ->
+            // Write-disjoint nested loop: if the nested loop assigns to ZERO variables tracked in outer `asgnV`,
+            // havoc only the nested loop's own writes and preserve outer counters!
+            let innerWriteCap = ccSynthVariables nid ast
+            let innerAssigned : int array = Array.zeroCreate innerWriteCap
+            let innerCnt = ccCollectAssignedScalarVars nid src tok ast innerAssigned
+            let mutable overlaps = false
+            let mutable ii = 0
+            while ii < innerCnt && not overlaps do
+                invariant (0 <= ii && ii <= innerCnt)
+                decreases (innerCnt - ii)
+                if ccSynthHashInSet innerAssigned.[ii] asgnV asgnCnt then overlaps <- true
+                ii <- ii + 1
+            if not overlaps then
+                ccHavocAssigned nid src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                true
+            else false
         | _ ->
             ccHavocAssigned nid src tok ast ex sym fEnv relEnv fMeta ccPool 0
             true
@@ -645,156 +820,157 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (asgnV: int array) (asgnCnt:
     didHavoc.[0] <- 0
     let rEdge = relEnv.Edge
     let fv = fEnv.Var
-    // Fast skip when user already provided verified explicit loop invariants
-    if invCnt > 0 && invAllOk then 0
+    // Always run candidate synthesis for unannotated loop counters even when explicit `invariant`s exist!
+    let _ = invList
+    let _ = invCnt
+    let _ = invAllOk
+    if asgnCnt = 0 then 0
     else
-        if asgnCnt = 0 then 0
-        else
-            let cCntBox : int array = Array.zeroCreate 1
-            // 1. Propose entry-verified unary constant & external relational candidates first (so pairwise pairs never starve unary/guard bounds!)
-            let mutable vi = 0
-            while vi < asgnCnt do
-                invariant (0 <= vi && vi <= asgnCnt)
-                decreases (asgnCnt - vi)
-                let vh = asgnV.[vi]
+        let cCntBox : int array = Array.zeroCreate 1
+        // 1. Propose entry-verified unary constant & external relational candidates first (so pairwise pairs never starve unary/guard bounds!)
+        let mutable vi = 0
+        while vi < asgnCnt do
+            invariant (0 <= vi && vi <= asgnCnt)
+            decreases (asgnCnt - vi)
+            let vh = asgnV.[vi]
+            let fi = feFind fEnv fMeta vh
+            if fi >= 0 then
+                if (feHasLo fv (fi)) <> 0 then
+                    ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 1 fv.Lo.[fi] 0
+                if (feHasHi fv (fi)) <> 0 then
+                    ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 2 fv.Hi.[fi] 0
+            let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
+            let rLim = ccClampCnt rCnt (feTblCap relEnv.EdgeTbl)
+            let mutable ri = 0
+            while ri < rLim do
+                invariant (0 <= ri && ri <= rLim)
+                decreases (rLim - ri)
+                if (rEdge.Tag.[ri] = 1 || rEdge.Tag.[ri] = 3) && rEdge.Lhs.[ri] = vh then
+                    let uRhs = rEdge.Rhs.[ri]
+                    if uRhs <> 0 && uRhs <> vh && not (ccSynthHashInSet uRhs asgnV asgnCnt) then
+                        let off = if rEdge.Tag.[ri] = 3 && rEdge.Delta.[ri] > PHG_NO_COMPONENT then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
+                        ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 3 uRhs off
+                elif (rEdge.Tag.[ri] = 1 || rEdge.Tag.[ri] = 3) && rEdge.Rhs.[ri] = vh then
+                    let uLhs = rEdge.Lhs.[ri]
+                    if uLhs <> 0 && uLhs <> vh && not (ccSynthHashInSet uLhs asgnV asgnCnt) then
+                        let off = if rEdge.Tag.[ri] = 3 && rEdge.Delta.[ri] > PHG_NO_COMPONENT then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
+                        ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox uLhs 3 vh off
+                ri <- ri + 1
+            vi <- vi + 1
+        // 2. Propose guard-derived counter bounds (`while i < bound`, `while r > 0`) verified at entry
+        ccSynthCollectCondCands condN asgnV asgnCnt src tok ast fEnv relEnv fMeta cVarH cKind cVal cOff cAct cCntBox 0
+        // 3. Propose conditional clamp box bounds (`if v >= a && v <= b then m <- v`)
+        ccSynthCollectClampCands bodyN asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool cVarH cKind cVal cOff cAct cCntBox 0
+        // 4. Propose pairwise-mutable (`acc <= i`) candidates after unary/guard/clamp bounds
+        if asgnCnt >= 2 then
+            let mutable pvi = 0
+            while pvi < asgnCnt do
+                invariant (0 <= pvi && pvi <= asgnCnt)
+                decreases (asgnCnt - pvi)
+                let vh = asgnV.[pvi]
                 let fi = feFind fEnv fMeta vh
-                if fi >= 0 then
-                    if (feHasLo fv (fi)) <> 0 then
-                        ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 1 fv.Lo.[fi] 0
-                    if (feHasHi fv (fi)) <> 0 then
-                        ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 2 fv.Hi.[fi] 0
-                let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
-                let rLim = ccClampCnt rCnt (feTblCap relEnv.EdgeTbl)
-                let mutable ri = 0
-                while ri < rLim do
-                    invariant (0 <= ri && ri <= rLim)
-                    decreases (rLim - ri)
-                    if (rEdge.Tag.[ri] = 1 || rEdge.Tag.[ri] = 3) && rEdge.Lhs.[ri] = vh then
-                        let uRhs = rEdge.Rhs.[ri]
-                        if uRhs <> 0 && uRhs <> vh && not (ccSynthHashInSet uRhs asgnV asgnCnt) then
-                            let off = if rEdge.Tag.[ri] = 3 && rEdge.Delta.[ri] > PHG_NO_COMPONENT then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
-                            ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 3 uRhs off
-                    elif (rEdge.Tag.[ri] = 1 || rEdge.Tag.[ri] = 3) && rEdge.Rhs.[ri] = vh then
-                        let uLhs = rEdge.Lhs.[ri]
-                        if uLhs <> 0 && uLhs <> vh && not (ccSynthHashInSet uLhs asgnV asgnCnt) then
-                            let off = if rEdge.Tag.[ri] = 3 && rEdge.Delta.[ri] > PHG_NO_COMPONENT then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
-                            ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox uLhs 3 vh off
-                    ri <- ri + 1
-                vi <- vi + 1
-            // 2. Propose guard-derived counter bounds (`while i < bound`, `while r > 0`) verified at entry
-            ccSynthCollectCondCands condN asgnV asgnCnt src tok ast fEnv relEnv fMeta cVarH cKind cVal cOff cAct cCntBox 0
-            // 3. Propose conditional clamp box bounds (`if v >= a && v <= b then m <- v`)
-            ccSynthCollectClampCands bodyN asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool cVarH cKind cVal cOff cAct cCntBox 0
-            // 4. Propose pairwise-mutable (`acc <= i`) candidates after unary/guard/clamp bounds
-            if asgnCnt >= 2 then
-                let mutable pvi = 0
-                while pvi < asgnCnt do
-                    invariant (0 <= pvi && pvi <= asgnCnt)
-                    decreases (asgnCnt - pvi)
-                    let vh = asgnV.[pvi]
-                    let fi = feFind fEnv fMeta vh
-                    if fi >= 0 && (feHasHi fv (fi)) <> 0 then
-                        let vHi = fv.Hi.[fi]
-                        let mutable pvj = 0
-                        while pvj < asgnCnt do
-                            invariant (0 <= pvj && pvj <= asgnCnt)
-                            decreases (asgnCnt - pvj)
-                            if pvi <> pvj then
-                                let fj = feFind fEnv fMeta asgnV.[pvj]
-                                if fj >= 0 && (feHasLo fv (fj)) <> 0 && vHi <= fv.Lo.[fj] then
-                                    ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 3 asgnV.[pvj] 0
-                            pvj <- pvj + 1
-                    pvi <- pvi + 1
-            let totC = if cCntBox.[0] >= 0 && cCntBox.[0] <= cVarH.Length && cCntBox.[0] <= cKind.Length && cCntBox.[0] <= cVal.Length && cCntBox.[0] <= cOff.Length && cCntBox.[0] <= cAct.Length then cCntBox.[0] else 0
-            if totC = 0 then 0
+                if fi >= 0 && (feHasHi fv (fi)) <> 0 then
+                    let vHi = fv.Hi.[fi]
+                    let mutable pvj = 0
+                    while pvj < asgnCnt do
+                        invariant (0 <= pvj && pvj <= asgnCnt)
+                        decreases (asgnCnt - pvj)
+                        if pvi <> pvj then
+                            let fj = feFind fEnv fMeta asgnV.[pvj]
+                            if fj >= 0 && (feHasLo fv (fj)) <> 0 && vHi <= fv.Lo.[fj] then
+                                ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 3 asgnV.[pvj] 0
+                        pvj <- pvj + 1
+                pvi <- pvi + 1
+        let totC = if cCntBox.[0] >= 0 && cCntBox.[0] <= cVarH.Length && cCntBox.[0] <= cKind.Length && cCntBox.[0] <= cVal.Length && cCntBox.[0] <= cOff.Length && cCntBox.[0] <= cAct.Length then cCntBox.[0] else 0
+        if totC = 0 then 0
+        else
+            // A scalar induction is defined on the assigned binders plus
+            // stable parameters. Never inject a changing external value
+            // as a premise of its own preservation proof.
+            // @spec-rule: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+            let writes = (ast.StorageEffects.[condN] ||| ast.StorageEffects.[bodyN]) >>> STORAGE_WRITE_SHIFT
+            let mutCount = fMeta.[fmSlot FMetaSlot.MutCnt]
+            let complete = (fEnv.Raw.[feSlot FeRegion.Ovf] &&& int FeOvfBit.Mut) = 0
+            let mutable ci = 0
+            while ci < totC do
+                invariant (0 <= ci && ci <= totC)
+                decreases (totC - ci)
+                if cKind.[ci] = 3 then
+                    let lhs = cVarH.[ci]
+                    let rhs = cVal.[ci]
+                    if not complete || mutCount < 0 || mutCount > fEnv.Mut.Length ||
+                       not (ccSynthHashInSet lhs asgnV asgnCnt || pkStableProjection ast.Values.[0] lhs writes fEnv.Mut mutCount ast.Values.[0].Rows.Length) ||
+                       not (ccSynthHashInSet rhs asgnV asgnCnt || pkStableProjection ast.Values.[0] rhs writes fEnv.Mut mutCount ast.Values.[0].Rows.Length) then
+                        cAct.[ci] <- 0
+                ci <- ci + 1
+            // Houdini fixed-point inductive-step verification.
+            // Havoc loop body ONCE directly into `(fEnv, relEnv, fMeta)` and snapshot `spPostHav` so rounds 1..n
+            // reuse it and `ccPoolPop spPostHav` leaves the caller ALREADY in the exact post-havoc state!
+            ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+            didHavoc.[0] <- 1
+            let spPostHav = ccPoolPush ccPool fEnv relEnv fMeta
+            if spPostHav < 0 then
+                0
             else
-                // A scalar induction is defined on the assigned binders plus
-                // stable parameters. Never inject a changing external value
-                // as a premise of its own preservation proof.
-                // @spec-rule: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
-                let writes = (ast.StorageEffects.[condN] ||| ast.StorageEffects.[bodyN]) >>> STORAGE_WRITE_SHIFT
-                let mutCount = fMeta.[fmSlot FMetaSlot.MutCnt]
-                let complete = (fEnv.Raw.[feSlot FeRegion.Ovf] &&& int FeOvfBit.Mut) = 0
-                let mutable ci = 0
-                while ci < totC do
-                    invariant (0 <= ci && ci <= totC)
-                    decreases (totC - ci)
-                    if cKind.[ci] = 3 then
-                        let lhs = cVarH.[ci]
-                        let rhs = cVal.[ci]
-                        if not complete || mutCount < 0 || mutCount > fEnv.Mut.Length ||
-                           not (ccSynthHashInSet lhs asgnV asgnCnt || pkStableProjection ast.Values.[0] lhs writes fEnv.Mut mutCount ast.Values.[0].Rows.Length) ||
-                           not (ccSynthHashInSet rhs asgnV asgnCnt || pkStableProjection ast.Values.[0] rhs writes fEnv.Mut mutCount ast.Values.[0].Rows.Length) then
-                            cAct.[ci] <- 0
-                    ci <- ci + 1
-                // Houdini fixed-point inductive-step verification.
-                // Havoc loop body ONCE directly into `(fEnv, relEnv, fMeta)` and snapshot `spPostHav` so rounds 1..n
-                // reuse it and `ccPoolPop spPostHav` leaves the caller ALREADY in the exact post-havoc state!
-                ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
-                didHavoc.[0] <- 1
-                let spPostHav = ccPoolPush ccPool fEnv relEnv fMeta
-                if spPostHav < 0 then
-                    0
-                else
-                    let mutable round = 0
-                    let mutable anyDropped = true
-                    let mutable anyActive = true
-                    let mutable stepFailed = false
-                    // Each continuing round drops >= 1 active candidate (else `anyDropped = false` exits), so the
-                    // fixed point is reached structurally within `totC` rounds — no artificial round cap.
-                    while round < totC && anyDropped && anyActive && not stepFailed do
-                        invariant (0 <= round && round <= totC)
-                        decreases (totC - round)
-                        anyDropped <- false
-                        anyActive <- false
-                        if round > 0 then ccPoolRestore ccPool spPostHav fEnv relEnv fMeta
-                        let mutable ci = 0
+                let mutable round = 0
+                let mutable anyDropped = true
+                let mutable anyActive = true
+                let mutable stepFailed = false
+                // Each continuing round drops >= 1 active candidate (else `anyDropped = false` exits), so the
+                // fixed point is reached structurally within `totC` rounds — no artificial round cap.
+                while round < totC && anyDropped && anyActive && not stepFailed do
+                    invariant (0 <= round && round <= totC)
+                    decreases (totC - round)
+                    anyDropped <- false
+                    anyActive <- false
+                    if round > 0 then ccPoolRestore ccPool spPostHav fEnv relEnv fMeta
+                    let mutable ci = 0
+                    while ci < totC do
+                        invariant (0 <= ci && ci <= totC)
+                        decreases (totC - ci)
+                        if cAct.[ci] <> 0 then
+                            let ck = toLoopInvCandKind cKind.[ci]
+                            if ck = LoopInvCandKind.LowerBound then feAddLo fEnv fMeta cVarH.[ci] cVal.[ci]
+                            elif ck = LoopInvCandKind.UpperBound then feAddHi fEnv fMeta cVarH.[ci] cVal.[ci]
+                            elif ck = LoopInvCandKind.RelLe then feAddRelLe relEnv fMeta cVarH.[ci] cVal.[ci] cOff.[ci]
+                        ci <- ci + 1
+                    if phgMayWrite ast condN then ccHavocAssigned condN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                    ccAssumePred (ccLoopTest condN ast ex) true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                    // Symbolically step the loop body; fail closed on depth/pool/unsupported constructs!
+                    if not (ccSynthStepBody bodyN asgnV asgnCnt 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then
+                        stepFailed <- true
+                    else
+                        // Verify EVERY active candidate holds at loop-body exit; drop any failing candidate!
+                        ci <- 0
                         while ci < totC do
                             invariant (0 <= ci && ci <= totC)
                             decreases (totC - ci)
                             if cAct.[ci] <> 0 then
+                                let vh = cVarH.[ci]
                                 let ck = toLoopInvCandKind cKind.[ci]
-                                if ck = LoopInvCandKind.LowerBound then feAddLo fEnv fMeta cVarH.[ci] cVal.[ci]
-                                elif ck = LoopInvCandKind.UpperBound then feAddHi fEnv fMeta cVarH.[ci] cVal.[ci]
-                                elif ck = LoopInvCandKind.RelLe then feAddRelLe relEnv fMeta cVarH.[ci] cVal.[ci] cOff.[ci]
+                                let mutable preserved = false
+                                if ck = LoopInvCandKind.LowerBound then
+                                    let fi = feFind fEnv fMeta vh
+                                    if fi >= 0 && (feHasLo fv (fi)) <> 0 && fv.Lo.[fi] >= cVal.[ci] then
+                                        preserved <- true
+                                elif ck = LoopInvCandKind.UpperBound then
+                                    let fi = feFind fEnv fMeta vh
+                                    if fi >= 0 && (feHasHi fv (fi)) <> 0 && fv.Hi.[fi] <= cVal.[ci] then
+                                        preserved <- true
+                                elif ck = LoopInvCandKind.RelLe then
+                                    if feCheckRelLe relEnv fMeta vh cVal.[ci] cOff.[ci] then
+                                        preserved <- true
+                                if not preserved then
+                                    cAct.[ci] <- 0
+                                    anyDropped <- true
+                                else
+                                    anyActive <- true
                             ci <- ci + 1
-                        if phgMayWrite ast condN then ccHavocAssigned condN src tok ast ex sym fEnv relEnv fMeta ccPool 0
-                        ccAssumePred (ccLoopTest condN ast ex) true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
-                        // Symbolically step the loop body; fail closed on depth/pool/unsupported constructs!
-                        if not (ccSynthStepBody bodyN asgnV asgnCnt 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then
-                            stepFailed <- true
-                        else
-                            // Verify EVERY active candidate holds at loop-body exit; drop any failing candidate!
-                            ci <- 0
-                            while ci < totC do
-                                invariant (0 <= ci && ci <= totC)
-                                decreases (totC - ci)
-                                if cAct.[ci] <> 0 then
-                                    let vh = cVarH.[ci]
-                                    let ck = toLoopInvCandKind cKind.[ci]
-                                    let mutable preserved = false
-                                    if ck = LoopInvCandKind.LowerBound then
-                                        let fi = feFind fEnv fMeta vh
-                                        if fi >= 0 && (feHasLo fv (fi)) <> 0 && fv.Lo.[fi] >= cVal.[ci] then
-                                            preserved <- true
-                                    elif ck = LoopInvCandKind.UpperBound then
-                                        let fi = feFind fEnv fMeta vh
-                                        if fi >= 0 && (feHasHi fv (fi)) <> 0 && fv.Hi.[fi] <= cVal.[ci] then
-                                            preserved <- true
-                                    elif ck = LoopInvCandKind.RelLe then
-                                        if feCheckRelLe relEnv fMeta vh cVal.[ci] cOff.[ci] then
-                                            preserved <- true
-                                    if not preserved then
-                                        cAct.[ci] <- 0
-                                        anyDropped <- true
-                                    else
-                                        anyActive <- true
-                                ci <- ci + 1
-                        round <- round + 1
-                    ccPoolPop ccPool spPostHav fEnv relEnv fMeta
-                    if anyDropped || stepFailed || not anyActive then 0
-                    elif totC >= 0 && totC <= cVarH.Length && totC <= cKind.Length && totC <= cVal.Length && totC <= cOff.Length && totC <= cAct.Length then totC
-                    else 0
+                    round <- round + 1
+                ccPoolPop ccPool spPostHav fEnv relEnv fMeta
+                if anyDropped || stepFailed || not anyActive then 0
+                elif totC >= 0 && totC <= cVarH.Length && totC <= cKind.Length && totC <= cVal.Length && totC <= cOff.Length && totC <= cAct.Length then totC
+                else 0
 
 /// Assume `loN <= vh <= hiN` for a `for vh in loN .. hiN do` loop body, including multi-variable linear bounds
 /// (`i <= off + len - 1` -> `i - off - len <= -1`) and O(1) dominated difference edges (`i <= buf.Length - 1`, BUG-090).
@@ -809,22 +985,28 @@ let ccApplyForLoopBounds (vh: int) (loN: int) (hiN: int) (loB: int array) (hiB: 
         let fDef = fEnv.Def
         // Multi-var `vh <= hiN` in `relEnv.Lin` + O(1) dominated upper edge `vh <= u + (rhs - c0)`!
         if hiB.[abSlot ArithBoundSlot.BaseH] = 0 && hiN >= 0 && (not (ccExprHasArithOp hiN ast 0) || ccIsRuntimeArithSafe hiN src tok ast fEnv relEnv fMeta 0) then
-            let hTerms = pkNewLinear ()
-            let hMeta : int array = Array.zeroCreate 4
+            let hTerms = relEnv.LinScratch
+            let hMeta = relEnv.AuditScratch.LinMeta4
+            let empty0H = relEnv.AuditScratch.EmptyArr0
             let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-            let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-            let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-            let mutable di = 0
-            while di < dc do
-                invariant (0 <= di && di <= dc)
-                decreases (dc - di)
-                dH.[di] <- fDef.KeyH.[di]
-                dN.[di] <- fDef.AstN.[di]
-                di <- di + 1
             hMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
             hMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
             hMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-            pkAccumLinear hiN (-1) src tok ast ex sym st fMeta fMeta 0 dH dN dc hTerms hMeta (Array.zeroCreate 0) 0
+            if dc = 0 then
+                pkAccumLinear hiN (-1) src tok ast ex sym st fMeta fMeta 0 fMeta fMeta 0 hTerms hMeta empty0H 0
+            elif feFillDefScratch fEnv dc then
+                pkAccumLinear hiN (-1) src tok ast ex sym st fMeta fMeta 0 fEnv.DefH fEnv.DefN dc hTerms hMeta empty0H 0
+            else
+                let dH : int array = Array.zeroCreate dc
+                let dN : int array = Array.zeroCreate dc
+                let mutable di = 0
+                while di < dc do
+                    invariant (0 <= di && di <= dc)
+                    decreases (dc - di)
+                    dH.[di] <- fDef.KeyH.[di]
+                    dN.[di] <- fDef.AstN.[di]
+                    di <- di + 1
+                pkAccumLinear hiN (-1) src tok ast ex sym st fMeta fMeta 0 dH dN dc hTerms hMeta empty0H 0
             let hvc = hMeta.[ltmSlot LinTermMetaSlot.TermCnt]
             let hc0 = hMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
             if hMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && hvc >= 1 && hvc <= 7 && hvc < hTerms.Keys.Length && hvc < hTerms.Coeffs.Length && pkMagnitudeWithin hc0 PK_SAFE_SUM then
@@ -880,22 +1062,28 @@ let ccApplyForLoopBounds (vh: int) (loN: int) (hiN: int) (loB: int array) (hiB: 
                         li <- li + 1
         // Multi-var `loN <= vh` in `relEnv.Lin`
         if loB.[abSlot ArithBoundSlot.BaseH] = 0 && loN >= 0 && (not (ccExprHasArithOp loN ast 0) || ccIsRuntimeArithSafe loN src tok ast fEnv relEnv fMeta 0) then
-            let lTerms = pkNewLinear ()
-            let lMeta : int array = Array.zeroCreate 4
+            let lTerms = relEnv.LinScratch
+            let lMeta = relEnv.AuditScratch.LinMeta4
+            let empty0L = relEnv.AuditScratch.EmptyArr0
             let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-            let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-            let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-            let mutable di = 0
-            while di < dc do
-                invariant (0 <= di && di <= dc)
-                decreases (dc - di)
-                dH.[di] <- fDef.KeyH.[di]
-                dN.[di] <- fDef.AstN.[di]
-                di <- di + 1
             lMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
             lMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
             lMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-            pkAccumLinear loN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dc lTerms lMeta (Array.zeroCreate 0) 0
+            if dc = 0 then
+                pkAccumLinear loN 1 src tok ast ex sym st fMeta fMeta 0 fMeta fMeta 0 lTerms lMeta empty0L 0
+            elif feFillDefScratch fEnv dc then
+                pkAccumLinear loN 1 src tok ast ex sym st fMeta fMeta 0 fEnv.DefH fEnv.DefN dc lTerms lMeta empty0L 0
+            else
+                let dH : int array = Array.zeroCreate dc
+                let dN : int array = Array.zeroCreate dc
+                let mutable di = 0
+                while di < dc do
+                    invariant (0 <= di && di <= dc)
+                    decreases (dc - di)
+                    dH.[di] <- fDef.KeyH.[di]
+                    dN.[di] <- fDef.AstN.[di]
+                    di <- di + 1
+                pkAccumLinear loN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dc lTerms lMeta empty0L 0
             let lvc = lMeta.[ltmSlot LinTermMetaSlot.TermCnt]
             let lc0 = lMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
             if lMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && lvc >= 1 && lvc <= 7 && lvc < lTerms.Keys.Length && lvc < lTerms.Coeffs.Length && pkMagnitudeWithin lc0 PK_SAFE_SUM then

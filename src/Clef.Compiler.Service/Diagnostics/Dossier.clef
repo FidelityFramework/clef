@@ -271,6 +271,39 @@ let dossierEmitCondPremise (dst: int array) (pos: int array) (fi: int) (pIdx: in
         fdEmitStr dst pos (if pk = (int CondPremKind.LtLen) then " < " else " <= ")
         dossierEmitParamName dst pos fi arrP src tok ast ex sym
         fdEmitStr dst pos ".Length"
+    elif pk = (int CondPremKind.ArrMinLen) then
+        dossierEmitParamName dst pos fi arrP src tok ast ex sym
+        fdEmitStr dst pos ".Length >= "
+        fdEmitInt dst pos cOff
+    elif pk = (int CondPremKind.RecFldLtLen) then
+        if pA < 0 then
+            dossierEmitParamName dst pos fi arrP src tok ast ex sym
+            fdEmitStr dst pos ".fld.Length >= "
+            fdEmitInt dst pos cOff
+        else
+            dossierEmitParamName dst pos fi pA src tok ast ex sym
+            if cOff > 0 then
+                fdEmitStr dst pos " + "
+                fdEmitInt dst pos cOff
+            elif cOff < 0 then
+                fdEmitStr dst pos " - "
+                fdEmitInt dst pos (0 - cOff)
+            fdEmitStr dst pos " < "
+            dossierEmitParamName dst pos fi arrP src tok ast ex sym
+            fdEmitStr dst pos ".fld.Length"
+    elif pk = (int CondPremKind.RecFldSumLeLen) then
+        dossierEmitParamName dst pos fi pA src tok ast ex sym
+        fdEmitStr dst pos " + "
+        dossierEmitParamName dst pos fi pB src tok ast ex sym
+        if cOff > 0 then
+            fdEmitStr dst pos " + "
+            fdEmitInt dst pos cOff
+        elif cOff < 0 then
+            fdEmitStr dst pos " - "
+            fdEmitInt dst pos (0 - cOff)
+        fdEmitStr dst pos " <= "
+        dossierEmitParamName dst pos fi (arrP >>> 16) src tok ast ex sym
+        fdEmitStr dst pos ".fld.Length"
     else
         fdEmitStr dst pos "bounds_premise"
 

@@ -418,55 +418,63 @@ let rec ccValidateCheckReqLetHygiene
                             ccReportDiagAt "CCS8484 [CheckRequireLetClosureDivergence]: check inside closure cannot reference outer require let reading mutable state" tok ast nid (int DiagKind.ContractPure) sym st
                 j <- j + 1
             // Branch-join taint across thenBr and elseBr
-            let snapT : int array = Array.zeroCreate curRl
-            let mutable si = 0
-            while si < curRl do
-                invariant (0 <= si && si <= curRl)
-                decreases (curRl - si)
-                snapT.[si] <- rlTbl.Head.Tainted.[si]
-                si <- si + 1
-            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
-            let thenT : int array = Array.zeroCreate curRl
-            si <- 0
-            while si < curRl do
-                invariant (0 <= si && si <= curRl)
-                decreases (curRl - si)
-                thenT.[si] <- rlTbl.Head.Tainted.[si]
-                rlTbl.Head.Tainted.[si] <- snapT.[si]
-                si <- si + 1
-            ccValidateCheckReqLetHygiene ast.F4.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
-            si <- 0
-            while si < curRl do
-                invariant (0 <= si && si <= curRl)
-                decreases (curRl - si)
-                if thenT.[si] <> 0 then rlTbl.Head.Tainted.[si] <- 1
-                si <- si + 1
+            if curRl > 0 then
+                let snapT : int array = Array.zeroCreate curRl
+                let mutable si = 0
+                while si < curRl do
+                    invariant (0 <= si && si <= curRl)
+                    decreases (curRl - si)
+                    snapT.[si] <- rlTbl.Head.Tainted.[si]
+                    si <- si + 1
+                ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                let thenT : int array = Array.zeroCreate curRl
+                si <- 0
+                while si < curRl do
+                    invariant (0 <= si && si <= curRl)
+                    decreases (curRl - si)
+                    thenT.[si] <- rlTbl.Head.Tainted.[si]
+                    rlTbl.Head.Tainted.[si] <- snapT.[si]
+                    si <- si + 1
+                ccValidateCheckReqLetHygiene ast.F4.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                si <- 0
+                while si < curRl do
+                    invariant (0 <= si && si <= curRl)
+                    decreases (curRl - si)
+                    if thenT.[si] <> 0 then rlTbl.Head.Tainted.[si] <- 1
+                    si <- si + 1
+            else
+                ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                ccValidateCheckReqLetHygiene ast.F4.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
         | NodeKind.If ->
             ccValidateCheckReqLetHygiene ast.F1.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
             let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= rlTbl.Head.NameH.Length then rlCntBox.[0] else rlTbl.Head.NameH.Length
-            let snapT : int array = Array.zeroCreate curRl
-            let mutable si = 0
-            while si < curRl do
-                invariant (0 <= si && si <= curRl)
-                decreases (curRl - si)
-                snapT.[si] <- rlTbl.Head.Tainted.[si]
-                si <- si + 1
-            ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
-            let thenT : int array = Array.zeroCreate curRl
-            si <- 0
-            while si < curRl do
-                invariant (0 <= si && si <= curRl)
-                decreases (curRl - si)
-                thenT.[si] <- rlTbl.Head.Tainted.[si]
-                rlTbl.Head.Tainted.[si] <- snapT.[si]
-                si <- si + 1
-            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
-            si <- 0
-            while si < curRl do
-                invariant (0 <= si && si <= curRl)
-                decreases (curRl - si)
-                if thenT.[si] <> 0 then rlTbl.Head.Tainted.[si] <- 1
-                si <- si + 1
+            if curRl > 0 then
+                let snapT : int array = Array.zeroCreate curRl
+                let mutable si = 0
+                while si < curRl do
+                    invariant (0 <= si && si <= curRl)
+                    decreases (curRl - si)
+                    snapT.[si] <- rlTbl.Head.Tainted.[si]
+                    si <- si + 1
+                ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                let thenT : int array = Array.zeroCreate curRl
+                si <- 0
+                while si < curRl do
+                    invariant (0 <= si && si <= curRl)
+                    decreases (curRl - si)
+                    thenT.[si] <- rlTbl.Head.Tainted.[si]
+                    rlTbl.Head.Tainted.[si] <- snapT.[si]
+                    si <- si + 1
+                ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                si <- 0
+                while si < curRl do
+                    invariant (0 <= si && si <= curRl)
+                    decreases (curRl - si)
+                    if thenT.[si] <> 0 then rlTbl.Head.Tainted.[si] <- 1
+                    si <- si + 1
+            else
+                ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
         | NodeKind.While ->
             let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= rlTbl.Head.NameH.Length then rlCntBox.[0] else rlTbl.Head.NameH.Length
             ccTaintLoopWrites o rlTbl curRl src tok ast ex fEnv fMeta
@@ -484,74 +492,92 @@ let rec ccValidateCheckReqLetHygiene
             rlCntBox.[0] <- savedRl
         | NodeKind.Lambda ->
             let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= rlTbl.Head.NameH.Length then rlCntBox.[0] else rlTbl.Head.NameH.Length
-            let savedOuter : int array = Array.zeroCreate curRl
-            let mutable oi = 0
-            while oi < curRl do
-                invariant (0 <= oi && oi <= curRl)
-                decreases (curRl - oi)
-                savedOuter.[oi] <- rlTbl.Meta.FromOuter.[oi]
-                rlTbl.Meta.FromOuter.[oi] <- 1
-                oi <- oi + 1
-            let savedRl = rlCntBox.[0]
-            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox true src tok ast ex sym st fEnv fMeta (depth + 1)
-            rlCntBox.[0] <- savedRl
-            oi <- 0
-            while oi < curRl do
-                invariant (0 <= oi && oi <= curRl)
-                decreases (curRl - oi)
-                rlTbl.Meta.FromOuter.[oi] <- savedOuter.[oi]
-                oi <- oi + 1
+            if curRl > 0 then
+                let savedOuter : int array = Array.zeroCreate curRl
+                let mutable oi = 0
+                while oi < curRl do
+                    invariant (0 <= oi && oi <= curRl)
+                    decreases (curRl - oi)
+                    savedOuter.[oi] <- rlTbl.Meta.FromOuter.[oi]
+                    rlTbl.Meta.FromOuter.[oi] <- 1
+                    oi <- oi + 1
+                let savedRl = rlCntBox.[0]
+                ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox true src tok ast ex sym st fEnv fMeta (depth + 1)
+                rlCntBox.[0] <- savedRl
+                oi <- 0
+                while oi < curRl do
+                    invariant (0 <= oi && oi <= curRl)
+                    decreases (curRl - oi)
+                    rlTbl.Meta.FromOuter.[oi] <- savedOuter.[oi]
+                    oi <- oi + 1
+            else
+                let savedRl = rlCntBox.[0]
+                ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox true src tok ast ex sym st fEnv fMeta (depth + 1)
+                rlCntBox.[0] <- savedRl
         | NodeKind.Match ->
             ccValidateCheckReqLetHygiene ast.F1.[o].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
             let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= rlTbl.Head.NameH.Length then rlCntBox.[0] else rlTbl.Head.NameH.Length
-            let snapT : int array = Array.zeroCreate curRl
-            let joinT : int array = Array.zeroCreate curRl
-            let mutable si = 0
-            while si < curRl do
-                invariant (0 <= si && si <= curRl)
-                decreases (curRl - si)
-                snapT.[si] <- rlTbl.Head.Tainted.[si]
-                joinT.[si] <- snapT.[si]
-                si <- si + 1
             let aS = ast.F2.[o].Idx
             let aC = ast.F3.[o].Idx
-            let mutable ai = 0
-            while ai < aC do
-                invariant (0 <= ai)
-                decreases (aC - ai)
-                let armN = ex.[aS + ai]
-                if armN >= 0 then
-                    si <- 0
-                    while si < curRl do
-                        invariant (0 <= si && si <= curRl)
-                        decreases (curRl - si)
-                        rlTbl.Head.Tainted.[si] <- snapT.[si]
-                        si <- si + 1
-                    let savedRl = rlCntBox.[0]
-                    ccValidateCheckReqLetHygiene ast.F2.[armN].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
-                    // A failed guard can taint the snapshot seen by every later arm.
-                    if ast.F2.[armN].Idx >= 0 then
+            if curRl > 0 then
+                let snapT : int array = Array.zeroCreate curRl
+                let joinT : int array = Array.zeroCreate curRl
+                let mutable si = 0
+                while si < curRl do
+                    invariant (0 <= si && si <= curRl)
+                    decreases (curRl - si)
+                    snapT.[si] <- rlTbl.Head.Tainted.[si]
+                    joinT.[si] <- snapT.[si]
+                    si <- si + 1
+                let mutable ai = 0
+                while ai < aC do
+                    invariant (0 <= ai)
+                    decreases (aC - ai)
+                    let armN = ex.[aS + ai]
+                    if armN >= 0 then
                         si <- 0
                         while si < curRl do
                             invariant (0 <= si && si <= curRl)
                             decreases (curRl - si)
-                            if rlTbl.Head.Tainted.[si] <> 0 then snapT.[si] <- 1
+                            rlTbl.Head.Tainted.[si] <- snapT.[si]
                             si <- si + 1
-                    ccValidateCheckReqLetHygiene ast.F3.[armN].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
-                    rlCntBox.[0] <- savedRl
-                    si <- 0
-                    while si < curRl do
-                        invariant (0 <= si && si <= curRl)
-                        decreases (curRl - si)
-                        if rlTbl.Head.Tainted.[si] <> 0 then joinT.[si] <- 1
-                        si <- si + 1
-                ai <- ai + 1
-            si <- 0
-            while si < curRl do
-                invariant (0 <= si && si <= curRl)
-                decreases (curRl - si)
-                rlTbl.Head.Tainted.[si] <- joinT.[si]
-                si <- si + 1
+                        let savedRl = rlCntBox.[0]
+                        ccValidateCheckReqLetHygiene ast.F2.[armN].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                        // A failed guard can taint the snapshot seen by every later arm.
+                        if ast.F2.[armN].Idx >= 0 then
+                            si <- 0
+                            while si < curRl do
+                                invariant (0 <= si && si <= curRl)
+                                decreases (curRl - si)
+                                if rlTbl.Head.Tainted.[si] <> 0 then snapT.[si] <- 1
+                                si <- si + 1
+                        ccValidateCheckReqLetHygiene ast.F3.[armN].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                        rlCntBox.[0] <- savedRl
+                        si <- 0
+                        while si < curRl do
+                            invariant (0 <= si && si <= curRl)
+                            decreases (curRl - si)
+                            if rlTbl.Head.Tainted.[si] <> 0 then joinT.[si] <- 1
+                            si <- si + 1
+                    ai <- ai + 1
+                si <- 0
+                while si < curRl do
+                    invariant (0 <= si && si <= curRl)
+                    decreases (curRl - si)
+                    rlTbl.Head.Tainted.[si] <- joinT.[si]
+                    si <- si + 1
+            else
+                let mutable ai = 0
+                while ai < aC do
+                    invariant (0 <= ai)
+                    decreases (aC - ai)
+                    let armN = ex.[aS + ai]
+                    if armN >= 0 then
+                        let savedRl = rlCntBox.[0]
+                        ccValidateCheckReqLetHygiene ast.F2.[armN].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                        ccValidateCheckReqLetHygiene ast.F3.[armN].Idx rlTbl rlCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                        rlCntBox.[0] <- savedRl
+                    ai <- ai + 1
         | NodeKind.Call ->
             let aS = ast.F2.[o].Idx
             let aC = ast.F3.[o].Idx

@@ -729,7 +729,8 @@ type RelEnvStore =
       mutable ExplainWlV: int array
       mutable ExplainPathA: int array
       mutable ExplainPathB: int array
-      ExplainBox: int array }
+      ExplainBox: int array
+      LinScratch: PkLinear }
 
 let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
     ensure fun r -> r.Raw.Length >= REL_LIA_ALLOC_LEN
@@ -830,7 +831,8 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       ExplainWlV = Array.zeroCreate 256
       ExplainPathA = Array.zeroCreate 64
       ExplainPathB = Array.zeroCreate 64
-      ExplainBox = Array.zeroCreate 4 }
+      ExplainBox = Array.zeroCreate 4
+      LinScratch = pkNewLinear () }
 
 /// Independent proof witnesses have no enclosing compiler revision.
 let relEnvStoreCreate (cap: int) : RelEnvStore =
@@ -2599,7 +2601,7 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                     if not (hasAnyForeignFnFlag fl0) && dn >= 0 then
                         let retE = pkBodyExprNode ast.F5.[dn] ast ex
                         if retE >= 0 && pkIsPureExpr retE ast then
-                            let eArr : int array = Array.zeroCreate 1
+                            let eArr = eg.AuditScratch.EgDummy1
                             let uf = egInternExprCore retE eg src tok ast ex sym st eArr eArr 0 (fuel - 1) (depth + 1) true
                             if uf >= 0 then egUnion eg appId uf
                     appId
@@ -3177,7 +3179,7 @@ let rec egSearchEqual (n1: int) (n2: int) (eg: RelEnvStore) (src: int array) (to
                 let ast1 = egU.Ast.[n1]
                 let ast2 = egU.Ast.[n2]
                 if ast1 >= 0 && ast2 >= 0 then
-                    let eArr : int array = Array.zeroCreate 1
+                    let eArr = eg.AuditScratch.EgDummy1
                     let lvh = pkBvSliceVarHash ast1 (-1) 0 src tok ast ex sym st fEnv fCnt defCnt eArr eArr 0 0
                     let rvh = pkBvSliceVarHash ast2 (-1) 0 src tok ast ex sym st fEnv fCnt defCnt eArr eArr 0 0
                     if (lvh <> 0 && lvh <> -1 && lvh = rvh) || (lvh = -1 && rvh = -1) then
@@ -3624,19 +3626,32 @@ let egSearchSimpRules (lId: int) (rId: int) (eg: RelEnvStore) (rw: EgRewriteInde
         while rule < rwLim do
             width <- max width rw.Head.PCnt.[rule]
             rule <- rule + 1
-        let bindEg = Array.create (max 0 width) (-1)
-        let trail : int array = Array.zeroCreate (max 1 (width + 1))
+        let sc = eg.AuditScratch
+        let needW = max 0 width
+        if needW > sc.SimpBindEg.Length then sc.SimpBindEg <- pkAuditEnsureInt sc.SimpBindEg needW
+        let bindEg = sc.SimpBindEg
+        let mutable bwi = 0
+        while bwi < needW do
+            invariant (0 <= bwi && bwi <= needW)
+            decreases (needW - bwi)
+            bindEg.[bwi] <- -1
+            bwi <- bwi + 1
+        let needTr = max 1 (width + 1)
+        if needTr > sc.SimpTrail.Length then sc.SimpTrail <- pkAuditEnsureInt sc.SimpTrail needTr
+        let trail = sc.SimpTrail
         // 64-bucket CSR symbol index incrementally maintained across rounds
-        let symHead : int array = Array.zeroCreate 64
+        let symHead = sc.SimpSymHead
         let mutable bi0 = 0
-        while bi0 < 64 do
+        while bi0 < 64 && bi0 < symHead.Length do
             invariant (0 <= bi0 && bi0 <= 64)
             decreases (64 - bi0)
             symHead.[bi0] <- -1
             bi0 <- bi0 + 1
-        let mutable symNext : int array = Array.zeroCreate (max 1 (startCnt + EG_SIMP_MAX_GROWTH))
-        let batchCand : int array = Array.zeroCreate 32
-        let batchRhs : int array = Array.zeroCreate 32
+        let needSn = max 1 (startCnt + EG_SIMP_MAX_GROWTH)
+        if needSn > sc.SimpSymNext.Length then sc.SimpSymNext <- pkAuditEnsureInt sc.SimpSymNext needSn
+        let mutable symNext = sc.SimpSymNext
+        let batchCand = sc.SimpBatchCand
+        let batchRhs = sc.SimpBatchRhs
         let mutable indexedCnt = 0
         let mutable prevCnt = 0
         let mutable anyUnionPrev = true
@@ -3652,6 +3667,7 @@ let egSearchSimpRules (lId: int) (rId: int) (eg: RelEnvStore) (rw: EgRewriteInde
             if limCnt > symNext.Length then
                 let grown : int array = Array.zeroCreate (limCnt * 2)
                 Array.blit symNext 0 grown 0 indexedCnt
+                sc.SimpSymNext <- grown
                 symNext <- grown
             // Incrementally insert newly created e-nodes [indexedCnt .. limCnt - 1] into 64 symbol buckets
             if indexedCnt < limCnt then
@@ -3728,7 +3744,16 @@ let egPropagateBoolHyps (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast:
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let _sFn = sym.Core.Fn
     let egCore = eg.EgCore
-    let mutable fired : int array = Array.zeroCreate (max 1 (eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] + 1))
+    let sc = eg.AuditScratch
+    let initHypNeed = max 1 (eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] + 1)
+    if initHypNeed > sc.SimpFired.Length then sc.SimpFired <- pkAuditEnsureInt sc.SimpFired initHypNeed
+    let mutable fired = sc.SimpFired
+    let mutable fz = 0
+    while fz < initHypNeed && fz < fired.Length do
+        invariant (0 <= fz && fz <= initHypNeed)
+        decreases (initHypNeed - fz)
+        fired.[fz] <- 0
+        fz <- fz + 1
     let mutable progress = true
     let mutable rounds = 0
     while progress && rounds < 64 && eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] = 0 do
@@ -3736,9 +3761,15 @@ let egPropagateBoolHyps (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast:
         progress <- false
         let snapCnt = eg.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)]
         if snapCnt > fired.Length then
+            let oldLen = fired.Length
             let more : int array = Array.zeroCreate (snapCnt * 2)
-            Array.blit fired 0 more 0 fired.Length
+            Array.blit fired 0 more 0 oldLen
+            sc.SimpFired <- more
             fired <- more
+        elif snapCnt > fz then
+            while fz < snapCnt && fz < fired.Length do
+                fired.[fz] <- 0
+                fz <- fz + 1
         let mutable hi = 0
         while hi < snapCnt && eg.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] = 0 do
             let hNode = eg.EgHyp.[hi]

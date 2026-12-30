@@ -1269,8 +1269,8 @@ let ccVerifyRefinedHofArg (rfnId: int) (argN: int) (ownerNid: int) (src: int arr
             let gpCnt = _sFn.ParamCnt.[gfo]
             let gBody = ccFnBodyNode gFi ast sym
             if gBody >= 0 then
-                let gReqs : int array = Array.zeroCreate (ccClauseSpace gBody ast)
-                let gEnss : int array = Array.zeroCreate (ccClauseSpace gBody ast)
+                let gReqs : int array = Array.zeroCreate (ccExactClauseSpace gBody ast ex)
+                let gEnss : int array = Array.zeroCreate (ccExactClauseSpace gBody ast ex)
                 let gCnts : int array = Array.zeroCreate 2
                 ccCollectFnClauses gBody ast ex gReqs gEnss gCnts
                 let spH = ccPoolPush ccPool fEnv relEnv fMeta
@@ -1315,7 +1315,7 @@ let ccVerifyRefinedHofArg (rfnId: int) (argN: int) (ownerNid: int) (src: int arr
                 // 1) Contravariant `require`: `P_f => P_g`
                 let emptyH : int array = Array.zeroCreate 1
                 let mutable ri = 0
-                while ri < gCnts.[ccntSlot ClauseCntSlot.Req] do
+                while ri < gCnts.[ccntSlot ClauseCntSlot.Req] && ri < gReqs.Length do
                     let gReqP = ast.F2.[gReqs.[ri]].Idx
                     let rv = ccEvalPred gReqP src tok ast ex sym st fEnv relEnv fMeta ccPool emptyH emptyH 0 0
                     if rv = (int ProofOutcome.Refuted) then
@@ -1331,7 +1331,7 @@ let ccVerifyRefinedHofArg (rfnId: int) (argN: int) (ownerNid: int) (src: int arr
                     let rSubA : int array = Array.zeroCreate 4
                     let retProxyN = if ensRetF >= 0 then ccProofReference argN ensRetF NodeKind.Var ast sym st else -1
                     let mutable ei = 0
-                    while ei < gCnts.[ccntSlot ClauseCntSlot.Ens] do
+                    while ei < gCnts.[ccntSlot ClauseCntSlot.Ens] && ei < gEnss.Length do
                         let gen = gEnss.[ei]
                         let grTok = ast.F3.[gen].Idx
                         let gePred = ast.F2.[gen].Idx
@@ -1618,8 +1618,8 @@ let ccTryFindCounterexampleEx (ownerNid: int) (predN: int) (retNid: int) (rTok: 
                     pi <- pi + 1
                 if not allIntParams then false
                 else
-                    let reqList : int array = Array.zeroCreate (ccClauseSpace bodyN ast)
-                    let ensListTmp : int array = Array.zeroCreate (ccClauseSpace bodyN ast)
+                    let reqList : int array = Array.zeroCreate (ccExactClauseSpace bodyN ast ex)
+                    let ensListTmp : int array = Array.zeroCreate (ccExactClauseSpace bodyN ast ex)
                     let cCnts : int array = Array.zeroCreate 2
                     if bodyN >= 0 then ccCollectFnClauses bodyN ast ex reqList ensListTmp cCnts
                     let reqCnt = cCnts.[ccntSlot ClauseCntSlot.Req]
@@ -1886,8 +1886,8 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
             let cfi = ast.F5.[retNid]
             let cBody = if (_sFn.Flags.[cfi] &&& (int FnFlag.LawSchema)) = 0 then ccFnBodyNode cfi ast sym else -1
             if cBody >= 0 then
-                let cReqs : int array = Array.zeroCreate (ccClauseSpace cBody ast)
-                let cEnss : int array = Array.zeroCreate (ccClauseSpace cBody ast)
+                let cReqs : int array = Array.zeroCreate (ccExactClauseSpace cBody ast ex)
+                let cEnss : int array = Array.zeroCreate (ccExactClauseSpace cBody ast ex)
                 let cCnts : int array = Array.zeroCreate 2
                 ccCollectFnClauses cBody ast ex cReqs cEnss cCnts
                 if cCnts.[ccntSlot ClauseCntSlot.Ens] > 0 then
@@ -1917,7 +1917,7 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
                             ast.F4.[resultRef] <- nodeIndex (int VarKind.Local)
                             ast.Definition.[resultRef] <- nodeIndex (en + 1)
                         let mutable cei = 0
-                        while cei < cCnts.[ccntSlot ClauseCntSlot.Ens] do
+                        while cei < cCnts.[ccntSlot ClauseCntSlot.Ens] && cei < cEnss.Length do
                             let cen = cEnss.[cei]
                             let crTok = ast.F3.[cen].Idx
                             let cPred = ast.F2.[cen].Idx
@@ -2641,13 +2641,17 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
         if outB.[abSlot ArithBoundSlot.HasLo] = 0 || outB.[abSlot ArithBoundSlot.HasHi] = 0 then
             let cfi = ast.F5.[nid]
             let _sFnJ = sym.Core.Fn
-            let cBody = if cfi >= 0 && cfi < _sFnJ.Flags.Length && (_sFnJ.Flags.[cfi] &&& (int FnFlag.LawSchema)) = 0 then ccFnBodyNode cfi ast sym else -1
+            let calleeHasEnsJ =
+                if cfi >= 0 && cfi < sym.Writes.Summary.Bits.Length && (sym.Writes.Summary.Bits.[cfi] &&& 512) <> 0 then
+                    (sym.Writes.Summary.Bits.[cfi] &&& 1024) <> 0
+                else true
+            let cBody = if calleeHasEnsJ && cfi >= 0 && cfi < _sFnJ.Flags.Length && (_sFnJ.Flags.[cfi] &&& (int FnFlag.LawSchema)) = 0 then ccFnBodyNode cfi ast sym else -1
             if cBody >= 0 then
-                let cReqs : int array = Array.zeroCreate (ccClauseSpace cBody ast)
-                let cEnss : int array = Array.zeroCreate (ccClauseSpace cBody ast)
+                let cReqs : int array = Array.zeroCreate (ccExactClauseSpace cBody ast ex)
+                let cEnss : int array = Array.zeroCreate (ccExactClauseSpace cBody ast ex)
                 let cCnts : int array = Array.zeroCreate 2
                 ccCollectFnClauses cBody ast ex cReqs cEnss cCnts
-                let ensTot = cCnts.[ccntSlot ClauseCntSlot.Ens]
+                let ensTot = min cEnss.Length cCnts.[ccntSlot ClauseCntSlot.Ens]
                 if ensTot > 0 then
                     let cpStart = _sFnJ.ParamStart.[cfi]
                     let cpCnt = _sFnJ.ParamCnt.[cfi]
@@ -2660,7 +2664,7 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                             let cSubA : int array = Array.zeroCreate (cpCnt + 2)
                             let fvJ = fEnv.Var
                             let mutable cei = 0
-                            while cei < ensTot do
+                            while cei < ensTot && cei < cEnss.Length do
                                 invariant (0 <= cei && cei <= ensTot)
                                 decreases (ensTot - cei)
                                 let cen = cEnss.[cei]
@@ -3422,22 +3426,29 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
                     ok <- true
         // (4) Affine `linEnv` fallback (ONLY when `linEnv` has constraints, e.g., `nid * 8 + 7 < ast.Length`)
         if not ok && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 then
-            let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-            let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-            let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-            let mutable di = 0
+            let dcRaw = fmGetNonNeg fMeta FMetaSlot.DefCnt
             let dCapD = feTblCap fEnv.DefTbl
-            while di < dc && di < dCapD do
-                dH.[di] <- fDef.KeyH.[di]
-                dN.[di] <- fDef.AstN.[di]
-                di <- di + 1
-            let tTerms = pkNewLinear ()
-            let tMeta : int array = Array.zeroCreate 4
+            let dc = if dcRaw <= dCapD then dcRaw else dCapD
+            let tTerms = relEnv.LinScratch
+            let tMeta = relEnv.AuditScratch.LinMeta4
+            let empty0D = relEnv.AuditScratch.EmptyArr0
             tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
             tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
             tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
             let emptyP = fMeta
-            pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tTerms tMeta (Array.zeroCreate 0) 0
+            if dc = 0 then
+                pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyP 0 emptyP emptyP 0 tTerms tMeta empty0D 0
+            elif feFillDefScratch fEnv dc then
+                pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyP 0 fEnv.DefH fEnv.DefN dc tTerms tMeta empty0D 0
+            else
+                let dH : int array = Array.zeroCreate dc
+                let dN : int array = Array.zeroCreate dc
+                let mutable di = 0
+                while di < dc do
+                    dH.[di] <- fDef.KeyH.[di]
+                    dN.[di] <- fDef.AstN.[di]
+                    di <- di + 1
+                pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tTerms tMeta empty0D 0
             pkAddTerm tTerms tMeta lenH (-1)
             if tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Lt) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                 ok <- true

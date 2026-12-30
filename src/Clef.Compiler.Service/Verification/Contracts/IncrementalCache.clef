@@ -1168,39 +1168,51 @@ let ccAlignUp4 (n: int) : int =
     elif rem = 2 then n + 2
     else n + 1
 
-/// RFC 0007 §§4.4 & 5.3: Vectorized Two-Tier `StructOfArrays` Coeffect Settlement.
-/// Uses `relEnv` octagon equality closure + 4-wide `Simd.matchEq4` over `PhgLenClassBase` for Tier 1 (`SharedLength`,
-/// completely order-independent / Cardinal Sin #9-safe), and pairwise `View.disjoint` for Tier 2 (`DisjointColumns`).
+/// RFC 0007 §§4.4 & 5.3 + Generalized `SymRecLenRelSoA` Settlement:
+/// Settles EVERY record (both `struct` AND heap records!) carrying a `type invariant`, extracting per-field
+/// `(AnchorFldPlus1, Delta ∈ {-1, 0, +1}, ConstLo, ConstHiPlus1)` metadata with ZERO arbitrary column caps,
+/// marking pure-length invariants `REC_META_LAZY_LEN_INV` for zero-overhead lazy propagation, and setting
+/// RFC 0007 `SoaTier` (`SharedLength` / `DisjointColumns`) on sequential `struct` all-immutable-view records.
 let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     let _sRecLayout = sym.Ext.RecLayout
+    let fv = fEnv.Var
     let rawRecCnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > _sRec.Flags.Length then _sRec.Flags.Length else rawRecCnt
-    let colH : int array = Array.zeroCreate 64
-    let colLenH : int array = Array.zeroCreate 64
+    let mutable colH : int array = Array.zeroCreate 64
+    let mutable colLenH : int array = Array.zeroCreate 64
+    let mutable colImmArr : bool array = Array.zeroCreate 64
     let mutable ri = 0
     while ri < recLim do
         invariant (0 <= ri && ri <= recLim)
         decreases (recLim - ri)
-        if hasRecFlag sym ri RecFlag.Struct && recLayoutKindOf sym ri = LayoutKind.Sequential && recInvBlk sym ri >= 0 then
+        if recInvBlk sym ri >= 0 then
             let ro = ri
             let fStart = _sRec.FldStart.[ro]
             let rawFCnt = _sRec.FldCnt.[ro]
-            if rawFCnt >= 2 && rawFCnt <= 64 then
+            if rawFCnt >= 1 && fStart >= 0 && fStart + rawFCnt <= _sRecFld.NameOff.Length then
                 let fCnt = rawFCnt
-                let mutable allImmViews = true
+                if fCnt > colH.Length then
+                    colH <- Array.zeroCreate fCnt
+                    colLenH <- Array.zeroCreate fCnt
+                    colImmArr <- Array.zeroCreate fCnt
+                let mutable allImmViews = fCnt >= 2 && hasRecFlag sym ri RecFlag.Struct && recLayoutKindOf sym ri = LayoutKind.Sequential
+                let mutable hasImmArr = false
                 let mutable fi = 0
-                while fi < fCnt && allImmViews do
+                while fi < fCnt do
                     invariant (0 <= fi && fi <= fCnt)
                     decreases (fCnt - fi)
                     let gFld = fStart + fi
-                    let fo = gFld
-                    if fo >= _sRecFld.NameOff.Length || isRecFldMutable sym gFld || not (isContiguousTy _sRecFld.Ty.[fo]) then
-                        allImmViews <- false
+                    let isImmA = not (isRecFldMutable sym gFld) && isContiguousTy _sRecFld.Ty.[gFld]
+                    colImmArr.[fi] <- isImmA
+                    if isImmA then hasImmArr <- true
+                    else allImmViews <- false
                     fi <- fi + 1
-                if allImmViews then
+                if hasImmArr then
+                    symEnsureRecFldCap sym (fStart + fCnt)
+                    let lr = sym.Ext.RecLenRel
                     let spSoa = ccPoolPush ccPool fEnv relEnv fMeta
                     if spSoa >= 0 then
                         fMeta.[fmSlot FMetaSlot.VarCnt] <- 0
@@ -1234,72 +1246,122 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                                 ast.Ty.[selfN] <- nodeIndex (rTy)
                                 ccAssumeTypeInvForNode selfN rTy src tok ast ex sym st fEnv relEnv fMeta ccPool
                             let selfH = pkTokenKey src tok selfTok
-                            let padLim = ccAlignUp4 fCnt
-                            symEnsurePhgAuxCap sym (padLim + 4)
-                            let lenCls = sym.Aux.PhgLenClass
-                            if padLim + 4 <= lenCls.Length then
-                                let mutable ci = 0
-                                while ci < fCnt do
-                                    invariant (0 <= ci && ci <= fCnt)
-                                    decreases (fCnt - ci)
+                            let mutable ci = 0
+                            while ci < fCnt do
+                                invariant (0 <= ci && ci <= fCnt)
+                                decreases (fCnt - ci)
+                                if colImmArr.[ci] then
                                     let fo = fStart + ci
                                     let ch = pkFieldKey ast.Values selfH src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo]
                                     colH.[ci] <- ch
                                     colLenH.[ci] <- pkProjection ast.Values ch ".Length"
-                                    ci <- ci + 1
-                                // Populate dense `PhgLenClass` equivalence classes (symmetric + transitive via `feCheckRelLe`!)
-                                let class0 = 1
-                                lenCls.[0] <- class0
-                                let mutable cj = 1
-                                while cj < fCnt do
-                                    invariant (1 <= cj && cj <= fCnt)
-                                    decreases (fCnt - cj)
-                                    let eq0 =
-                                        (colLenH.[cj] = colLenH.[0]) ||
-                                        (feCheckRelLe relEnv fMeta colLenH.[cj] colLenH.[0] 0 && feCheckRelLe relEnv fMeta colLenH.[0] colLenH.[cj] 0)
-                                    lenCls.[cj] <- if eq0 then class0 else (cj + 1)
-                                    cj <- cj + 1
-                                // Pad tail to multiple of 4 with `class0`, then verify Tier 1 4-wide via `Simd.matchEq4`!
-                                let mutable cp = fCnt
-                                while cp < padLim do
-                                    invariant (fCnt <= cp && cp <= padLim)
-                                    decreases (padLim - cp)
-                                    lenCls.[cp] <- class0
-                                    cp <- cp + 1
-                                let mutable allEq = true
-                                let mutable sv = 0
-                                while sv + 4 <= padLim && allEq do
-                                    invariant (0 <= sv && sv <= padLim)
-                                    decreases (padLim - sv)
-                                    if Simd.matchEq4 lenCls sv class0 <> 15 then allEq <- false
-                                    sv <- sv + 4
-                                if allEq then
-                                    let mutable allDisj = true
-                                    let mutable a = 0
-                                    while a < fCnt && allDisj do
-                                        invariant (0 <= a && a <= fCnt)
-                                        decreases (fCnt - a)
-                                        let keyA = colH.[a]
-                                        let mutable b = a + 1
-                                        while b < fCnt && allDisj do
-                                            invariant (a + 1 <= b && b <= fCnt)
-                                            decreases (fCnt - b)
-                                            let keyB = colH.[b]
-                                            // Read permission and element type do not identify storage.
-                                            // @spec-rule: rule.view.disjoint.supplied@0154
-                                            if not (feAreAssumedDisjoint relEnv keyA keyB) then allDisj <- false
-                                            b <- b + 1
-                                        a <- a + 1
-                                    let tierV = if allDisj then (int SoaTier.DisjointColumns) else (int SoaTier.SharedLength)
-                                    let lo = ri
-                                    let prevMeta = _sRecLayout.AlignAndMeta.[lo]
-                                    let rawAk = prevMeta &&& 15
-                                    let akV = if rawAk >= 0 && rawAk <= 2 then rawAk else 0
-                                    let rawPack = (prevMeta >>> 4) &&& 15
-                                    let packV = if rawPack >= 0 && rawPack <= 8 then rawPack else 0
-                                    let flgV = (prevMeta >>> 20) &&& 15
-                                    let pureBit = if ccSoaInvIsPure sym rTy ast ex then 16777216 else 0
-                                    _sRecLayout.AlignAndMeta.[lo] <- (packRecLayoutMeta akV packV tierV fCnt flgV) ||| pureBit
+                                else
+                                    colH.[ci] <- 0
+                                    colLenH.[ci] <- 0
+                                ci <- ci + 1
+                            // Extract generalized per-field `(AnchorFldPlus1, Delta ∈ {-1, 0, +1}, ConstLo, ConstHiPlus1)`!
+                            let mutable hasAnyLenRel = false
+                            ci <- 0
+                            while ci < fCnt do
+                                invariant (0 <= ci && ci <= fCnt)
+                                decreases (fCnt - ci)
+                                let gFld = fStart + ci
+                                if colImmArr.[ci] && colLenH.[ci] <> 0 && gFld < lr.AnchorFldPlus1.Length then
+                                    let lIdx = feFind fEnv fMeta colLenH.[ci]
+                                    if lIdx >= 0 then
+                                        if feHasLo fv lIdx <> 0 && fv.Lo.[lIdx] > 0 then
+                                            lr.ConstLo.[gFld] <- fv.Lo.[lIdx]
+                                            hasAnyLenRel <- true
+                                        if feHasHi fv lIdx <> 0 && fv.Hi.[lIdx] >= 0 then
+                                            lr.ConstHiPlus1.[gFld] <- fv.Hi.[lIdx] + 1
+                                            hasAnyLenRel <- true
+                                    let mutable foundAnc = -1
+                                    let mutable foundDelta = 0
+                                    let mutable aj = 0
+                                    while aj < ci && foundAnc < 0 do
+                                        invariant (0 <= aj && aj <= ci)
+                                        decreases (ci - aj)
+                                        if colImmArr.[aj] && colLenH.[aj] <> 0 then
+                                            if colLenH.[ci] = colLenH.[aj] || (feCheckRelLe relEnv fMeta colLenH.[ci] colLenH.[aj] 0 && feCheckRelLe relEnv fMeta colLenH.[aj] colLenH.[ci] 0) then
+                                                foundAnc <- aj
+                                                foundDelta <- 0
+                                            elif feCheckRelLe relEnv fMeta colLenH.[ci] colLenH.[aj] 1 && feCheckRelLe relEnv fMeta colLenH.[aj] colLenH.[ci] (-1) then
+                                                foundAnc <- aj
+                                                foundDelta <- 1
+                                            elif feCheckRelLe relEnv fMeta colLenH.[ci] colLenH.[aj] (-1) && feCheckRelLe relEnv fMeta colLenH.[aj] colLenH.[ci] 1 then
+                                                foundAnc <- aj
+                                                foundDelta <- -1
+                                        aj <- aj + 1
+                                    if foundAnc >= 0 then
+                                        lr.AnchorFldPlus1.[gFld] <- foundAnc + 1
+                                        lr.Delta.[gFld] <- foundDelta
+                                        hasAnyLenRel <- true
+                                ci <- ci + 1
+                            // RFC 0007 Two-Tier `StructOfArrays` settlement (strictly sequential struct all-imm-views with all-equal lengths).
+                            let mutable tierV = 0
+                            if allImmViews && fCnt <= 64 then
+                                let padLim = ccAlignUp4 fCnt
+                                symEnsurePhgAuxCap sym (padLim + 4)
+                                let lenCls = sym.Aux.PhgLenClass
+                                if padLim + 4 <= lenCls.Length then
+                                    let class0 = 1
+                                    lenCls.[0] <- class0
+                                    let mutable cj = 1
+                                    while cj < fCnt do
+                                        invariant (1 <= cj && cj <= fCnt)
+                                        decreases (fCnt - cj)
+                                        let eq0 =
+                                            (colLenH.[cj] = colLenH.[0]) ||
+                                            (feCheckRelLe relEnv fMeta colLenH.[cj] colLenH.[0] 0 && feCheckRelLe relEnv fMeta colLenH.[0] colLenH.[cj] 0)
+                                        lenCls.[cj] <- if eq0 then class0 else (cj + 1)
+                                        cj <- cj + 1
+                                    let mutable cp = fCnt
+                                    while cp < padLim do
+                                        invariant (fCnt <= cp && cp <= padLim)
+                                        decreases (padLim - cp)
+                                        lenCls.[cp] <- class0
+                                        cp <- cp + 1
+                                    let mutable allEq = true
+                                    let mutable sv = 0
+                                    while sv + 4 <= padLim && allEq do
+                                        invariant (0 <= sv && sv <= padLim)
+                                        decreases (padLim - sv)
+                                        if Simd.matchEq4 lenCls sv class0 <> 15 then allEq <- false
+                                        sv <- sv + 4
+                                    if allEq then
+                                        let mutable allDisj = true
+                                        let mutable a = 0
+                                        while a < fCnt && allDisj do
+                                            invariant (0 <= a && a <= fCnt)
+                                            decreases (fCnt - a)
+                                            let keyA = colH.[a]
+                                            let mutable b = a + 1
+                                            while b < fCnt && allDisj do
+                                                invariant (a + 1 <= b && b <= fCnt)
+                                                decreases (fCnt - b)
+                                                let keyB = colH.[b]
+                                                // Read permission and element type do not identify storage.
+                                                // @spec-rule: rule.view.disjoint.supplied@0154
+                                                if not (feAreAssumedDisjoint relEnv keyA keyB) then allDisj <- false
+                                                b <- b + 1
+                                            a <- a + 1
+                                        tierV <- if allDisj then (int SoaTier.DisjointColumns) else (int SoaTier.SharedLength)
+                            if tierV > 0 || hasAnyLenRel then
+                                let lo = ri
+                                let prevMeta = _sRecLayout.AlignAndMeta.[lo]
+                                let rawAk = prevMeta &&& 15
+                                let akV = if rawAk >= 0 && rawAk <= 2 then rawAk else 0
+                                let rawPack = (prevMeta >>> 4) &&& 15
+                                let packV = if rawPack >= 0 && rawPack <= 8 then rawPack else 0
+                                let flgV = (prevMeta >>> 20) &&& 15
+                                let allowDisj = tierV = (int SoaTier.DisjointColumns)
+                                let pureBit = if hasAnyLenRel && ccSoaInvIsPure src tok sym rTy ast ex allowDisj then REC_META_LAZY_LEN_INV else 0
+                                let lenRelBit = if hasAnyLenRel then REC_META_HAS_LEN_REL else 0
+                                let rawCols = if tierV > 0 then fCnt else ((prevMeta >>> 12) &&& 255)
+                                let effCols = if rawCols >= 0 && rawCols <= 64 then rawCols else 0
+                                let rawTier = if tierV > 0 then tierV else ((prevMeta >>> 8) &&& 15)
+                                let effTier = if rawTier >= 0 && rawTier <= 2 then rawTier else 0
+                                _sRecLayout.AlignAndMeta.[lo] <- (packRecLayoutMeta akV packV effTier effCols flgV) ||| pureBit ||| lenRelBit
                         astSetWorkAstCnt ast st savedAstCnt
                         ccPoolPop ccPool spSoa fEnv relEnv fMeta
         ri <- ri + 1
@@ -1660,8 +1722,23 @@ let checkContractsIncrementalSharded
         modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- 0
         egReset modRelEnv
         ccSettleAllSoaRecs src tok ast ex sym st fEnv relEnv fMeta ccPool
-        let reqList : int array = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.AstCnt] + 1))
-        let ensList : int array = Array.zeroCreate (max 0 (st.[stSlotIdx StateSlot.AstCnt] + 1))
+        let fnCnt0 = st.[(stSlotIdx StateSlot.FnCnt)]
+        let mutable maxFnReq = 1
+        let mutable maxFnEns = 1
+        let mutable totReqPreds = 1
+        let mutable cfi0 = 0
+        while cfi0 < fnCnt0 && cfi0 < _sFn.DeclNode.Length do
+            let dnC = _sFn.DeclNode.[cfi0]
+            let flC = _sFn.Flags.[cfi0]
+            if dnC >= 0 && dnC < ast.Kind.Length && not (hasFnFlag flC FnFlag.Extern) && not (hasFnFlag flC FnFlag.CoreIntrinsic) && not (hasFnFlag flC FnFlag.Lambda) && not (hasFnFlag flC FnFlag.GenericTmpl) && not (hasFnFlag flC FnFlag.LocalErased) then
+                let bNC = ast.F5.[dnC]
+                let rcC = ccExactClauseSpace bNC ast ex
+                if rcC > maxFnReq then maxFnReq <- rcC
+                if rcC > maxFnEns then maxFnEns <- rcC
+                totReqPreds <- totReqPreds + rcC
+            cfi0 <- cfi0 + 1
+        let reqList : int array = Array.zeroCreate maxFnReq
+        let ensList : int array = Array.zeroCreate maxFnEns
         let cCnts : int array = Array.zeroCreate 2
         let emptyP = ccPool.Raw
         let emptyA = ccPool.Raw
@@ -1804,8 +1881,9 @@ let checkContractsIncrementalSharded
         let fnIface : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
         let inputs = phgProofInputs (if trackInputs then fnCnt else 0)
         let reqStart : int array = Array.zeroCreate (fnIface.Length + 1)
-        let reqPred : int array = Array.zeroCreate reqList.Length
-        let reqOrd : int array = Array.zeroCreate reqList.Length
+        let reqPredCap = if totReqPreds > 1 then totReqPreds else 1
+        let reqPred : int array = Array.zeroCreate reqPredCap
+        let reqOrd : NodeIndex array = Array.zeroCreate (max 1 (st.[stSlotIdx StateSlot.AstCnt] + 1))
         let mutable fi0 = 0
         while fi0 < fnCnt do
             reqStart.[fi0 + 1] <- reqStart.[fi0]
@@ -1856,17 +1934,17 @@ let checkContractsIncrementalSharded
                 hAcc.[0] <- ih
                 hAcc.[1] <- 0
                 let mutable ri = 0
-                while ri < cCnts.[ccntSlot ClauseCntSlot.Req] do
+                while ri < cCnts.[ccntSlot ClauseCntSlot.Req] && ri < reqList.Length do
                     let pred = ast.F2.[reqList.[ri]].Idx
                     let slot = reqStart.[fi0 + 1]
                     if slot >= 0 && slot < reqPred.Length && pred >= 0 && pred < reqOrd.Length then
                         reqPred.[slot] <- pred
-                        reqOrd.[pred] <- ri + 1
+                        reqOrd.[pred] <- nodeIndex (ri + 1)
                         reqStart.[fi0 + 1] <- slot + 1
                     ccIncHashAst reqList.[ri] false emptyP 0 tyDig src tok ast ex sym hAcc 0
                     ri <- ri + 1
                 let mutable ei = 0
-                while ei < cCnts.[ccntSlot ClauseCntSlot.Ens] do
+                while ei < cCnts.[ccntSlot ClauseCntSlot.Ens] && ei < ensList.Length do
                     ccIncHashAst ensList.[ei] false emptyP 0 tyDig src tok ast ex sym hAcc 0
                     ei <- ei + 1
                 let digestBeforeBody = hAcc.[0]
@@ -2839,7 +2917,7 @@ let checkContractsIncrementalSharded
                                     let localPath = site >= 0 && site < ast.Kind.Length && (ast.Kind.[site] = NodeKind.Ensure || ast.Kind.[site] = NodeKind.Prove)
                                     let pred = phgCts.Rows.Pred.[srcCi].Idx - 1
                                     let target = ccIncCallTarget ast site reqStart
-                                    let ordinal = if pred >= 0 && pred < reqOrd.Length then reqOrd.[pred] - 1 else -1
+                                    let ordinal = if pred >= 0 && pred < reqOrd.Length then reqOrd.[pred].Idx - 1 else -1
                                     let fromCall = target >= 0 && target < _sFn.DeclNode.Length && aux = _sFn.DeclNode.[target] + 1 &&
                                                    phgCts.Rows.Packed.[srcCi].Kind = int ContractKind.Require && ordinal >= 0 &&
                                                    ccIncCallPred reqStart reqPred target ordinal = pred
@@ -2985,6 +3063,11 @@ let checkContractsIncrementalSharded
         if fnCnt > 0 && fnHasCheckOut.Length >= fnCnt then
             Array.blit fnHasCheck 0 fnHasCheckOut 0 fnCnt
         if shardCnt <= 1 then
+            ccPoolStoreTrim ccPool
+            fEnvStoreTrim fEnv
+            relEnvStoreTrim relEnv
+            fEnvStoreTrim modFEnv
+            relEnvStoreTrim modRelEnv
             ccCondCommitModeShifts src tok ast ex sym st ccPool phgHdr phgObs
         if st.[(stSlotIdx StateSlot.T4Flags)] <> 0 then
             phgSetT4Flag phgHdr st.[(stSlotIdx StateSlot.T4Flags)]

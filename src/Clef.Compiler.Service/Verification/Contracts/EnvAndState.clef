@@ -2485,17 +2485,131 @@ let feIsTrivialConstExpr (nid: int) (ast: AstSoA) : bool =
             lN >= 0 && rN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Int) && (int ast.Kind.[rN]) = (int NodeKind.Int)
         else false
 
-let feAddDef (fEnv: FEnvStore) (fMeta: int array) (h: int) (exprN: int) : unit =
+let feAddDef (fEnv: FEnvStore) (fMeta: int array) (h: int) (exprN: int) (ast: AstSoA) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
     let fDef = fEnv.Def
-    if h <> 0 && exprN >= 0 then
-        let dc = fMeta.[fmSlot FMetaSlot.DefCnt]
-        if dc >= 0 && feTblEnsure fEnv.DefTbl (dc + 1) then
-            fDef.KeyH.[dc] <- h
-            fDef.AstN.[dc] <- exprN
-            fMeta.[fmSlot FMetaSlot.DefCnt] <- dc + 1
-        else
-            feRecordSat fEnv (int SatMaskBit.Aux)
+    if h <> 0 && exprN >= 0 && exprN < ast.StorageEffects.Length then
+        // Soundness gate: never record a Def whose RHS reads array elements, mutable record fields, or performs writes.
+        // Pure immutable RHS (`StorageEffects = 0`) gets `Pure = 1` (survives heap writes and unrelated var drops);
+        // RHS reading only local `let mutable` cells (`StorageEffects = STORAGE_CELL`) gets `Pure = 0` (survives array writes, dropped on var/call havoc).
+        let eff = ast.StorageEffects.[exprN]
+        if (eff &&& (~~~STORAGE_CELL)) = 0 then
+            let dc = fMeta.[fmSlot FMetaSlot.DefCnt]
+            if dc >= 0 && feTblEnsure fEnv.DefTbl (dc + 1) then
+                fDef.KeyH.[dc] <- h
+                fDef.AstN.[dc] <- exprN
+                fDef.Pure.[dc] <- if eff = 0 then 1 else 0
+                fMeta.[fmSlot FMetaSlot.DefCnt] <- dc + 1
+            else
+                feRecordSat fEnv (int SatMaskBit.Aux)
+
+/// Returns `true` iff expression `nid` references local/param variable hash `varH` (for selective `Def` invalidation on shadowing).
+let rec feExprUsesVarHash (nid: int) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || varH = 0 || depth >= ast.Kind.Length then false
+    else
+        match ast.Kind.[nid] with
+        | NodeKind.Var ->
+            let nt = ast.F1.[nid].Idx
+            nt >= 0 && pkTokenKey src tok nt = varH
+        | NodeKind.Binop ->
+            feExprUsesVarHash ast.F2.[nid].Idx varH src tok ast ex (depth + 1) ||
+            feExprUsesVarHash ast.F3.[nid].Idx varH src tok ast ex (depth + 1)
+        | NodeKind.Unary ->
+            feExprUsesVarHash ast.F2.[nid].Idx varH src tok ast ex (depth + 1)
+        | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot ->
+            feExprUsesVarHash ast.F1.[nid].Idx varH src tok ast ex (depth + 1)
+        | NodeKind.EnumCast ->
+            feExprUsesVarHash ast.F3.[nid].Idx varH src tok ast ex (depth + 1)
+        | NodeKind.Index ->
+            feExprUsesVarHash ast.F1.[nid].Idx varH src tok ast ex (depth + 1) ||
+            feExprUsesVarHash ast.F2.[nid].Idx varH src tok ast ex (depth + 1)
+        | NodeKind.If ->
+            feExprUsesVarHash ast.F1.[nid].Idx varH src tok ast ex (depth + 1) ||
+            feExprUsesVarHash ast.F2.[nid].Idx varH src tok ast ex (depth + 1) ||
+            feExprUsesVarHash ast.F3.[nid].Idx varH src tok ast ex (depth + 1)
+        | NodeKind.Call ->
+            let aS = ast.F2.[nid].Idx
+            let aC = ast.F3.[nid].Idx
+            let mutable hit = feExprUsesVarHash ast.F1.[nid].Idx varH src tok ast ex (depth + 1)
+            let mutable ai = 0
+            while ai < aC && not hit do
+                if aS + ai >= 0 && aS + ai < ex.Length then
+                    hit <- feExprUsesVarHash ex.[aS + ai] varH src tok ast ex (depth + 1)
+                ai <- ai + 1
+            hit
+        | NodeKind.Tuple | NodeKind.Block ->
+            let s = ast.F1.[nid].Idx
+            let c = ast.F2.[nid].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                if s + i >= 0 && s + i < ex.Length then
+                    hit <- feExprUsesVarHash ex.[s + i] varH src tok ast ex (depth + 1)
+                i <- i + 1
+            hit
+        | NodeKind.Record ->
+            let s = ast.F1.[nid].Idx
+            let c = ast.F2.[nid].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                if s + i * 2 + 1 >= 0 && s + i * 2 + 1 < ex.Length then
+                    hit <- feExprUsesVarHash ex.[s + i * 2 + 1] varH src tok ast ex (depth + 1)
+                i <- i + 1
+            hit
+        | _ -> false
+
+/// Soundly drops every `fEnv.Def` entry whose key is `varH`, is a sub-path of `varH`, or whose RHS references
+/// `varH` (transitively across chained `let` definitions) when `varH` is shadowed by a new `let` binding.
+let feDropDefsDependingOn (fEnv: FEnvStore) (fMeta: int array) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    if varH <> 0 then
+        let fDef = fEnv.Def
+        let dcRaw = fMeta.[fmSlot FMetaSlot.DefCnt]
+        let dc = ccClampCnt dcRaw (feTblCap fEnv.DefTbl)
+        if dc > 0 then
+            let dropped : bool array = Array.zeroCreate dc
+            let mutable changed = true
+            while changed do
+                changed <- false
+                let mutable i = 0
+                while i < dc do
+                    invariant (0 <= i && i <= dc)
+                    decreases (dc - i)
+                    if not dropped.[i] then
+                        let kh = fDef.KeyH.[i]
+                        let rn = fDef.AstN.[i]
+                        let mutable dep =
+                            kh = varH ||
+                            pkAddressDepends fEnv.Values.[0] kh varH true fEnv.Values.[0].Rows.Length ||
+                            feExprUsesVarHash rn varH src tok ast ex 0
+                        if not dep then
+                            let mutable j = 0
+                            while j < dc && not dep do
+                                invariant (0 <= j && j <= dc)
+                                decreases (dc - j)
+                                if dropped.[j] && fDef.KeyH.[j] <> 0 && feExprUsesVarHash rn fDef.KeyH.[j] src tok ast ex 0 then
+                                    dep <- true
+                                j <- j + 1
+                        if dep then
+                            dropped.[i] <- true
+                            changed <- true
+                    i <- i + 1
+            let mutable w = 0
+            let mutable r = 0
+            while r < dc do
+                invariant (0 <= w && w <= r && r <= dc)
+                decreases (dc - r)
+                if not dropped.[r] then
+                    if w <> r then
+                        fDef.KeyH.[w] <- fDef.KeyH.[r]
+                        fDef.AstN.[w] <- fDef.AstN.[r]
+                        fDef.Pure.[w] <- fDef.Pure.[r]
+                    w <- w + 1
+                r <- r + 1
+            fMeta.[fmSlot FMetaSlot.DefCnt] <- w
 
 let feFindDef (fEnv: FEnvStore) (fMeta: int array) (h: int) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
@@ -2862,6 +2976,20 @@ let ccNegatePriorPat (patN: int) (scrutH: int) (src: int array) (tok: TokenSoA) 
                 if v = 0 then feAddNeq0 fEnv fMeta scrutH
                 i <- i + 1
 
+let feFillDefScratch (fEnv: FEnvStore) (dc: int) : bool =
+    require (dc >= 0)
+    if dc <= fEnv.DefH.Length && dc <= fEnv.DefN.Length then
+        let fDef = fEnv.Def
+        let mutable i = 0
+        while i < dc do
+            invariant (0 <= i && i <= dc)
+            decreases (dc - i)
+            fEnv.DefH.[i] <- fDef.KeyH.[i]
+            fEnv.DefN.[i] <- fDef.AstN.[i]
+            i <- i + 1
+        true
+    else false
+
 let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
@@ -2869,6 +2997,8 @@ let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: Tok
     let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
     if dc = 0 then
         pkCompareLinearExact lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0
+    elif feFillDefScratch fEnv dc then
+        pkCompareLinearExact lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc
     else
         let dH : int array = Array.zeroCreate dc
         let dN : int array = Array.zeroCreate dc
@@ -2884,28 +3014,38 @@ let ccAbsBoundCheck (innerN: int) (boundN: int) (isStrict: bool) (src: int array
     require (subCnt >= 0)
     let fDef = fEnv.Def
     let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-    let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-    let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-    let mutable i = 0
-    while i < dc do
-        dH.[i] <- fDef.KeyH.[i]
-        dN.[i] <- fDef.AstN.[i]
-        i <- i + 1
-    pkVerifyAbsBound innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt dH dN dc
+    if dc = 0 then
+        pkVerifyAbsBound innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0
+    elif feFillDefScratch fEnv dc then
+        pkVerifyAbsBound innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc
+    else
+        let dH : int array = Array.zeroCreate dc
+        let dN : int array = Array.zeroCreate dc
+        let mutable i = 0
+        while i < dc do
+            dH.[i] <- fDef.KeyH.[i]
+            dN.[i] <- fDef.AstN.[i]
+            i <- i + 1
+        pkVerifyAbsBound innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt dH dN dc
 
 let ccTraceCheck (phgHdr: int array) (phgCts: PhgCtsSoA) (ownerNid: int) (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     let fDef = fEnv.Def
     let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-    let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-    let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-    let mutable i = 0
-    while i < dc do
-        dH.[i] <- fDef.KeyH.[i]
-        dN.[i] <- fDef.AstN.[i]
-        i <- i + 1
     let fv = fEnv.Var
-    pkVerifyTraceObs phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta dH dN dc
+    if dc = 0 then
+        pkVerifyTraceObs phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta fMeta fMeta 0
+    elif feFillDefScratch fEnv dc then
+        pkVerifyTraceObs phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta fEnv.DefH fEnv.DefN dc
+    else
+        let dH : int array = Array.zeroCreate dc
+        let dN : int array = Array.zeroCreate dc
+        let mutable i = 0
+        while i < dc do
+            dH.[i] <- fDef.KeyH.[i]
+            dN.[i] <- fDef.AstN.[i]
+            i <- i + 1
+        pkVerifyTraceObs phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta dH dN dc
 
 /// A divisibility row represents d | (sum c_i*x_i - rhs). Only inequalities
 /// admit GCD flooring. An existential quotient never enters the source key space.
@@ -3270,7 +3410,22 @@ let feDropIndexedEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int arr
             ccResetEg fEnv relEnv
         else
             fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] <- 0
-    fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
+    // Preserve truly pure (`Pure <> 0`, `StorageEffects = 0`) Defs across heap/indexed havoc; drop mutable-cell Defs.
+    let fDefI = fEnv.Def
+    let dcI = ccClampCnt fMeta.[fmSlot FMetaSlot.DefCnt] (feTblCap fEnv.DefTbl)
+    let mutable dwI = 0
+    let mutable drI = 0
+    while drI < dcI do
+        invariant (0 <= dwI && dwI <= drI && drI <= dcI)
+        decreases (dcI - drI)
+        if fDefI.Pure.[drI] <> 0 then
+            if dwI <> drI then
+                fDefI.KeyH.[dwI] <- fDefI.KeyH.[drI]
+                fDefI.AstN.[dwI] <- fDefI.AstN.[drI]
+                fDefI.Pure.[dwI] <- fDefI.Pure.[drI]
+            dwI <- dwI + 1
+        drI <- drI + 1
+    fMeta.[fmSlot FMetaSlot.DefCnt] <- dwI
 
 /// Soundly rewrite pre-update loop index `oldH -> newH` across active `FE_QBND` bounds and `FE_IDX` entries
 /// BEFORE `oldH` is overwritten (`i <- i + 1` or `for` step), preserving pre-step array & quantifier facts!
@@ -3368,7 +3523,24 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
             if fBm.Mask.[bi] >= 0 && (fBm.PKey.[bi] = h || fBm.WKey.[bi] = h || fBm.PVarH.[bi] = h) then
                 fBm.Mask.[bi] <- -1
             bi <- bi + 1
-        fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
+        // Selective Def invalidation: keep truly pure (`Pure <> 0`) Defs not keyed on `h` or its sub-paths;
+        // drop `h`, its field sub-paths, and all `Pure = 0` Defs reading mutable local cells.
+        let fDefV = fEnv.Def
+        let dcV = ccClampCnt fMeta.[fmSlot FMetaSlot.DefCnt] (feTblCap fEnv.DefTbl)
+        let mutable dwV = 0
+        let mutable drV = 0
+        while drV < dcV do
+            invariant (0 <= dwV && dwV <= drV && drV <= dcV)
+            decreases (dcV - drV)
+            let khV = fDefV.KeyH.[drV]
+            if fDefV.Pure.[drV] <> 0 && khV <> h && not (pkAddressDepends fEnv.Values.[0] khV h true fEnv.Values.[0].Rows.Length) then
+                if dwV <> drV then
+                    fDefV.KeyH.[dwV] <- khV
+                    fDefV.AstN.[dwV] <- fDefV.AstN.[drV]
+                    fDefV.Pure.[dwV] <- fDefV.Pure.[drV]
+                dwV <- dwV + 1
+            drV <- drV + 1
+        fMeta.[fmSlot FMetaSlot.DefCnt] <- dwV
         let idxOvf = (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Idx)) <> 0
         let ixCnt = fEnv.Raw.[(feSlot FeRegion.IdxCnt)]
         let mutable ii = 0
@@ -3515,7 +3687,6 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
             let ovfAny = (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& ((int FeOvfBit.Mut) ||| (int FeOvfBit.Fld) ||| (int FeOvfBit.Idx))) <> 0
             if ovfAny || not (egBumpVarGen relEnv h) then
                 ccResetEg fEnv relEnv
-        fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
 
 /// Fail-closed lattice top `⊤`: conservatively drop ALL scalar, field, relational, linear, disequality, and e-graph facts.
 let feDropAllEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
@@ -3628,28 +3799,53 @@ let feDropVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int
 /// The latter is for original scalar comparisons. A user call, a read through
 /// storage, an unbound occurrence or a substituted expression cannot use it.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
-let rec feScalarClause (ast: AstSoA) (ex: int array) (n: int) : bool =
+let ccStableField (nid: int) (ast: AstSoA) (sym: SymStore) : bool =
+    if nid < 0 || nid >= ast.Kind.Length || ast.Kind.[nid] <> NodeKind.Field ||
+       ast.F4.[nid].Idx <> int FieldKind.RecordField then false
+    else
+        let receiver = ast.F1.[nid].Idx
+        let field = ast.F5.[nid]
+        if receiver < 0 || receiver >= ast.Kind.Length then false
+        else
+            let ri = ast.Ty.[receiver].Idx - int TypeRange.RecBase
+            if ri < 0 || ri >= sym.Core.Rec.FldCnt.Length || field < 0 || field >= sym.Core.Rec.FldCnt.[ri] then false
+            else
+                let slot = sym.Core.Rec.FldStart.[ri] + field
+                slot >= 0 && slot < sym.Core.RecFld.Flags.Length && not (isRecFldMutable sym slot)
+
+let rec feScalarClause (ast: AstSoA) (ex: int array) (sym: SymStore) (n: int) : bool =
     if n < 0 || n >= ast.Kind.Length || ast.Owner.[n] < 0 || ast.Control.[n] < 0 then false
     else
         let k = ast.Kind.[n]
         if k = NodeKind.Int || k = NodeKind.Bool then true
-        elif k = NodeKind.Field then ast.F4.[n].Idx = int FieldKind.EnumMember
+        elif k = NodeKind.Field then
+            ast.F4.[n].Idx = int FieldKind.EnumMember ||
+            (ast.StorageEffects.[n] = 0 && ccStableField n ast sym &&
+             ast.F1.[n].Idx >= 0 && ast.F1.[n].Idx < n && feScalarClause ast ex sym ast.F1.[n].Idx)
+        elif k = NodeKind.ArrLength then
+            let recv = ast.F1.[n].Idx
+            ast.StorageEffects.[n] = 0 && recv >= 0 && recv < n && feScalarClause ast ex sym recv
         elif k = NodeKind.Var then
             let d = ast.Definition.[n].Idx - 1
             ast.F4.[n].Idx = int VarKind.ConstLit ||
             (ast.F4.[n].Idx = int VarKind.Local && d >= 0 && d < ast.Kind.Length && ast.StorageEffects.[n] = 0 &&
              (ast.Kind.[d] = NodeKind.Param || (ast.Kind.[d] = NodeKind.Let && ast.F2.[d].Idx = 0)))
-        elif k = NodeKind.Call && ast.F4.[n].Idx = int CallKind.CastInt && ast.F3.[n].Idx = 1 then
+        elif k = NodeKind.Call &&
+             (ast.F4.[n].Idx = int CallKind.CastInt || ast.F4.[n].Idx = int CallKind.ArrLen || ast.F4.[n].Idx = int CallKind.ViewLength) &&
+             ast.F3.[n].Idx = 1 then
             let slot = ast.F2.[n].Idx
             let operand = if slot >= 0 && slot < ex.Length then ex.[slot] else -1
-            operand >= 0 && operand < n && feScalarClause ast ex operand
+            operand >= 0 && operand < n && feScalarClause ast ex sym operand
         elif k = NodeKind.EnumCast then
             let operand = ast.F3.[n].Idx
-            operand >= 0 && operand < n && feScalarClause ast ex operand
+            operand >= 0 && operand < n && feScalarClause ast ex sym operand
+        elif k = NodeKind.Unary && (ast.F1.[n].Idx = int TokenKind.Not || ast.F1.[n].Idx = int TokenKind.Minus) then
+            let operand = ast.F2.[n].Idx
+            operand >= 0 && operand < n && feScalarClause ast ex sym operand
         elif k = NodeKind.Binop then
             let a = ast.F2.[n].Idx
             let b = ast.F3.[n].Idx
-            a >= 0 && a < n && b >= 0 && b < n && feScalarClause ast ex a && (a = b || feScalarClause ast ex b)
+            a >= 0 && a < n && b >= 0 && b < n && feScalarClause ast ex sym a && (a = b || feScalarClause ast ex sym b)
         else false
 
 /// An active disjunction or deferred implication carries its own input versions.
@@ -3969,20 +4165,6 @@ let ccDropByrefArgTarget (argN: int) (aty: int) (cfi: int) (src: int array) (tok
 /// Storage analysis records reads of mutable cells, fields and indices. A
 /// projection of an immutable record path does not depend on any heap write.
 /// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
-let ccStableField (nid: int) (ast: AstSoA) (sym: SymStore) : bool =
-    if nid < 0 || nid >= ast.Kind.Length || ast.Kind.[nid] <> NodeKind.Field ||
-       ast.F4.[nid].Idx <> int FieldKind.RecordField then false
-    else
-        let receiver = ast.F1.[nid].Idx
-        let field = ast.F5.[nid]
-        if receiver < 0 || receiver >= ast.Kind.Length then false
-        else
-            let ri = ast.Ty.[receiver].Idx - int TypeRange.RecBase
-            if ri < 0 || ri >= sym.Core.Rec.FldCnt.Length || field < 0 || field >= sym.Core.Rec.FldCnt.[ri] then false
-            else
-                let slot = sym.Core.Rec.FldStart.[ri] + field
-                slot >= 0 && slot < sym.Core.RecFld.Flags.Length && not (isRecFldMutable sym slot)
-
 /// Every mutable prefix is a dependency. A write to r.slot invalidates
 /// r.slot.value even if value itself is immutable. Follow a formal-to-actual
 /// edge once, just as pkKeyHash does when naming the projection.
