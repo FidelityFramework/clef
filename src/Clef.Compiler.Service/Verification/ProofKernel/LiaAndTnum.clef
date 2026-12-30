@@ -649,6 +649,7 @@ type FEnvStore : struct =
       DefH: int array
       DefN: int array
       FoldMask: int array }
+    invariant (Raw.Length >= CC_POOL_FENV_LEN && ArithStk.Length >= 320 && DefH.Length >= FE_DEF_SCRATCH && DefN.Length >= FE_DEF_SCRATCH && FoldMask.Length >= 2)
 
 /// Reserves all 10 FactEnv tables (warm floor `FE_WARM_ELEMS` per column) and slices every column exactly once.
 /// A failed reservation leaves that table retired over 0-length columns, so every later `feTblEnsure` fails closed.

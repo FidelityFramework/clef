@@ -3607,7 +3607,6 @@ let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: Toke
         feInvalidateAllQFacts relEnv fMeta
         feDropIndexedEntries fEnv relEnv fMeta
         ccResetEg fEnv relEnv
-        fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
     else
         let emptyP = fMeta
         let wB : int array = Array.zeroCreate 8
@@ -5266,7 +5265,8 @@ let rec ccTransparentGuard (nid: int) (ast: AstSoA) (saved: bool) : bool =
             let decl = ast.Definition.[nid].Idx - 1
             let immutable =
                 decl >= 0 && decl < ast.Kind.Length &&
-                (ast.Kind.[decl] = NodeKind.Param || (ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0))
+                ((ast.Kind.[decl] = NodeKind.Param && not (isByRefTy ast.Ty.[decl].Idx || isOutRefTy ast.Ty.[decl].Idx)) ||
+                 (ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0))
             ast.F4.[nid].Idx = int VarKind.ConstLit || (ast.F4.[nid].Idx = int VarKind.Local && (not saved || immutable))
         // A saved projection is stable only through immutable receivers.
         // The storage closure covers every prefix, including local cells.
@@ -5777,10 +5777,43 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                 let value = if truth then 1 else 0
                 feAddLo fEnv fMeta key value
                 feAddHi fEnv fMeta key value
+                let assumeTransparentParts (rhsN: int) =
+                    if ccTransparentGuard rhsN ast true then
+                        ccAssumePred rhsN truth src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
+                    elif truth then
+                        // For `ok = A && B && call()`, assume every transparent immutable conjunct even when sibling conjuncts call helpers!
+                        let mutable cur = rhsN
+                        let mutable rem = ast.Kind.Length
+                        while rem > 0 && cur >= 0 && cur < ast.Kind.Length && ast.Kind.[cur] = NodeKind.Binop && ast.F1.[cur].Idx = (int TokenKind.And) do
+                            invariant (rem >= 0)
+                            decreases rem
+                            let rPart = ast.F3.[cur].Idx
+                            if ccTransparentGuard rPart ast true then
+                                ccAssumePred rPart true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
+                            cur <- ast.F2.[cur].Idx
+                            rem <- rem - 1
+                        if cur >= 0 && cur < ast.Kind.Length && ccTransparentGuard cur ast true then
+                            ccAssumePred cur true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
+                    else
+                        // For `not (A || B || call())`, assume negation of every transparent immutable disjunct!
+                        let mutable cur = rhsN
+                        let mutable rem = ast.Kind.Length
+                        while rem > 0 && cur >= 0 && cur < ast.Kind.Length && ast.Kind.[cur] = NodeKind.Binop && ast.F1.[cur].Idx = (int TokenKind.Or) do
+                            invariant (rem >= 0)
+                            decreases rem
+                            let rPart = ast.F3.[cur].Idx
+                            if ccTransparentGuard rPart ast true then
+                                ccAssumePred rPart false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
+                            cur <- ast.F2.[cur].Idx
+                            rem <- rem - 1
+                        if cur >= 0 && cur < ast.Kind.Length && ccTransparentGuard cur ast true then
+                            ccAssumePred cur false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
                 if ccImmutableBool o ast 0 && decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Let then
-                    let rhs = ast.F4.[decl].Idx
-                    if ccTransparentGuard rhs ast true then
-                        ccAssumePred rhs truth src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode 0 (depth + 1)
+                    assumeTransparentParts ast.F4.[decl].Idx
+                elif key <> 0 && truth then
+                    let defN = feFindDef fEnv fMeta key
+                    if defN >= 0 && defN < ast.Kind.Length && ast.Ty.[defN].Idx = (int PrimType.Bool) then
+                        assumeTransparentParts defN
         | NodeKind.Field ->
             if ast.Ty.[o].Idx = int PrimType.Bool then
                 let key = ccKeyHash o src tok ast subParamH subArgNode subCnt 0
@@ -6144,7 +6177,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                         ccAssumePred lN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
                     elif lv <> int ProofOutcome.Refuted && rv <> int ProofOutcome.Refuted then
                         // Retain the signed clause. Its And head means both literals are negated.
-                        if subCnt = 0 then feAddClause fEnv nid (if feScalarClause ast ex sym nid then 2 else 0)
+                        if subCnt = 0 then feAddClause fEnv nid (if feScalarClause src tok ast ex sym fEnv fMeta nid then 2 else 0)
                         else
                             let instantiated = ccClonePredWithSub nid src tok ast ex st subParamH subArgNode subCnt 0
                             if instantiated >= 0 then feAddOrPred fEnv instantiated
@@ -6182,9 +6215,11 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                                         feRecordIdxMeta fEnv orVH oArrH (int IdxKeyKind.Const) oiB.[abSlot ArithBoundSlot.Lo] 0
                                     elif oArrH <> 0 && oiB.[abSlot ArithBoundSlot.BaseH] <> 0 then
                                         feRecordIdxMeta fEnv orVH oArrH (int IdxKeyKind.Sym) oiB.[abSlot ArithBoundSlot.BaseH] oiB.[abSlot ArithBoundSlot.BaseOff]
+                                    elif oArrH <> 0 then
+                                        feRecordIdxMeta fEnv orVH oArrH (int IdxKeyKind.Unknown) 0 0
                                     else
                                         fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Idx)
-                        if subCnt = 0 then feAddClause fEnv nid (if feScalarClause ast ex sym nid then 2 else 0)
+                        if subCnt = 0 then feAddClause fEnv nid (if feScalarClause src tok ast ex sym fEnv fMeta nid then 2 else 0)
                         else
                             let instOr = ccClonePredWithSub nid src tok ast ex st subParamH subArgNode subCnt 0
                             if instOr >= 0 then feAddOrPred fEnv instOr
@@ -6262,6 +6297,8 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                             feRecordIdxMeta fEnv lh lArrH (int IdxKeyKind.Const) liB.[abSlot ArithBoundSlot.Lo] 0
                         elif liB.[abSlot ArithBoundSlot.BaseH] <> 0 then
                             feRecordIdxMeta fEnv lh lArrH (int IdxKeyKind.Sym) liB.[abSlot ArithBoundSlot.BaseH] liB.[abSlot ArithBoundSlot.BaseOff]
+                        elif lArrH <> 0 then
+                            feRecordIdxMeta fEnv lh lArrH (int IdxKeyKind.Unknown) 0 0
                         else
                             fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Idx)
                     if rIsIdx && rh <> 0 then
@@ -6274,6 +6311,8 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                             feRecordIdxMeta fEnv rh rArrH (int IdxKeyKind.Const) riB.[abSlot ArithBoundSlot.Lo] 0
                         elif riB.[abSlot ArithBoundSlot.BaseH] <> 0 then
                             feRecordIdxMeta fEnv rh rArrH (int IdxKeyKind.Sym) riB.[abSlot ArithBoundSlot.BaseH] riB.[abSlot ArithBoundSlot.BaseOff]
+                        elif rArrH <> 0 then
+                            feRecordIdxMeta fEnv rh rArrH (int IdxKeyKind.Unknown) 0 0
                         else
                             fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Idx)
                 elif op <> 0 then
@@ -6553,6 +6592,8 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                             feRecordIdxMeta fEnv lh lArrH (int IdxKeyKind.Const) liB.[abSlot ArithBoundSlot.Lo] 0
                         elif liB.[abSlot ArithBoundSlot.BaseH] <> 0 then
                             feRecordIdxMeta fEnv lh lArrH (int IdxKeyKind.Sym) liB.[abSlot ArithBoundSlot.BaseH] liB.[abSlot ArithBoundSlot.BaseOff]
+                        elif lArrH <> 0 then
+                            feRecordIdxMeta fEnv lh lArrH (int IdxKeyKind.Unknown) 0 0
                         else
                             fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Idx)
                     if rIsIdx && rh <> 0 then
@@ -6565,6 +6606,8 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                             feRecordIdxMeta fEnv rh rArrH (int IdxKeyKind.Const) riB.[abSlot ArithBoundSlot.Lo] 0
                         elif riB.[abSlot ArithBoundSlot.BaseH] <> 0 then
                             feRecordIdxMeta fEnv rh rArrH (int IdxKeyKind.Sym) riB.[abSlot ArithBoundSlot.BaseH] riB.[abSlot ArithBoundSlot.BaseOff]
+                        elif rArrH <> 0 then
+                            feRecordIdxMeta fEnv rh rArrH (int IdxKeyKind.Unknown) 0 0
                         else
                             fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Idx)
                     // Keep the full numerator and divisor. CutSAT introduces a fresh local quotient per row.
@@ -6713,7 +6756,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                                         elif xiB.[abSlot ArithBoundSlot.BaseH] <> 0 then
                                             feRecordIdxMeta fEnv xKey xArrH 2 xiB.[abSlot ArithBoundSlot.BaseH] xiB.[abSlot ArithBoundSlot.BaseOff]
                                         else
-                                            fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Idx)
+                                            feRecordIdxMeta fEnv xKey xArrH (int IdxKeyKind.Unknown) 0 0
                                     lxi <- lxi + 1
         | _ -> ()
         // Consume a selected logical clause before asserting its consequence.

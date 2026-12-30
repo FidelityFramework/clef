@@ -1394,8 +1394,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ccRefineAtom rhsN src tok ast ex fEnv fMeta emptyP emptyA 0 rB
                 let alreadyExists = feFind fEnv fMeta vh >= 0
                 if alreadyExists then
-                    feDropVar fEnv relEnv fMeta vh
+                    feDropVarWithClauses true fEnv relEnv fMeta vh
                     feDropDefsDependingOn fEnv fMeta vh src tok ast ex
+                feRetireClausesUsing vh src tok ast ex fEnv
                 feClearFreshArr fEnv vh
                 if isMut <> 0 then feAddMut fEnv fMeta vh (((ast.Aux.[o] &&& 1) <> 0) || ast.Escapes.[o])
                 // A writable reference local (`let r = &x`, or any `byref`/`outref` value) has no tracked target. The `(vh, vh)`
@@ -1585,7 +1586,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 elif xiB.[abSlot ArithBoundSlot.BaseH] <> 0 then
                                     feRecordIdxMeta fEnv xKey xArrH 2 xiB.[abSlot ArithBoundSlot.BaseH] xiB.[abSlot ArithBoundSlot.BaseOff]
                                 else
-                                    fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Idx)
+                                    feRecordIdxMeta fEnv xKey xArrH (int IdxKeyKind.Unknown) 0 0
                             lii <- lii + 1
                     if (isMut = 0 || mutRecordLit) && fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && not (feIsTrivialConstExpr rhsN ast) then
                         let mutable rhsEgL = -1
@@ -1690,6 +1691,10 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let lh = pkProjection ast.Values vh ".Length"
                         let srcLenH = pkProjection ast.Values srcArrH ".Length"
                         feAddLo fEnv fMeta lh 0
+                        let srcLenIdx = feFind fEnv fMeta srcLenH
+                        if srcLenIdx >= 0 then
+                            if feHasLo fv srcLenIdx <> 0 then feAddLo fEnv fMeta lh fv.Lo.[srcLenIdx]
+                            if feHasHi fv srcLenIdx <> 0 then feAddHi fEnv fMeta lh fv.Hi.[srcLenIdx]
                         feAddEq fEnv fMeta lh srcLenH 0
                         feAddRelLe relEnv fMeta lh srcLenH 0
                         feAddRelLe relEnv fMeta srcLenH lh 0
@@ -2534,6 +2539,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let bv = if ast.F1.[rhsN].Idx <> 0 then 1 else 0
                         feAddLo fEnv fMeta vh bv
                         feAddHi fEnv fMeta vh bv
+                    elif rhsN >= 0 && ast.Ty.[rhsN].Idx = (int PrimType.Bool) && ast.Kind.[rhsN] = NodeKind.Binop then
+                        feAddBoolConjDef fEnv fMeta vh rhsN ast
                     if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh rB.[abSlot ArithBoundSlot.Lo]
                     if rB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta vh rB.[abSlot ArithBoundSlot.Hi]
                     if rB.[abSlot ArithBoundSlot.Neq0] <> 0 then feAddNeq0 fEnv fMeta vh
@@ -2592,7 +2599,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             elif xiB.[abSlot ArithBoundSlot.BaseH] <> 0 then
                                 feRecordIdxMeta fEnv xKey xArrH 2 xiB.[abSlot ArithBoundSlot.BaseH] xiB.[abSlot ArithBoundSlot.BaseOff]
                             else
-                                fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Idx)
+                                feRecordIdxMeta fEnv xKey xArrH (int IdxKeyKind.Unknown) 0 0
                         aii <- aii + 1
             if rhsN >= 0 && tyDirectInvBlk sym ast.Ty.[rhsN].Idx >= 0 then
                 ccAssumeTypeInvForNode (ccBinderRef nid ast sym st) ast.Ty.[rhsN].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool
@@ -2620,7 +2627,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ownerIsProveF || not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0
                 // 4-wide SIMD alias-complete heap invalidation over parallel `(FE_FLD_KEY_BASE, FE_FLD_NAME_BASE)`!
                 ccHavocFieldName fTok src tok fEnv relEnv fMeta
-                feDropVar fEnv relEnv fMeta fh
+                feDropFieldVar fEnv relEnv fMeta fh
                 feAddFld fEnv fh fnH
                 ccTrackFieldPath fMeta fh recN src tok ast sym fEnv emptyP emptyA 0
                 if rhsArithOkF then

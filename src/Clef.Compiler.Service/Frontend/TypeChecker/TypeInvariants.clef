@@ -186,12 +186,21 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                     let recN = ast.F1.[o].Idx
                     let fIdx = ast.F5.[o]
                     let rTy = if recN >= 0 then ast.Ty.[recN].Idx else (int PrimType.Unknown)
+                    let fTy = ast.Ty.[o].Idx
+                    let fKind = classifyType fTy
                     let mutBad =
                         if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) then
                             let ro = rTy - (int TypeRange.RecBase)
                             if ro < sym.Core.Rec.NameOff.Length && fIdx >= 0 then isRecFldMutable sym (sym.Core.Rec.FldStart.[ro] + fIdx) else false
                         else false
-                    if mutBad || classifyType ast.Ty.[o].Idx = TypeKind.Fn then false
+                    let isStructRec =
+                        rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) &&
+                        hasRecFlag sym (rTy - (int TypeRange.RecBase)) RecFlag.Struct
+                    let handleBad =
+                        fKind = TypeKind.Fn || fKind = TypeKind.WoView || fKind = TypeKind.JsRef || fKind = TypeKind.CHandle || fKind = TypeKind.FnPtr ||
+                        (fKind = TypeKind.View && not isStructRec) ||
+                        (fKind = TypeKind.Prim && (toPrimType fTy = PrimType.JsValue || toPrimType fTy = PrimType.OctetView || toPrimType fTy = PrimType.Arena))
+                    if mutBad || handleBad then false
                     else depend recN
                 elif fk = FieldKind.ModZeroArgFn then
                     let cfi = ast.F5.[o]
@@ -238,8 +247,25 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
             | NodeKind.ArrLength ->
                 depend ast.F1.[o].Idx
             | NodeKind.Binop ->
-                depend ast.F2.[o].Idx &&
-                depend ast.F3.[o].Idx
+                let bOp = ast.F1.[o].Idx
+                let lN = ast.F2.[o].Idx
+                let rN = ast.F3.[o].Idx
+                let cmpOp =
+                    bOp = (int TokenKind.Eq) || bOp = (int TokenKind.Neq) ||
+                    bOp = (int TokenKind.Lt) || bOp = (int TokenKind.Le) ||
+                    bOp = (int TokenKind.Gt) || bOp = (int TokenKind.Ge)
+                let cmpMutBad =
+                    cmpOp &&
+                    ((lN >= 0 && lN < ast.Ty.Length &&
+                      (classifyType ast.Ty.[lN].Idx = TypeKind.Record || classifyType ast.Ty.[lN].Idx = TypeKind.Union || classifyType ast.Ty.[lN].Idx = TypeKind.Tuple) &&
+                      not (tcTyDeeplyImmutable ast.Ty.[lN].Idx sym)) ||
+                     (rN >= 0 && rN < ast.Ty.Length &&
+                      (classifyType ast.Ty.[rN].Idx = TypeKind.Record || classifyType ast.Ty.[rN].Idx = TypeKind.Union || classifyType ast.Ty.[rN].Idx = TypeKind.Tuple) &&
+                      not (tcTyDeeplyImmutable ast.Ty.[rN].Idx sym)))
+                if cmpMutBad then false
+                else
+                    depend lN &&
+                    depend rN
             | NodeKind.Unary ->
                 depend ast.F2.[o].Idx
             | NodeKind.TyAnnot | NodeKind.Eager ->
@@ -294,7 +320,10 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                     i <- i + 1
                 ok
             | NodeKind.Match ->
-                let mutable ok = depend ast.F1.[o].Idx
+                let scrutN = ast.F1.[o].Idx
+                let scrutMutBad =
+                    scrutN >= 0 && scrutN < ast.Ty.Length && not (tcTyDeeplyImmutable ast.Ty.[scrutN].Idx sym)
+                let mutable ok = (not scrutMutBad) && depend scrutN
                 let armStart = ast.F2.[o].Idx
                 let armCntRaw = ast.F3.[o].Idx
                 let armCnt = if armCntRaw > 0 then armCntRaw else 0
@@ -587,7 +616,10 @@ let tcCheckTypeInvBlock (invBlk: int) (targetTy: int) (ownerMod: int) (src: int 
         let firstTok = tcAstTok ast invBlk 0
         let errOff = if firstTok >= 0 then tokStart tok firstTok else 0
         let errLen = if firstTok >= 0 then tokLen tok firstTok else 1
-        if not (tcTyDeeplyImmutable targetTy sym) && not (tcIsHeaderOnlyViewStructRec targetTy sym) then
+        let isNominalRec =
+            classifyType targetTy = TypeKind.Record &&
+            (let ri = targetTy - (int TypeRange.RecBase) in ri >= 0 && ri < sym.Core.Rec.OwnerMod.Length && sym.Core.Rec.OwnerMod.[ri] < 2)
+        if not isNominalRec && not (tcTyDeeplyImmutable targetTy sym) && not (tcIsHeaderOnlyViewStructRec targetTy sym) then
             reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: type invariant requires a deeply immutable nominal record or discriminated union" errOff errLen (int DiagKind.TypeInvInvalid) sym st
         else
             let prevMod = st.[(stSlotIdx StateSlot.CurMod)]

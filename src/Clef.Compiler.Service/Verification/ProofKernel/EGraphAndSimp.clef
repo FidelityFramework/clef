@@ -731,6 +731,7 @@ type RelEnvStore =
       mutable ExplainPathB: int array
       ExplainBox: int array
       LinScratch: PkLinear }
+    invariant (Raw.Length >= REL_LIA_ALLOC_LEN && EgEpochs.Length = 4 && ExplainBox.Length = 4)
 
 let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
     ensure fun r -> r.Raw.Length >= REL_LIA_ALLOC_LEN

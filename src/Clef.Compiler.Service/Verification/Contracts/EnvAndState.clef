@@ -694,6 +694,133 @@ let ccVmCap (t: VmSoaTable) : int =
 let ccVmEnsure (t: VmSoaTable) (needElems: int) : bool =
     needElems >= 0 && t.Meta.Length >= VM_META_LEN && vmTableEnsure t needElems
 
+/// Unbounded demand-grown per-premise call-edge dependency buffer (`rule.saturation.unbounded@0239`).
+/// `Kind`: `0` = directly proved at call site; `1` = conditionally entailed by `(callerFi, CallerPrem)`; `2` = blocked.
+type CondEdgePremBuf =
+    { mutable EdgeIdx: int array
+      mutable CalleePrem: int array
+      mutable Kind: int array
+      mutable CallerPrem: int array
+      mutable Count: int }
+
+let condEdgePremCreate (initCap: int) : CondEdgePremBuf =
+    let cap = if initCap >= 16 then initCap else 64
+    { EdgeIdx = Array.zeroCreate cap
+      CalleePrem = Array.zeroCreate cap
+      Kind = Array.zeroCreate cap
+      CallerPrem = Array.zeroCreate cap
+      Count = 0 }
+
+let condEdgePremPush (buf: CondEdgePremBuf) (edgeIdx: int) (calleePrem: int) (kind: int) (callerPrem: int) : unit =
+    let c = buf.Count
+    if c >= 0 then
+        if c >= buf.EdgeIdx.Length then
+            let cur = buf.EdgeIdx.Length
+            let nc = if cur > 0 && cur <= 4000000 then cur * 2 else c + 64
+            let n0 : int array = Array.zeroCreate nc
+            let n1 : int array = Array.zeroCreate nc
+            let n2 : int array = Array.zeroCreate nc
+            let n3 : int array = Array.zeroCreate nc
+            let keep = if c <= cur then c else cur
+            if keep > 0 then
+                Array.blit buf.EdgeIdx 0 n0 0 keep
+                Array.blit buf.CalleePrem 0 n1 0 keep
+                Array.blit buf.Kind 0 n2 0 keep
+                Array.blit buf.CallerPrem 0 n3 0 keep
+            buf.EdgeIdx <- n0
+            buf.CalleePrem <- n1
+            buf.Kind <- n2
+            buf.CallerPrem <- n3
+        if c < buf.EdgeIdx.Length then
+            buf.EdgeIdx.[c] <- edgeIdx
+            buf.CalleePrem.[c] <- calleePrem
+            buf.Kind.[c] <- kind
+            buf.CallerPrem.[c] <- callerPrem
+            buf.Count <- c + 1
+
+/// Unbounded demand-grown argument-fact snapshot buffer for self-recursive & forward/mutual-recursion call sites.
+/// `Flags`: bit 0 = `HasLo`, bit 1 = `HasHi`, bit 2 = `HasMinLen` (stored in `Lo`).
+type CondCallSnapBuf =
+    { mutable EdgeIdx: int array
+      mutable ArgStart: int array
+      mutable ArgCnt: int array
+      mutable SnapCnt: int
+      mutable SameParam: int array
+      mutable BaseParam: int array
+      mutable BaseOff: int array
+      mutable Flags: int array
+      mutable Lo: int array
+      mutable Hi: int array
+      mutable LtRcvArg: int array
+      mutable LtFldIdx: int array
+      mutable LtDelta: int array
+      mutable ArgTot: int }
+
+let condCallSnapCreate (initSnaps: int) (initArgs: int) : CondCallSnapBuf =
+    let sc = if initSnaps >= 8 then initSnaps else 32
+    let ac = if initArgs >= 16 then initArgs else 128
+    { EdgeIdx = Array.zeroCreate sc
+      ArgStart = Array.zeroCreate sc
+      ArgCnt = Array.zeroCreate sc
+      SnapCnt = 0
+      SameParam = Array.zeroCreate ac
+      BaseParam = Array.zeroCreate ac
+      BaseOff = Array.zeroCreate ac
+      Flags = Array.zeroCreate ac
+      Lo = Array.zeroCreate ac
+      Hi = Array.zeroCreate ac
+      LtRcvArg = Array.zeroCreate ac
+      LtFldIdx = Array.zeroCreate ac
+      LtDelta = Array.zeroCreate ac
+      ArgTot = 0 }
+
+let condCallSnapReserve (buf: CondCallSnapBuf) (edgeIdx: int) (aCnt: int) : int =
+    if aCnt < 0 then -1
+    else
+        let sc = buf.SnapCnt
+        if sc >= buf.EdgeIdx.Length then
+            let cur = buf.EdgeIdx.Length
+            let nc = if cur > 0 && cur <= 4000000 then cur * 2 else sc + 32
+            let e0 : int array = Array.zeroCreate nc
+            let e1 : int array = Array.zeroCreate nc
+            let e2 : int array = Array.zeroCreate nc
+            let keep = if sc <= cur then sc else cur
+            if keep > 0 then
+                Array.blit buf.EdgeIdx 0 e0 0 keep
+                Array.blit buf.ArgStart 0 e1 0 keep
+                Array.blit buf.ArgCnt 0 e2 0 keep
+            buf.EdgeIdx <- e0
+            buf.ArgStart <- e1
+            buf.ArgCnt <- e2
+        let aStart = buf.ArgTot
+        let needArgs = aStart + aCnt
+        if needArgs > buf.SameParam.Length then
+            let curA = buf.SameParam.Length
+            let dblA = if curA > 0 && curA <= 8000000 then curA * 2 else needArgs + 64
+            let ncA = if dblA >= needArgs then dblA else needArgs
+            let growA (srcA: int array) =
+                let dstA : int array = Array.zeroCreate ncA
+                let kA = if aStart <= srcA.Length then aStart else srcA.Length
+                if kA > 0 then Array.blit srcA 0 dstA 0 kA
+                dstA
+            buf.SameParam <- growA buf.SameParam
+            buf.BaseParam <- growA buf.BaseParam
+            buf.BaseOff <- growA buf.BaseOff
+            buf.Flags <- growA buf.Flags
+            buf.Lo <- growA buf.Lo
+            buf.Hi <- growA buf.Hi
+            buf.LtRcvArg <- growA buf.LtRcvArg
+            buf.LtFldIdx <- growA buf.LtFldIdx
+            buf.LtDelta <- growA buf.LtDelta
+        if sc < buf.EdgeIdx.Length && needArgs <= buf.SameParam.Length then
+            buf.EdgeIdx.[sc] <- edgeIdx
+            buf.ArgStart.[sc] <- aStart
+            buf.ArgCnt.[sc] <- aCnt
+            buf.SnapCnt <- sc + 1
+            buf.ArgTot <- needArgs
+            aStart
+        else -1
+
 /// Live conditional proof state. Fixed pool slices are initial reserves and the
 /// compact cache format only. A function owns all of its live premise columns.
 /// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.dependencies@0239
@@ -701,7 +828,12 @@ type CondIndex : struct =
     { Meta: CondFnMetaSoA
       Rows: CondPremSoA array
       Edges: CondEdgeSoA
-      Links: int array }
+      Links: int array
+      LinkPrem1: int array
+      LinkPrem2: int array
+      FnChecked: bool array
+      EdgePrems: CondEdgePremBuf
+      CallSnaps: CondCallSnapBuf }
 
 let literal COND_META_MAX_ROWS = (ARENA_MAX_WORDS - 16) / 8 - 8
 
@@ -832,6 +964,7 @@ type CcPoolStore : struct =
       StkC: int array
       LiveCerts: LiveCertLedger
       WholeFits: WholeFitsSoA }
+    invariant (Raw.Length >= CC_POOL_LEN && Conditions.Length = 1 && Rw.Length = 1 && Auto.Length = 1 && Frontier.Length = 1 && IfScratch.Length >= CC_POOL_IF_STRIDE && ThmKey.Length >= 8 && HitFlags.Length >= 1 && FlatC.Length >= 64 && StkC.Length >= 64)
 
 let ccPoolStoreCreateSized (obsCap: int) (ctCap: int) (certCap: int) : CcPoolStore =
     ensure fun r -> r.Raw.Length >= CC_POOL_LEN && r.IfScratch.Length >= CC_POOL_IF_STRIDE && r.ThmKey.Length >= 8 && r.HitFlags.Length >= 1 && r.FlatC.Length >= 64 && r.StkC.Length >= 64
@@ -844,7 +977,7 @@ let ccPoolStoreCreateSized (obsCap: int) (ctCap: int) (certCap: int) : CcPoolSto
       Thm = { Pages = Array.create 1 (ccThmSoaOfPool raw) }
       Rw = Array.create 1 { Head = (ccRwSoaOfPool raw).Head; Keys = Array.create EG_RW_CAP { Hashes = Array.zeroCreate 0 } }
       Auto = Array.create 1 (ccAutoSoaOfPool raw)
-      Conditions = Array.create 1 { Meta = ccCondFnMetaSoaOfPool raw; Rows = Array.create COND_FN_INIT (ccCondPremSoaOfPool raw); Edges = ccCondEdgeSoaOfPool raw; Links = Array.zeroCreate COND_OB_INIT }
+      Conditions = Array.create 1 { Meta = ccCondFnMetaSoaOfPool raw; Rows = Array.create COND_FN_INIT (ccCondPremSoaOfPool raw); Edges = ccCondEdgeSoaOfPool raw; Links = Array.zeroCreate COND_OB_INIT; LinkPrem1 = Array.create COND_OB_INIT (-1); LinkPrem2 = Array.create COND_OB_INIT (-1); FnChecked = Array.zeroCreate COND_FN_INIT; EdgePrems = condEdgePremCreate 64; CallSnaps = condCallSnapCreate 32 128 }
       CondEdgeCache = condEdgeCacheCreate COND_EDGE_CACHE_INIT
       FrameTbl = frameTbl
       OwnerTbl = ownerTbl
@@ -2503,6 +2636,21 @@ let feAddDef (fEnv: FEnvStore) (fMeta: int array) (h: int) (exprN: int) (ast: As
             else
                 feRecordSat fEnv (int SatMaskBit.Aux)
 
+/// Record a mutable boolean variable's latest conjunction/predicate RHS (`Pure = 0`: dropped on any var drop or bulk havoc)
+/// so an immediate `if ok then` can assume its transparent immutable conjuncts (`n >= 0 && n < ast.Kind.Length`).
+let feAddBoolConjDef (fEnv: FEnvStore) (fMeta: int array) (h: int) (exprN: int) (ast: AstSoA) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    let fDef = fEnv.Def
+    if h <> 0 && exprN >= 0 && exprN < ast.Kind.Length && ast.Ty.[exprN].Idx = (int PrimType.Bool) then
+        let dc = fMeta.[fmSlot FMetaSlot.DefCnt]
+        if dc >= 0 && feTblEnsure fEnv.DefTbl (dc + 1) then
+            fDef.KeyH.[dc] <- h
+            fDef.AstN.[dc] <- exprN
+            fDef.Pure.[dc] <- 0
+            fMeta.[fmSlot FMetaSlot.DefCnt] <- dc + 1
+        else
+            feRecordSat fEnv (int SatMaskBit.Aux)
+
 /// Returns `true` iff expression `nid` may reference local/param variable hash `varH` (fail-closed for selective `Def` invalidation on shadowing).
 let rec feExprUsesVarHash (nid: int) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length)
@@ -3387,6 +3535,26 @@ let feRetireMutableClauses (heap: bool) (fEnv: FEnvStore) : unit =
         read <- read + 1
     fEnv.Raw.[feSlot FeRegion.OrCnt] <- kept
 
+/// Evict any active `StableClause = 2` (or `0`) clause referencing `varH` when a new lexical `let` binding shadows `varH`,
+/// preserving unrelated immutable scalar/length clauses (`flag = 0 || n < st.Kind.Length`).
+let feRetireClausesUsing (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    if varH <> 0 then
+        let count = ccClampCnt fEnv.Raw.[feSlot FeRegion.OrCnt] (feTblCap fEnv.OrTbl)
+        if count > 0 then
+            let mutable read = 0
+            let mutable kept = 0
+            while read < count do
+                invariant (0 <= kept && kept <= read && read <= count)
+                decreases (count - read)
+                let stC = fEnv.StableClause.[read]
+                let keep = stC = 1 || (stC = 2 && not (feExprUsesVarHash fEnv.Or.[read] varH src tok ast ex 0))
+                if keep then
+                    if read <> kept then feMoveClause fEnv kept read
+                    kept <- kept + 1
+                read <- read + 1
+            fEnv.Raw.[feSlot FeRegion.OrCnt] <- kept
+
 let feDropIndexedEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     feRetireMutableClauses true fEnv
@@ -3571,6 +3739,7 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
         let mutable ii = 0
         while ii < ixCnt do
             if fIdx.Active.[ii] <> 0 && (idxOvf || fIdx.ArrH.[ii] = h || (fIdx.IdxKind.[ii] = 2 && fIdx.IdxVal.[ii] = h) ||
+                (fIdx.IdxKind.[ii] = (int IdxKeyKind.Unknown) && fIdx.IdxOff.[ii] <> -1) ||
                 pkAddressDepends fEnv.Values.[0] fIdx.ElemKeyH.[ii] h true fEnv.Values.[0].Rows.Length) then
                 let ek = fIdx.ElemKeyH.[ii]
                 feDropKeyRelations fEnv relEnv fMeta ek
@@ -3774,12 +3943,22 @@ let feClearVProvKey (relEnv: RelEnvStore) (kh: int) : unit =
                 rDisj.H2.[di] <- 0
             di <- di + 1
 
+/// Check whether variable hash `h` is in the active mutable local set using pure-SSA AVX2 `Simd.findEq4`.
+let feIsMutHash (fEnv: FEnvStore) (fMeta: int array) (h: int) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    if h = 0 then false
+    else
+        let mCnt = fMeta.[fmSlot FMetaSlot.MutCnt]
+        mCnt > 0 && Simd.findEq4 fEnv.Mut 0 mCnt h >= 0
+
 /// Soundly drop `h` AND any derived `h.Length` array-length facts / fresh-array status whenever `h` is mutated, shadowed, or havocked!
+/// When `keepScalarClauses` is `true` (e.g. mutating a tracked `let mutable` local or a mutable record field that cannot appear
+/// in any `StableClause = 2` immutable-scalar clause), immutable scalar/length disjunctions survive intact.
 /// @spec-rule: rule.mutable-storage.reads-same-value@0040
-let feDropVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int) : unit =
+let feDropVarWithClauses (keepScalarClauses: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if h <> 0 then
-        feRetireMutableClauses false fEnv
+        feRetireMutableClauses keepScalarClauses fEnv
         feDropVarCore fEnv relEnv fMeta h
         feClearFreshArr fEnv h
         feClearVProvKey relEnv h
@@ -3820,6 +3999,15 @@ let feDropVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int
                 fi <- fi + 1
             if anyTarget then feDropAllEntries fEnv relEnv fMeta
 
+let feDropVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let isTrackedMut = (fEnv.Raw.[feSlot FeRegion.Ovf] &&& int FeOvfBit.Mut) = 0 && feIsMutHash fEnv fMeta h
+    feDropVarWithClauses isTrackedMut fEnv relEnv fMeta h
+
+let feDropFieldVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    feDropVarWithClauses true fEnv relEnv fMeta h
+
 /// Bit 0 survives all writes. Bit 1 survives heap invalidation only.
 /// The latter is for original scalar comparisons. A user call, a read through
 /// storage, an unbound occurrence or a substituted expression cannot use it.
@@ -3838,39 +4026,45 @@ let ccStableField (nid: int) (ast: AstSoA) (sym: SymStore) : bool =
                 let slot = sym.Core.Rec.FldStart.[ri] + field
                 slot >= 0 && slot < sym.Core.RecFld.Flags.Length && not (isRecFldMutable sym slot)
 
-let rec feScalarClause (ast: AstSoA) (ex: int array) (sym: SymStore) (n: int) : bool =
-    if n < 0 || n >= ast.Kind.Length || ast.Owner.[n] < 0 || ast.Control.[n] < 0 then false
+let rec feScalarClause (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (fMeta: int array) (n: int) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    if n < 0 || n >= ast.Kind.Length || ast.Owner.[n] < 0 || ast.Control.[n] < 0 ||
+       (fEnv.Raw.[feSlot FeRegion.Ovf] &&& int FeOvfBit.Mut) <> 0 then false
     else
         let k = ast.Kind.[n]
         if k = NodeKind.Int || k = NodeKind.Bool then true
         elif k = NodeKind.Field then
             ast.F4.[n].Idx = int FieldKind.EnumMember ||
             (ast.StorageEffects.[n] = 0 && ccStableField n ast sym &&
-             ast.F1.[n].Idx >= 0 && ast.F1.[n].Idx < n && feScalarClause ast ex sym ast.F1.[n].Idx)
+             ast.F1.[n].Idx >= 0 && ast.F1.[n].Idx < n && feScalarClause src tok ast ex sym fEnv fMeta ast.F1.[n].Idx)
         elif k = NodeKind.ArrLength then
             let recv = ast.F1.[n].Idx
-            ast.StorageEffects.[n] = 0 && recv >= 0 && recv < n && feScalarClause ast ex sym recv
+            ast.StorageEffects.[n] = 0 && recv >= 0 && recv < n && feScalarClause src tok ast ex sym fEnv fMeta recv
         elif k = NodeKind.Var then
             let d = ast.Definition.[n].Idx - 1
+            let vt = ast.F1.[n].Idx
+            let vh = if vt >= 0 then pkTokenKey src tok vt else 0
             ast.F4.[n].Idx = int VarKind.ConstLit ||
             (ast.F4.[n].Idx = int VarKind.Local && d >= 0 && d < ast.Kind.Length && ast.StorageEffects.[n] = 0 &&
-             (ast.Kind.[d] = NodeKind.Param || (ast.Kind.[d] = NodeKind.Let && ast.F2.[d].Idx = 0)))
+             vh <> 0 && not (feIsMutHash fEnv fMeta vh) &&
+             ((ast.Kind.[d] = NodeKind.Param && not (isByRefTy ast.Ty.[d].Idx || isOutRefTy ast.Ty.[d].Idx)) ||
+              (ast.Kind.[d] = NodeKind.Let && ast.F2.[d].Idx = 0)))
         elif k = NodeKind.Call &&
              (ast.F4.[n].Idx = int CallKind.CastInt || ast.F4.[n].Idx = int CallKind.ArrLen || ast.F4.[n].Idx = int CallKind.ViewLength) &&
              ast.F3.[n].Idx = 1 then
             let slot = ast.F2.[n].Idx
             let operand = if slot >= 0 && slot < ex.Length then ex.[slot] else -1
-            operand >= 0 && operand < n && feScalarClause ast ex sym operand
+            operand >= 0 && operand < n && feScalarClause src tok ast ex sym fEnv fMeta operand
         elif k = NodeKind.EnumCast then
             let operand = ast.F3.[n].Idx
-            operand >= 0 && operand < n && feScalarClause ast ex sym operand
+            operand >= 0 && operand < n && feScalarClause src tok ast ex sym fEnv fMeta operand
         elif k = NodeKind.Unary && (ast.F1.[n].Idx = int TokenKind.Not || ast.F1.[n].Idx = int TokenKind.Minus) then
             let operand = ast.F2.[n].Idx
-            operand >= 0 && operand < n && feScalarClause ast ex sym operand
+            operand >= 0 && operand < n && feScalarClause src tok ast ex sym fEnv fMeta operand
         elif k = NodeKind.Binop then
             let a = ast.F2.[n].Idx
             let b = ast.F3.[n].Idx
-            a >= 0 && a < n && b >= 0 && b < n && feScalarClause ast ex sym a && (a = b || feScalarClause ast ex sym b)
+            a >= 0 && a < n && b >= 0 && b < n && feScalarClause src tok ast ex sym fEnv fMeta a && (a = b || feScalarClause src tok ast ex sym fEnv fMeta b)
         else false
 
 /// An active disjunction or deferred implication carries its own input versions.
@@ -3930,14 +4124,6 @@ let feAddMut (fEnv: FEnvStore) (fMeta: int array) (h: int) (captured: bool) : un
             else
                 fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] ||| (int FeOvfBit.Mut)
                 feRecordSat fEnv (int SatMaskBit.Aux)
-
-/// Check whether variable hash `h` is in the active mutable local set using pure-SSA AVX2 `Simd.findEq4`.
-let feIsMutHash (fEnv: FEnvStore) (fMeta: int array) (h: int) : bool =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    if h = 0 then false
-    else
-        let mCnt = fMeta.[fmSlot FMetaSlot.MutCnt]
-        mCnt > 0 && Simd.findEq4 fEnv.Mut 0 mCnt h >= 0
 
 /// Bind the pre-state to a particular lexical loop. Negative slots are
 /// disjoint from the character codes of named frozen projections.
@@ -4112,7 +4298,7 @@ let feDropAllFlds (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : u
                 invariant (0 <= i && i <= lim)
                 decreases (lim - i)
                 check (fieldTrackIdxValid ft i) then
-                    feDropVar fEnv relEnv fMeta ft.Keys.[i]
+                    feDropFieldVar fEnv relEnv fMeta ft.Keys.[i]
                 else ()
                 i <- i + 1
         ccResetEg fEnv relEnv
@@ -4514,12 +4700,12 @@ let ccHavocFieldNameHash (nameH: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (f
                 let mutable m = Simd.matchEq4 ft.Names i nameH
                 while m <> 0 do
                     let lane = Bits.ctz m
-                    feDropVar fEnv relEnv fMeta ft.Keys.[i + lane]
+                    feDropFieldVar fEnv relEnv fMeta ft.Keys.[i + lane]
                     m <- m &&& (m - 1)
                 i <- i + 4
             while i < fldCnt do
                 if ft.Names.[i] = nameH then
-                    feDropVar fEnv relEnv fMeta ft.Keys.[i]
+                    feDropFieldVar fEnv relEnv fMeta ft.Keys.[i]
                 i <- i + 1
             // Opt 2a: Alias-complete E-graph field invalidation via SSA field-name generation bump!
             // Invalidates ALL `_.nameH` expressions (including aliased records `r1.n` when `r2.n <- ...` executes)
@@ -5069,7 +5255,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 let bh = ccKeyHash ast.F1.[o].Idx src tok ast fMeta fMeta 0 0
                 let ft = ast.F2.[o].Idx
                 if bh <> 0 && ft >= 0 then
-                    feDropVar fEnv relEnv fMeta (pkFieldKey ast.Values bh src (tokStart tok ft) (tokLen tok ft))
+                    feDropFieldVar fEnv relEnv fMeta (pkFieldKey ast.Values bh src (tokStart tok ft) (tokLen tok ft))
                 ccHavocAssigned ast.F1.[o].Idx src tok ast ex sym fEnv relEnv fMeta ccPool (depth + 1)
                 ccHavocFieldName ft src tok fEnv relEnv fMeta
                 ccHavocAssigned ast.F3.[o].Idx src tok ast ex sym fEnv relEnv fMeta ccPool (depth + 1)

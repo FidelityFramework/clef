@@ -1840,6 +1840,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
             ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCurFn)] <- fi
             ccCheckExpr bodyN (dn + 1) (cCnts.[ccntSlot ClauseCntSlot.Ens] > 0) ensList cCnts.[ccntSlot ClauseCntSlot.Ens] src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts 0
             ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCurFn)] <- -1
+            if fi >= 0 && fi < ccPool.Conditions.[0].FnChecked.Length then ccPool.Conditions.[0].FnChecked.[fi] <- true
             // Verify bare boolean / `NK_FORALL` named `prove name = P` theorem declarations (closes silent skip when `cCnts.[1] = 0`)!
             if (int ast.Kind.[dn]) = (int NodeKind.DeclProve) && cCnts.[ccntSlot ClauseCntSlot.Ens] = 0 && bodyN >= 0 && ((int ast.Kind.[bodyN]) = (int NodeKind.Forall) || ast.Ty.[bodyN].Idx = (int PrimType.Bool)) then
                 ccCheckDefinedness bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0

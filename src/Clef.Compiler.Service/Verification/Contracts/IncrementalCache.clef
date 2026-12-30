@@ -2595,10 +2595,13 @@ let checkContractsIncrementalSharded
                                             phgJoinIndexRange phgObs (obLo + oi) ((packedOb >>> 5) &&& 3) obsWordsHit.[cell + 1]
                                         if (packedOb &&& 16) <> 0 && obLo + oi < ccPool.Conditions.[0].Links.Length && fi < ccPool.Conditions.[0].Meta.PremCnt.Length then
                                             ccPool.Conditions.[0].Links.[obLo + oi] <- fi + 1
+                                            if obLo + oi < ccPool.Conditions.[0].LinkPrem1.Length then ccPool.Conditions.[0].LinkPrem1.[obLo + oi] <- -2
+                                            if obLo + oi < ccPool.Conditions.[0].LinkPrem2.Length then ccPool.Conditions.[0].LinkPrem2.[obLo + oi] <- -1
                                     oi <- oi + 1
                                 if fi < ccPool.Conditions.[0].Meta.PremCnt.Length then
                                     cMeta.PremCnt.[fi] <- fcmHit.CondCache.[cBaseHit]
                                     cMeta.CovLeafCnt.[fi] <- fcmHit.CondCache.[cBaseHit + 1]
+                                    if fi < ccPool.Conditions.[0].FnChecked.Length then ccPool.Conditions.[0].FnChecked.[fi] <- true
                                     let cPrem = if cMeta.PremCnt.[fi] > 0 then ccCondReserve ccPool.Conditions.[0] fi 0 else ccPool.Conditions.[0].Rows.[fi]
                                     let mutable pki = 0
                                     while pki < cMeta.PremCnt.[fi] && pki < COND_PREM_PER_FN && hitSlot < 10000000 do
@@ -2733,6 +2736,7 @@ let checkContractsIncrementalSharded
                     ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCurFn)] <- fi
                     ccCheckExpr bodyN (dn + 1) (cCnts.[ccntSlot ClauseCntSlot.Ens] > 0) ensList cCnts.[ccntSlot ClauseCntSlot.Ens] src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts 0
                     ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCurFn)] <- -1
+                    if fi >= 0 && fi < ccPool.Conditions.[0].FnChecked.Length then ccPool.Conditions.[0].FnChecked.[fi] <- true
                     if (flags &&& (int FnFlag.CsLaw)) <> 0 && (st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]) > errBeforeFn then
                         ccReportDiagAt "CCS8510 [CarriedLawFailed]: carried closed-set prove law failed postcondition discharge for a member type" tok ast dn (int DiagKind.CsLawFailed) sym st
                     if (int ast.Kind.[dn]) = (int NodeKind.DeclProve) && cCnts.[ccntSlot ClauseCntSlot.Ens] = 0 && bodyN >= 0 && ((int ast.Kind.[bodyN]) = (int NodeKind.Forall) || ast.Ty.[bodyN].Idx = (int PrimType.Bool)) then
