@@ -149,6 +149,41 @@ let tcTyDeeplyImmutable (root: int) (sym: SymStore) : bool =
         i <- i + 1
     ok
 
+/// Verify that structural comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`, `compare`) on `root` is completely
+/// heap-state independent: rejects any transitive mutable field, array/view buffer, foreign handle, or function value
+/// across records, unions, tuples, options, results, and lists.
+let tcTyHeapEqSafe (root: int) (sym: SymStore) : bool =
+    let work = symTypeVisitCreate 32
+    symTypeVisitAdd work root
+    let mutable ok = root >= 0
+    let mutable i = 0
+    while i < work.Len && i < work.Queue.Length && ok do
+        let ty = work.Queue.[i]
+        if isContiguousTy ty then ok <- false
+        else
+            match classifyType ty with
+            | TypeKind.Prim ->
+                let pt = toPrimType ty
+                ok <- pt <> PrimType.JsValue && pt <> PrimType.OctetView && pt <> PrimType.Arena
+            | TypeKind.Array | TypeKind.View | TypeKind.RoView | TypeKind.WoView | TypeKind.JsRef | TypeKind.CHandle | TypeKind.FnPtr | TypeKind.Fn -> ok <- false
+            | TypeKind.Record ->
+                let recs = sym.Core.Rec
+                let row = ty - (int TypeRange.RecBase)
+                if row < 0 || row >= recs.NameOff.Length then ok <- false
+                elif recs.OwnerMod.[row] < 2 then
+                    let mutable f = 0
+                    while f < recs.FldCnt.[row] && ok do
+                        let field = recs.FldStart.[row] + f
+                        ok <- field >= 0 && field < sym.Core.RecFld.Ty.Length && not (isRecFldMutable sym field)
+                        f <- f + 1
+            | TypeKind.Union ->
+                let row = ty - (int TypeRange.DuBase)
+                ok <- row >= 0 && row < sym.Core.Du.NameOff.Length
+            | _ -> ()
+        if ok then tcVisitTypeParts ty sym work
+        i <- i + 1
+    ok
+
 /// Verify that a type-invariant predicate expression is completely heap-state independent
 /// (RFC 0006 §3.2 #1): no element/heap reads on `array`/`View`/`ReadOnlyView`/`JsValue`/`JsRef`,
 /// no mutable field/global reads, no closure/function-field invocations, transitively through callees.
@@ -256,12 +291,8 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                     bOp = (int TokenKind.Gt) || bOp = (int TokenKind.Ge)
                 let cmpMutBad =
                     cmpOp &&
-                    ((lN >= 0 && lN < ast.Ty.Length &&
-                      (classifyType ast.Ty.[lN].Idx = TypeKind.Record || classifyType ast.Ty.[lN].Idx = TypeKind.Union || classifyType ast.Ty.[lN].Idx = TypeKind.Tuple) &&
-                      not (tcTyDeeplyImmutable ast.Ty.[lN].Idx sym)) ||
-                     (rN >= 0 && rN < ast.Ty.Length &&
-                      (classifyType ast.Ty.[rN].Idx = TypeKind.Record || classifyType ast.Ty.[rN].Idx = TypeKind.Union || classifyType ast.Ty.[rN].Idx = TypeKind.Tuple) &&
-                      not (tcTyDeeplyImmutable ast.Ty.[rN].Idx sym)))
+                    ((lN >= 0 && lN < ast.Ty.Length && not (tcTyHeapEqSafe ast.Ty.[lN].Idx sym)) ||
+                     (rN >= 0 && rN < ast.Ty.Length && not (tcTyHeapEqSafe ast.Ty.[rN].Idx sym)))
                 if cmpMutBad then false
                 else
                     depend lN &&
@@ -346,7 +377,9 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                     | CallKind.ArrInit | CallKind.ArrMap | CallKind.ArrFilter | CallKind.ArrExists -> true
                     | CallKind.ArrZero | CallKind.ArrCreate | CallKind.ArrBlit | CallKind.ArrCopy | CallKind.ArrSlice | CallKind.ArrTake | CallKind.ArrSkip -> true
                     | CallKind.ViewOfArray | CallKind.ViewAsRo | CallKind.ViewSlice | CallKind.ViewToArray | CallKind.ViewItemRef -> true
-                    | CallKind.StrFrombytes | CallKind.NativeZeroed -> true
+                    | CallKind.StrFrombytes | CallKind.StrTryFromBytes | CallKind.StrOfChars | CallKind.NativeZeroed | CallKind.RefNew -> true
+                    | CallKind.ProofEquals | CallKind.ProofEqualsPointwise -> true
+                    | CallKind.ArenaArray | CallKind.ArenaCreate | CallKind.ArenaFromArray | CallKind.ArenaAlloc | CallKind.ArenaAllocFill | CallKind.ArenaAllocInit | CallKind.ArenaRemaining | CallKind.ArenaReset | CallKind.ArenaAllocAligned | CallKind.ArenaTryAlloc | CallKind.ArenaTryAllocFill | CallKind.ArenaTryAllocInit | CallKind.ArenaTryAllocAligned | CallKind.ArenaCreateWithFloor | CallKind.ArenaFloor -> true
                     | CallKind.SimdMatchEq4 | CallKind.SimdAnyNz4 | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdFindEq4 | CallKind.SimdMatchEq16 | CallKind.SimdMatchEq32 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 -> true
                     | CallKind.FnIndirect | CallKind.JsNarrowInt | CallKind.JsNarrowString | CallKind.JsNarrowBool | CallKind.JsNowMs -> true
                     | CallKind.PromiseAwait | CallKind.PromiseAwaitResult | CallKind.PromiseResolve | CallKind.CeAsyncAll -> true
@@ -360,7 +393,9 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                     while ai < argCnt && ok do
                         invariant (0 <= ai && ai <= argCnt)
                         decreases (argCnt - ai)
-                        if not (depend ex.[argStart + ai]) then ok <- false
+                        let aN = ex.[argStart + ai]
+                        if ck = CallKind.Compare && aN >= 0 && aN < ast.Ty.Length && not (tcTyHeapEqSafe ast.Ty.[aN].Idx sym) then ok <- false
+                        elif not (depend aN) then ok <- false
                         ai <- ai + 1
                     if ok && (ck = CallKind.User || ck = CallKind.FnLambda) then
                         let cfi = ast.F5.[o]

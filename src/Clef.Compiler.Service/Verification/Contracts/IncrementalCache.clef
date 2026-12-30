@@ -2491,10 +2491,11 @@ let checkContractsIncrementalSharded
                                 if ceOff >= 0 && ceOff + 2 < ceWords.Length then
                                     let ck = ceWords.[ceOff]
                                     let relSite = ceWords.[ceOff + 1]
+                                    let stE = ceWords.[ceOff + 2]
                                     let site = spanLo + relSite
                                     let target = ccIncCallTarget ast site reqStart
                                     let curFnFindLim = if curFnLim <= curFnKeys.Length then curFnLim else curFnKeys.Length
-                                    if ck = 0 || relSite < 0 || site > spanHi || target < 0 || ccBoundOwner ast site <> fi || ccIncKeyHashFind curFnKeyHash curFnKeys curFnFindLim ck <> target then
+                                    if ck = 0 || relSite < 0 || site > spanHi || target < 0 || target = fi || stE = -3 || ccBoundOwner ast site <> fi || ccIncKeyHashFind curFnKeyHash curFnKeys curFnFindLim ck <> target then
                                         edgesValid <- false
                                 else
                                     edgesValid <- false
@@ -2875,7 +2876,8 @@ let checkContractsIncrementalSharded
                                         if srcE >= 0 && srcE < ccPool.Conditions.[0].Edges.CallerFi.Length then
                                             let calleeFiE = cEdgeSrc.CalleeFi.[srcE]
                                             let calleeKeyE = if calleeFiE >= 0 && calleeFiE < curFnLim then curFnKeys.[calleeFiE] else 0
-                                            if calleeKeyE = 0 || cEdgeSrc.CallerFi.[srcE] <> fi then
+                                            let edgeStE = cEdgeSrc.Status.[srcE]
+                                            if calleeKeyE = 0 || cEdgeSrc.CallerFi.[srcE] <> fi || calleeFiE = fi || edgeStE = -3 then
                                                 allKeysOk <- false
                                             else
                                                 let ceOff = (edgeStart + eiC) * COND_EDGE_CACHE_STRIDE
@@ -2883,7 +2885,7 @@ let checkContractsIncrementalSharded
                                                 if ceOff >= 0 && ceOff + 2 < ceWordsW.Length then
                                                     ceWordsW.[ceOff] <- calleeKeyE
                                                     ceWordsW.[ceOff + 1] <- if relSiteE >= 0 then relSiteE else -1
-                                                    ceWordsW.[ceOff + 2] <- cEdgeSrc.Status.[srcE]
+                                                    ceWordsW.[ceOff + 2] <- edgeStE
                                                 else
                                                     allKeysOk <- false
                                         else

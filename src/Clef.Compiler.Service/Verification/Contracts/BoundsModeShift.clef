@@ -166,7 +166,7 @@ let ccCondFindParamIdx (fi: int) (varH: int) (src: int array) (tok: TokenSoA) (a
         let mutable pi = 0
         while pi < pCnt && found < 0 do
             let pn = ex.[pStart + pi]
-            if pn >= 0 && pn < ast.Kind.Length then
+            if pn >= 0 && pn < ast.Kind.Length && not (isByRefTy ast.Ty.[pn].Idx || isOutRefTy ast.Ty.[pn].Idx) then
                 let pnt = ast.F1.[pn].Idx
                 if pnt >= 0 && pkTokenKey src tok pnt = varH then
                     found <- pi
@@ -1137,9 +1137,9 @@ let ccCondRecordEdgeIdx (ccPool: CcPoolStore) (callerFi: int) (calleeFi: int) (c
             cEdge.CallerFi.[ec] <- callerFi
             cEdge.CalleeFi.[ec] <- calleeFi
             cEdge.CallSiteNid.[ec] <- callSiteNid
-            // A recursive edge depends on the final summary of its own
-            // component. This applies to restored and worker edges as well.
-            cEdge.Status.[ec] <- if callerFi = calleeFi && status = 0 then -1 else status
+            // A recursive edge depends on the final summary of its own component (`-3` = deferred CallSnap;
+            // never overloaded with `-1` so snap-less cache/shard replay cannot treat it as a proved re-lift).
+            cEdge.Status.[ec] <- if callerFi = calleeFi && (status = 0 || status = -1) then -3 else status
             ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)] <- ec + 1
             ec
         else
@@ -1337,10 +1337,10 @@ let ccCondCheckCalleeAtCall (callerFi: int) (calleeFi: int) (callSiteNid: int) (
     let calleeChecked = calleeFi >= 0 && calleeFi < cond.FnChecked.Length && cond.FnChecked.[calleeFi]
     let calleeInMutual = calleeFi >= 0 && calleeFi < sym.Core.Fn.MutualGrp.Length && sym.Core.Fn.MutualGrp.[calleeFi] > 0
     if callerFi = calleeFi && callerFi >= 0 then
-        let eIdx = ccCondRecordEdgeIdx ccPool callerFi calleeFi callSiteNid (-1)
+        let eIdx = ccCondRecordEdgeIdx ccPool callerFi calleeFi callSiteNid (-3)
         ccCondCaptureCallSnap eIdx callerFi aStart aCnt src tok ast ex sym st fEnv relEnv fMeta ccPool
     elif calleeFi >= 0 && calleeFi < cMeta.PremCnt.Length && (not calleeChecked || calleeInMutual) then
-        let eIdx = ccCondRecordEdgeIdx ccPool callerFi calleeFi callSiteNid (-1)
+        let eIdx = ccCondRecordEdgeIdx ccPool callerFi calleeFi callSiteNid (-3)
         ccCondCaptureCallSnap eIdx callerFi aStart aCnt src tok ast ex sym st fEnv relEnv fMeta ccPool
     elif calleeFi >= 0 && calleeFi < cMeta.PremCnt.Length then
         let pCntC = cMeta.PremCnt.[calleeFi]
@@ -1731,7 +1731,7 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                     cMeta.FirstFailPrem.[fi] <- if status > 0 then status - 1 else -1
                 if status = 0 then
                     cMeta.DischargedCallCnt.[fi] <- cMeta.DischargedCallCnt.[fi] + 1
-                elif status = -1 && caller >= 0 && caller < fLim then
+                elif (status = -1 || status = -3) && caller >= 0 && caller < fLim then
                     next.[ei] <- heads.[caller]
                     heads.[caller] <- ei
         ei <- ei + 1
@@ -1940,7 +1940,7 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                                 coveredCnt.[u] <- coveredCnt.[u] + 1
                                 hasBase.[u] <- true
                             pi <- pi + 1
-                    elif status = -1 && caller >= 0 && caller < fLim && cMeta.PremCnt.[caller] > 0 then
+                    elif status = -1 && caller >= 0 && caller < fLim && caller <> callee && cMeta.PremCnt.[caller] > 0 then
                         let pcCaller = cMeta.PremCnt.[caller]
                         let bCaller = premBase.[caller]
                         let mutable pi = 0
