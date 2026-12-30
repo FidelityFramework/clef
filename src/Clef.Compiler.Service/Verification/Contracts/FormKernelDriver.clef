@@ -1,12 +1,12 @@
 module Clef.Compiler.Service.Verification.Contracts.FormKernelDriver
 
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgCsrGraph
-open Fidelity.PHG.PhgForm
-open Fidelity.PHG.PhgCertEmitted
-open Fidelity.PHG.PhgFswStores
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgCsrGraph
+open PHG.PhgForm
+open PHG.PhgCertEmitted
+open PHG.PhgFswStores
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 
 // =========================================================================

@@ -9,12 +9,12 @@ open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgByteHelpers
-open Fidelity.PHG.PhgPhysicalStores
-open Fidelity.PHG.PhgCsrGraph
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
+open PHG.PhgCsrGraph
 open Clef.Compiler.Service.Baker.ReactorIncrementalElaborator
 open Clef.Compiler.Service.Baker.DContAndActorElaborator
 open Clef.Compiler.Service.Baker.TurnFuelInstrumentation
@@ -23,7 +23,7 @@ open Clef.Compiler.Service.Baker.NamedTensorElaborator
 
 // =========================================================================
 // Zone A AST -> Immutable SoA PHG Revision Builder (Clef.Compiler.Service)
-// Cleanly separated from `Fidelity.PHG` (`PHG001`-`PHG003` boundary).
+// Cleanly separated from `PHG` (`PHG001`-`PHG003` boundary).
 // =========================================================================
 
 let phgIsPayloadDuTy (sym: SymStore) (ty: int) : bool =

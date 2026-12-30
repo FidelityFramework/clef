@@ -2,14 +2,14 @@ module Clef.Compiler.Service.Verification.Contracts.EnvAndState
 
 open Clef.Arena.SyntaxKinds
 open Clef.Arena.VmSoaArena
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgByteHelpers
-open Fidelity.PHG.PhgPhysicalStores
-open Fidelity.PHG.PhgCsrGraph
-open Fidelity.PHG.PhgCertEmitted
-open Fidelity.PHG.PhgFswStores
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
+open PHG.PhgCsrGraph
+open PHG.PhgCertEmitted
+open PHG.PhgFswStores
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution

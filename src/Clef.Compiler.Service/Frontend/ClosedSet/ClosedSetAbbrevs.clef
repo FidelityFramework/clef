@@ -1,11 +1,11 @@
 module Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetAbbrevs
 
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgByteHelpers
-open Fidelity.PHG.PhgPhysicalStores
-open Fidelity.PHG.PhgCsrGraph
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
+open PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
 open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
 

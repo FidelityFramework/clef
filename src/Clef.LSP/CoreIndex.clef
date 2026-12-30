@@ -4,11 +4,11 @@ open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgByteHelpers
-open Fidelity.PHG.PhgPhysicalStores
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
 open Clef.Compiler.Service.Diagnostics.SourceDocs
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader

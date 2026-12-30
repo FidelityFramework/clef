@@ -1,7 +1,7 @@
 module Clef.Arena.ClefParser
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgByteHelpers
+open PHG.PhgTypes
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
 open Clef.Arena.SyntaxKinds
 open Clef.Arena.Utf8Lexer
 

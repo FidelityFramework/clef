@@ -1,11 +1,11 @@
 module Clef.Arena.SyntaxKinds
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
 
 // =========================================================================
 // 3. Pure Octet Text Buffers, Path & Arena Helpers (Zone A)
-//    Settled PHG SoA constants & emitters live in `Fidelity.PHG`.
+//    Settled PHG SoA constants & emitters live in `PHG`.
 // =========================================================================
 
 let bufEmitOctet (buf: int array) (pos: int array) (b: int) : unit =

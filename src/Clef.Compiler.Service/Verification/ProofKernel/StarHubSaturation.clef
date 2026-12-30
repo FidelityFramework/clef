@@ -5,8 +5,8 @@
 
 module internal Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCertEmitted
+open PHG.PhgTypes
+open PHG.PhgCertEmitted
 
 /// SoA worklist for 3-Bridge Star-Hub cross-family propagation events (`BEV_*`).
 /// Bridge 1 (`Linear` checked 64-bit `Clef64` hub) routes `Linear <-> {E-Graph, CDCL, Bits, Seq, Axes, LinearUse}`.
