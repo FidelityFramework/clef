@@ -234,7 +234,7 @@ let callerOk (a: int) : int =
     }
 
     # ------------------------------------------------------------------------
-    # PA_04: Fidelity.Data.Toml Manifest Parse Error (CCS8601) & Cycle (CCS8600)
+    # PA_04: Data.Toml Manifest Parse Error (CCS8601) & Cycle (CCS8600)
     # ------------------------------------------------------------------------
     $pa4 = Join-Path $tmpRoot 'pa04'
     New-Item -ItemType Directory -Path $pa4 -Force | Out-Null
@@ -245,7 +245,7 @@ version = "0.1.0"
 "@ | Set-Content (Join-Path $pa4 'Broken.fidproj')
     $out4a = (& $ClefExe compile (Join-Path $pa4 'Broken.fidproj') --no-cache --check-only 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0 -and $out4a -match 'CCS8601') {
-        Pass 'PA_04a' 'Malformed .fidproj rejected by Fidelity.Data.Toml with CCS8601'
+        Pass 'PA_04a' 'Malformed .fidproj rejected by Data.Toml with CCS8601'
     } else {
         Fail 'PA_04a' "Expected CCS8601, rc=$LASTEXITCODE out=$out4a"
     }

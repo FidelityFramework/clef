@@ -9,7 +9,7 @@ open PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Diagnostics.Dossier
-open Fidelity.Data.SpanScanner
+open Data.SpanScanner
 
 // =========================================================================
 // Tier 2 -> Tier 4 Zero-Axiom Rocq 9.3.0 Mode-Interface Exporter (#264)

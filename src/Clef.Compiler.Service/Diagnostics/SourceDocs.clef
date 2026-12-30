@@ -17,8 +17,8 @@ open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Diagnostics.Diagnostics
 open Clef.Compiler.Service.Diagnostics.Dossier
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Json
+open Data.SpanScanner
+open Data.Json
 
 // =========================================================================
 // Source Documentation, Unified `//` Comments & Proof Projection
