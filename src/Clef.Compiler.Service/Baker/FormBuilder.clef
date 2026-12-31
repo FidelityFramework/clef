@@ -8,6 +8,7 @@ open PHG.PhgPhysicalStores
 open PHG.PhgScopeDelta
 open PHG.PhgForm
 open Clef.Arena.SyntaxKinds
+open Clef.Compiler.Service.Frontend.TypeChecker.GeometricFrameAlgebra
 open Clef.Arena.Directives
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 
@@ -2630,28 +2631,32 @@ let formUnitForByteOff (byteOff: int) (corePreludeLimit: int) (fileSpans: FileSp
             fi <- fi + 1
         uIdx
 
-let rec formIndexRecDecls (ast: AstSoA) (ex: int array) (dStart: int) (dCnt: int) (recDeclAst: int array) (depth: int) : unit =
-    require (dCnt >= 0 && depth >= 0)
-    decreases depth
-    if depth <= 0 || dStart < 0 then ()
-    else
-        let mutable i = 0
-        while i < dCnt && dStart + i < ex.Length do
-            invariant (0 <= i && i <= dCnt)
-            decreases (dCnt - i)
-            let dn = ex.[dStart + i]
-            if dn >= 0 && dn < ast.Kind.Length then
-                let dk = ast.Kind.[dn]
-                if dk = NodeKind.DeclMod then
-                    let subStart = ast.F2.[dn].Idx
-                    let subCnt = ast.F3.[dn].Idx
-                    let safeSub = if subCnt <= 0 then 0 elif subStart >= 0 && subStart + subCnt <= ex.Length then subCnt else 0
-                    formIndexRecDecls ast ex subStart safeSub recDeclAst (depth - 1)
-                elif dk = NodeKind.DeclRec then
-                    let ri = ast.F4.[dn].Idx
-                    if ri >= 0 && ri < recDeclAst.Length then
-                        recDeclAst.[ri] <- dn
-            i <- i + 1
+/// Traverse module declaration lists only. A generator inside an algebra
+/// belongs to its signature and must not become an independent declaration.
+let formIndexDecls (ast: AstSoA) (ex: int array) (dStart: int) (dCnt: int) (recDeclAst: int array) (order: int array) : int =
+    let seen : bool array = Array.zeroCreate order.Length
+    let mutable cursor = -1
+    let mutable tail = 0
+    while cursor < tail && cursor < order.Length do
+        decreases (order.Length - cursor)
+        let parent = if cursor < 0 then -1 else order.[cursor]
+        if parent < 0 || (parent < ast.Kind.Length && ast.Kind.[parent] = NodeKind.DeclMod) then
+            let start = if parent < 0 then dStart else ast.F2.[parent].Idx
+            let count = if parent < 0 then dCnt else ast.F3.[parent].Idx
+            let mutable i = 0
+            while start >= 0 && i < count && count <= ex.Length - start do
+                decreases (count - i)
+                let dn = ex.[start + i]
+                if dn >= 0 && dn < ast.Kind.Length && dn < seen.Length && not seen.[dn] && tail < order.Length then
+                    seen.[dn] <- true
+                    order.[tail] <- dn
+                    tail <- tail + 1
+                    if ast.Kind.[dn] = NodeKind.DeclRec then
+                        let ri = ast.F4.[dn].Idx
+                        if ri >= 0 && ri < recDeclAst.Length then recDeclAst.[ri] <- dn
+                i <- i + 1
+        cursor <- cursor + 1
+    tail
 
 let rec formMarkCoreUsedType (sym: SymStore) (tyId: int) (coreUsedRec: bool array) (coreUsedDu: bool array) (depth: int) : unit =
     require (depth >= 0)
@@ -2727,7 +2732,30 @@ let rec formMarkCoreUsedType (sym: SymStore) (tyId: int) (coreUsedRec: bool arra
             formMarkCoreUsedType sym sym.Core.FnSig.P0.[fi] coreUsedRec coreUsedDu (depth - 1)
             formMarkCoreUsedType sym sym.Core.FnSig.RetTy.[fi] coreUsedRec coreUsedDu (depth - 1)
 
-let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int) (fileSpans: FileSpanSoA) (fileCnt: int) : unit =
+/// @spec-rule: rule.basis-frame.metric-required@0174
+let formDeclaredMetrics (ctx: FormBuildCtx) (dn: int) : int =
+    require (0 <= dn && dn < ctx.Ast.Kind.Length)
+    let start = ctx.Ast.F2.[dn].Idx
+    let count = ctx.Ast.F3.[dn].Idx
+    let mutable pos = 0
+    let mutable neg = 0
+    let mutable nulls = 0
+    let mutable valid = start >= 0 && count > 0 && count <= ctx.Ex.Length - start
+    let mutable j = 0
+    while valid && j < count do
+        decreases (count - j)
+        let basisNode = ctx.Ex.[start + j]
+        if basisNode < 0 || basisNode >= ctx.Ast.Kind.Length || ctx.Ast.Kind.[basisNode] <> NodeKind.DeclBasis then valid <- false
+        else
+            let metric = ctx.Ast.F4.[basisNode].Idx
+            if metric = GF_METRIC_POS then pos <- pos + 1
+            elif metric = GF_METRIC_NEG then neg <- neg + 1
+            elif metric = GF_METRIC_ZERO then nulls <- nulls + 1
+            else valid <- false
+        j <- j + 1
+    if valid then formAlgebraSignature pos neg nulls else 0
+
+let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (order: int array) (dCnt: int) (fileSpans: FileSpanSoA) (fileCnt: int) : unit =
     require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.St.Length >= 64 && dCnt >= 0)
     let recCnt = ctx.St.[stSlotIdx StateSlot.RecCnt]
     let recLim = if recCnt <= 0 then 0 elif recCnt <= ctx.Sym.Core.Rec.NameOff.Length && recCnt <= ctx.RecToDecl.Length then recCnt else 0
@@ -2926,10 +2954,10 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int
         ei <- ei + 1
 
     let mutable i = 0
-    while i < dCnt && dStart >= 0 && dStart + i < ctx.Ex.Length do
+    while i < dCnt && i < order.Length do
         invariant (0 <= i && i <= dCnt)
         decreases (dCnt - i)
-        let dn = ctx.Ex.[dStart + i]
+        let dn = order.[i]
         if dn >= 0 && dn < ctx.Ast.Kind.Length then
             let bOff = formDeclByteOff ctx.Ast ctx.Tok dn
             let dUnit = if bOff >= 0 then formUnitForByteOff bOff ctx.CorePreludeLimit fileSpans fileCnt else 0
@@ -2948,7 +2976,17 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int
                     let nt = ctx.Ast.F1.[dn].Idx
                     let nOff = if nt >= 0 && nt < ctx.Tok.Start.Length then tokStart ctx.Tok nt else 0
                     let nLen = if nt >= 0 && nt < ctx.Tok.Len.Length then tokLen ctx.Tok nt else 0
-                    let tpCnt = if dk = NodeKind.DeclAbbrev && ctx.Ast.F4.[dn].Idx > 0 then ctx.Ast.F4.[dn].Idx else 0
+                    let tpCnt =
+                        if dk = NodeKind.DeclAlgebra then formDeclaredMetrics ctx dn
+                        elif dk = NodeKind.DeclAbbrev && ctx.Ast.F4.[dn].Idx > 0 then ctx.Ast.F4.[dn].Idx
+                        elif dk = NodeKind.DeclBasis then ctx.Ast.F4.[dn].Idx
+                        elif dk = NodeKind.DeclMeasure then ctx.Ast.Aux.[dn]
+                        else 0
+                    // Named declarations have no record parts or members.
+                    // Preserve the actual RHS and dimension token spans.
+                    let namedSpan = dk = NodeKind.DeclFrame || dk = NodeKind.DeclMeasure || dk = NodeKind.DeclDimension || dk = NodeKind.DeclBasis || dk = NodeKind.DeclAxis
+                    let spanStart = if namedSpan then ctx.Ast.F2.[dn].Idx else 0
+                    let spanCount = if namedSpan then ctx.Ast.F3.[dn].Idx else 0
                     let nmOrd = ctx.Form.Counts.[FC_DECL]
                     let _ =
                         formAppendDecl ctx.Form shape nOff nLen unitId
@@ -2956,7 +2994,7 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int
                             FLAID_AS_CHOSEN FALIGN_NONE
                             FEQORD_NOT_AT_ALL FEQORD_NOT_AT_ALL (-1) (-1) (-1)
                             FSTATED_FALSE
-                            0 0 0 0 0 0 tpCnt nmOrd
+                            spanStart spanCount 0 0 0 0 tpCnt nmOrd
                     ()
         i <- i + 1
 
@@ -3553,7 +3591,8 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
     let safeDCnt = if dCnt <= 0 then 0 elif dStart >= 0 && dStart + dCnt <= ex.Length then dCnt else 0
 
     let recDeclAst : int array = Array.create (max 1 recCap) (-1)
-    formIndexRecDecls ast ex dStart safeDCnt recDeclAst 16
+    let order : int array = Array.zeroCreate (max 0 astCnt)
+    let declCount = formIndexDecls ast ex dStart safeDCnt recDeclAst order
     let isMonoDu : bool array = Array.zeroCreate (max 1 duCap)
     let monoCntSlot = symSlot SymRegion.MonoTypeCnt
     let rawMonoCnt = if monoCntSlot < sym.Raw.Length then sym.Raw.[monoCntSlot] else 0
@@ -3654,7 +3693,7 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
             ctx.CurUnit.[0] <- u
             let uid = formBeginUnit f
             if uid >= 0 && uid < f.Units.StartRow.Length && uid < f.Units.EndRow.Length && uid < f.Units.Digest3.Length then
-                formEmitUnitDecls ctx uid dStart safeDCnt fileSpans fileCnt
+                formEmitUnitDecls ctx uid order declCount fileSpans fileCnt
                 formEmitUnitDefs ctx uid dStart safeDCnt fileSpans fileCnt 16
                 formAttachUnitDeclMembers ctx uid
                 if u = totalUnits - 1 then

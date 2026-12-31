@@ -665,6 +665,18 @@ let makeEgUseColumns (t: VmSoaTable) : EgUseSoA =
         let e1 : int array = Array.zeroCreate 0
         { EgUseNode = View.ofArray e0; EgUseNext = View.ofArray e1 }
 
+// Owned by the checker, shared by its branch frames. No evaluated
+// caller facts survive a distillation request.
+type SdFnSummaryTable =
+    { mutable Decl: int array
+      mutable Body: int array
+      mutable Work: int array
+      mutable Args: int array
+      mutable Bind: int array
+      mutable Keys: int array
+      mutable Coeff: int array
+      mutable Unsafe: bool }
+
 type RelEnvStore =
     { Raw: int array
       Paths: PhgDistanceClosure
@@ -720,6 +732,7 @@ type RelEnvStore =
       CutSatPool: CutSatSplitPool
       mutable LiveCerts: LiveCertLedger
       AuditScratch: PkAuditScratch
+      Summaries: SdFnSummaryTable
       DomTrail: DomTrailSoA
       EgEpochs: int array
       mutable PotTry: int array
@@ -821,6 +834,9 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       CutSatPool = pkCutSatSplitPoolCreate ()
       LiveCerts = liveCertLedgerCreate 16 16
       AuditScratch = pkAuditScratchCreate ()
+      Summaries = { Decl = Array.zeroCreate 0; Body = Array.zeroCreate 0
+                    Work = Array.zeroCreate 0; Args = Array.zeroCreate 0; Bind = Array.zeroCreate 0
+                    Keys = Array.zeroCreate 0; Coeff = Array.zeroCreate 0; Unsafe = false }
       DomTrail = domTrailCreate ()
       EgEpochs = Array.zeroCreate 4
       PotTry = Array.zeroCreate 64

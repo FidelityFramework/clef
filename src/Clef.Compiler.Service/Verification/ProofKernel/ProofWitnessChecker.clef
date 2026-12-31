@@ -1961,7 +1961,7 @@ let pkBindBakerStaticAndFormCerts (phgHdr: int array) (phgObs: PhgObsSoA) (form:
                 let sh = dc.Shape.[di].Val
                 if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION || sh = FDECL_NAME_AXIS ||
                    sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME || sh = FDECL_NAME_ALGEBRA then
-                    let goalH = certComputeGoalHash CGOAL_DECL di di sh (dc.SourceId.[di].Idx)
+                    let goalH = certFormDeclGoal form di
                     let mutable cIdx = -1
                     if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION then
                         cIdx <- pkEmitBoundMeasureDecl ledger di di 0 CGOAL_DECL goalH 1 0 premOut
@@ -1971,8 +1971,7 @@ let pkBindBakerStaticAndFormCerts (phgHdr: int array) (phgObs: PhgObsSoA) (form:
                     elif sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME then
                         cIdx <- pkEmitBoundFrameDecl ledger di di 0 CGOAL_DECL goalH (di + 1) (di + 1) premOut
                     elif sh = FDECL_NAME_ALGEBRA then
-                        let p = let pc = dc.ParamCnt.[di].Idx in if pc >= 1 && pc <= 6 then pc else 3
-                        cIdx <- pkEmitBoundAlgebraDecl ledger di di 0 CGOAL_DECL goalH p 0 0 1 1 1 premOut
+                        cIdx <- pkEmitFormAlgebra ledger di goalH dc.ParamCnt.[di].Idx premOut
                     if cIdx >= 0 then
                         liveCertRecordDecl ledger di cIdx premOut.[0] goalH premOut.[1] premOut.[2]
                 di <- di + 1
@@ -1992,7 +1991,7 @@ let pkBindBakerStaticAndFormCerts (phgHdr: int array) (phgObs: PhgObsSoA) (form:
 ///   `[8]=uncoveredObs, [9]=uncoveredCts, [10]=uncoveredDecls, [11]=rejectedCerts, [12]=emittedDiffs,`
 ///   `[13]=settledObs, [14]=settledCts, [15]=famMask`.
 /// @spec-rule: rule.saturation.unbounded@0239, rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009
-let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
+let pkShadowVerifyProject (ast: AstSoA) (ex: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
                           (form: FormSoA) (hasForm: bool) (ledger: LiveCertLedger) (outStats: int array) : bool =
     require (phgHdr.Length >= 32 && form.Counts.Length = FC_COUNTS_LEN && outStats.Length >= 16)
     let cb = ledger.Buf
@@ -2056,9 +2055,27 @@ let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCt
                     checkedCnt <- checkedCnt + 1
                     let premH = if oi < ledger.ObsPremHash.Length then ledger.ObsPremHash.[oi] else 0
                     // Independently recompute canonical obligation goal hash from `phgObs` (never blindly trust ledger cache!).
-                    let expectGoalH = certComputeGoalHash CGOAL_OBLIGATION oi site (int k) 0
+                    let rowGoal = certComputeGoalHash CGOAL_OBLIGATION oi site (int k) 0
                     let pOff = if oi < ledger.ObsPremOff.Length then ledger.ObsPremOff.[oi].Idx else 0
                     let pLen = if oi < ledger.ObsPremLen.Length then ledger.ObsPremLen.[oi].Idx else 0
+                    let boundIndex = cb.CertFamily.[cIdx].Val = CFAM_SEQ && cb.CertFlags.[cIdx].Bits = CSEQ_SYMBOLIC_SIZED
+                    let mutable expectGoalH = rowGoal
+                    if boundIndex then
+                        expectGoalH <- 0
+                        let n = site - 1
+                        if k = ObligationKind.ArrBounds && n >= 0 && n < ast.Kind.Length then
+                            let slice = phgSliceSite ast n
+                            let parts = phgSliceParts ast ex n
+                            let call = ast.Kind.[n] = NodeKind.Call
+                            let start = ast.F2.[n].Idx
+                            let argsOk = call && ast.F3.[n].Idx >= 2 && start >= 0 && start <= ex.Length - 2
+                            let indexed = ast.Kind.[n] = NodeKind.Index || ast.Kind.[n] = NodeKind.AssignIdx
+                            let receiver = if slice then parts.Receiver elif indexed then ast.F1.[n].Idx elif argsOk then ex.[start] else -1
+                            let first = if slice then parts.Lower elif indexed then start elif argsOk then ex.[start + 1] else -1
+                            let last = if slice then parts.Upper else first
+                            if receiver >= 0 && receiver < ast.Kind.Length && first = phgObs.Aux.[oi].Idx &&
+                               cb.CertOwner.[cIdx].Idx = ast.Owner.[n] + 1 then
+                                expectGoalH <- certIndexGoal oi site (ast.Owner.[n] + 1) phgHdr.[phgHdrSlot PhgHdrSlot.RevId] receiver first last (if slice then CSEQ_INCLUSIVE else CSEQ_INDEX)
                     let v = certVerifyBoundOne cb cb.Scratch cIdx oi site premH expectGoalH ledger.SitePremPool pOff pLen
                     if v = CERT_VERDICT_ACCEPTED then
                         boundAccepted <- boundAccepted + 1
@@ -2160,10 +2177,18 @@ let pkShadowVerifyProject (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCt
                     checkedCnt <- checkedCnt + 1
                     let dPremH = if di < ledger.DeclPremHash.Length then ledger.DeclPremHash.[di] else 0
                     // Independently recompute canonical declaration goal hash from `form.Decl` & verify against `ledger.SitePremPool` (NEVER `cb.I64Pool`)!
-                    let expectDeclGoalH = certComputeGoalHash CGOAL_DECL di di sh (dc.SourceId.[di].Idx)
+                    let expectDeclGoalH = certFormDeclGoal form di
                     let pOff = if di < ledger.DeclPremOff.Length then ledger.DeclPremOff.[di].Idx else 0
                     let pLen = if di < ledger.DeclPremLen.Length then ledger.DeclPremLen.[di].Idx else 0
-                    let v = certVerifyBoundOne cb cb.Scratch dCert di di dPremH expectDeclGoalH ledger.SitePremPool pOff pLen
+                    let fromForm =
+                        if sh <> FDECL_NAME_ALGEBRA then true
+                        else
+                            let leaf = certDeclAlgebraPremise dc.ParamCnt.[di].Idx
+                            leaf <> 0 && cb.CertFamily.[dCert].Val = CFAM_ALGEBRA &&
+                            cb.CertGoalTag.[dCert].Val = CGOAL_DECL && cb.CertOwner.[dCert].Idx = 0 &&
+                            pLen = 1 && pOff >= 0 && pOff < ledger.SitePremPool.Length &&
+                            ledger.SitePremPool.[pOff] = leaf && dPremH = certSinglePremiseHash di leaf
+                    let v = if fromForm then certVerifyBoundOne cb cb.Scratch dCert di di dPremH expectDeclGoalH ledger.SitePremPool pOff pLen else CERT_VERDICT_REJECTED
                     if v = CERT_VERDICT_ACCEPTED then
                         boundAccepted <- boundAccepted + 1
                         let fam = cb.CertFamily.[dCert].Val

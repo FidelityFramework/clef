@@ -25,6 +25,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
 open Clef.Compiler.Service.Verification.Contracts.Tier12Folding
 
 /// Record a `--audit-proofs` witness verification verdict (`AuditPassed` / `AuditFailed` + `CCS8488`).
@@ -4787,6 +4788,10 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
         elif ast.Kind.[nid] = NodeKind.Unary && ast.F1.[nid].Idx = int TokenKind.Not then
             ccAssumePred ast.F2.[nid].Idx (not truth) src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
     else
+        // A2a. Use evaluated, revision-local values only outside AST substitutions.
+        if subCnt = 0 && depth = 0 && ast.Ty.[nid].Idx = int PrimType.Bool then
+            let _ = sdDistillPred nid truth false src tok ast ex sym fEnv relEnv fMeta
+            ()
         // Stage 3b: Also mirror assumption into the SoA e-graph ONLY when function needs E-graph (contracts/proofs)!
         if depth = 0 && fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 then
             if subCnt = 0 && fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] = 0 then
@@ -4962,7 +4967,8 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
                 let fo = fi
                 let dn = _sFn.DeclNode.[fo]
                 let guardN = if dn >= 0 && ast.Kind.[dn] = NodeKind.DeclFn && subCnt = 0 && ast.Ty.[o].Idx = int PrimType.Bool then pkBodyExprNode ast.F5.[dn] ast ex else -1
-                let guard = guardN >= 0 && ccTransparentGuard guardN ast false
+                let guard = guardN >= 0 && sdLookupSummary relEnv.Summaries fi dn >= 0 &&
+                            ccTransparentGuard guardN ast false && sdEvaluate o src tok ast ex sym fEnv relEnv fMeta false <> 0
                 if guard || dn >= 0 && ((int ast.Kind.[dn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet) || (int ast.Kind.[dn]) = (int NodeKind.DeclProveLet)) then
                     let pStart = _sFn.ParamStart.[fo]
                     let pCnt = _sFn.ParamCnt.[fo]

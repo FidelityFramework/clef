@@ -1002,12 +1002,9 @@ let ccCloseConditionalBounds (ast: AstSoA) (sym: SymStore) (st: int array) (ccPo
            oi < phgObs.Status.Length && phgObs.Status.[oi] = ObligationStatus.Pending then
             let node = phgObs.Site.[oi].Idx
             if node > 0 && node <= ast.Kind.Length && ast.Owner.[node - 1] = fi then
-                phgSetObligationStatus phgHdr phgObs oi node ObligationKind.ArrBounds ObligationStatus.Static
-                if liveCertIsEnabled ccPool.LiveCerts then
-                    let pOut : int array = Array.zeroCreate 3
-                    let gH = certComputeGoalHash CGOAL_OBLIGATION oi node (int ObligationKind.ArrBounds) 0
-                    let cIdx = pkEmitBoundSeq ccPool.LiveCerts oi node 0 CGOAL_OBLIGATION gH CSEQ_SYMBOLIC_SIZED 1 0 0 0 pOut
-                    if cIdx >= 0 then liveCertRecordObs ccPool.LiveCerts oi cIdx pOut.[0] gH pOut.[1] pOut.[2]
+                // Aggregate coverage has no replayable per-edge derivation yet.
+                if liveCertIsEnabled ccPool.LiveCerts then liveCertResetLast ccPool.LiveCerts
+                else phgSetObligationStatus phgHdr phgObs oi node ObligationKind.ArrBounds ObligationStatus.Static
             else sym.Journal.State.[7] <- 1
         oi <- oi + 1
     // Classify all remaining unpromoted functions with synthesized conditional premises (fail-closed: zero promotion!)
@@ -2803,15 +2800,7 @@ let ccCommitSliceExtent (w: ExtentWork) (floor: int array) (ast: AstSoA) (ex: in
             phgRecord w.Journal inference site arr hi extent
         phgRecord w.Journal PhgInference.SliceInputs site lo hi row
         phgRecord w.Journal PhgInference.SliceDischarge site arr lower upper
-        phgSetObligationStatus hdr obs row (site + 1) ObligationKind.ArrBounds ObligationStatus.Static
-        if liveCertIsEnabled ledger then
-            let pOut : int array = Array.zeroCreate 3
-            let gH = certComputeGoalHash CGOAL_OBLIGATION row (site + 1) (int ObligationKind.ArrBounds) 0
-            let extC = if extent >= 0 && extent <= CERT_SAFE_ACC then extent else (if lower <= CERT_SAFE_ACC then lower else 0)
-            let loC = if lower <= extC then lower else 0
-            let hiC = if hi >= 0 && upper >= loC && upper <= extC then upper else extC
-            let cIdx = pkEmitBoundSeq ledger row (site + 1) 0 CGOAL_OBLIGATION gH CSEQ_SLICE_LEN extC loC hiC (hiC - loC) pOut
-            if cIdx >= 0 then liveCertRecordObs ledger row cIdx pOut.[0] gH pOut.[1] pOut.[2]
+        ccCommitSliceProof ledger hdr obs ast row site arr lo hi lower upper extent
 
 /// @spec-rule: rule.saturation.authority@0239, rule.saturation.delta@0239, rule.index.required@0062
 let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (ledger: LiveCertLedger) : unit =
@@ -3084,12 +3073,9 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
             else
                 let coverage = ccCallerFieldBounds w site src tok ast ex sym
                 if coverage > 0 then
-                    phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.ArrBounds ObligationStatus.Static
-                    if liveCertIsEnabled ledger then
-                        let pOut : int array = Array.zeroCreate 3
-                        let gH = certComputeGoalHash CGOAL_OBLIGATION oi (site + 1) (int ObligationKind.ArrBounds) 0
-                        let cIdx = pkEmitBoundSeq ledger oi (site + 1) 0 CGOAL_OBLIGATION gH CSEQ_SYMBOLIC_SIZED 1 0 0 0 pOut
-                        if cIdx >= 0 then liveCertRecordObs ledger oi cIdx pOut.[0] gH pOut.[1] pOut.[2]
+                    // Aggregate coverage has no replayable per-edge derivation yet.
+                    if liveCertIsEnabled ledger then liveCertResetLast ledger
+                    else phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.ArrBounds ObligationStatus.Static
                 elif coverage < 0 && site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- true
         elif site >= 0 && site < n && (phgObs.Kind.[oi] = ObligationKind.DivNonZero || phgObs.Kind.[oi] = ObligationKind.BitwiseBounds) &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ast.Kind.[site] = NodeKind.Binop then

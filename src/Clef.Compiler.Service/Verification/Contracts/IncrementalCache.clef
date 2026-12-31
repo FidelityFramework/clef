@@ -26,6 +26,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
 open Clef.Compiler.Service.Verification.Contracts.Tier12Folding
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
 open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
@@ -151,7 +152,9 @@ let ccIncVerifySlotCerts (cs: IncCacheCertStore) (obsWords: int array) (startOb:
                             if pOff >= 0 && pLen >= 0 && pOff + pLen <= spTop && pOff + pLen <= sp.Length then
                                 let obKind = (obsWords.[cell] >>> 8) &&& 255
                                 let expectGoalH = certComputeGoalHash CGOAL_OBLIGATION b.NeedId.[r].Idx b.Site.[r].Idx obKind 0
-                                if certVerifyBoundOne cb cb.Scratch cIdx b.NeedId.[r].Idx b.Site.[r].Idx b.PremHash.[r] expectGoalH sp pOff pLen = CERT_VERDICT_ACCEPTED then
+                                // A2a. Reject revision-local identities before restoring any cached standing.
+                                let local = cIdx >= 0 && cIdx < cb.CertFamily.Length && cb.CertFamily.[cIdx].Val = CFAM_SEQ && cb.CertFlags.[cIdx].Bits = CSEQ_SYMBOLIC_SIZED
+                                if not local && certVerifyBoundOne cb cb.Scratch cIdx b.NeedId.[r].Idx b.Site.[r].Idx b.PremHash.[r] expectGoalH sp pOff pLen = CERT_VERDICT_ACCEPTED then
                                     found <- true
                         bi <- bi + 1
                     if not found then ok <- false
@@ -1621,6 +1624,10 @@ let checkContractsIncrementalSharded
             wfR.Counts.[3] <- 0
         // Reset per-revision pool stack & module rewrite/auto tables while PRESERVING sound `PhgTheoremStore`!
         ccPoolResetStack ccPool
+        // A2a. Rebuild closed targets before checking any caller.
+        sdInitTable relEnv.Summaries ast ex sym st
+        modRelEnv.Summaries.Decl <- relEnv.Summaries.Decl
+        modRelEnv.Summaries.Body <- relEnv.Summaries.Body
         domTrailReset relEnv.DomTrail
         domTrailReset modRelEnv.DomTrail
         let wfResB : int array = Array.zeroCreate 8
@@ -1870,7 +1877,7 @@ let checkContractsIncrementalSharded
                     ccIncHashAst ensList.[ei] false emptyP 0 tyDig src tok ast ex sym hAcc 0
                     ei <- ei + 1
                 let digestBeforeBody = hAcc.[0]
-                let unfold = isErasedIface || cCnts.[ccntSlot ClauseCntSlot.Ens] = 0 || ccCanArithUnfoldDeclBody bN ast ex
+                let unfold = sdLookupSummary relEnv.Summaries fi0 dn >= 0 || isErasedIface || cCnts.[ccntSlot ClauseCntSlot.Ens] = 0 || ccCanArithUnfoldDeclBody bN ast ex
                 if trackInputs || unfold then
                     ccIncWalk inputs inpFi0 bN false emptyP 0 tyDig src tok ast ex sym hAcc 0
                 if not unfold then hAcc.[0] <- digestBeforeBody

@@ -646,8 +646,7 @@ let fkDeclSitePremise (f: FormSoA) (declRow: int) : int =
         elif sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME then
             certMix64 (certMix64 1101 (declRow + 1)) (declRow + 1)
         elif sh = FDECL_NAME_ALGEBRA then
-            let p = let pc = dc.ParamCnt.[declRow].Idx in if pc >= 1 && pc <= 6 then pc else 3
-            certMix64 (certMix64 (certMix64 1201 p) 0) 0
+            certDeclAlgebraPremise dc.ParamCnt.[declRow].Idx
         else 0
 
 /// Pure-Clef unbounded growable `int` buffer (`rule.saturation.unbounded@0239`).
@@ -684,6 +683,17 @@ let fkExtractDeclPremisesBuf (f: FormSoA) (declRow: int) (outBuf: FkIntBuf) : in
         fkIntBufPush outBuf hDecl
         1
     else 0
+
+/// Reconstruct the declaration premise from the frozen Form, even when
+/// verifying a certificate produced by a different ledger.
+let fkVerifyDeclCertificate (f: FormSoA) (row: int) (cb: CertBufSoA) (ci: int) (scratch: FkIntBuf) : bool =
+    require (f.Counts.Length = FC_COUNTS_LEN)
+    let count = fkExtractDeclPremisesBuf f row scratch
+    if count <> 1 || scratch.Len <> 1 || scratch.Data.Length = 0 || ci < 0 || ci >= cb.CertFamily.Length then false
+    elif f.Decl.Shape.[row].Val = FDECL_NAME_ALGEBRA && cb.CertFamily.[ci].Val <> CFAM_ALGEBRA then false
+    else
+        let hash = certSinglePremiseHash row scratch.Data.[0]
+        certVerifyBoundOne cb cb.Scratch ci row row hash (certFormDeclGoal f row) scratch.Data 0 1 = CERT_VERDICT_ACCEPTED
 
 /// Extract canonical leaf-axiom hashes for a `Form` expression/pattern site `siteFormRow` strictly from
 /// frozen `FormSoA` into unbounded `outBuf` (walking full `DomParent` chain via `par > cur` with ZERO hop/size cap).
@@ -1462,7 +1472,7 @@ let fkRunWholeKernelWithSiteFilterPreMono
         if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION || sh = FDECL_NAME_AXIS ||
            sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME || sh = FDECL_NAME_ALGEBRA then
             formNeeds <- formNeeds + 1
-            let goalH = certComputeGoalHash CGOAL_DECL di di sh (dc.SourceId.[di].Idx)
+            let goalH = certFormDeclGoal f di
             let mutable cIdx = -1
             if sh = FDECL_NAME_MEASURE || sh = FDECL_NAME_DIMENSION then
                 cIdx <- pkEmitBoundMeasureDecl formLedger di di 0 CGOAL_DECL goalH 1 0 premOut
@@ -1472,14 +1482,15 @@ let fkRunWholeKernelWithSiteFilterPreMono
             elif sh = FDECL_NAME_BASIS || sh = FDECL_NAME_FRAME then
                 cIdx <- pkEmitBoundFrameDecl formLedger di di 0 CGOAL_DECL goalH (di + 1) (di + 1) premOut
             elif sh = FDECL_NAME_ALGEBRA then
-                let p = let pc = dc.ParamCnt.[di].Idx in if pc >= 1 && pc <= 6 then pc else 3
-                cIdx <- pkEmitBoundAlgebraDecl formLedger di di 0 CGOAL_DECL goalH p 0 0 1 1 1 premOut
-            if cIdx >= 0 then
-                let fpCnt = fkExtractDeclPremisesBuf f di formPremsBuf
-                if fpCnt > 0 && certVerifyBoundOne formLedger.Buf formLedger.Buf.Scratch cIdx di di premOut.[0] goalH formPremsBuf.Data 0 fpCnt = CERT_VERDICT_ACCEPTED then
-                    formDischarged <- formDischarged + 1
-                    formPremVerified <- formPremVerified + 1
-                    formDeclVerified <- formDeclVerified + 1
+                cIdx <- pkEmitFormAlgebra formLedger di goalH dc.ParamCnt.[di].Idx premOut
+            let liveOk =
+                if sh <> FDECL_NAME_ALGEBRA || not (liveCertIsEnabled ledger) then true
+                else di < ledger.DeclCertIdx.Length && fkVerifyDeclCertificate f di ledger.Buf ledger.DeclCertIdx.[di].Idx formPremsBuf
+            if liveOk && fkVerifyDeclCertificate f di formLedger.Buf cIdx formPremsBuf then
+                formDischarged <- formDischarged + 1
+                formPremVerified <- formPremVerified + 1
+                formDeclVerified <- formDeclVerified + 1
+            else formRefusals <- formRefusals + 1
         di <- di + 1
 
     // Stage 2 & Stage 8: Real `elaborate` -> Bound `EmittedSoA` (verified against `formLedger.Buf`!)

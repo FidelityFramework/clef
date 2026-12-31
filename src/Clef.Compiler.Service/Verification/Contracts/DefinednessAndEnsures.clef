@@ -23,6 +23,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
@@ -245,13 +246,7 @@ let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
             if not (ge0 && (ltLenConst || ltLenRel)) then
                 ccReportDiagAt "CCS8481 [ContractUndefinedOperation]: unguarded array indexing in contract expression" tok ast nid (int DiagKind.ContractUndef) sym st
             else
-                ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Static) phgHdr phgObs
-                if liveCertIsEnabled ccPool.LiveCerts then
-                    if ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                        let pOut : int array = Array.zeroCreate 3
-                        let _ = pkEmitBoundSeq ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 7301 nid) CSEQ_SYMBOLIC_SIZED 1 0 0 0 pOut
-                        ()
-                    ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.ArrBounds) phgHdr phgObs
+                ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid arrN lenH idxN idxN iB iB fEnv relEnv fMeta
         | NodeKind.If ->
             let condN = ast.F1.[o].Idx
             let thenN = ast.F2.[o].Idx
@@ -1752,6 +1747,10 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
             ccPoolPop ccPool spQRet fEnv relEnv fMeta
         else
             retArithSafe <- false
+    // A2a. A runtime helper cannot supply an exact integer result through overflow.
+    if not ownerIsProve && retNid >= 0 && retNid < ast.Kind.Length && ast.Kind.[retNid] = NodeKind.Call && ast.Ty.[retNid].Idx = int PrimType.Int then
+        let _ = sdEvaluate retNid src tok ast ex sym fEnv relEnv fMeta false
+        if relEnv.Summaries.Unsafe then retArithSafe <- false
     let effRetNid = if retArithSafe then retNid else -1
     if ensCnt < 0 || ensCnt > ensList.Length then sym.Journal.State.[7] <- 1
     let mutable ei = 0
@@ -1769,6 +1768,11 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
         let mutable outc =
             if rTok >= 0 && effRetNid < 0 then (int ProofOutcome.Unsettled)
             else ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
+        if outc = int ProofOutcome.Unsettled && effRetNid >= 0 then
+            let same = sdReturnEquality effRetNid predN rTok src tok ast ex sym fEnv relEnv fMeta
+            if same > 0 && (not (liveCertIsEnabled ccPool.LiveCerts) ||
+               (ccPool.LiveCerts.BindPremOut.Length >= 3 && pkEmitBoundEquality ccPool.LiveCerts 0 0 ownerNid CGOAL_CONTRACT (certMix64 (en + 1) same) same same ccPool.LiveCerts.BindPremOut >= 0)) then
+                outc <- int ProofOutcome.Proved
         if outc = (int ProofOutcome.Unsettled) && en >= 0 && rTok >= 0 && effRetNid >= 0 && (int ast.Kind.[effRetNid]) = (int NodeKind.Record) then
             let rTyE = ast.Ty.[effRetNid].Idx
             if rTyE >= (int TypeRange.RecBase) && rTyE < (int TypeRange.DuBase) then
