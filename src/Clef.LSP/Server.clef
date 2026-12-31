@@ -536,7 +536,7 @@ let lspAnalyzeWorkBuf
                     let pDeclStart = st.[(stSlotIdx StateSlot.DeclStart)]
                     let pDeclCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
                     let pExBeforeDecls = pDeclStart
-                    if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && pDeclCnt > 0 && pDeclCnt <= prefixSnap.Decls.Length && pDeclStart >= 0 && pDeclStart + pDeclCnt <= ex.Length then
+                    if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && pDeclCnt > 0 && pDeclCnt <= prefixSnap.Decls.Length && pDeclStart >= 0 && pDeclStart <= ex.Length - pDeclCnt then
                         checkFile workBuf tok ast ex sym strBuf st
                         if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                             let userAstCnt = preparePhgAst workBuf tok ast ex sym st
@@ -544,7 +544,7 @@ let lspAnalyzeWorkBuf
                             buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
                             let needFnR = st.[stSlotIdx StateSlot.FnCnt]
                             if needFnR > prefixSnap.FnRetAcc.Length then
-                                let nc = if prefixSnap.FnRetAcc.Length * 2 > needFnR then prefixSnap.FnRetAcc.Length * 2 else needFnR + 64
+                                let nc = symNextCap prefixSnap.FnRetAcc.Length needFnR
                                 prefixSnap.FnRetAcc <- Array.zeroCreate nc
                             runNtuAnalysisForLspInc 0 0 prefixSnap.FnRetAcc workBuf tok ast ex sym st phgHdr phgNodes phgCts
                             if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
@@ -618,7 +618,7 @@ let lspAnalyzeWorkBuf
                     if not aborted then
                         let needFnR2 = st.[stSlotIdx StateSlot.FnCnt]
                         if needFnR2 > prefixSnap.FnRetAcc.Length then
-                            let nc = if prefixSnap.FnRetAcc.Length * 2 > needFnR2 then prefixSnap.FnRetAcc.Length * 2 else needFnR2 + 64
+                            let nc = symNextCap prefixSnap.FnRetAcc.Length needFnR2
                             let dst : int array = Array.zeroCreate nc
                             Array.blit prefixSnap.FnRetAcc 0 dst 0 prefixSnap.FnRetAcc.Length
                             prefixSnap.FnRetAcc <- dst
@@ -862,7 +862,7 @@ let lspRecomputeDownstreamProject
     if dagCnt > 0 && dagCnt <= pFiles.Length then
         let emptyDiskSpans = segSpanSoaCreate 1
         let estBytes = lspMeasureDagBytes pFiles dagCnt openTbl openMeta emptyDiskSpans
-        let pBufCap = if estBytes + 65536 > 2097152 then estBytes + 65536 else 2097152
+        let pBufCap = if estBytes >= 0 && estBytes <= 4611686018427300000 && estBytes + 65536 > 2097152 then estBytes + 65536 else 2097152
         let pBuf : int array = Array.zeroCreate pBufCap
         let pSpans = fileSpanSoaCreate 512
         let mutable pos = 0
@@ -901,7 +901,7 @@ let lspRecomputeDownstreamProject
         if pos > 0 then
             let tokCap = if pos > 16384 then pos else 16384
             let astCap = if pos > 16384 then pos else 16384
-            let exCap = if pos * 2 > 32768 then pos * 2 else 32768
+            let exCap = if pos <= 2305843009213693951 && pos * 2 > 32768 then pos * 2 else 32768
             let stkCap = if pos / 4 > 16384 then pos / 4 else 16384
             let symCap = 0
             let strCap = if pos > 65536 then pos else 65536

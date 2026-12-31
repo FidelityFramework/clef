@@ -5564,7 +5564,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                             let sl = fo * 8 + hpi
                             if hoParamHash.[sl] <> 0 && hoEsc.[sl] <> -1 then
                                 let idx = curHoInfo.[0]
-                                if idx >= 0 && 2 + idx * 2 < curHoInfo.Length then
+                                if idx >= 0 && idx < curHoInfo.Length && 2 + idx * 2 < curHoInfo.Length then
                                     curHoInfo.[1 + idx * 2] <- hoParamHash.[sl]
                                     curHoInfo.[2 + idx * 2] <- hoEsc.[sl]
                                     curHoInfo.[0] <- idx + 1

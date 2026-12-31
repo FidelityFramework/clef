@@ -4179,7 +4179,7 @@ let ceElabStaticMap (stmts: int array) (idx: int) (cnt: int) (modId: int) (src: 
                         if leftN < 0 || rightN < 0 || uCnt <= 0 || uCnt > unpackStmts.Length then -1
                         else
                             let bs = st.[(stSlotIdx StateSlot.ExCnt)]
-                            if bs < 0 || bs + uCnt + n + 1 > ex.Length then -1
+                            if bs < 0 || bs > ex.Length || uCnt > ex.Length || n > ex.Length || bs + uCnt + n + 1 > ex.Length then -1
                             else
                                 let mutable uj = 0
                                 while uj < uCnt do

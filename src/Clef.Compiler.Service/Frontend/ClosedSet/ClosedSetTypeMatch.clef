@@ -4509,7 +4509,7 @@ let csResolveLawOrWitFi (ownerSc: int) (ownerMod: int) (modTok: int) (nameTok: i
 let csParseLawWitnesses (witStart: int) (witCnt: int) (tok: TokenSoA) (wKinds: int array) (wOps: int array) (wMods: int array) : int =
     require (wKinds.Length >= 8 && wOps.Length >= 8 && wMods.Length >= 8)
     ensure (fun r -> -1 <= r && r <= 8)
-    if witStart < 0 || witCnt <= 0 then 0
+    if witStart < 0 || witCnt <= 0 || witCnt > 4611686018427387000 then 0
     else
         let mutable parsed = 0
         let mutable bad = false

@@ -63,10 +63,10 @@ let dirSliceToString (src: int array) (off: int) (len: int) : string =
 
 let dirRecordErr (off: int) (len: int) (code: int) (errs: DirErrBuf) : unit =
     let c = errs.Cnt
-    if c >= 0 then
+    if c >= 0 && c < 4611686018427387903 then
         if c >= errs.Off.Length || c >= errs.Len.Length || c >= errs.Code.Length then
             let cur = errs.Off.Length
-            let nextCap = if cur < 16 then 16 elif c + 1 > cur * 2 then c + 1 else cur * 2
+            let nextCap = symNextCap cur (c + 1)
             errs.Off <- symGrowIntColAll errs.Off nextCap
             errs.Len <- symGrowIntColAll errs.Len nextCap
             errs.Code <- symGrowIntColAll errs.Code nextCap

@@ -158,7 +158,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                         totalBytes <- totalBytes + fSt.[(stSlotIdx StateSlot.SrcLen)] + 2
                     let _ = fb
                     fi <- fi + 1
-                let src : int array = Array.zeroCreate (if totalBytes > 0 then totalBytes + 16 else 16)
+                let src : int array = Array.zeroCreate (if totalBytes > 0 && totalBytes <= 4611686018427387000 then totalBytes + 16 else 16)
                 let mutable cLen = 0
                 fi <- 0
                 while fi < fileCnt do

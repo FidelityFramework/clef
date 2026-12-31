@@ -1,6 +1,7 @@
 module Clef.Compiler.Service.Verification.Contracts.AnfUnfold
 
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.VmSoaArena
 open PHG.PhgTypes
 open PHG.PhgCompilerSlots
 open PHG.PhgSoaLayout
@@ -1332,6 +1333,7 @@ let ccRunPostContractCheckValidationAndAnf
                     rlCntBox.[0] <- 0
                     ccAnfWalkFn ast.F5.[dn] rlTbl rlCntBox synthCtr src tok ast ex sym st 0
             fi <- fi + 1
+    if rlTbl.Tbl.Meta.Length >= VM_META_LEN then vmTableRelease rlTbl.Tbl
 
 /// Verify every concrete record and DU type-attached `invariant`:
 /// transitive declaration-order stratification (`CCS8486`), guarded definedness (`CCS8481`),
@@ -1812,6 +1814,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                     if isContiguousTy pTy then
                         let pLenH = pkProjection ast.Values ph ".Length"
                         feAddLo fEnv fMeta pLenH 0
+                        feAddHi fEnv fMeta pLenH PK_MAX_ARR_LEN
                     elif isEnumTy pTy then
                         let pei = pTy - (int TypeRange.EnumBase)
                         if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && pei < sym.Ext.Enum.NameOff.Length then

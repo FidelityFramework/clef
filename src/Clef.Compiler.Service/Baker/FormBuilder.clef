@@ -352,7 +352,7 @@ let formFloatTokRawBits (src: int array) (tok: TokenSoA) (ti: int) (negated: boo
     else
         let s = tokStart tok ti
         let l = tokLen tok ti
-        if s < 0 || l <= 0 || s + l > src.Length then 0
+        if s < 0 || l <= 0 || s > src.Length || l > src.Length || s + l > src.Length then 0
         else
             let mutable sign = if negated then 1 else 0
             let mutable i = 0
@@ -368,7 +368,7 @@ let formFloatTokRawBits (src: int array) (tok: TokenSoA) (ti: int) (negated: boo
             let mutable expIdx = -1
             let mutable doneMant = false
             while i < l && not doneMant do
-                invariant (0 <= i && i <= l && 0 <= numLen && numLen <= F64_MAX_LIMBS && 0 <= digits && digits <= 768)
+                invariant (0 <= i && i <= l && expIdx <= l && 0 <= numLen && numLen <= F64_MAX_LIMBS && 0 <= digits && digits <= 768)
                 decreases (l - i)
                 let c = src.[s + i]
                 if c = int '_' then ()
@@ -452,7 +452,7 @@ let formFloatTokRawBits (src: int array) (tok: TokenSoA) (ti: int) (negated: boo
                         let shiftS = targetBit - decExp
                         if shiftS > 0 && shiftS <= 2800 then
                             denLen <- f64BigShiftLeft den denLen shiftS
-                        elif shiftS < 0 && 0 - shiftS <= 2800 then
+                        elif shiftS < 0 && shiftS >= -2800 then
                             numLen <- f64BigShiftLeft num numLen (0 - shiftS)
                         // Exact integer quotient `q = floor(num / den)` (`0 <= q < 2^53`) + exact remainder `num`.
                         let mutable q = 0
@@ -511,7 +511,7 @@ let formInternRealTokExact (ctx: FormBuildCtx) (ti: int) (negated: bool) (tyRow:
     else
         let s = tokStart tok ti
         let l = tokLen tok ti
-        if s < 0 || l <= 0 || s + l > src.Length then
+        if s < 0 || l <= 0 || s > src.Length || l > src.Length || s + l > src.Length then
             formInternConstFast ctx.Form ctx.Intern FCONST_REAL 0 0 tyRow
         else
             let mutable sign = if negated then 1 else 0
@@ -526,7 +526,7 @@ let formInternRealTokExact (ctx: FormBuildCtx) (ti: int) (negated: bool) (tyRow:
             let mutable expIdx = -1
             let mutable doneMant = false
             while i < l && not doneMant do
-                invariant (0 <= i && i <= l && 0 <= dLen && dLen <= 768)
+                invariant (0 <= i && i <= l && expIdx <= l && 0 <= dLen && dLen <= 768)
                 decreases (l - i)
                 let c = src.[s + i]
                 if c = int '_' then ()

@@ -382,6 +382,43 @@ let pkStableAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             j <- j + 1
         if stable then ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0 else 0
 
+/// Symbolic key for a write-free pure `CallKind.User` call returning `int` that may read
+/// indexed/field storage (e.g. `tokStart tok vt`), used for inline guard-to-use transparency
+/// (`if tokStart tok vt >= 0 && tokStart tok vt < src.Length then src.[tokStart tok vt]`).
+/// Callers MUST register read-dependency invalidation (`fEnv.Idx` wildcard `-1` / `FE_WILDCARD_FLD` /
+/// argument `ccTrackFieldPath`) whenever `ast.StorageEffects.[nid] <> 0` so any subsequent write
+/// immediately invalidates facts attached to this key.
+/// @spec-rule: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
+let pkReadOnlyCallAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (subCnt >= 0)
+    if subCnt < 0 || subCnt > subParamH.Length || subCnt > subArgNode.Length || nid < 0 || nid >= ast.Kind.Length then 0
+    elif ast.Kind.[nid] <> NodeKind.Call || ast.F4.[nid].Idx <> int CallKind.User || ast.Ty.[nid].Idx <> int PrimType.Int then 0
+    elif ast.F5.[nid] < 0 || not ast.Pure.[nid] || (ast.StorageEffects.[nid] >>> STORAGE_WRITE_SHIFT) <> 0 then 0
+    else
+        let first = ast.F2.[nid].Idx
+        let count = ast.F3.[nid].Idx
+        if count < 0 || (count > 0 && (first < 0 || first > ex.Length - count)) then 0
+        else
+            let mutable ok = true
+            let mutable j = 0
+            while ok && j < subCnt do
+                let actual = subArgNode.[j]
+                ok <- actual >= 0 && actual < ast.Kind.Length && (ast.StorageEffects.[actual] >>> STORAGE_WRITE_SHIFT) = 0
+                j <- j + 1
+            let mutable arg = 0
+            let mutable i = 0
+            while ok && i < count do
+                let aN = ex.[first + i]
+                if aN < 0 || aN >= ast.Kind.Length || (ast.StorageEffects.[aN] >>> STORAGE_WRITE_SHIFT) <> 0 then
+                    ok <- false
+                else
+                    let item = ccSymbolicValue aN src tok ast ex subParamH subArgNode subCnt 0
+                    if item = 0 then ok <- false
+                    else arg <- if i = 0 then item else ccSymPair ast (-30) i arg item false
+                i <- i + 1
+            if not ok || (count > 0 && arg = 0) then 0
+            else phgInternValue ast.Values (-15) (int PrimType.Int) ast.F5.[nid] arg
+
 /// Pure boolean symbolic key for storage-free user calls returning `bool`.
 /// Only immutable, storage-free operands may outlive a transfer without a version edge.
 /// @spec-rule: rule.saturation.identity@0239
@@ -458,6 +495,29 @@ let rec pkAddressDepends (table: PhgValueTable) (key: int) (changed: int) (outer
             (op = -24 && pkAddressDepends table rhs changed false (remaining - 1))
         elif op = -20 || op = -21 || op = -22 then pkAddressDepends table lhs changed false (remaining - 1)
         else false
+
+/// Fail-closed check that a relational key does NOT depend on `mutVar` (used before preserving
+/// shifted relational edges across `mutVar <- mutVar + off`). Atomic variables distinct from
+/// `mutVar`, integer literals (`-7`), frozen loop-entry snapshots (`-26`), and `.Length`/field/
+/// constant-index projections (`-20..-23`) of `mutVar`-independent roots are safe; symbolic array
+/// reads (`-24`, `-25`) and compound expressions (`op > 0`) fail closed to `false` so dropped
+/// `arr.[mutVar]` / `arr.[mutVar + c]` / `arr.[mutVar * 2]` facts are never resurrected.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
+let rec pkKeyIndependentOfVar (table: PhgValueTable) (key: int) (mutVar: int) (remaining: int) : bool =
+    require (remaining >= 0)
+    decreases remaining
+    if key = 0 || key = mutVar then false
+    else
+        let row = phgValueRow table key
+        if row < 0 then true
+        elif remaining = 0 || row + 3 >= table.Rows.Length then false
+        else
+            let op = table.Rows.[row]
+            let lhs = table.Rows.[row + 2]
+            if op = -7 || op = -26 then true
+            elif op = -20 || op = -21 || op = -22 || op = -23 then
+                pkKeyIndependentOfVar table lhs mutVar (remaining - 1)
+            else false
 
 /// Repeated index arithmetic can use the same scalar keys without an
 /// argument arena. Calls and loads require separate effect tracking.
@@ -642,12 +702,18 @@ let literal PK_SAFE_SUM = 1000000000000000
 let literal PK_FM_MAX_COEFF = 1000000
 let literal PK_I64_MAX = 9223372036854775807
 let literal PK_INTERVAL_LIM = 4611686018427387903
+/// Structural upper bound on live contiguous array/view/string `.Length` in Clef's 64-bit
+/// user virtual address space (`2^47 = 128 TiB`, strictly `<= PK_SAFE_SUM / 4`, so Octagon
+/// `2 * len`, pairwise sums `len1 + len2`, and constant-stride products `len * K` for `K <= 16384`
+/// never overflow `i64`).
+let literal PK_MAX_ARR_LEN = 140737488355328
 
 // Phase 1.5 R3: Solver Arithmetic Envelope Theorem (zero runtime MLIR ops)
 // Guarantees Fourier-Motzkin coefficient scaling (`FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM`),
-// two-term interval sums (`PK_SAFE_SUM + PK_SAFE_SUM`), and 62-bit interval sums
-// (`PK_INTERVAL_LIM + PK_INTERVAL_LIM < PK_I64_MAX`) never wrap 64-bit signed arithmetic.
-prove (PK_SAFE_LIM > 0 && PK_FM_MAX_COEFF > 0 && PK_FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM && PK_SAFE_SUM + PK_SAFE_SUM = 2000000000000000 && PK_INTERVAL_LIM > 0 && PK_INTERVAL_LIM = PK_I64_MAX / 2 && PK_INTERVAL_LIM + PK_INTERVAL_LIM = PK_I64_MAX - 1)
+// two-term interval sums (`PK_SAFE_SUM + PK_SAFE_SUM`), 62-bit interval sums
+// (`PK_INTERVAL_LIM + PK_INTERVAL_LIM < PK_I64_MAX`), and the 64-bit array-length upper bound
+// (`PK_MAX_ARR_LEN <= PK_SAFE_SUM / 4`, `PK_MAX_ARR_LEN * 16384 <= PK_INTERVAL_LIM`) never wrap.
+prove (PK_SAFE_LIM > 0 && PK_FM_MAX_COEFF > 0 && PK_FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM && PK_SAFE_SUM + PK_SAFE_SUM = 2000000000000000 && PK_INTERVAL_LIM > 0 && PK_INTERVAL_LIM = PK_I64_MAX / 2 && PK_INTERVAL_LIM + PK_INTERVAL_LIM = PK_I64_MAX - 1 && PK_MAX_ARR_LEN > 0 && PK_MAX_ARR_LEN <= PK_SAFE_SUM / 4 && PK_MAX_ARR_LEN + PK_MAX_ARR_LEN <= PK_SAFE_SUM && PK_MAX_ARR_LEN * 16384 <= PK_INTERVAL_LIM)
 
 /// Compare in the signed domain. Negating the least int would wrap and
 /// allow an out-of-range operand to enter certificate arithmetic.

@@ -1638,6 +1638,202 @@ let ccProofPartitions (ast: AstSoA) (ex: int array) (sym: SymStore) (fnCnt: int)
             fi <- fi - 1
     groups
 
+/// Check whether call argument `nid` in `callerFi` is structurally guaranteed to lie in `[-PK_MAX_ARR_LEN, PK_MAX_ARR_LEN]`
+/// given currently proved bounded parameter masks `candMask`. Used for grounded closed-world non-overflow propagation.
+let rec ccArgIsArrLenBounded (nid: int) (callerFi: int) (allowParam: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (candMask: int array) (depth: int) : bool =
+    require (depth >= 0)
+    if depth > 4 || nid < 0 || nid >= ast.Kind.Length then false
+    else
+        let k = int ast.Kind.[nid]
+        if k = int NodeKind.Int then
+            let v = parseIntVal src tok ast.F1.[nid].Idx
+            pkMagnitudeWithin v PK_MAX_ARR_LEN
+        elif k = int NodeKind.Unary && ast.F1.[nid].Idx = int TokenKind.Minus then
+            let inn = ast.F2.[nid].Idx
+            if inn >= 0 && inn < ast.Kind.Length && int ast.Kind.[inn] = int NodeKind.Int then
+                let v = parseIntVal src tok ast.F1.[inn].Idx
+                pkMagnitudeWithin v PK_MAX_ARR_LEN
+            else false
+        elif k = int NodeKind.ArrLength then true
+        elif k = int NodeKind.Call then
+            let ck = ast.F4.[nid].Idx
+            ck = int CallKind.ArrLen || ck = int CallKind.ViewLength || ck = int CallKind.StrLen || ck = int CallKind.ListLen
+        elif k = int NodeKind.TyAnnot then
+            ccArgIsArrLenBounded ast.F1.[nid].Idx callerFi allowParam src tok ast ex sym candMask (depth + 1)
+        elif k = int NodeKind.If then
+            let tN = ast.F2.[nid].Idx
+            let eN = ast.F3.[nid].Idx
+            eN >= 0 &&
+            ccArgIsArrLenBounded tN callerFi allowParam src tok ast ex sym candMask (depth + 1) &&
+            ccArgIsArrLenBounded eN callerFi allowParam src tok ast ex sym candMask (depth + 1)
+        elif k = int NodeKind.Binop && (ast.F1.[nid].Idx = int TokenKind.Plus || ast.F1.[nid].Idx = int TokenKind.Minus) then
+            let lN = ast.F2.[nid].Idx
+            let rN = ast.F3.[nid].Idx
+            let lIsSmall = lN >= 0 && lN < ast.Kind.Length && int ast.Kind.[lN] = int NodeKind.Int && pkMagnitudeWithin (parseIntVal src tok ast.F1.[lN].Idx) 1048576
+            let rIsSmall = rN >= 0 && rN < ast.Kind.Length && int ast.Kind.[rN] = int NodeKind.Int && pkMagnitudeWithin (parseIntVal src tok ast.F1.[rN].Idx) 1048576
+            // Never propagate `+c`/`-c` across function parameters (`allowParam = false`) so recursive `f(x + 1)` cannot drift!
+            (rIsSmall && ccArgIsArrLenBounded lN callerFi false src tok ast ex sym candMask (depth + 1)) ||
+            (lIsSmall && ccArgIsArrLenBounded rN callerFi false src tok ast ex sym candMask (depth + 1))
+        elif k = int NodeKind.Var then
+            let defId = ast.Definition.[nid].Idx
+            if defId <= 0 || defId - 1 >= ast.Kind.Length then false
+            else
+                let decl = defId - 1
+                let dk = int ast.Kind.[decl]
+                if dk = int NodeKind.Let && ast.F2.[decl].Idx = 0 then
+                    ccArgIsArrLenBounded ast.F4.[decl].Idx callerFi allowParam src tok ast ex sym candMask (depth + 1)
+                elif allowParam && callerFi >= 0 && callerFi < candMask.Length && callerFi < sym.Core.Fn.ParamCnt.Length then
+                    let pStart = sym.Core.Fn.ParamStart.[callerFi]
+                    let pCnt = sym.Core.Fn.ParamCnt.[callerFi]
+                    let lim = if pCnt <= 0 then 0 elif pCnt < 62 then pCnt else 62
+                    let mutable hit = false
+                    let mutable pi = 0
+                    while pi < lim && not hit do
+                        invariant (0 <= pi && pi <= lim)
+                        decreases (lim - pi)
+                        if pStart + pi >= 0 && pStart + pi < ex.Length && ex.[pStart + pi] = decl then
+                            let pTy = ast.Ty.[decl].Idx
+                            if not (isByRefTy pTy) && not (isOutRefTy pTy) && (candMask.[callerFi] &&& (1 <<< pi)) <> 0 then
+                                hit <- true
+                        pi <- pi + 1
+                    hit
+                else false
+        else false
+
+/// Grounded closed-world pre-pass computing per-function bitmasks `outMask.[fi]` of `int` parameters proved to lie in
+/// `[-PK_MAX_ARR_LEN, PK_MAX_ARR_LEN]` at EVERY reachable call site of closed-world internal non-escaped function `fi`.
+/// Never assigns bounds to open-world/public/exported/escaped functions or unreachable dead cycles.
+let ccComputeClosedWorldBoundedParams (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ccPool: CcPoolStore) (fnCnt: int) : int array =
+    require (ccPool.Raw.Length >= CC_POOL_LEN)
+    let fLim =
+        let a = if fnCnt > 0 then fnCnt else 0
+        let b = if a <= ccPool.Conditions.[0].Meta.Flags.Length then a else ccPool.Conditions.[0].Meta.Flags.Length
+        if b <= sym.Core.Fn.ParamCnt.Length then b else sym.Core.Fn.ParamCnt.Length
+    let outMask : int array = Array.zeroCreate (if fLim > 0 then fLim else 1)
+    let astCnt = st.[stSlotIdx StateSlot.AstCnt]
+    let cMeta = ccPool.Conditions.[0].Meta
+    if fLim > 0 && astCnt > 0 && astCnt <= ast.Kind.Length && astCnt <= ast.Owner.Length then
+        // 1. Collect all direct call sites targeting closed-world internal functions.
+        let mutable edgeCnt = 0
+        let mutable nid = 0
+        while nid < astCnt do
+            invariant (0 <= nid && nid <= astCnt && 0 <= edgeCnt && edgeCnt <= nid)
+            decreases (astCnt - nid)
+            if ast.Kind.[nid] = NodeKind.Call && ast.F4.[nid].Idx = int CallKind.User then
+                let callee = ast.F5.[nid]
+                if callee >= 0 && callee < fLim && (cMeta.Flags.[callee] &&& 1) <> 0 then
+                    edgeCnt <- edgeCnt + 1
+            nid <- nid + 1
+        if edgeCnt > 0 then
+            let eCaller : int array = Array.zeroCreate edgeCnt
+            let eCallee : int array = Array.zeroCreate edgeCnt
+            let eSite : int array = Array.zeroCreate edgeCnt
+            let mutable ei = 0
+            nid <- 0
+            while nid < astCnt && ei < edgeCnt do
+                invariant (0 <= nid && nid <= astCnt && 0 <= ei && ei <= edgeCnt)
+                decreases (astCnt - nid)
+                if ast.Kind.[nid] = NodeKind.Call && ast.F4.[nid].Idx = int CallKind.User then
+                    let callee = ast.F5.[nid]
+                    if callee >= 0 && callee < fLim && (cMeta.Flags.[callee] &&& 1) <> 0 then
+                        eCaller.[ei] <- ast.Owner.[nid]
+                        eCallee.[ei] <- callee
+                        eSite.[ei] <- nid
+                        ei <- ei + 1
+                nid <- nid + 1
+            let eLim = ei
+            // 2. Grounded reachability BFS from open-world/entry roots (`(cMeta.Flags.[fi] &&& 1) = 0`) so dead cycles stay 0.
+            let grounded : bool array = Array.zeroCreate fLim
+            let mutable fi = 0
+            while fi < fLim do
+                invariant (0 <= fi && fi <= fLim)
+                decreases (fLim - fi)
+                if (cMeta.Flags.[fi] &&& 1) = 0 then grounded.[fi] <- true
+                fi <- fi + 1
+            let mutable gChanged = true
+            let mutable gRound = 0
+            while gChanged && gRound < 16 do
+                invariant (0 <= gRound && gRound <= 16)
+                decreases (16 - gRound)
+                gChanged <- false
+                let mutable k = 0
+                while k < eLim do
+                    invariant (0 <= k && k <= eLim)
+                    decreases (eLim - k)
+                    let cr = eCaller.[k]
+                    let ce = eCallee.[k]
+                    if (cr < 0 || (cr < fLim && grounded.[cr])) && ce >= 0 && ce < fLim && not grounded.[ce] then
+                        grounded.[ce] <- true
+                        gChanged <- true
+                    k <- k + 1
+                gRound <- gRound + 1
+            // 3. Seed candidate masks ONLY for grounded closed-world functions' `int` non-ref params (`0..61`).
+            fi <- 0
+            while fi < fLim do
+                invariant (0 <= fi && fi <= fLim)
+                decreases (fLim - fi)
+                if (cMeta.Flags.[fi] &&& 1) <> 0 && grounded.[fi] then
+                    let pStart = sym.Core.Fn.ParamStart.[fi]
+                    let pCnt = sym.Core.Fn.ParamCnt.[fi]
+                    let lim = if pCnt <= 0 then 0 elif pCnt < 62 then pCnt else 62
+                    let mutable m = 0
+                    let mutable pi = 0
+                    while pi < lim do
+                        invariant (0 <= pi && pi <= lim)
+                        decreases (lim - pi)
+                        if pStart + pi >= 0 && pStart + pi < ex.Length then
+                            let pn = ex.[pStart + pi]
+                            if pn >= 0 && pn < ast.Ty.Length && ast.Ty.[pn].Idx = int PrimType.Int then
+                                m <- m ||| (1 <<< pi)
+                        pi <- pi + 1
+                    outMask.[fi] <- m
+                fi <- fi + 1
+            // 4. Monotonic bit-clearing fixed point over ALL incoming call sites (fail closed if not converged in 16 rounds).
+            let mutable changed = true
+            let mutable round = 0
+            while changed && round < 16 do
+                invariant (0 <= round && round <= 16)
+                decreases (16 - round)
+                changed <- false
+                let mutable k = 0
+                while k < eLim do
+                    invariant (0 <= k && k <= eLim)
+                    decreases (eLim - k)
+                    let ce = eCallee.[k]
+                    if ce >= 0 && ce < fLim && outMask.[ce] <> 0 then
+                        let cr = eCaller.[k]
+                        let site = eSite.[k]
+                        let aStart = ast.F2.[site].Idx
+                        let aCnt = ast.F3.[site].Idx
+                        let mutable m = outMask.[ce]
+                        let pCnt = sym.Core.Fn.ParamCnt.[ce]
+                        let lim = if pCnt <= 0 then 0 elif pCnt < 62 then pCnt else 62
+                        let mutable pi = 0
+                        while pi < lim && m <> 0 do
+                            invariant (0 <= pi && pi <= lim)
+                            decreases (lim - pi)
+                            let bit = 1 <<< pi
+                            if (m &&& bit) <> 0 then
+                                let argOk =
+                                    cr >= 0 && cr < fLim && grounded.[cr] &&
+                                    pi < aCnt && aStart >= 0 && aStart + pi < ex.Length &&
+                                    ccArgIsArrLenBounded ex.[aStart + pi] cr true src tok ast ex sym outMask 0
+                                if not argOk then m <- m &&& (~~~bit)
+                            pi <- pi + 1
+                        if m <> outMask.[ce] then
+                            outMask.[ce] <- m
+                            changed <- true
+                    k <- k + 1
+                round <- round + 1
+            if changed then
+                fi <- 0
+                while fi < fLim do
+                    invariant (0 <= fi && fi <= fLim)
+                    decreases (fLim - fi)
+                    outMask.[fi] <- 0
+                    fi <- fi + 1
+    outMask
+
 /// @spec-rule: rule.proof-view.immutable-and-stale-rejected@0209, rule.contracts.erased-clauses-proof-only@0038, rule.require.at-module-level@0012, rule.enumeration.open@0057, rule.standing.exactly-one@0009, rule.saturation.delta@0239, rule.saturation.closure@0239, rule.invariant.type.required@0159
 /// @spec-diag: CLEF5002@0159, CLEF5005@0037, CLEF3031@0166
 let checkContractsIncrementalSharded
@@ -2269,6 +2465,7 @@ let checkContractsIncrementalSharded
         let cMeta = ccPool.Conditions.[0].Meta
         let partitions = ccProofPartitions ast ex sym fnCnt shardCnt
         ccCondScanEscapes ast sym st ccPool
+        let fnParamBoundedMask = ccComputeClosedWorldBoundedParams src tok ast ex sym st ccPool fnCnt
         // Package-modular `rwChainDigest` (`digBox.[0]`): seeded at FNV offset basis; bare `prove (P)` declarations interleave in
         // strict topological declaration order (`mdn < dn`) so downstream packages NEVER poison upstream `.fnproof` certificates!
         let digBox : int array = Array.zeroCreate 2
@@ -2446,6 +2643,10 @@ let checkContractsIncrementalSharded
                     hAcc5.[0] <- (hAcc5.[0] ^^^ sigHashes.[1]) * 1099511628211
                 if (hAcc5.[4] &&& 16) <> 0 then
                     hAcc5.[0] <- (hAcc5.[0] ^^^ ceCsHash) * 1099511628211
+                let bodyDigestBase = if hAcc5.[0] = 0 then 1 else hAcc5.[0]
+                let cwParamMask = if fi >= 0 && fi < fnParamBoundedMask.Length then fnParamBoundedMask.[fi] else 0
+                if cwParamMask <> 0 then
+                    hAcc5.[0] <- (hAcc5.[0] ^^^ (cwParamMask * 2654435761)) * 1099511628211
                 if (hAcc5.[4] &&& 2) <> 0 && fi < fnHasCheck.Length then
                     fnHasCheck.[fi] <- 1
                 let bodyHasContract = (hAcc5.[4] &&& 4) <> 0
@@ -2471,10 +2672,23 @@ let checkContractsIncrementalSharded
                 let mutable didReplay = false
                 if initFnCnt > 0 && not changedPremises && fi < dirty.Length && dirty.[fi] = 0 && fi < inputs.Length &&
                    hitSlot >= 0 && hitSlot < fcmHit.FnKey.Length &&
-                   fcmHit.Digest0.[hitSlot] = entryDig.[0] && fcmHit.Digest1.[hitSlot] = entryDig.[1] &&
-                   fcmHit.Digest2.[hitSlot] = entryDig.[2] && fcmHit.Digest3.[hitSlot] = entryDig.[3] &&
                    phgSameInput fcmHit.Inputs.[hitSlot] inputs.[fi] then
-                    if (fcmHit.ExpFlags.[hitSlot].N &&& 1) <> 0 && (fcmHit.ExpFlags.[hitSlot].N &&& 8) = 0 && fcmHit.BodyDigest.[hitSlot] = bodyDigest && fcmHit.ObCnt.[hitSlot].Idx = obCntFn then
+                    let exactDigestHit =
+                        fcmHit.Digest0.[hitSlot] = entryDig.[0] && fcmHit.Digest1.[hitSlot] = entryDig.[1] &&
+                        fcmHit.Digest2.[hitSlot] = entryDig.[2] && fcmHit.Digest3.[hitSlot] = entryDig.[3] &&
+                        fcmHit.BodyDigest.[hitSlot] = bodyDigest
+                    // Open-world subsumes closed-world: a `.fnproof` cached from a library build (`cwParamMask = 0`)
+                    // is strictly stronger (valid for all `int` inputs). If it has 0 conditional premises and all
+                    // obligations already `Discharged`, replaying it under `cwParamMask <> 0` is 100% sound and lossless.
+                    let mutable usedOpenWorldFallback = false
+                    if not exactDigestHit && cwParamMask <> 0 && fcmHit.BodyDigest.[hitSlot] = bodyDigestBase &&
+                       fcmHit.CondCache.[hitSlot * COND_CACHE_STRIDE] = 0 then
+                        let entryDigBase : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+                        ccIncComputeEntryDigest256 fnKey bodyDigestBase obCntFn inputs.[fi] entryDigBase
+                        if fcmHit.Digest0.[hitSlot] = entryDigBase.[0] && fcmHit.Digest1.[hitSlot] = entryDigBase.[1] &&
+                           fcmHit.Digest2.[hitSlot] = entryDigBase.[2] && fcmHit.Digest3.[hitSlot] = entryDigBase.[3] then
+                            usedOpenWorldFallback <- true
+                    if (exactDigestHit || usedOpenWorldFallback) && (fcmHit.ExpFlags.[hitSlot].N &&& 1) <> 0 && (fcmHit.ExpFlags.[hitSlot].N &&& 8) = 0 && fcmHit.ObCnt.[hitSlot].Idx = obCntFn then
                         // Pre-validate cached `CondEdge` callee keys before committing replay (fail-closed!)
                         let cBaseHit = hitSlot * COND_CACHE_STRIDE
                         let ceStart = fcmHit.CondCache.[cBaseHit + 22]
@@ -2519,9 +2733,10 @@ let checkContractsIncrementalSharded
                         while edgesValid && oiCheck < obCntFn do
                             let live = obLo + oiCheck
                             let slot = startOb + oiCheck
-                            let word = if slot >= 0 && 2 * slot < obsWordsHit.Length then obsWordsHit.[2 * slot] else -1
+                            let word = if slot >= 0 && slot < obsWordsHit.Length / 2 && 2 * slot < obsWordsHit.Length then obsWordsHit.[2 * slot] else -1
                             if live < 0 || live >= phgObs.Site.Length || spanLo < 0 ||
                                (word &&& 15) > int ObligationStatus.Violated || (word &&& 128) <> 0 || ((word &&& 16) <> 0 && ccBoundOwner ast (phgObs.Site.[live].Idx - 1) <> fi) ||
+                               (usedOpenWorldFallback && (word &&& 15) <> int ObligationStatus.Static && (word &&& 15) <> int ObligationStatus.Solver) ||
                                (word >>> 16) <> phgObs.Site.[live].Idx - spanLo ||
                                ((word >>> 8) &&& 255) <> int phgObs.Kind.[live] then edgesValid <- false
                             oiCheck <- oiCheck + 1
@@ -2619,7 +2834,7 @@ let checkContractsIncrementalSharded
                                     let mutable eri = 0
                                     while eri < ceCnt && (ceStart + eri) * COND_EDGE_CACHE_STRIDE >= 0 && (ceStart + eri) * COND_EDGE_CACHE_STRIDE + 2 < ceWords.Length do
                                         let ceOff = (ceStart + eri) * COND_EDGE_CACHE_STRIDE
-                                        if ceOff >= 0 && ceOff + 2 < ceWords.Length then
+                                        if ceOff >= 0 && ceOff < ceWords.Length - 2 then
                                             let ck = ceWords.[ceOff]
                                             let relSite = ceWords.[ceOff + 1]
                                             let stE = ceWords.[ceOff + 2]
@@ -2710,6 +2925,10 @@ let checkContractsIncrementalSharded
                             if isContiguousTy pTy then
                                 let pLenH = pkProjection ast.Values ph ".Length"
                                 feAddLo fEnv fMeta pLenH 0
+                                feAddHi fEnv fMeta pLenH PK_MAX_ARR_LEN
+                            elif pTy = int PrimType.Int && pi < 62 && (cwParamMask &&& (1 <<< pi)) <> 0 then
+                                feAddLo fEnv fMeta ph (0 - (PK_MAX_ARR_LEN + 4194304))
+                                feAddHi fEnv fMeta ph (PK_MAX_ARR_LEN + 4194304)
                             elif isEnumTy pTy then
                                 let pei = pTy - (int TypeRange.EnumBase)
                                 if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] then
@@ -2882,7 +3101,7 @@ let checkContractsIncrementalSharded
                                             else
                                                 let ceOff = (edgeStart + eiC) * COND_EDGE_CACHE_STRIDE
                                                 let relSiteE = cEdgeSrc.CallSiteNid.[srcE] - baseNid
-                                                if ceOff >= 0 && ceOff + 2 < ceWordsW.Length then
+                                                if ceOff >= 0 && ceOff < ceWordsW.Length - 2 then
                                                     ceWordsW.[ceOff] <- calleeKeyE
                                                     ceWordsW.[ceOff + 1] <- if relSiteE >= 0 then relSiteE else -1
                                                     ceWordsW.[ceOff + 2] <- edgeStE

@@ -78,7 +78,7 @@ let internDimVec (vec: int array) (sym: SymStore) (st: int array) : int =
                 if eq then found <- di
                 di <- di + 1
         if found >= 0 then found
-        elif cnt >= 0 && cnt + 1 < TYPE_RANGE_STRIDE then
+        elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE - 1 then
             let nid = cnt + 1
             symEnsureDimCap sym (nid + 1)
             let dimArr = sym.Aux.Dim
@@ -621,7 +621,7 @@ let mcEvalDimSpan (g: MeasureGraphStore) (dStart: int) (dCnt: int) (report: bool
             i <- next.[0]
             let tOff = tokStart tok ti
             let tLen = tokLen tok ti
-            let did = if 0 <= tOff && 0 <= tLen && tOff + tLen <= src.Length then mgFindDimension g src tOff tLen else -1
+            let did = if 0 <= tOff && 0 <= tLen && tOff <= src.Length && tLen <= src.Length && tOff + tLen <= src.Length then mgFindDimension g src tOff tLen else -1
             if did < 0 then
                 ok <- false
                 if report && findMeasure src sym st (tokStart tok ti) (tokLen tok ti) >= 0 then
@@ -682,7 +682,7 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
                 if (info.[MSP_FLAGS] &&& (MSP_FLAG_DEFERRED ||| MSP_FLAG_UNKNOWN)) = 0 then
                     measArr.[mo + 2] <- internDimVec vec sym st
                     g.Meta.[MG_META_ABBREV_PENDING] <- g.Meta.[MG_META_ABBREV_PENDING] - 1
-    elif not (0 <= ns && 0 <= nl && ns + nl <= src.Length) then ()
+    elif not (0 <= ns && 0 <= nl && ns <= src.Length && nl <= src.Length && ns + nl <= src.Length) then ()
     elif phase = MC_PH_G_DIM then
         if isDim then
             let tIds : int array = Array.zeroCreate MC_MAX_TERMS
@@ -703,7 +703,7 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
                     i <- next.[0]
                     let tOff = tokStart tok ti
                     let tLen = tokLen tok ti
-                    let id = if 0 <= tOff && 0 <= tLen && tOff + tLen <= src.Length && mgCheckStoreShape g then mgReserveDimension g src tOff tLen else -1
+                    let id = if 0 <= tOff && 0 <= tLen && tOff <= src.Length && tLen <= src.Length && tOff + tLen <= src.Length && mgCheckStoreShape g then mgReserveDimension g src tOff tLen else -1
                     if id >= 0 && tc < MC_MAX_TERMS then
                         tIds.[tc] <- id
                         tExps.[tc] <- e
@@ -747,7 +747,7 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
             elif rCnt > 0 then
                 let mId = mgFindMeasure g src ns nl
                 let mOff = mId * MS_VEC_STRIDE
-                if isGen && mId >= 0 && mId < g.MeasNameOff.Length && mOff >= 0 && mOff + MS_VEC_STRIDE <= g.MeasVec.Length then
+                if isGen && mId >= 0 && mId < g.MeasNameOff.Length && mOff >= 0 && mOff <= g.MeasVec.Length && mOff + MS_VEC_STRIDE <= g.MeasVec.Length then
                     let r = mgRelate g g.MeasVec mOff info.[MSP_NUM] info.[MSP_DEN] rhsG 0
                     let gen = g.MeasGen.[mId]
                     if not report then ()

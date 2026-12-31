@@ -372,8 +372,9 @@ type FeRegion =
     | BoundSeq = 10
     | ClosedBoundSeq = 11
     | ClosedRelSeq = 12
+    | RuntimeAssume = 13
 
-/// Length of the compact `FEnvStore.Raw` scalar header (slots `13..15` reserved, zero).
+/// Length of the compact `FEnvStore.Raw` scalar header (slots `14..15` reserved, zero).
 let literal CC_POOL_FENV_LEN = 16
 
 let feSlot (r: FeRegion) : int =
@@ -901,10 +902,21 @@ let rec pkTnumEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                     if defN >= 0 then
                         let dT = pkTnumEvalVal defN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
                         res <- pkTnumMeetVal res dT
-                    elif res.Mask = -1 then
-                        let ci = findConst src sym st (tokStart tok nt) (tokLen tok nt)
-                        if ci >= 0 && toVarKind ast.F4.[o].Idx <> VarKind.Local then
-                            res <- { Val = _sConst.Val.[ci]; Mask = 0 }
+                    else
+                        let defId = ast.Definition.[o].Idx
+                        if defId > 0 && defId - 1 < ast.Kind.Length && depth < 16 then
+                            let decl = defId - 1
+                            if ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0 then
+                                let rhs = ast.F4.[decl].Idx
+                                if rhs >= 0 && rhs < ast.Kind.Length && (ast.StorageEffects.[rhs] >>> STORAGE_WRITE_SHIFT) = 0 then
+                                    // Structural 64-bit modular bit-algebra only (`fCnt=0, defCnt=0`): sound even under
+                                    // wrapping arithmetic and never reads mutable variables' current `fEnv` state!
+                                    let dT = pkTnumEvalVal rhs src tok ast ex sym st fEnv 0 0 subParamH subArgNode 0 (depth + 1)
+                                    res <- pkTnumMeetVal res dT
+                        if res.Mask = -1 then
+                            let ci = findConst src sym st (tokStart tok nt) (tokLen tok nt)
+                            if ci >= 0 && toVarKind ast.F4.[o].Idx <> VarKind.Local then
+                                res <- { Val = _sConst.Val.[ci]; Mask = 0 }
                     res
         | NodeKind.Field ->
             if toFieldKind ast.F4.[o].Idx = FieldKind.EnumMember then

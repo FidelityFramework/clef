@@ -528,7 +528,7 @@ let rec gfReplayBases (g: GeometricFrameStore) (basisNode: int array) (mg: Measu
                     let nOff = tokStart tok nt
                     let nLen = tokLen tok nt
                     gfBasisDim mg dn src tok ast sym st
-                    if 0 <= nOff && 0 <= nLen && nOff + nLen <= src.Length then
+                    if 0 <= nOff && 0 <= nLen && nOff <= src.Length && nLen <= src.Length && nOff + nLen <= src.Length then
                         if gfRegisterBasis g src nOff nLen modId GF_NO_ALG mg.ScrD1 0 ast.F4.[dn].Idx outId = GF_OK then
                             let id = outId.[0]
                             if id >= 0 && id < GF_BASIS_CAP then basisNode.[id] <- dn
@@ -552,7 +552,7 @@ let rec gfReplayAlgebras (g: GeometricFrameStore) (basisNode: int array) (algNod
                     let an = ast.F1.[dn].Idx
                     let aOff = tokStart tok an
                     let aLen = tokLen tok an
-                    if 0 <= aOff && 0 <= aLen && aOff + aLen <= src.Length && gfRegisterAlgebra g src aOff aLen modId outId = GF_OK then
+                    if 0 <= aOff && 0 <= aLen && aOff <= src.Length && aLen <= src.Length && aOff + aLen <= src.Length && gfRegisterAlgebra g src aOff aLen modId outId = GF_OK then
                         let algId = outId.[0]
                         if algId >= 0 && algId < GF_ALG_CAP then algNode.[algId] <- dn
                         let gStart = ast.F2.[dn].Idx
@@ -565,7 +565,7 @@ let rec gfReplayAlgebras (g: GeometricFrameStore) (basisNode: int array) (algNod
                                 let nOff = tokStart tok nt
                                 let nLen = tokLen tok nt
                                 gfBasisDim mg bn src tok ast sym st
-                                if 0 <= nOff && 0 <= nLen && nOff + nLen <= src.Length then
+                                if 0 <= nOff && 0 <= nLen && nOff <= src.Length && nLen <= src.Length && nOff + nLen <= src.Length then
                                     let rc = gfRegisterBasis g src nOff nLen modId algId mg.ScrD1 0 ast.F4.[bn].Idx outId
                                     if rc = GF_ERR_DUP_BASIS then
                                         gfReport report "CCS8541 [DuplicateBasisInDeclaration]: basis generator repeated in this algebra" nt (int DiagKind.DuplicateBasisInDecl) tok sym st
@@ -587,7 +587,7 @@ let gfLookupFreeBasis (g: GeometricFrameStore) (bt: int) (qt: int) (modId: int) 
     require (gfStoreShape g)
     let bOff = tokStart tok bt
     let bLen = tokLen tok bt
-    if bOff < 0 || bLen < 0 || bOff + bLen > src.Length then -1
+    if bOff < 0 || bLen < 0 || bOff > src.Length || bLen > src.Length || bOff + bLen > src.Length then -1
     elif qt >= 0 then
         let qMod = gfFindModRec qt st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex bound 0
         if qMod >= 0 then gfFindBasis g src bOff bLen (qMod + 1) GF_NO_ALG else -1
@@ -631,7 +631,7 @@ let rec gfReplayFrames (g: GeometricFrameStore) (frameNode: int array) (frameHid
                     elif arity > GF_FRAME_MAX_ARITY || arity < 0 then
                         // Oversized frames stay unregistered; RFC 0013 rejects their packed tensors with CCS8554 at the use site.
                         ()
-                    elif 0 <= fOff && 0 <= fLen && fOff + fLen <= src.Length then
+                    elif 0 <= fOff && 0 <= fLen && fOff <= src.Length && fLen <= src.Length && fOff + fLen <= src.Length then
                         let rc = gfRegisterFrame g src fOff fLen modId isAbs ids signs 0 arity outId
                         if rc = GF_OK then
                             let id = outId.[0]
@@ -837,7 +837,7 @@ let gfCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) 
                         let gt = if gn >= 0 && (int ast.Kind.[gn]) = (int NodeKind.TyNamed) then ast.F1.[gn].Idx else -1
                         let gOff = if gt >= 0 then tokStart tok gt else -1
                         let gLen = if gt >= 0 then tokLen tok gt else -1
-                        let bId = if 0 <= gOff && 0 <= gLen && gOff + gLen <= src.Length then gfFindBasis g src gOff gLen GF_ANY_MOD algId else -1
+                        let bId = if 0 <= gOff && 0 <= gLen && gOff <= src.Length && gLen <= src.Length && gOff + gLen <= src.Length then gfFindBasis g src gOff gLen GF_ANY_MOD algId else -1
                         let mutable slot = -1
                         let mutable sl = 0
                         while slot < 0 && sl < genCnt do

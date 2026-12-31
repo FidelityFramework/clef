@@ -1216,7 +1216,7 @@ let pkCdclAnalyze (s: CdclStore) (conflCl: int) : bool =
                 let fullHints : int array = Array.zeroCreate (safeL0Top + resLen + 1)
                 let nL0 = pkCdclLratEmitLevel0Hints s lvl0Mark safeL0Top fullHints
                 let mutable fullHintCnt = 0
-                if nL0 >= 0 && nL0 + resLen <= fullHints.Length then
+                if nL0 >= 0 && nL0 <= fullHints.Length && nL0 + resLen <= fullHints.Length then
                     fullHintCnt <- nL0
                     let mutable ri = resLen - 1
                     while ri >= 0 do

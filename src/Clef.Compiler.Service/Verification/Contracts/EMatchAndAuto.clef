@@ -2770,16 +2770,11 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         elif pk = (int NodeKind.PatOr) && sDuTag >= 0 then
                             // Only a fully flattened constant disjunction can exclude the known constructor.
                             // @spec-rule: rule.pattern.or.matches@0042, rule.match.required@0043
-                            let orVals : CcIndexNodes array = Array.create 1 { Items = Array.zeroCreate 4 }
-                            let orCnt : int array = Array.zeroCreate 1
-                            if ccFlattenConstPat patN src tok ast orVals orCnt 0 then
-                                let mutable oi = 0
-                                let oLim = orCnt.[0]
-                                while oi >= 0 && oi < orVals.[0].Items.Length && oi < oLim && not matched do
-                                    if orVals.[0].Items.[oi] = sDuTag then
-                                        matched <- true
-                                        outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
-                                    oi <- oi + 1
+                            let orHit : int array = Array.zeroCreate 1
+                            if ccConstPatHasVal patN sDuTag src tok ast orHit 0 then
+                                if orHit.[0] <> 0 then
+                                    matched <- true
+                                    outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                             else matched <- true
                         elif scrIsCall && pk = (int NodeKind.PatCtor) then
                             let pKind = ast.F4.[patN].Idx
@@ -3255,17 +3250,134 @@ let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN
 /// Bit-parallel 64-bit truth-table SAT with lazy cube masking (<= 6 atoms) + Kissat 2WL online `DPLL(T)` (7..64 atoms).
 /// Caller MUST verify `ccAllDivisorsNonZero` before invoking.
 /// @spec-rule: rule.saturation.unbounded@0239
+let ccEvalBoolSatWithBufs (nid: int) (atomH: int array) (atomN: int array) (atomFlip: int array) (ac: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved) || r = (int ProofOutcome.Refuted)
+    if ac <= 0 || ac > atomH.Length || ac > atomN.Length || ac > atomFlip.Length then (int ProofOutcome.Unsettled)
+    elif ac <= 6 && atomH.Length >= 64 then
+        let resMask = ccSatEval64 nid src tok ast ex subParamH subArgNode subCnt atomH ac 0
+        if resMask = -1 then
+            if liveCertIsEnabled ccPool.LiveCerts then
+                let pOut : int array = Array.zeroCreate 3
+                let gH = certMix64 (certMix64 6200 nid) ac
+                let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_OR_IDEMP nid nid nid 0 pOut
+                ()
+            (int ProofOutcome.Proved)
+        elif resMask = 0 then (int ProofOutcome.Refuted)
+        else
+            // Theory-implied single-atom filtering
+            let mutable validMask = -1
+            let mutable ai = 0
+            while ai < ac && validMask <> 0 do
+                let av = ccEvalPredCore atomN.[ai] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 3)
+                let mBase = pkTtMask ai
+                let mAtom = if atomFlip.[ai] <> 0 then ~~~mBase else mBase
+                if av = (int ProofOutcome.Proved) then validMask <- validMask &&& mAtom
+                elif av = (int ProofOutcome.Refuted) then validMask <- validMask &&& (~~~mAtom)
+                ai <- ai + 1
+            if validMask = 0 || (validMask &&& resMask) = validMask then
+                if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
+                    let pOut : int array = Array.zeroCreate 3
+                    let gH = certMix64 (certMix64 6201 nid) ac
+                    let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_OR_IDEMP nid nid nid 0 pOut
+                    ()
+                (int ProofOutcome.Proved)
+            elif (validMask &&& resMask) = 0 then (int ProofOutcome.Refuted)
+            else
+                // Each successful theory check removes at least the selected row.
+                let selN : int array = Array.zeroCreate 6
+                let selP : int array = Array.zeroCreate 6
+                let mutable badRows = validMask &&& (~~~resMask)
+                let mutable proveBlocked = false
+                while badRows <> 0 && not proveBlocked do
+                    let rowIdx = Bits.ctz badRows
+                    let mutable sc = 0
+                    let mutable cubeMask = -1
+                    let mutable k = 0
+                    while k < ac do
+                        let an = atomN.[k]
+                        if an >= 0 && (int ast.Kind.[an]) = (int NodeKind.Binop) then
+                            let bitOn = ((rowIdx >>> k) &&& 1) <> 0
+                            let mK = pkTtMask k
+                            cubeMask <- cubeMask &&& (if bitOn then mK else ~~~mK)
+                            let pol = if atomFlip.[k] <> 0 then (if bitOn then 0 else 1) else (if bitOn then 1 else 0)
+                            selN.[sc] <- an
+                            selP.[sc] <- pol
+                            sc <- sc + 1
+                        k <- k + 1
+                    if sc = 0 || (cubeMask &&& badRows) = 0 then
+                        proveBlocked <- true
+                    elif ccCheckTheoryAtomSetUnsat selN selP sc src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt then
+                        validMask <- validMask &&& (~~~cubeMask)
+                        badRows <- badRows &&& (~~~cubeMask)
+                    else
+                        proveBlocked <- true
+                if badRows = 0 && not proveBlocked then
+                    if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
+                        let pOut : int array = Array.zeroCreate 3
+                        let gH = certMix64 (certMix64 6202 nid) ac
+                        let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_OR_IDEMP nid nid nid 0 pOut
+                        ()
+                    (int ProofOutcome.Proved)
+                else
+                    let mutable satRows = validMask &&& resMask
+                    let mutable refBlocked = false
+                    while satRows <> 0 && not refBlocked do
+                        let rowIdx = Bits.ctz satRows
+                        let mutable sc = 0
+                        let mutable cubeMask = -1
+                        let mutable k = 0
+                        while k < ac do
+                            let an = atomN.[k]
+                            if an >= 0 && (int ast.Kind.[an]) = (int NodeKind.Binop) then
+                                let bitOn = ((rowIdx >>> k) &&& 1) <> 0
+                                let mK = pkTtMask k
+                                cubeMask <- cubeMask &&& (if bitOn then mK else ~~~mK)
+                                let pol = if atomFlip.[k] <> 0 then (if bitOn then 0 else 1) else (if bitOn then 1 else 0)
+                                selN.[sc] <- an
+                                selP.[sc] <- pol
+                                sc <- sc + 1
+                            k <- k + 1
+                        if sc = 0 || (cubeMask &&& satRows) = 0 then
+                            refBlocked <- true
+                        elif ccCheckTheoryAtomSetUnsat selN selP sc src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt then
+                            validMask <- validMask &&& (~~~cubeMask)
+                            satRows <- satRows &&& (~~~cubeMask)
+                        else
+                            refBlocked <- true
+                    if satRows = 0 && not refBlocked then (int ProofOutcome.Refuted)
+                    else (int ProofOutcome.Unsettled)
+    else
+        // Opt 5a + 5b (7+ atoms): VM-backed Kissat 2WL CDCL + online lazy `DPLL(T)`
+        let atomVals : int array = Array.zeroCreate ac
+        let mutable ai = 0
+        while ai < ac do
+            atomVals.[ai] <- ccEvalPredCore atomN.[ai] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 3)
+            ai <- ai + 1
+        // 1. Check `not F` T-UNSAT => `F` is valid (`ProofOutcome.Proved`)
+        let rNotF = ccSolveCdclTheoryUnsat nid false atomH atomN atomFlip ac atomVals src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt
+        if rNotF = 1 then (int ProofOutcome.Proved)
+        else
+            if rNotF < 0 then feRecordSat fEnv (int SatMaskBit.Aux)
+            // 2. Check `F` T-UNSAT => `F` is contradictory (`ProofOutcome.Refuted`)
+            let rF = ccSolveCdclTheoryUnsat nid true atomH atomN atomFlip ac atomVals src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt
+            if rF = 1 then (int ProofOutcome.Refuted)
+            else
+                if rF < 0 then feRecordSat fEnv (int SatMaskBit.Aux)
+                (int ProofOutcome.Unsettled)
+
 let ccEvalBoolSat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved) || r = (int ProofOutcome.Refuted)
     if nid < 0 || not (ccIsBoolConnective nid ast) then (int ProofOutcome.Unsettled)
     else
-        let mutable atomH : int array = Array.zeroCreate 64
-        let mutable atomN : int array = Array.zeroCreate 64
-        let mutable atomFlip : int array = Array.zeroCreate 64
+        let atomH : int array = Array.zeroCreate 64
+        let atomN : int array = Array.zeroCreate 64
+        let atomFlip : int array = Array.zeroCreate 64
         let atomCnt : int array = Array.zeroCreate 1
-        let mutable collected = ccSatCollectAtoms nid src tok ast ex subParamH subArgNode subCnt atomH atomN atomFlip atomCnt 0
-        if not collected && atomCnt.[0] >= 64 then
+        if ccSatCollectAtoms nid src tok ast ex subParamH subArgNode subCnt atomH atomN atomFlip atomCnt 0 then
+            ccEvalBoolSatWithBufs nid atomH atomN atomFlip atomCnt.[0] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+        elif atomCnt.[0] >= 64 then
             let subSz = ccSatCountBoolSubtree nid ast 0
             let bigCap = if subSz > 64 then subSz else 64
             let ah2 : int array = Array.zeroCreate bigCap
@@ -3273,126 +3385,9 @@ let ccEvalBoolSat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
             let af2 : int array = Array.zeroCreate bigCap
             atomCnt.[0] <- 0
             if ccSatCollectAtoms nid src tok ast ex subParamH subArgNode subCnt ah2 an2 af2 atomCnt 0 then
-                atomH <- ah2
-                atomN <- an2
-                atomFlip <- af2
-                collected <- true
-        if not collected then
-            (int ProofOutcome.Unsettled)
-        else
-            let ac = atomCnt.[0]
-            if ac <= 0 || ac > atomH.Length || ac > atomN.Length || ac > atomFlip.Length then (int ProofOutcome.Unsettled)
-            elif ac <= 6 && atomH.Length >= 64 then
-                let resMask = ccSatEval64 nid src tok ast ex subParamH subArgNode subCnt atomH ac 0
-                if resMask = -1 then
-                    if liveCertIsEnabled ccPool.LiveCerts then
-                        let pOut : int array = Array.zeroCreate 3
-                        let gH = certMix64 (certMix64 6200 nid) ac
-                        let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_OR_IDEMP nid nid nid 0 pOut
-                        ()
-                    (int ProofOutcome.Proved)
-                elif resMask = 0 then (int ProofOutcome.Refuted)
-                else
-                    // Theory-implied single-atom filtering
-                    let mutable validMask = -1
-                    let mutable ai = 0
-                    while ai < ac && validMask <> 0 do
-                        let av = ccEvalPredCore atomN.[ai] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 3)
-                        let mBase = pkTtMask ai
-                        let mAtom = if atomFlip.[ai] <> 0 then ~~~mBase else mBase
-                        if av = (int ProofOutcome.Proved) then validMask <- validMask &&& mAtom
-                        elif av = (int ProofOutcome.Refuted) then validMask <- validMask &&& (~~~mAtom)
-                        ai <- ai + 1
-                    if validMask = 0 || (validMask &&& resMask) = validMask then
-                        if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                            let pOut : int array = Array.zeroCreate 3
-                            let gH = certMix64 (certMix64 6201 nid) ac
-                            let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_OR_IDEMP nid nid nid 0 pOut
-                            ()
-                        (int ProofOutcome.Proved)
-                    elif (validMask &&& resMask) = 0 then (int ProofOutcome.Refuted)
-                    else
-                        // Each successful theory check removes at least the selected row.
-                        let selN : int array = Array.zeroCreate 6
-                        let selP : int array = Array.zeroCreate 6
-                        let mutable badRows = validMask &&& (~~~resMask)
-                        let mutable proveBlocked = false
-                        while badRows <> 0 && not proveBlocked do
-                            let rowIdx = Bits.ctz badRows
-                            let mutable sc = 0
-                            let mutable cubeMask = -1
-                            let mutable k = 0
-                            while k < ac do
-                                let an = atomN.[k]
-                                if an >= 0 && (int ast.Kind.[an]) = (int NodeKind.Binop) then
-                                    let bitOn = ((rowIdx >>> k) &&& 1) <> 0
-                                    let mK = pkTtMask k
-                                    cubeMask <- cubeMask &&& (if bitOn then mK else ~~~mK)
-                                    let pol = if atomFlip.[k] <> 0 then (if bitOn then 0 else 1) else (if bitOn then 1 else 0)
-                                    selN.[sc] <- an
-                                    selP.[sc] <- pol
-                                    sc <- sc + 1
-                                k <- k + 1
-                            if sc = 0 || (cubeMask &&& badRows) = 0 then
-                                proveBlocked <- true
-                            elif ccCheckTheoryAtomSetUnsat selN selP sc src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt then
-                                validMask <- validMask &&& (~~~cubeMask)
-                                badRows <- badRows &&& (~~~cubeMask)
-                            else
-                                proveBlocked <- true
-                        if badRows = 0 && not proveBlocked then
-                            if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                let pOut : int array = Array.zeroCreate 3
-                                let gH = certMix64 (certMix64 6202 nid) ac
-                                let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_OR_IDEMP nid nid nid 0 pOut
-                                ()
-                            (int ProofOutcome.Proved)
-                        else
-                            let mutable satRows = validMask &&& resMask
-                            let mutable refBlocked = false
-                            while satRows <> 0 && not refBlocked do
-                                let rowIdx = Bits.ctz satRows
-                                let mutable sc = 0
-                                let mutable cubeMask = -1
-                                let mutable k = 0
-                                while k < ac do
-                                    let an = atomN.[k]
-                                    if an >= 0 && (int ast.Kind.[an]) = (int NodeKind.Binop) then
-                                        let bitOn = ((rowIdx >>> k) &&& 1) <> 0
-                                        let mK = pkTtMask k
-                                        cubeMask <- cubeMask &&& (if bitOn then mK else ~~~mK)
-                                        let pol = if atomFlip.[k] <> 0 then (if bitOn then 0 else 1) else (if bitOn then 1 else 0)
-                                        selN.[sc] <- an
-                                        selP.[sc] <- pol
-                                        sc <- sc + 1
-                                    k <- k + 1
-                                if sc = 0 || (cubeMask &&& satRows) = 0 then
-                                    refBlocked <- true
-                                elif ccCheckTheoryAtomSetUnsat selN selP sc src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt then
-                                    validMask <- validMask &&& (~~~cubeMask)
-                                    satRows <- satRows &&& (~~~cubeMask)
-                                else
-                                    refBlocked <- true
-                            if satRows = 0 && not refBlocked then (int ProofOutcome.Refuted)
-                            else (int ProofOutcome.Unsettled)
-            else
-                // Opt 5a + 5b (7+ atoms): VM-backed Kissat 2WL CDCL + online lazy `DPLL(T)`
-                let atomVals : int array = Array.zeroCreate ac
-                let mutable ai = 0
-                while ai < ac do
-                    atomVals.[ai] <- ccEvalPredCore atomN.[ai] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 3)
-                    ai <- ai + 1
-                // 1. Check `not F` T-UNSAT => `F` is valid (`ProofOutcome.Proved`)
-                let rNotF = ccSolveCdclTheoryUnsat nid false atomH atomN atomFlip ac atomVals src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt
-                if rNotF = 1 then (int ProofOutcome.Proved)
-                else
-                    if rNotF < 0 then feRecordSat fEnv (int SatMaskBit.Aux)
-                    // 2. Check `F` T-UNSAT => `F` is contradictory (`ProofOutcome.Refuted`)
-                    let rF = ccSolveCdclTheoryUnsat nid true atomH atomN atomFlip ac atomVals src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt
-                    if rF = 1 then (int ProofOutcome.Refuted)
-                    else
-                        if rF < 0 then feRecordSat fEnv (int SatMaskBit.Aux)
-                        (int ProofOutcome.Unsettled)
+                ccEvalBoolSatWithBufs nid ah2 an2 af2 atomCnt.[0] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+            else (int ProofOutcome.Unsettled)
+        else (int ProofOutcome.Unsettled)
 
 
 /// Record a proved conditional lemma's conclusion `ensN` onto concrete call-site node `callN` in `fEnv`/`relEnv`.

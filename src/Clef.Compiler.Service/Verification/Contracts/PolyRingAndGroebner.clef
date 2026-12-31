@@ -1336,8 +1336,10 @@ let ccMonomLcmDeg3 (a1: int) (a2: int) (a3: int) (b1: int) (b2: int) (b3: int) (
 /// and write leading term `(lc, h1, h2, h3)` into `outLt.[0..3]`. Returns `false` if zero polynomial.
 let ccPolyNormalizeGrevlex (pT: CcPolynomial) (pC: int array) (outLt: int array) : bool =
     require (pT.Words.Length >= 4 && pC.Length >= 1 && outLt.Length >= 4)
-    let rawCnt = max 0 pC.[0]
-    let mutable ok = pC.[0] >= 0 && rawCnt <= pT.Words.Length / 4
+    let rawCnt = pC.[0]
+    if rawCnt < 0 || rawCnt > pT.Words.Length / 4 then false
+    else
+    let mutable ok = true
     let mutable w = 0
     let mutable g = 0
     let mutable i = 0
@@ -1495,7 +1497,7 @@ let ccGbReduceRows (pT: CcPolynomial) (pC: int array) (basis: CcGbBasis) (basisC
                                 bestQ1 <- qBuf.[1]
                                 bestQ2 <- qBuf.[2]
                 ti <- ti + 1
-            if bestT >= 0 && bestB >= 0 && bestB < basisCnt then
+            if bestT >= 0 && bestT < pT.Words.Length / 4 && bestB >= 0 && bestB < basisCnt && bestB < gbLt.Length / 4 then
                 if bestT * 4 < 0 || bestT * 4 + 3 >= pT.Words.Length || bestB * 4 < 0 || bestB * 4 >= gbLt.Length then ok <- false
                 else
                     let tc = pT.Words.[bestT * 4]
@@ -1713,7 +1715,7 @@ let ccCheckGroebnerNonlinear (lN: int) (rN: int) (src: int array) (tok: TokenSoA
                                     invariant (0 <= pi && pi <= pj && pj < last)
                                     decreases (pj - pi)
                                     let gbLt = basis.Leading
-                                    if pi * 4 < 0 || pi * 4 + 3 >= gbLt.Length || pj * 4 < 0 || pj * 4 + 3 >= gbLt.Length then complete <- false
+                                    if pi >= gbLt.Length / 4 || pj >= gbLt.Length / 4 || pi * 4 < 0 || pi * 4 + 3 >= gbLt.Length || pj * 4 < 0 || pj * 4 + 3 >= gbLt.Length then complete <- false
                                     else
                                         let la1 = gbLt.[pi * 4 + 1]
                                         let la2 = gbLt.[pi * 4 + 2]

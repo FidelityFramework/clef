@@ -664,7 +664,7 @@ let fkIntBufReset (b: FkIntBuf) : unit =
 
 let fkIntBufPush (b: FkIntBuf) (v: int) : unit =
     let n = b.Len
-    if n >= 0 then
+    if n >= 0 && n < CERT_SAFE_INT_LIMIT then
         if n >= b.Data.Length then
             let cur = b.Data.Length
             let dbl = if cur <= CERT_SAFE_INT_LIMIT / 2 then cur * 2 else n + 1

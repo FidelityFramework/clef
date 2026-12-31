@@ -893,7 +893,7 @@ let docTryParseTagHeader (buf: int array) (ls: int) (le: int) (out5: int array) 
 /// preserving nested relative indentation, lists, fenced code blocks, and internal blank lines until dedent.
 /// @spec-rule: rule.doc-comment.markdown-only@0212
 let docParseTags (textBuf: int array) (dOff: int) (dLen: int) : DocTagTable =
-    let cap = if dLen > 64 then dLen + 64 else 64
+    let cap = if dLen > 64 && dLen <= 4611686018427387000 then dLen + 64 else 64
     let proseBuf : int array = Array.zeroCreate cap
     let ppos : int array = Array.zeroCreate 1
     let tagBuf : int array = Array.zeroCreate (cap + 256)

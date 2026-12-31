@@ -378,7 +378,7 @@ let rec resolveSortNonTypeArg (sort: int) (argNode: int) (src: int array) (tok: 
                 else (int PrimType.Unknown)
             else
                 let bd = gfLookupDecl (int NodeKind.DeclBasis) nt (gfTyQual argNode ast) src tok ast ex st
-                if bd >= 0 && bd + 1 < SORT_TAG_STRIDE then makeSortTag SORT_TAG_BASIS (bd + 1)
+                if bd >= 0 && bd < SORT_TAG_STRIDE - 1 then makeSortTag SORT_TAG_BASIS (bd + 1)
                 else
                     reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected a `basis`" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BasisSortMismatch) sym st
                     (int PrimType.Unknown)
@@ -425,7 +425,7 @@ let rec resolveSortNonTypeArg (sort: int) (argNode: int) (src: int array) (tok: 
                 let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
                 if mcEvalDimSpan g sStart sCnt false src tok sym st then
                     let did = internDimVec g.ScrD1 sym st
-                    if did >= 0 && did + 1 < SORT_TAG_STRIDE then makeSortTag SORT_TAG_DIM (did + 1) else (int PrimType.Unknown)
+                    if did >= 0 && did < SORT_TAG_STRIDE - 1 then makeSortTag SORT_TAG_DIM (did + 1) else (int PrimType.Unknown)
                 else
                     reportOblDiagAt "CCS8045 [MeasureSortMismatch]: expected a `dimension`" (tokStart tok sStart) (tokLen tok sStart) (int DiagKind.MeasureSortMismatch) sym st
                     (int PrimType.Unknown)
@@ -488,7 +488,7 @@ let tcCheckMeasureDimBounds (tpStart: int) (tpCnt: int) (inferred: int array) (e
                             let actDimId = internDimVec actD sym st
                             if dimVarBound.[dIdx] = 0 then
                                 dimVarBound.[dIdx] <- actDimId + 1
-                                if inferred.[dIdx] = (int PrimType.Unknown) && actDimId + 1 < SORT_TAG_STRIDE then
+                                if inferred.[dIdx] = (int PrimType.Unknown) && actDimId >= 0 && actDimId < SORT_TAG_STRIDE - 1 then
                                     inferred.[dIdx] <- makeSortTag SORT_TAG_DIM (actDimId + 1)
                             elif dimVarBound.[dIdx] <> actDimId + 1 then
                                 reportOblDiagAt "CCS8040 [UnitMismatch]: measure argument does not share the same dimension as dimension variable" errOff errLen (int DiagKind.UnitMismatch) sym st
@@ -646,8 +646,8 @@ let tcCheckGenericMeasureConvert (srcTy: int) (dstTy: int) (errOff: int) (errLen
                     let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
                     let srcD : int array = Array.zeroCreate MS_VEC_STRIDE
                     let dstD : int array = Array.zeroCreate MS_VEC_STRIDE
-                    let okS = if sOff >= 0 && sOff + SYM_DIM_STRIDE <= sym.Aux.Dim.Length then tcAccumAbstractDim g sOff tpStart tpCnt srcD src tok sym st else false
-                    let okD = if okS && dOff >= 0 && dOff + SYM_DIM_STRIDE <= sym.Aux.Dim.Length then tcAccumAbstractDim g dOff tpStart tpCnt dstD src tok sym st else false
+                    let okS = if sOff >= 0 && sOff <= sym.Aux.Dim.Length && sOff + SYM_DIM_STRIDE <= sym.Aux.Dim.Length then tcAccumAbstractDim g sOff tpStart tpCnt srcD src tok sym st else false
+                    let okD = if okS && dOff >= 0 && dOff <= sym.Aux.Dim.Length && dOff + SYM_DIM_STRIDE <= sym.Aux.Dim.Length then tcAccumAbstractDim g dOff tpStart tpCnt dstD src tok sym st else false
                     if okS && okD && not (mgVecEq srcD 0 dstD 0) then
                         reportOblDiagAt "CCS8040 [UnitMismatch]: Measure.convert between measures of incompatible dimensions" errOff errLen (int DiagKind.UnitMismatch) sym st
 
@@ -1787,7 +1787,7 @@ let tcUnifyMvEffDimArg (ma1: int) (effTag: int) (tpStart: int) (tpCnt: int) (inf
                     solD.[d] <- ratExpMul diff 1 unkExp
                     d <- d + 1
                 let solDid = internDimVec solD sym st
-                if solDid + 1 < SORT_TAG_STRIDE then
+                if solDid >= 0 && solDid < SORT_TAG_STRIDE - 1 then
                     inferred.[unkIdx] <- makeSortTag SORT_TAG_EFFDIM (solDid + 1)
 
 /// Recursive type-pattern unifier (shared by Phase B generic ctor/record inference AND Phase C generic function monomorphization).

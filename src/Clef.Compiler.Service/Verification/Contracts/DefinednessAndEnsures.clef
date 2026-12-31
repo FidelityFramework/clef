@@ -319,14 +319,10 @@ let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                 ccCheckDefinedness ex.[fStart + fi * 2 + 1] src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs subParamH subArgNode subCnt (depth + 1)
                 fi <- fi + 1
             if tyDirectInvBlk sym ast.Ty.[o].Idx >= 0 then
-                let noPhg : int array = Array.zeroCreate 0
-                let noCts = phgCtsSoaCreate 1
-                ccDischargeRecordIntroInv nid 0 src tok ast ex sym st fEnv relEnv fMeta ccPool noPhg noCts
+                ccDischargeRecordIntroInv nid 0 src tok ast ex sym st fEnv relEnv fMeta ccPool relEnv.AuditScratch.EmptyArr0 ccPool.EmptyCts
         | NodeKind.Var ->
             if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu && tyDirectInvBlk sym ast.Ty.[o].Idx >= 0 then
-                let noPhg : int array = Array.zeroCreate 0
-                let noCts = phgCtsSoaCreate 1
-                ccDischargeDuCtorIntroInv nid false 0 src tok ast ex sym st fEnv relEnv fMeta ccPool noPhg noCts
+                ccDischargeDuCtorIntroInv nid false 0 src tok ast ex sym st fEnv relEnv fMeta ccPool relEnv.AuditScratch.EmptyArr0 ccPool.EmptyCts
         | NodeKind.Slice ->
             ccCheckDefinedness ast.F1.[o].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs subParamH subArgNode subCnt (depth + 1)
             ccCheckDefinedness ast.F2.[o].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs subParamH subArgNode subCnt (depth + 1)
@@ -382,17 +378,11 @@ let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                     if not nonZero then
                         ccReportDiagAt "CCS8481 [ContractUndefinedOperation]: unguarded unsigned division or remainder in contract expression" tok ast nid (int DiagKind.ContractUndef) sym st
                 elif ck = (int CallKind.CtorDu) && tyDirectInvBlk sym ast.Ty.[o].Idx >= 0 then
-                    let noPhg : int array = Array.zeroCreate 0
-                    let noCts = phgCtsSoaCreate 1
-                    ccDischargeDuCtorIntroInv nid true 0 src tok ast ex sym st fEnv relEnv fMeta ccPool noPhg noCts
+                    ccDischargeDuCtorIntroInv nid true 0 src tok ast ex sym st fEnv relEnv fMeta ccPool relEnv.AuditScratch.EmptyArr0 ccPool.EmptyCts
                 elif ck = (int CallKind.ArrZero) then
-                    let noPhg : int array = Array.zeroCreate 0
-                    let noCts = phgCtsSoaCreate 1
-                    ccDischargeZeroInitInv (contiguousElemTy sym ast.Ty.[o].Idx) nid 0 src tok ast ex sym st fEnv relEnv fMeta ccPool noPhg noCts
+                    ccDischargeZeroInitInv (contiguousElemTy sym ast.Ty.[o].Idx) nid 0 src tok ast ex sym st fEnv relEnv fMeta ccPool relEnv.AuditScratch.EmptyArr0 ccPool.EmptyCts
                 elif ck = (int CallKind.NativeZeroed) then
-                    let noPhg : int array = Array.zeroCreate 0
-                    let noCts = phgCtsSoaCreate 1
-                    ccDischargeZeroInitInv ast.Ty.[o].Idx nid 0 src tok ast ex sym st fEnv relEnv fMeta ccPool noPhg noCts
+                    ccDischargeZeroInitInv ast.Ty.[o].Idx nid 0 src tok ast ex sym st fEnv relEnv fMeta ccPool relEnv.AuditScratch.EmptyArr0 ccPool.EmptyCts
         | NodeKind.Tuple | NodeKind.ArrLit ->
             let eCnt = phgValueOperandCount ast o
             let mutable i = 0
@@ -565,6 +555,14 @@ let rec ccExprHasArithOp (nid: int) (ast: AstSoA) (depth: int) : bool =
             else ccExprHasArithOp ast.F2.[o].Idx ast (depth + 1) || ccExprHasArithOp ast.F3.[o].Idx ast (depth + 1)
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
             ast.F2.[o].Idx >= 0 && (int ast.Kind.[ast.F2.[o].Idx]) <> (int NodeKind.Int)
+        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Bnot) then
+            ccExprHasArithOp ast.F2.[o].Idx ast (depth + 1)
+        elif k = (int NodeKind.EnumCast) then
+            ccExprHasArithOp ast.F3.[o].Idx ast (depth + 1)
+        elif k = (int NodeKind.TyAnnot) then
+            ccExprHasArithOp ast.F1.[o].Idx ast (depth + 1)
+        elif k = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.CastInt) && ast.F5.[o] >= 0 then
+            ccExprHasArithOp ast.F5.[o] ast (depth + 1)
         else false
 
 /// Check if `relEnv` contains an edge `varH <= someOtherI64 - needGap` (proves `varH + needGap <= Int64.MaxValue`).
@@ -722,7 +720,7 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
             else
                 let b : int array = Array.zeroCreate 8
                 ccEvalArith inn src tok ast fEnv fMeta fMeta fMeta 0 b 0
-                (b.[0] <> 0 && b.[1] >= (0 - PK_INTERVAL_LIM)) || ccLiaVarSafeBound b.[5] b.[6] PK_SAFE_LIM false fEnv relEnv fMeta
+                (b.[0] <> 0 && b.[1] >= -9223372036854775807) || ccLiaVarSafeBound b.[5] b.[6] PK_SAFE_LIM false fEnv relEnv fMeta
         elif k = (int NodeKind.Binop) then
             let op = ast.F1.[o].Idx
             let lN = ast.F2.[o].Idx
@@ -735,9 +733,15 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                 ccEvalArith lN src tok ast fEnv fMeta fMeta fMeta 0 lB 0
                 ccEvalArith rN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
                 let lLoFast = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_INTERVAL_LIM)
-                let lHiFast = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
+                let lHiDirect = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
+                let lHiFast =
+                    lHiDirect ||
+                    (lB.[abSlot ArithBoundSlot.HasHi] = 0 && lB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccAssumeRelSafeHi lB.[abSlot ArithBoundSlot.BaseH] lB.[abSlot ArithBoundSlot.BaseOff] fEnv relEnv fMeta)
                 let rLoFast = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_INTERVAL_LIM)
-                let rHiFast = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
+                let rHiDirect = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
+                let rHiFast =
+                    rHiDirect ||
+                    (rB.[abSlot ArithBoundSlot.HasHi] = 0 && rB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccAssumeRelSafeHi rB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseOff] fEnv relEnv fMeta)
                 let lNonNeg = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0
                 let lNonPos = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= 0
                 let rNonNeg = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 0
@@ -786,11 +790,13 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                 if lLoFast && lHiFast && rLoFast && rHiFast then true
                 elif lDivSelf || rDivSelf || lSubPlusSafe || rSubPlusSafe then true
                 elif (lNonNeg && rNonPos) || (rNonNeg && lNonPos) then true
-                elif rNonNeg && rHiFast && (lHiFast || (lB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelUpperGap relEnv fMeta lB.[abSlot ArithBoundSlot.BaseH] (rB.[abSlot ArithBoundSlot.Hi] + lB.[abSlot ArithBoundSlot.BaseOff]))) then true
-                elif lNonNeg && lHiFast && (rHiFast || (rB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelUpperGap relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] (lB.[abSlot ArithBoundSlot.Hi] + rB.[abSlot ArithBoundSlot.BaseOff]))) then true
+                elif (lNonNeg || rNonNeg) && lHiFast && rHiFast then true
+                elif rNonNeg && rHiDirect && lB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelUpperGap relEnv fMeta lB.[abSlot ArithBoundSlot.BaseH] (rB.[abSlot ArithBoundSlot.Hi] + lB.[abSlot ArithBoundSlot.BaseOff]) then true
+                elif lNonNeg && lHiDirect && rB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelUpperGap relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] (lB.[abSlot ArithBoundSlot.Hi] + rB.[abSlot ArithBoundSlot.BaseOff]) then true
                 elif rNonPos && rLoFast && (lLoFast || (lB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelLowerGap relEnv fMeta lB.[abSlot ArithBoundSlot.BaseH] ((0 - rB.[abSlot ArithBoundSlot.Lo]) - lB.[abSlot ArithBoundSlot.BaseOff]))) then true
                 elif lNonPos && lLoFast && (rLoFast || (rB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelLowerGap relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] ((0 - lB.[abSlot ArithBoundSlot.Lo]) - rB.[abSlot ArithBoundSlot.BaseOff]))) then true
                 elif lNonNeg && rNonNeg && ccLinHasNonNegSumUpper lB.[abSlot ArithBoundSlot.BaseH] lB.[abSlot ArithBoundSlot.BaseOff] rB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseOff] fEnv relEnv fMeta then true
+                elif (lNonNeg || rNonNeg) && ccAssumeRelLinSumSafe lB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseH] lB.[abSlot ArithBoundSlot.BaseOff] rB.[abSlot ArithBoundSlot.BaseOff] relEnv fMeta then true
                 else
                     // Lazy LIA fallback only when fast interval + relational gap checks were insufficient
                     let lLoSafe = lLoFast || ccLiaVarSafeBound lB.[abSlot ArithBoundSlot.BaseH] lB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_LIM false fEnv relEnv fMeta
@@ -809,17 +815,25 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                 ccEvalArith lN src tok ast fEnv fMeta fMeta fMeta 0 lB 0
                 ccEvalArith rN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
                 let lLoFast = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_INTERVAL_LIM)
-                let lHiFast = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
+                let lHiDirect = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
+                let lHiFast =
+                    lHiDirect ||
+                    (lB.[abSlot ArithBoundSlot.HasHi] = 0 && lB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccAssumeRelSafeHi lB.[abSlot ArithBoundSlot.BaseH] lB.[abSlot ArithBoundSlot.BaseOff] fEnv relEnv fMeta)
                 let rLoFast = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_INTERVAL_LIM)
-                let rHiFast = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
+                let rHiDirect = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM
+                let rHiFast =
+                    rHiDirect ||
+                    (rB.[abSlot ArithBoundSlot.HasHi] = 0 && rB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccAssumeRelSafeHi rB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseOff] fEnv relEnv fMeta)
                 let lNonNeg = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0
                 let lNonPos = lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] <= 0
                 let rNonNeg = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 0
                 let rNonPos = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= 0
                 if lLoFast && lHiFast && rLoFast && rHiFast then true
+                elif lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Lo] = 0 && lB.[abSlot ArithBoundSlot.Hi] = 0 && rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= -9223372036854775807 then true
                 elif lNonNeg && rNonNeg then true
                 elif lNonPos && rNonPos && lLoFast && rLoFast then true
-                elif rNonNeg && rHiFast && (lLoFast || (lB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelLowerGap relEnv fMeta lB.[abSlot ArithBoundSlot.BaseH] (rB.[abSlot ArithBoundSlot.Hi] - lB.[abSlot ArithBoundSlot.BaseOff]))) then true
+                elif rNonNeg && rHiFast && lLoFast then true
+                elif rNonNeg && rHiDirect && lB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelLowerGap relEnv fMeta lB.[abSlot ArithBoundSlot.BaseH] (rB.[abSlot ArithBoundSlot.Hi] - lB.[abSlot ArithBoundSlot.BaseOff]) then true
                 elif rNonPos && rLoFast && (lHiFast || (lB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelUpperGap relEnv fMeta lB.[abSlot ArithBoundSlot.BaseH] ((0 - rB.[abSlot ArithBoundSlot.Lo]) + lB.[abSlot ArithBoundSlot.BaseOff]))) then true
                 else
                     let lLoSafe = lLoFast || ccLiaVarSafeBound lB.[abSlot ArithBoundSlot.BaseH] lB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_LIM false fEnv relEnv fMeta
@@ -875,7 +889,7 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                     (rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= -2)
                 lNotMin || rNotNeg1
             else true
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
+        elif k = (int NodeKind.Unary) && (ast.F1.[o].Idx = (int TokenKind.Not) || ast.F1.[o].Idx = (int TokenKind.Bnot)) then
             ccIsRuntimeArithSafe ast.F2.[o].Idx src tok ast fEnv relEnv fMeta (depth + 1)
         elif k = (int NodeKind.If) then
             ccIsRuntimeArithSafe ast.F1.[o].Idx src tok ast fEnv relEnv fMeta (depth + 1) &&
@@ -2514,17 +2528,41 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
     elif ast.Kind.[nid] = NodeKind.Call && ast.Ty.[nid].Idx = int PrimType.Int && ast.F3.[nid].Idx = 2 &&
          (ast.F4.[nid].Idx = int CallKind.Min || ast.F4.[nid].Idx = int CallKind.Max) then
         let start = ast.F2.[nid].Idx
-        ccEvalArithJoined ex.[start] src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool outB (depth + 1)
-        let hasLo = outB.[abSlot ArithBoundSlot.HasLo] <> 0
-        let lo = outB.[abSlot ArithBoundSlot.Lo]
-        let hasHi = outB.[abSlot ArithBoundSlot.HasHi] <> 0
-        let hi = outB.[abSlot ArithBoundSlot.Hi]
-        ccEvalArithJoined ex.[start + 1] src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool outB (depth + 1)
-        ccMergeExtrema (ast.F4.[nid].Idx = int CallKind.Max) hasLo lo hasHi hi outB
+        let a0 = if start >= 0 && start < ex.Length then ex.[start] else -1
+        let a1 = if start >= 0 && start + 1 < ex.Length then ex.[start + 1] else -1
+        let a1Writes = if a1 >= 0 && a1 < ast.StorageEffects.Length then (ast.StorageEffects.[a1] >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL else STORAGE_ALL
+        let a0Reads = if a0 >= 0 && a0 < ast.StorageEffects.Length then ast.StorageEffects.[a0] &&& STORAGE_ALL else STORAGE_ALL
+        if a0 < 0 || a1 < 0 || (a1Writes <> 0 && (a1Writes &&& a0Reads) <> 0) then
+            let mutable zi = 0
+            while zi < 8 do
+                invariant (0 <= zi && zi <= 8)
+                decreases (8 - zi)
+                outB.[zi] <- 0
+                zi <- zi + 1
+        else
+            ccEvalArithJoined a0 src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool outB (depth + 1)
+            let hasLo = outB.[abSlot ArithBoundSlot.HasLo] <> 0
+            let lo = outB.[abSlot ArithBoundSlot.Lo]
+            let hasHi = outB.[abSlot ArithBoundSlot.HasHi] <> 0
+            let hi = outB.[abSlot ArithBoundSlot.Hi]
+            ccEvalArithJoined a1 src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool outB (depth + 1)
+            ccMergeExtrema (ast.F4.[nid].Idx = int CallKind.Max) hasLo lo hasHi hi outB
     // @spec-rule: rule.clamp.required@0082, rule.clamp.value@0082
     elif ast.Kind.[nid] = NodeKind.Call && ast.Ty.[nid].Idx = int PrimType.Int &&
          ast.F4.[nid].Idx = int CallKind.Clamp && ast.F3.[nid].Idx = 3 then
-        ccComparisonRange nid src tok ast ex fEnv fMeta emptyP emptyA 0 outB ast.Kind.Length
+        let cStart = ast.F2.[nid].Idx
+        if (ast.StorageEffects.[nid] >>> STORAGE_WRITE_SHIFT) <> 0 || cStart < 0 || cStart + 2 >= ex.Length ||
+           (ccExprHasArithOp ex.[cStart] ast 0 && not (ccIsRuntimeArithSafe ex.[cStart] src tok ast fEnv relEnv fMeta 0)) ||
+           (ccExprHasArithOp ex.[cStart + 1] ast 0 && not (ccIsRuntimeArithSafe ex.[cStart + 1] src tok ast fEnv relEnv fMeta 0)) ||
+           (ccExprHasArithOp ex.[cStart + 2] ast 0 && not (ccIsRuntimeArithSafe ex.[cStart + 2] src tok ast fEnv relEnv fMeta 0)) then
+            let mutable zi = 0
+            while zi < 8 do
+                invariant (0 <= zi && zi <= 8)
+                decreases (8 - zi)
+                outB.[zi] <- 0
+                zi <- zi + 1
+        else
+            ccComparisonRange nid src tok ast ex fEnv fMeta emptyP emptyA 0 outB ast.Kind.Length
     elif (int ast.Kind.[nid]) = (int NodeKind.Match) then
         let scrutN = ast.F1.[nid].Idx
         let aStart = ast.F2.[nid].Idx
@@ -2704,7 +2742,15 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                                 cei <- cei + 1
                             ccPoolPop ccPool spC fEnv relEnv fMeta
     else
-        ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
+        if depth > 0 && ccExprHasArithOp nid ast 0 && not (ccIsRuntimeArithSafe nid src tok ast fEnv relEnv fMeta 0) then
+            let mutable zi = 0
+            while zi < 8 do
+                invariant (0 <= zi && zi <= 8)
+                decreases (8 - zi)
+                outB.[zi] <- 0
+                zi <- zi + 1
+        else
+            ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
 
 /// Evaluate floating-point (`float` / `float<'u>`) open/closed interval bounds across `if / elif / else` chains with branch narrowing.
 let rec ccEvalFloatJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (outB: int array) (depth: int) : unit =
@@ -2793,6 +2839,35 @@ let rec ccEvalFloatJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
 
 /// Recursively extract constant lower/upper return bounds from callee `ensure fun r -> ...`
 /// into synthetic call-node key `ck`, handling `&&` conjunctions and both operand orders (`r op c` & `c op r`).
+let rec ccCollectEqDisj (n: int) (rh: int) (bOut: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (d: int) : bool =
+    require (bOut.Length >= 3 && 0 <= d && d <= 12)
+    decreases (12 - d)
+    if n < 0 || n >= ast.Kind.Length || d >= 12 || (int ast.Kind.[n]) <> (int NodeKind.Binop) then false
+    else
+        let op = ast.F1.[n].Idx
+        let nl = ast.F2.[n].Idx
+        let nr = ast.F3.[n].Idx
+        if op = (int TokenKind.Or) then
+            ccCollectEqDisj nl rh bOut src tok ast sym st (d + 1) && ccCollectEqDisj nr rh bOut src tok ast sym st (d + 1)
+        elif op = (int TokenKind.Eq) then
+            let lR = nl >= 0 && nl < ast.Kind.Length && (int ast.Kind.[nl]) = (int NodeKind.Var) && ast.F1.[nl].Idx >= 0 && pkTokenKey src tok ast.F1.[nl].Idx = rh
+            let rR = nr >= 0 && nr < ast.Kind.Length && (int ast.Kind.[nr]) = (int NodeKind.Var) && ast.F1.[nr].Idx >= 0 && pkTokenKey src tok ast.F1.[nr].Idx = rh
+            let cNode = if lR && not rR then nr elif rR && not lR then nl else -1
+            if cNode >= 0 then
+                let cv = evalConstInt cNode src tok ast sym st
+                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
+                    if bOut.[0] = 0 then
+                        bOut.[0] <- 1
+                        bOut.[1] <- cv
+                        bOut.[2] <- cv
+                    else
+                        if cv < bOut.[1] then bOut.[1] <- cv
+                        if cv > bOut.[2] then bOut.[2] <- cv
+                    true
+                else false
+            else false
+        else false
+
 let rec ccRecordCallRetEnsure (ePred: int) (rh: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (0 <= depth && depth <= ast.Kind.Length)
@@ -2806,36 +2881,8 @@ let rec ccRecordCallRetEnsure (ePred: int) (rh: int) (ck: int) (src: int array) 
             ccRecordCallRetEnsure eR rh ck src tok ast sym st fEnv fMeta (depth + 1)
         elif eOp = (int TokenKind.Or) then
             // Extract tight constant interval `[min(c_i), max(c_i)]` from finite disjunctions like `r = -1 || r = 0 || r = 1` or `r = 0 || r = 1`!
-            let rec collectEqDisj (n: int) (bOut: int array) (d: int) : bool =
-                require (bOut.Length >= 3 && 0 <= d && d <= 12)
-                decreases (12 - d)
-                if n < 0 || d >= 12 || (int ast.Kind.[n]) <> (int NodeKind.Binop) then false
-                else
-                    let op = ast.F1.[n].Idx
-                    let nl = ast.F2.[n].Idx
-                    let nr = ast.F3.[n].Idx
-                    if op = (int TokenKind.Or) then
-                        collectEqDisj nl bOut (d + 1) && collectEqDisj nr bOut (d + 1)
-                    elif op = (int TokenKind.Eq) then
-                        let lR = nl >= 0 && (int ast.Kind.[nl]) = (int NodeKind.Var) && ast.F1.[nl].Idx >= 0 && pkTokenKey src tok ast.F1.[nl].Idx = rh
-                        let rR = nr >= 0 && (int ast.Kind.[nr]) = (int NodeKind.Var) && ast.F1.[nr].Idx >= 0 && pkTokenKey src tok ast.F1.[nr].Idx = rh
-                        let cNode = if lR && not rR then nr elif rR && not lR then nl else -1
-                        if cNode >= 0 then
-                            let cv = evalConstInt cNode src tok ast sym st
-                            if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
-                                if bOut.[0] = 0 then
-                                    bOut.[0] <- 1
-                                    bOut.[1] <- cv
-                                    bOut.[2] <- cv
-                                else
-                                    if cv < bOut.[1] then bOut.[1] <- cv
-                                    if cv > bOut.[2] then bOut.[2] <- cv
-                                true
-                            else false
-                        else false
-                    else false
             let dBnd : int array = Array.zeroCreate 3
-            if collectEqDisj ePred dBnd 0 && dBnd.[0] <> 0 then
+            if ccCollectEqDisj ePred rh dBnd src tok ast sym st 0 && dBnd.[0] <> 0 then
                 feAddLo fEnv fMeta ck dBnd.[1]
                 feAddHi fEnv fMeta ck dBnd.[2]
         else
@@ -2924,11 +2971,18 @@ let rec ccRecordCallRetEnsureSub (ePred: int) (rh: int) (ck: int) (resultKey: in
                 ccEvalArith otherN src tok ast fEnv fMeta subParamH subArgNode subCnt oB 0
                 let baseH = oB.[abSlot ArithBoundSlot.BaseH]
                 let offset = oB.[abSlot ArithBoundSlot.BaseOff]
-                if resultKey <> 0 && baseH <> 0 && baseH <> resultKey && pkMagnitudeWithin offset PK_SAFE_SUM then
-                    if effOp = int TokenKind.Lt || effOp = int TokenKind.Le || effOp = int TokenKind.Eq then
-                        feAddRelLe relEnv fMeta resultKey baseH (if effOp = int TokenKind.Lt then offset - 1 else offset)
-                    if effOp = int TokenKind.Gt || effOp = int TokenKind.Ge || effOp = int TokenKind.Eq then
-                        feAddRelLe relEnv fMeta baseH resultKey (if effOp = int TokenKind.Gt then -1 - offset else 0 - offset)
+                if baseH <> 0 && pkMagnitudeWithin offset PK_SAFE_SUM then
+                    if ck <> 0 && baseH <> ck then
+                        let _ = feFindOrAdd fEnv fMeta ck
+                        if effOp = int TokenKind.Lt || effOp = int TokenKind.Le || effOp = int TokenKind.Eq then
+                            feAddRelLe relEnv fMeta ck baseH (if effOp = int TokenKind.Lt then offset - 1 else offset)
+                        if effOp = int TokenKind.Gt || effOp = int TokenKind.Ge || effOp = int TokenKind.Eq then
+                            feAddRelLe relEnv fMeta baseH ck (if effOp = int TokenKind.Gt then -1 - offset else 0 - offset)
+                    if resultKey <> 0 && baseH <> resultKey then
+                        if effOp = int TokenKind.Lt || effOp = int TokenKind.Le || effOp = int TokenKind.Eq then
+                            feAddRelLe relEnv fMeta resultKey baseH (if effOp = int TokenKind.Lt then offset - 1 else offset)
+                        if effOp = int TokenKind.Gt || effOp = int TokenKind.Ge || effOp = int TokenKind.Eq then
+                            feAddRelLe relEnv fMeta baseH resultKey (if effOp = int TokenKind.Gt then -1 - offset else 0 - offset)
                 if effOp = (int TokenKind.Eq) then
                     if oB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta ck oB.[abSlot ArithBoundSlot.Lo]
                     if oB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta ck oB.[abSlot ArithBoundSlot.Hi]
@@ -3390,6 +3444,22 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
                     let delta = fv.Lo.[at] - iB.[abSlot ArithBoundSlot.Hi] - 1
                     if feCheckRelLe relEnv fMeta key lenH delta then ok <- true
                 remaining <- remaining - 1
+        // Relational lower-bound closure for constant/upper-bounded indices:
+        // if live `v >= lo(v)` and `v - lenH <= lo(v) - hi - 1`, then `lenH >= hi + 1 > idx`.
+        if not ok && iB.[abSlot ArithBoundSlot.HasHi] <> 0 &&
+           rgWeightInRange iB.[abSlot ArithBoundSlot.Hi] PK_SAFE_SUM && fMeta.[fmSlot FMetaSlot.RelCnt] > 0 then
+            let hiVal = iB.[abSlot ArithBoundSlot.Hi]
+            let vCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.VarCnt] fv.Hash.Length
+            let mutable vi = 0
+            while not ok && vi < vCnt do
+                invariant (0 <= vi && vi <= vCnt)
+                decreases (vCnt - vi)
+                let vKey = fv.Hash.[vi]
+                if vKey <> 0 && vKey <> lenH && feHasLo fv vi <> 0 && rgWeightInRange fv.Lo.[vi] PK_SAFE_SUM then
+                    let delta = fv.Lo.[vi] - hiVal - 1
+                    if rgWeightInRange delta PK_SAFE_SUM && feCheckRelLe relEnv fMeta vKey lenH delta then
+                        ok <- true
+                vi <- vi + 1
         // (2) Direct symbolic/relational bound (`iB.[5] + iB.[6] <= lenH - 1`)
         if not ok && iB.[abSlot ArithBoundSlot.BaseH] <> 0 then
             if (iB.[abSlot ArithBoundSlot.BaseH] = lenH && iB.[abSlot ArithBoundSlot.BaseOff] < 0) || feCheckRelLe relEnv fMeta iB.[abSlot ArithBoundSlot.BaseH] lenH (-1 - iB.[abSlot ArithBoundSlot.BaseOff]) then

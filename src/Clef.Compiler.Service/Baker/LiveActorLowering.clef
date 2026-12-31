@@ -1120,7 +1120,7 @@ let rec laSlots (inc: bool) (ty: int) (rem: int) (src: int array) (sym: SymStore
                     if fo < 0 || fo >= sym.Core.RecFld.Ty.Length then -1
                     elif inc && laIsBuffer ty sym.Core.RecFld.Ty.[fo] sym then 1
                     else laSlots inc sym.Core.RecFld.Ty.[fo] (rem - 1) src sym st
-                total <- if w < 0 || total > 4096 then -1 else total + w
+                total <- if w < 0 || w > 4096 || total > 4096 then -1 else total + w
                 i <- i + 1
             total
     elif laIsTup ty then
@@ -1136,7 +1136,7 @@ let rec laSlots (inc: bool) (ty: int) (rem: int) (src: int array) (sym: SymStore
                 invariant (0 <= i && i <= ar && total >= -1)
                 decreases (ar - i)
                 let w = laSlots inc (phgTupElemTy sym ti i) (rem - 1) src sym st
-                total <- if w < 0 || total > 4096 then -1 else total + w
+                total <- if w < 0 || w > 4096 || total > 4096 then -1 else total + w
                 i <- i + 1
             total
     else -1
@@ -1448,7 +1448,7 @@ let rec laDec (c: LaCtx) (readFn: int) (baseTok: int) (baseFld: int) (toks: int 
                 let fStart = sym.Core.Rec.FldStart.[ro]
                 let fcRaw = sym.Core.Rec.FldCnt.[ro]
                 let fc = if fcRaw > 0 then fcRaw else 0
-                let pairs : int array = Array.create (if fc > 0 then fc * 2 else 1) (-1)
+                let pairs : int array = Array.create (if fc > 0 && fc <= 2305843009213693951 then fc * 2 else 1) (-1)
                 let mutable i = 0
                 while i < fc do
                     invariant (0 <= i && i <= fc)
@@ -1566,7 +1566,7 @@ let rec laRebuild (c: LaCtx) (ty: int) (leafToks: int array) (leafCnt: int) (idx
                 let fStart = sym.Core.Rec.FldStart.[ro]
                 let fcRaw = sym.Core.Rec.FldCnt.[ro]
                 let fc = if fcRaw > 0 then fcRaw else 0
-                let pairs : int array = Array.create (if fc > 0 then fc * 2 else 1) (-1)
+                let pairs : int array = Array.create (if fc > 0 && fc <= 2305843009213693951 then fc * 2 else 1) (-1)
                 let mutable i = 0
                 while i < fc do
                     invariant (0 <= i && i <= fc)
@@ -2612,7 +2612,7 @@ let rec laSplitMsgTuples (c: LaCtx) (n: int) (msgTok: int) (msgTy: int) (rem: in
                     let nm = if s + j >= 0 && s + j < ex.Length then ex.[s + j] else -1
                     if nm >= 0 then laSubAdd c nm (laDecodeMsg c ety off src tok ast ex sym st)
                     let w = laWords ety LA_TY_DEPTH src sym st
-                    off <- if w > 0 then off + w else off
+                    off <- if w > 0 && w <= 4611686018427387903 && off <= 4611686018427387903 then off + w else off
                     j <- j + 1
                 ast.Kind.[n] <- toNodeKind ((int NodeKind.Unit))
                 ast.F1.[n] <- nodeIndex (-1)
@@ -2873,7 +2873,7 @@ let laSpawn (c: LaCtx) (behP: int) (initP: int) (checkedBeh: int) (behTy: int) (
                 let stShadowed = laShadowedInPrefix wp0 wrapPreStart wrapPreCnt src tok ast ex
                 let wa = ast.F2.[wrapCall].Idx
                 let wc0 = ast.F3.[wrapCall].Idx
-                let wc = if wc0 < 0 then 0 else wc0
+                let wc = if wc0 < 0 then 0 elif wc0 > ex.Length then ex.Length else wc0
                 // Remember original wrapper args before substituting `lb`, so triviality and `m`/`s` detection inspect user syntax.
                 let origArgs : int array = Array.create (if wc > 0 then wc else 1) (-1)
                 let mutable oi = 0
@@ -2904,7 +2904,7 @@ let laSpawn (c: LaCtx) (behP: int) (initP: int) (checkedBeh: int) (behTy: int) (
                 laCaptureComposites c declBody declBound dbc.[0] hoists hc LA_DEPTH src tok ast ex sym st
                 // 3) Map `decl`'s params: `msg` -> `msgTpl`, `state` -> `rtX`, trivial pure args -> direct sub,
                 //    non-trivial or captured-name args -> bound once via `let` statements before `declBody`.
-                let preCnt = if wrapPreCnt > 0 then wrapPreCnt else 0
+                let preCnt = if wrapPreCnt > 0 && wrapPreCnt <= ex.Length then wrapPreCnt else 0
                 let preStmts : int array = Array.create (preCnt + wc + 2) (-1)
                 let mutable preLen = 0
                 let mutable pi = 0

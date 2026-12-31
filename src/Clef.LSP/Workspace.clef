@@ -671,7 +671,7 @@ let lspCheckOneProject (reportMissing: string -> string -> unit) (fidprojPath: s
     if srcLen > 0 then
         let tokCap = if srcLen > 16384 then srcLen else 16384
         let astCap = if srcLen > 16384 then srcLen else 16384
-        let exCap = if srcLen * 2 > 32768 then srcLen * 2 else 32768
+        let exCap = if srcLen <= 2305843009213693951 && srcLen * 2 > 32768 then srcLen * 2 else 32768
         let stkCap = if srcLen / 4 > 16384 then srcLen / 4 else 16384
         let symCap = 0
         let strCap = if srcLen > 65536 then srcLen else 65536

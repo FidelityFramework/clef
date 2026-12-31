@@ -730,7 +730,8 @@ type RelEnvStore =
       mutable ExplainPathA: int array
       mutable ExplainPathB: int array
       ExplainBox: int array
-      LinScratch: PkLinear }
+      LinScratch: PkLinear
+      mutable PathScratchRow: int array }
     invariant (Raw.Length >= REL_LIA_ALLOC_LEN && EgEpochs.Length = 4 && ExplainBox.Length = 4)
 
 let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
@@ -833,7 +834,8 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       ExplainPathA = Array.zeroCreate 64
       ExplainPathB = Array.zeroCreate 64
       ExplainBox = Array.zeroCreate 4
-      LinScratch = pkNewLinear () }
+      LinScratch = pkNewLinear ()
+      PathScratchRow = Array.zeroCreate 0 }
 
 /// Independent proof witnesses have no enclosing compiler revision.
 let relEnvStoreCreate (cap: int) : RelEnvStore =
@@ -2554,6 +2556,16 @@ let egIsSingleIntStructTy (sym: SymStore) (ty: int) : bool =
 /// Intern an AST expression into the SoA e-graph with capture-avoiding e-node substitutions and
 /// fuel-bounded acyclic symbolic ADT beta-reduction.
 /// @spec-rule: rule.index.required@0062
+let rec egCountAcLeaves (nid: int) (op: int) (ty: int) (ast: AstSoA) (depth: int) : int =
+    require (0 <= depth && depth <= ast.Kind.Length)
+    ensure fun r -> r >= 1
+    decreases (ast.Kind.Length - depth)
+    if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length && ast.Ty.[nid].Idx = ty && (int ast.Kind.[nid]) = (int NodeKind.Binop) && ast.F1.[nid].Idx = op then
+        let lC = egCountAcLeaves ast.F2.[nid].Idx op ty ast (depth + 1)
+        let rC = egCountAcLeaves ast.F3.[nid].Idx op ty ast (depth + 1)
+        if lC <= PK_SAFE_SUM && rC <= PK_SAFE_SUM then lC + rC else 1
+    else 1
+
 let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subH: int array) (subEg: int array) (subCnt: int) (fuel: int) (depth: int) (closedScope: bool) : int =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let _sConst = sym.Core.Const
@@ -2643,8 +2655,11 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                  (rAst >= 0 && (int ast.Kind.[rAst]) = (int NodeKind.Binop) && ast.F1.[rAst].Idx = op))
             if hasNestedAc then
                 // Canonical AC flattening + sorting by canonical e-class root ID (`(a + b) + c == c + (b + a)`!)
-                let mutable acNodes : int array = Array.zeroCreate 8
-                let mutable acStk : int array = Array.zeroCreate 16
+                let acTotalL = egCountAcLeaves lAst op ast.Ty.[o].Idx ast 0
+                let acTotalR = egCountAcLeaves rAst op ast.Ty.[o].Idx ast 0
+                let acCap = if acTotalL <= PK_SAFE_SUM && acTotalR <= PK_SAFE_SUM then acTotalL + acTotalR else 2
+                let acNodes : int array = Array.zeroCreate acCap
+                let acStk : int array = Array.zeroCreate (acCap + 1)
                 let mutable acTop = 0
                 let mutable acCnt = 0
                 let mutable acOk = true
@@ -2654,19 +2669,13 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                 while acTop > 0 && acOk do
                     acTop <- acTop - 1
                     let curN = acStk.[acTop]
-                    if curN >= 0 && ast.Ty.[curN].Idx = ast.Ty.[o].Idx && (int ast.Kind.[curN]) = (int NodeKind.Binop) && ast.F1.[curN].Idx = op then
-                        if acTop + 2 > acStk.Length then
-                            let more : int array = Array.zeroCreate (acStk.Length * 2)
-                            Array.blit acStk 0 more 0 acTop
-                            acStk <- more
-                        acStk.[acTop] <- ast.F3.[curN].Idx
-                        acStk.[acTop + 1] <- ast.F2.[curN].Idx
-                        acTop <- acTop + 2
+                    if curN >= 0 && curN < ast.Kind.Length && ast.Ty.[curN].Idx = ast.Ty.[o].Idx && (int ast.Kind.[curN]) = (int NodeKind.Binop) && ast.F1.[curN].Idx = op then
+                        if acTop + 2 > acStk.Length then acOk <- false
+                        else
+                            acStk.[acTop] <- ast.F3.[curN].Idx
+                            acStk.[acTop + 1] <- ast.F2.[curN].Idx
+                            acTop <- acTop + 2
                     else
-                        if acCnt = acNodes.Length then
-                            let more : int array = Array.zeroCreate (acCnt * 2)
-                            Array.blit acNodes 0 more 0 acCnt
-                            acNodes <- more
                         let lid = egInternExprCore curN eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) closedScope
                         if lid < 0 || acCnt < 0 || acCnt >= acNodes.Length then acOk <- false
                         else

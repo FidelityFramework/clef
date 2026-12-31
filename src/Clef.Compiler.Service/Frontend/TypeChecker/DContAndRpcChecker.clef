@@ -3812,7 +3812,7 @@ let rec acHasCallBeforeEx (nid: int) (rem: int) (mustPath: bool) (fnBody: int) (
                     let rBody = ast.F3.[rLam].Idx
                     if rBody >= 0 && not (acLamVisHas lamVis rLam) then
                         let vc = lamVis.[0]
-                        if vc >= 0 && vc + 1 < lamVis.Length then
+                        if vc >= 0 && vc < lamVis.Length - 1 then
                             lamVis.[1 + vc] <- rLam
                             lamVis.[0] <- vc + 1
                             hit <- acHasCallBeforeEx rBody (rem - 1) false fnBody code fldPath fldDepth rootB nOff nLen lim retireMask lamVis src tok ast ex sym st
@@ -5886,7 +5886,7 @@ let rec acScanActorPlaneAt (nid: int) (rem: int) (mode: int) (anchorTok: int) (p
                     if acLamVisHas lamVis r then -1
                     else
                         let vc = lamVis.[0]
-                        if vc >= 0 && vc + 1 < lamVis.Length then
+                        if vc >= 0 && vc < lamVis.Length - 1 then
                             lamVis.[1 + vc] <- r
                             lamVis.[0] <- vc + 1
                             let inner = acScanActorPlaneAt ast.F3.[r].Idx (rem - 1) AC_AP_SCAN (-1) 0 pKind pA pB pC lamVis fnBody work workCnt visited src tok ast ex sym st

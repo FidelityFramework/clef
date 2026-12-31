@@ -1,6 +1,7 @@
 module Clef.Compiler.Service.Verification.Contracts.BoundsModeShift
 
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.VmSoaArena
 open PHG.PhgTypes
 open PHG.PhgCompilerSlots
 open PHG.PhgSoaLayout
@@ -151,8 +152,9 @@ let ccCondScanEscapes (ast: AstSoA) (sym: SymStore) (st: int array) (ccPool: CcP
             let isNormalFn = dn >= 0 && dn < ast.Kind.Length && (int ast.Kind.[dn]) = (int NodeKind.DeclFn)
             let callCnt = if isNormalFn then ast.DirectCalls.[dn] else 0
             cMeta.ClosedCallCnt.[fi] <- if callCnt > 0 then callCnt else 0
-            let closedOk = isNormalFn && not external && not isExtOrLam && callCnt > 0 && (isClosedWorld || isHidden)
-            cMeta.Flags.[fi] <- if closedOk then 1 else 0
+            let closedCandidate = isNormalFn && not external && not isExtOrLam && (isClosedWorld || isHidden)
+            let closedOk = closedCandidate && callCnt > 0
+            cMeta.Flags.[fi] <- (if closedOk then 1 else 0) ||| (if closedCandidate then 2 else 0)
             fi <- fi + 1
 
 let ccCondFindParamIdx (fi: int) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
@@ -444,14 +446,33 @@ let ccCondSynthesizeLeaf (fi: int) (siteNid: int) (arrN: int) (arrH: int) (idxN:
                 let fldDepth = if isRecPath then recInfo.[2] else 0
                 let mutable fldPath = rawFldPath
                 let mutable fldAncDelta = 0
-                if isRecPath && fldDepth = 1 && recP >= 0 && recP < pCnt then
+                if isRecPath && fldDepth >= 1 && fldDepth <= 3 && recP >= 0 && recP < pCnt then
                     let rPn = ex.[pStart + recP]
-                    let rTy = if rPn >= 0 && rPn < ast.Ty.Length then ast.Ty.[rPn].Idx else -1
-                    if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) then
+                    let mutable curRecTy = if rPn >= 0 && rPn < ast.Ty.Length then ast.Ty.[rPn].Idx else -1
+                    let mutable okWalk = curRecTy >= (int TypeRange.RecBase) && curRecTy < (int TypeRange.DuBase)
+                    if okWalk && fldDepth >= 2 then
+                        let step0 = if fldDepth = 2 then (rawFldPath >>> 15) &&& 32767 else (rawFldPath >>> 30) &&& 32767
+                        let ri0 = curRecTy - (int TypeRange.RecBase)
+                        if ri0 >= 0 && ri0 < sym.Core.Rec.FldCnt.Length && step0 >= 0 && step0 < sym.Core.Rec.FldCnt.[ri0] then
+                            let g0 = sym.Core.Rec.FldStart.[ri0] + step0
+                            if g0 >= 0 && g0 < sym.Core.RecFld.Ty.Length && not (isRecFldMutable sym g0) then
+                                curRecTy <- sym.Core.RecFld.Ty.[g0]
+                            else okWalk <- false
+                        else okWalk <- false
+                    if okWalk && fldDepth = 3 then
+                        let step1 = (rawFldPath >>> 15) &&& 32767
+                        let ri1 = curRecTy - (int TypeRange.RecBase)
+                        if ri1 >= 0 && ri1 < sym.Core.Rec.FldCnt.Length && step1 >= 0 && step1 < sym.Core.Rec.FldCnt.[ri1] then
+                            let g1 = sym.Core.Rec.FldStart.[ri1] + step1
+                            if g1 >= 0 && g1 < sym.Core.RecFld.Ty.Length && not (isRecFldMutable sym g1) then
+                                curRecTy <- sym.Core.RecFld.Ty.[g1]
+                            else okWalk <- false
+                        else okWalk <- false
+                    if okWalk && curRecTy >= (int TypeRange.RecBase) && curRecTy < (int TypeRange.DuBase) then
                         let ancP : int array = Array.zeroCreate 2
-                        ccCondRecFieldAnchor sym (rTy - (int TypeRange.RecBase)) rawFldPath ancP
+                        ccCondRecFieldAnchor sym (curRecTy - (int TypeRange.RecBase)) (rawFldPath &&& 32767) ancP
                         if ancP.[0] >= 0 && ancP.[0] < 32768 && pkMagnitudeWithin ancP.[1] PK_SAFE_SUM then
-                            fldPath <- ancP.[0]
+                            fldPath <- (rawFldPath &&& (~~~32767)) ||| ancP.[0]
                             fldAncDelta <- ancP.[1]
                 let baseParamIdx = if isRecPath then recP else arrP
                 let canPackSumRec = isRecPath && fldDepth = 1 && recP >= 0 && recP < 32768 && rawFldPath >= 0 && rawFldPath < 65536
@@ -466,7 +487,7 @@ let ccCondSynthesizeLeaf (fi: int) (siteNid: int) (arrN: int) (arrH: int) (idxN:
                     let needLen = iB.[abSlot ArithBoundSlot.Hi] + 1
                     let idx0 =
                         if isRecPath then
-                            if fldDepth = 1 && fldPath <> rawFldPath && needLen - fldAncDelta >= 1 && pkMagnitudeWithin (needLen - fldAncDelta) PK_SAFE_SUM then
+                            if fldPath <> rawFldPath && needLen - fldAncDelta >= 1 && pkMagnitudeWithin (needLen - fldAncDelta) PK_SAFE_SUM then
                                 ccCondAddPremise ccPool fi (int CondPremKind.RecFldLtLen) recP (-1) fldPath (needLen - fldAncDelta)
                             else
                                 ccCondAddPremise ccPool fi (int CondPremKind.RecFldLtLen) recP (-1) rawFldPath needLen
@@ -503,7 +524,7 @@ let ccCondSynthesizeLeaf (fi: int) (siteNid: int) (arrN: int) (arrH: int) (idxN:
                         let geKnown = iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
                         let pGe = if geKnown then -1 else ccCondAddPremise ccPool fi (int CondPremKind.GeZero) (-1) sIdx (-1) geOff
                         let ok1 = geKnown || pGe >= 0
-                        let recFldPathUse = if fldDepth = 1 && pkMagnitudeWithin k PK_SAFE_SUM && pkMagnitudeWithin (k - fldAncDelta) PK_SAFE_SUM then fldPath else rawFldPath
+                        let recFldPathUse = if pkMagnitudeWithin k PK_SAFE_SUM && pkMagnitudeWithin (k - fldAncDelta) PK_SAFE_SUM then fldPath else rawFldPath
                         let recKUse = if recFldPathUse = fldPath then k - fldAncDelta else k
                         let pHi =
                             if not ok1 then -1
@@ -649,8 +670,8 @@ let rec ccCheckWhileDecPostLtPre (mN: int) (preDecVH: int array) (preDecVC: int 
             ccPoolPop ccPool spD fEnv relEnv fMeta
             tOk && eOk
     else
-        let diffTerms = pkNewLinear ()
-        let diffMeta : int array = Array.zeroCreate 4
+        let diffTerms = relEnv.LinScratch
+        let diffMeta = relEnv.AuditScratch.LinMeta4
         diffMeta.[ltmSlot LinTermMetaSlot.Valid] <- preDecMeta.[ltmSlot LinTermMetaSlot.Valid]
         diffMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0 - preDecMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
         diffMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
@@ -705,14 +726,14 @@ let rec ccCheckRecDecCondStep (preM: int) (postM: int) (src: int array) (tok: To
             tOk && eOk
     elif preM < 0 || postM < 0 then false
     else
-        let diffTerms = pkNewLinear ()
-        let diffMeta : int array = Array.zeroCreate 4
+        let diffTerms = relEnv.LinScratch
+        let diffMeta = relEnv.AuditScratch.LinMeta4
         diffMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
         diffMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
         diffMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-        let emptyD : int array = Array.zeroCreate 1
-        pkAccumLinear postM 1 src tok ast ex sym st subP subA pCnt emptyD emptyD 0 diffTerms diffMeta (Array.zeroCreate 0) 0
-        pkAccumLinear preM (-1) src tok ast ex sym st subP subA 0 emptyD emptyD 0 diffTerms diffMeta (Array.zeroCreate 0) 0
+        let emptyD = relEnv.AuditScratch.EmptyArr0
+        pkAccumLinear postM 1 src tok ast ex sym st subP subA pCnt emptyD emptyD 0 diffTerms diffMeta emptyD 0
+        pkAccumLinear preM (-1) src tok ast ex sym st subP subA 0 emptyD emptyD 0 diffTerms diffMeta emptyD 0
         ccCheckLiaTerms diffTerms.Keys diffTerms.Coeffs diffMeta (int TokenKind.Lt) fEnv relEnv fMeta = (int ProofOutcome.Proved)
 
 // Proof-first PK-08 soundness law: symmetric additive (`a + b`, `b + a`) and subtractive (`a - b`) monotonicity.
@@ -931,12 +952,57 @@ let ccBranchLeaf (prior: BranchRelations) (vh: int) (b: int array) (fEnv: FEnvSt
         i <- i + 1
     { rows with Count = count }
 
-let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (depth: int) : BranchRelations =
+let rec ccAssumePairLe (loN: int) (hiN: int) (allowArith: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= ast.Kind.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    decreases (ast.Kind.Length - depth)
+    if depth >= ast.Kind.Length || loN < 0 || hiN < 0 || loN >= ast.Kind.Length || hiN >= ast.Kind.Length then ()
+    elif ast.Kind.[hiN] = NodeKind.Call && ast.Ty.[hiN].Idx = int PrimType.Int && ast.F3.[hiN].Idx = 2 && ast.F4.[hiN].Idx = int CallKind.Min then
+        let s = ast.F2.[hiN].Idx
+        if s >= 0 && s + 1 < ex.Length then
+            ccAssumePairLe loN ex.[s] allowArith src tok ast ex fEnv relEnv fMeta (depth + 1)
+            ccAssumePairLe loN ex.[s + 1] allowArith src tok ast ex fEnv relEnv fMeta (depth + 1)
+    elif ast.Kind.[loN] = NodeKind.Call && ast.Ty.[loN].Idx = int PrimType.Int && ast.F3.[loN].Idx = 2 && ast.F4.[loN].Idx = int CallKind.Max then
+        let s = ast.F2.[loN].Idx
+        if s >= 0 && s + 1 < ex.Length then
+            ccAssumePairLe ex.[s] hiN allowArith src tok ast ex fEnv relEnv fMeta (depth + 1)
+            ccAssumePairLe ex.[s + 1] hiN allowArith src tok ast ex fEnv relEnv fMeta (depth + 1)
+    else
+        let loArithOk = allowArith || not (ccExprHasArithOp loN ast 0) || ccIsRuntimeArithSafe loN src tok ast fEnv relEnv fMeta 0
+        let hiArithOk = allowArith || not (ccExprHasArithOp hiN ast 0) || ccIsRuntimeArithSafe hiN src tok ast fEnv relEnv fMeta 0
+        if loArithOk && hiArithOk then
+            let loB : int array = Array.zeroCreate 8
+            let hiB : int array = Array.zeroCreate 8
+            ccEvalArith loN src tok ast fEnv fMeta fMeta fMeta 0 loB 0
+            ccEvalArith hiN src tok ast fEnv fMeta fMeta fMeta 0 hiB 0
+            let loH = loB.[abSlot ArithBoundSlot.BaseH]
+            let hiH = hiB.[abSlot ArithBoundSlot.BaseH]
+            let loOff = loB.[abSlot ArithBoundSlot.BaseOff]
+            let hiOff = hiB.[abSlot ArithBoundSlot.BaseOff]
+            if loH <> 0 && hiH <> 0 && rgWeightInRange loOff PK_SAFE_SUM && rgWeightInRange hiOff PK_SAFE_SUM then
+                let diff = hiOff - loOff
+                if rgWeightInRange diff PK_SAFE_SUM then
+                    feAddRelLe relEnv fMeta loH hiH diff
+            let loK = ccKeyHash loN src tok ast fMeta fMeta 0 0
+            let hiK = ccKeyHash hiN src tok ast fMeta fMeta 0 0
+            if loK <> 0 && hiK <> 0 && (loK <> loH || hiK <> hiH || loOff <> 0 || hiOff <> 0) then
+                feAddRelLe relEnv fMeta loK hiK 0
+            if hiB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                if loH <> 0 && loOff = 0 then feAddHi fEnv fMeta loH hiB.[abSlot ArithBoundSlot.Hi]
+                if loK <> 0 && loK <> loH then feAddHi fEnv fMeta loK hiB.[abSlot ArithBoundSlot.Hi]
+            if loB.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                if hiH <> 0 && hiOff = 0 then feAddLo fEnv fMeta hiH loB.[abSlot ArithBoundSlot.Lo]
+                if hiK <> 0 && hiK <> hiH then feAddLo fEnv fMeta hiK loB.[abSlot ArithBoundSlot.Lo]
+
+let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (allowArith: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (depth: int) : BranchRelations =
     require (0 <= depth && depth <= ast.Kind.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     decreases (ast.Kind.Length - depth)
     let empty = ccBranchStart fMeta 0
-    if prior.Count = 0 || exprN < 0 || depth >= ast.Kind.Length || ast.StorageEffects.[exprN] >>> STORAGE_WRITE_SHIFT <> 0 then empty
-    elif ast.Kind.[exprN] = NodeKind.If && ast.F3.[exprN].Idx >= 0 then
+    if prior.Count = 0 || exprN < 0 || exprN >= ast.Kind.Length || depth >= ast.Kind.Length || ast.StorageEffects.[exprN] >>> STORAGE_WRITE_SHIFT <> 0 then empty
+    else
+    if prior.Count < 0 then
+        ccLinkSoaLenInExpr exprN src tok ast ex sym fEnv relEnv fMeta ccPool.Raw ccPool.Raw 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] 0
+        ccCloseBounds fEnv relEnv fMeta
+    if ast.Kind.[exprN] = NodeKind.If && ast.F3.[exprN].Idx >= 0 then
         let frame = ccPoolPush ccPool fEnv relEnv fMeta
         if frame < 0 then empty
         else
@@ -951,14 +1017,43 @@ let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (src: int
                 ccCloseBounds fEnv relEnv fMeta
                 if not (ccConflictHolds fEnv relEnv fMeta src tok ast ex) && not (feHasIntervalContradiction fEnv fMeta) && not (ccHasOctagonNegCycleAudited relEnv fMeta sym st) then
                     let child = if arm = 0 then ast.F2.[exprN].Idx else ast.F3.[exprN].Idx
-                    rows <- ccJoinBranches rows vh child src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
+                    rows <- ccJoinBranches rows vh child allowArith src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
                 arm <- arm + 1
             ccPoolPop ccPool frame fEnv relEnv fMeta
             rows
+    elif ast.Kind.[exprN] = NodeKind.Call && ast.Ty.[exprN].Idx = int PrimType.Int && ast.F3.[exprN].Idx = 2 &&
+         (ast.F4.[exprN].Idx = int CallKind.Min || ast.F4.[exprN].Idx = int CallKind.Max) then
+        let argS = ast.F2.[exprN].Idx
+        if argS < 0 || argS + 1 >= ex.Length then empty
+        else
+            let aN = ex.[argS]
+            let bN = ex.[argS + 1]
+            let isMin = ast.F4.[exprN].Idx = int CallKind.Min
+            let frame = ccPoolPush ccPool fEnv relEnv fMeta
+            if frame < 0 then empty
+            else
+                let mutable rows = prior
+                let mutable arm = 0
+                while arm < 2 && rows.Count <> 0 do
+                    invariant (0 <= arm && arm <= 2)
+                    decreases (2 - arm)
+                    if arm = 1 then ccPoolRestore ccPool frame fEnv relEnv fMeta
+                    if (arm = 0) = isMin then
+                        ccAssumePairLe aN bN allowArith src tok ast ex fEnv relEnv fMeta 0
+                    else
+                        ccAssumePairLe bN aN allowArith src tok ast ex fEnv relEnv fMeta 0
+                    ccCloseBounds fEnv relEnv fMeta
+                    if not (ccConflictHolds fEnv relEnv fMeta src tok ast ex) && not (feHasIntervalContradiction fEnv fMeta) && not (ccHasOctagonNegCycleAudited relEnv fMeta sym st) then
+                        let child = if arm = 0 then aN else bN
+                        rows <- ccJoinBranches rows vh child allowArith src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
+                    arm <- arm + 1
+                ccPoolPop ccPool frame fEnv relEnv fMeta
+                rows
     else
         feEnsureRelGraph relEnv fMeta
         if relEnv.Raw.[relSlot RelRegion.RelGraphSat] <> 0 || relEnv.Raw.[relSlot RelRegion.RelPotOverflow] <> 0 ||
            relEnv.Raw.[relSlot RelRegion.RelContradiction] <> 0 then empty
+        elif not allowArith && ccExprHasArithOp exprN ast 0 && not (ccIsRuntimeArithSafe exprN src tok ast fEnv relEnv fMeta 0) then empty
         else
             let bounds : int array = Array.zeroCreate 8
             ccEvalArith exprN src tok ast fEnv fMeta fMeta fMeta 0 bounds 0
@@ -1615,16 +1710,38 @@ let ccCondEvalSnapPremise (callerFi: int) (calleeFi: int) (pi: int) (sBase: int)
                    rgWeightInRange snaps.LtDelta.[idxA] PK_SAFE_SUM then
                     if snaps.LtFldIdx.[idxA] = fldPathOpt && snaps.LtDelta.[idxA] + rhsC <= 0 then
                         provedDirect <- true
-                    elif ((fldPathOpt >>> 45) &&& 3) = 0 && ((snaps.LtFldIdx.[idxA] >>> 45) &&& 3) = 0 &&
+                    elif (fldPathOpt >>> 15) = (snaps.LtFldIdx.[idxA] >>> 15) &&
                          recTy >= (int TypeRange.RecBase) && recTy < (int TypeRange.DuBase) then
-                        let ri = recTy - (int TypeRange.RecBase)
-                        let targetFld = fldPathOpt &&& 32767
-                        let ancK : int array = Array.zeroCreate 2
-                        let ancT : int array = Array.zeroCreate 2
-                        ccCondRecFieldAnchor sym ri (snaps.LtFldIdx.[idxA] &&& 32767) ancK
-                        ccCondRecFieldAnchor sym ri targetFld ancT
-                        if ancK.[0] = ancT.[0] && snaps.LtDelta.[idxA] + rhsC <= ancT.[1] - ancK.[1] then
-                            provedDirect <- true
+                        let pDepth = ((fldPathOpt >>> 45) &&& 3) + 1
+                        let mutable leafRecTy = recTy
+                        let mutable okPfx = pDepth >= 1 && pDepth <= 3
+                        if okPfx && pDepth >= 2 then
+                            let st0 = if pDepth = 2 then (fldPathOpt >>> 15) &&& 32767 else (fldPathOpt >>> 30) &&& 32767
+                            let ri0 = leafRecTy - (int TypeRange.RecBase)
+                            if ri0 >= 0 && ri0 < sym.Core.Rec.FldCnt.Length && st0 >= 0 && st0 < sym.Core.Rec.FldCnt.[ri0] then
+                                let g0 = sym.Core.Rec.FldStart.[ri0] + st0
+                                if g0 >= 0 && g0 < sym.Core.RecFld.Ty.Length && not (isRecFldMutable sym g0) then
+                                    leafRecTy <- sym.Core.RecFld.Ty.[g0]
+                                else okPfx <- false
+                            else okPfx <- false
+                        if okPfx && pDepth = 3 then
+                            let st1 = (fldPathOpt >>> 15) &&& 32767
+                            let ri1 = leafRecTy - (int TypeRange.RecBase)
+                            if ri1 >= 0 && ri1 < sym.Core.Rec.FldCnt.Length && st1 >= 0 && st1 < sym.Core.Rec.FldCnt.[ri1] then
+                                let g1 = sym.Core.Rec.FldStart.[ri1] + st1
+                                if g1 >= 0 && g1 < sym.Core.RecFld.Ty.Length && not (isRecFldMutable sym g1) then
+                                    leafRecTy <- sym.Core.RecFld.Ty.[g1]
+                                else okPfx <- false
+                            else okPfx <- false
+                        if okPfx && leafRecTy >= (int TypeRange.RecBase) && leafRecTy < (int TypeRange.DuBase) then
+                            let ri = leafRecTy - (int TypeRange.RecBase)
+                            let targetFld = fldPathOpt &&& 32767
+                            let ancK : int array = Array.zeroCreate 2
+                            let ancT : int array = Array.zeroCreate 2
+                            ccCondRecFieldAnchor sym ri (snaps.LtFldIdx.[idxA] &&& 32767) ancK
+                            ccCondRecFieldAnchor sym ri targetFld ancT
+                            if ancK.[0] = ancT.[0] && snaps.LtDelta.[idxA] + rhsC <= ancT.[1] - ancK.[1] then
+                                provedDirect <- true
                 if provedDirect then
                     outRes.[0] <- 0
                 elif snaps.SameParam.[idxArr] >= 0 && snaps.BaseParam.[idxA] >= 0 && snaps.BaseOff.[idxA] <= 0 && rgWeightInRange snaps.BaseOff.[idxA] PK_SAFE_SUM then
@@ -1701,8 +1818,65 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
     let edgeOvf = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeOvf)]
     let obTot = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
     let obLim = if obTot < 0 then 0 elif obTot > cond.Links.Length then cond.Links.Length else obTot
+    let isClosedWorld = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondClosedWorld)] <> 0
+    let fnDead : bool array = Array.zeroCreate (max 1 fLim)
+    let reachJournalOk = sym.Journal.State.Length <= 7 || sym.Journal.State.[7] = 0
+    if isClosedWorld && sym.Work.State.[SYM_WORK_REACH_SETTLED] <> 0 && reachJournalOk && fLim > 0 then
+        // Compute downward-closed liveness over `ast.FirstUse` from ALL open/exported/eager/escaped/
+        // non-candidate roots (covering `Entry`, `CExport`, `JsExportDefault`, `JsHostClass`, `Eager`,
+        // lambdas, escaped functions, and `phgCloseReachability`-reachable functions) so no caller
+        // reachable from any export root is ever misclassified as dead.
+        let _sFnR = sym.Core.Fn
+        let fnLive : bool array = Array.zeroCreate fLim
+        let liveQ : int array = Array.zeroCreate fLim
+        let mutable lqH = 0
+        let mutable lqT = 0
+        let mutable reachOvf = false
+        let mutable fiS = 0
+        while fiS < fLim do
+            invariant (0 <= fiS && fiS <= fLim && 0 <= lqT && lqT <= liveQ.Length)
+            decreases (fLim - fiS)
+            let isLiveSeed =
+                (cMeta.Flags.[fiS] &&& 2) = 0 ||
+                not (symFnIsUnreachable sym fiS) ||
+                hasFnFlag (symEffFnFlags sym fiS) FnFlag.Eager
+            if isLiveSeed then
+                fnLive.[fiS] <- true
+                if lqT < liveQ.Length then
+                    liveQ.[lqT] <- fiS
+                    lqT <- lqT + 1
+                else reachOvf <- true
+            fiS <- fiS + 1
+        while lqH < lqT && lqH < liveQ.Length && not reachOvf do
+            invariant (0 <= lqH && 0 <= lqT && lqT <= liveQ.Length)
+            let uFn = liveQ.[lqH]
+            lqH <- lqH + 1
+            if uFn >= 0 && uFn < _sFnR.DeclNode.Length then
+                let dnU = _sFnR.DeclNode.[uFn]
+                if dnU >= 0 && dnU < ast.FirstUse.Length then
+                    let mutable siteU = ast.FirstUse.[dnU]
+                    while siteU >= 0 && siteU < ast.NextUse.Length && not reachOvf do
+                        invariant (0 <= lqT && lqT <= liveQ.Length)
+                        if not ast.Erased.[siteU] then
+                            let tgt = ast.Target.[siteU]
+                            if tgt >= 0 && tgt < fLim && not fnLive.[tgt] then
+                                fnLive.[tgt] <- true
+                                if lqT < liveQ.Length then
+                                    liveQ.[lqT] <- tgt
+                                    lqT <- lqT + 1
+                                else reachOvf <- true
+                        siteU <- ast.NextUse.[siteU]
+        if not reachOvf then
+            let mutable fiD = 0
+            while fiD < fLim do
+                invariant (0 <= fiD && fiD <= fLim)
+                decreases (fLim - fiD)
+                if (cMeta.Flags.[fiD] &&& 2) <> 0 && not fnLive.[fiD] then
+                    fnDead.[fiD] <- true
+                fiD <- fiD + 1
     // 1. Validate every recorded call edge once (deduplicate by callSiteNid, verify ast.Kind/Target/Owner).
     let seen : int array = Array.zeroCreate (max 1 fLim)
+    let deadInCnt : int array = Array.zeroCreate (max 1 fLim)
     let heads : int array = Array.create (max 1 fLim) (-1)
     let siteCount = st.[stSlotIdx StateSlot.AstCnt]
     let sites : int array = Array.zeroCreate (max 1 (siteCount + 1))
@@ -1725,17 +1899,21 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                 sites.[site] <- 1
                 edgeValid.[ei] <- true
                 seen.[fi] <- seen.[fi] + 1
-                let status = cEdge.Status.[ei]
-                if (status = -2 || status > 0) && (cMeta.FirstFailSite.[fi] < 0 || site < cMeta.FirstFailSite.[fi]) then
-                    cMeta.FirstFailSite.[fi] <- site
-                    cMeta.FirstFailPrem.[fi] <- if status > 0 then status - 1 else -1
-                if status = 0 then
-                    cMeta.DischargedCallCnt.[fi] <- cMeta.DischargedCallCnt.[fi] + 1
-                elif (status = -1 || status = -3) && caller >= 0 && caller < fLim then
-                    next.[ei] <- heads.[caller]
-                    heads.[caller] <- ei
+                let callerDead = not fnDead.[fi] && caller >= 0 && caller < fLim && caller < fnDead.Length && fnDead.[caller]
+                if callerDead then
+                    deadInCnt.[fi] <- deadInCnt.[fi] + 1
+                else
+                    let status = cEdge.Status.[ei]
+                    if (status = -2 || status > 0) && (cMeta.FirstFailSite.[fi] < 0 || site < cMeta.FirstFailSite.[fi]) then
+                        cMeta.FirstFailSite.[fi] <- site
+                        cMeta.FirstFailPrem.[fi] <- if status > 0 then status - 1 else -1
+                    if status = 0 then
+                        cMeta.DischargedCallCnt.[fi] <- cMeta.DischargedCallCnt.[fi] + 1
+                    elif (status = -1 || status = -3) && caller >= 0 && caller < fLim then
+                        next.[ei] <- heads.[caller]
+                        heads.[caller] <- ei
         ei <- ei + 1
-    // 2a. Sound backward premise re-lift across deferred CallSnaps into callers whose incoming edges are ALL snapped
+    // 2a. Sound backward premise re-lift across deferred CallSnaps into callers whose live incoming edges are ALL snapped
     //     (e.g., mutual-recursion wrappers like `checkExpr <-> tcCheckExprCore`), so Step 2b checks them at every caller!
     let snaps = cond.CallSnaps
     let ep = cond.EdgePrems
@@ -1750,8 +1928,10 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
         let sEdge = snaps.EdgeIdx.[si0]
         if sEdge >= 0 && sEdge < n && sEdge < edgeHasSnap.Length && edgeValid.[sEdge] && not edgeHasSnap.[sEdge] then
             edgeHasSnap.[sEdge] <- true
+            let sCaller = cEdge.CallerFi.[sEdge]
             let cee = cEdge.CalleeFi.[sEdge]
-            if cee >= 0 && cee < fLim && cee < snappedInCnt.Length then
+            let sCallerDead = cee >= 0 && cee < fLim && cee < fnDead.Length && not fnDead.[cee] && sCaller >= 0 && sCaller < fLim && sCaller < fnDead.Length && fnDead.[sCaller]
+            if not sCallerDead && cee >= 0 && cee < fLim && cee < snappedInCnt.Length then
                 snappedInCnt.[cee] <- snappedInCnt.[cee] + 1
         si0 <- si0 + 1
     let canLiftSnap : bool array = Array.zeroCreate (max 1 fLim)
@@ -1760,7 +1940,7 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
         invariant (0 <= fiL && fiL <= fLim)
         decreases (fLim - fiL)
         let expL = cMeta.ClosedCallCnt.[fiL]
-        if (cMeta.Flags.[fiL] &&& 1) <> 0 && expL > 0 && seen.[fiL] = expL && snappedInCnt.[fiL] = expL then
+        if (cMeta.Flags.[fiL] &&& 1) <> 0 && expL > 0 && seen.[fiL] = expL && snappedInCnt.[fiL] + deadInCnt.[fiL] = expL then
             canLiftSnap.[fiL] <- true
         fiL <- fiL + 1
     let mutable liftChanged = true
@@ -1904,19 +2084,23 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                 if callee >= 0 && callee < fLim && cPi >= 0 && cPi < cMeta.PremCnt.[callee] then
                     let u = premBase.[callee] + cPi
                     if u >= 0 && u < coveredCnt.Length && u < hasBase.Length && u < alive.Length then
-                        let knd = ep.Kind.[epi]
-                        if knd = 0 then
+                        let callerDead = not fnDead.[callee] && caller >= 0 && caller < fLim && caller < fnDead.Length && fnDead.[caller]
+                        if callerDead then
                             coveredCnt.[u] <- coveredCnt.[u] + 1
-                            hasBase.[u] <- true
-                        elif knd = 1 && caller >= 0 && caller < fLim then
-                            let callerPi = ep.CallerPrem.[epi]
-                            if callerPi >= 0 && callerPi < cMeta.PremCnt.[caller] then
+                        else
+                            let knd = ep.Kind.[epi]
+                            if knd = 0 then
                                 coveredCnt.[u] <- coveredCnt.[u] + 1
-                                condDepAdd depG (premBase.[caller] + callerPi) u totP
+                                hasBase.[u] <- true
+                            elif knd = 1 && caller >= 0 && caller < fLim then
+                                let callerPi = ep.CallerPrem.[epi]
+                                if callerPi >= 0 && callerPi < cMeta.PremCnt.[caller] then
+                                    coveredCnt.[u] <- coveredCnt.[u] + 1
+                                    condDepAdd depG (premBase.[caller] + callerPi) u totP
+                                else
+                                    alive.[u] <- false
                             else
                                 alive.[u] <- false
-                        else
-                            alive.[u] <- false
             epi <- epi + 1
         // Process legacy (cached/replayed) valid edges that had no EdgePrem entries.
         let mutable le = 0
@@ -1930,7 +2114,17 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                 if callee >= 0 && callee < fLim && cMeta.PremCnt.[callee] > 0 then
                     let pcC = cMeta.PremCnt.[callee]
                     let bC = premBase.[callee]
-                    if status = 0 then
+                    let callerDead = not fnDead.[callee] && caller >= 0 && caller < fLim && caller < fnDead.Length && fnDead.[caller]
+                    if callerDead then
+                        let mutable pi = 0
+                        while pi < pcC do
+                            invariant (0 <= pi && pi <= pcC)
+                            decreases (pcC - pi)
+                            let u = bC + pi
+                            if u >= 0 && u < coveredCnt.Length then
+                                coveredCnt.[u] <- coveredCnt.[u] + 1
+                            pi <- pi + 1
+                    elif status = 0 then
                         let mutable pi = 0
                         while pi < pcC do
                             invariant (0 <= pi && pi <= pcC)
@@ -2112,9 +2306,11 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
 /// cycle without independent evidence cannot certify its own extent.
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.dependencies@0239
 type ExtentEdges : struct =
-    { Next: NodeIndex array
-      Dest: NodeIndex array
-      Indirect: bool array }
+    { Tbl: VmSoaTable
+      Next: View<int>
+      Dest: View<int>
+      Indirect: View<int> }
+    invariant (Dest.Length = Next.Length && Indirect.Length = Next.Length)
 
 type ExtentWork : struct =
     { Journal: PhgJournal
@@ -2140,7 +2336,7 @@ type ExtentWork : struct =
       LoopHi: int array
       Mask: int array
       Alternatives: int array
-      Edges: ExtentEdges array
+      Edges: ExtentEdges
       Count: int array
       Order: int array }
 
@@ -2186,22 +2382,17 @@ let ccExtentDependency (w: ExtentWork) (consumer: int) (producer: int) (indirect
     else
         ccExtentDemand w producer
         let edge = w.Count.[1]
-        let old = w.Edges.[0]
-        if edge >= old.Next.Length then
-            let next : NodeIndex array = Array.zeroCreate (old.Next.Length * 2)
-            let dest : NodeIndex array = Array.zeroCreate (old.Next.Length * 2)
-            Array.blit old.Next 0 next 0 edge
-            Array.blit old.Dest 0 dest 0 edge
-            let indirectEdges : bool array = Array.zeroCreate (old.Next.Length * 2)
-            Array.blit old.Indirect 0 indirectEdges 0 edge
-            w.Edges.[0] <- { Next = next; Dest = dest; Indirect = indirectEdges }
-        let edges = w.Edges.[0]
-        edges.Next.[edge] <- nodeIndex w.Head.[producer]
-        edges.Dest.[edge] <- nodeIndex consumer
-        w.Head.[producer] <- edge
-        edges.Indirect.[edge] <- indirect
-        if not indirect then w.Need.[consumer] <- w.Need.[consumer] + 1
-        w.Count.[1] <- edge + 1
+        let edges = w.Edges
+        if ccVmEnsure edges.Tbl (edge + 1) && edge >= 0 && edge < edges.Next.Length then
+            edges.Next.[edge] <- w.Head.[producer]
+            edges.Dest.[edge] <- consumer
+            w.Head.[producer] <- edge
+            edges.Indirect.[edge] <- if indirect then 1 else 0
+            if not indirect then w.Need.[consumer] <- w.Need.[consumer] + 1
+            w.Count.[1] <- edge + 1
+        else
+            w.Journal.State.[7] <- 1
+            w.Size.[consumer] <- -1
 
 let ccExtentLink (w: ExtentWork) (consumer: int) (producer: int) : unit =
     ccExtentDependency w consumer producer false
@@ -2810,12 +3001,10 @@ let ccExtentMember (w: ExtentWork) (dest: int) (tag: int) (src: int array) (tok:
         ex.[ast.F2.[producer].Idx]
     else -1
 
-type ExtentEvents : struct =
-    { Words: int array }
-
 type ExtentFacts : struct =
     { Head: int array
-      Block: ExtentEvents array
+      Tbl: VmSoaTable
+      Words: View<int>
       Count: int array }
 
 let ccExtentUnsettled (value: int) (ast: AstSoA) : bool =
@@ -2829,34 +3018,33 @@ let ccExtentUnsettled (value: int) (ast: AstSoA) : bool =
 /// Only values already present on the revision can propagate around a cycle.
 let ccExtentEnqueue (ast: AstSoA) (q: ExtentFacts) (w: ExtentWork) (node: int) (value: int) : unit =
     if value <> -1 && value <> -2 then
-        let old = q.Block.[0].Words
+        let words = q.Words
         let mutable prev = q.Head.[node]
-        while prev >= 0 && old.[prev + 1] <> value do
-            prev <- old.[prev + 2]
+        while prev >= 0 && prev < words.Length - 2 && words.[prev + 1] <> value do
+            prev <- words.[prev + 2]
         if prev < 0 then
             let pos = q.Count.[0]
-            if pos + 3 > old.Length then
-                let grown : int array = Array.zeroCreate (old.Length * 2)
-                Array.blit old 0 grown 0 pos
-                q.Block.[0] <- { Words = grown }
-            let words = q.Block.[0].Words
-            words.[pos] <- node
-            words.[pos + 1] <- value
-            words.[pos + 2] <- q.Head.[node]
-            q.Head.[node] <- pos
-            q.Count.[0] <- pos + 3
-            if value <= -3 && w.Signed.[-3 - value] < 0 then w.Negative.[node] <- -3 - value
-            elif ccExtentUnsettled value ast then w.Unsettled.[node] <- -3 - value
-            elif w.Change.[node] >= -2 && value >= 0 && value > w.Change.[node] then w.Change.[node] <- value
+            if pos >= 0 && pos < words.Length - 2 && ccVmEnsure q.Tbl (pos + 3) && pos + 2 < words.Length then
+                words.[pos] <- node
+                words.[pos + 1] <- value
+                words.[pos + 2] <- q.Head.[node]
+                q.Head.[node] <- pos
+                q.Count.[0] <- pos + 3
+                if value <= -3 && w.Signed.[-3 - value] < 0 then w.Negative.[node] <- -3 - value
+                elif ccExtentUnsettled value ast then w.Unsettled.[node] <- -3 - value
+                elif w.Change.[node] >= -2 && value >= 0 && value > w.Change.[node] then w.Change.[node] <- value
+            else
+                w.Journal.State.[7] <- 1
 
 /// Record possible replacement values independently of the initial value. This
 /// propagation can block commitment but never authorizes a load or store.
 let ccExtentChanges (w: ExtentWork) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : unit =
     let mutable i = 0
-    let initial : ExtentEvents = { Words = Array.zeroCreate 96 }
+    let evTbl = vmTableCreate 1 VM_VSPACE_MAX VM_GROW_MIN_ELEMS
+    let evWords = ccVmSoleCol evTbl VM_VSPACE_MAX
     // Reuse w.Mask (initialized to -1 and not populated until ccExtentMasks) as q.Head, then reset touched nodes to -1.
     let q : ExtentFacts =
-        { Head = w.Mask; Block = Array.create 1 initial; Count = Array.zeroCreate 1 }
+        { Head = w.Mask; Tbl = evTbl; Words = evWords; Count = Array.zeroCreate 1 }
     while i < w.Count.[2] do
         let decl = w.Alternatives.[i]
         if ast.Kind.[decl] = NodeKind.Index then ccExtentEnqueue ast q w decl (-3 - decl)
@@ -2889,15 +3077,14 @@ let ccExtentChanges (w: ExtentWork) (src: int array) (tok: TokenSoA) (ast: AstSo
                 ccExtentEnqueue ast q w decl w.Size.[rhs]
             write <- ast.NextWrite.[write]
         i <- i + 1
+    let edges = w.Edges
     i <- 0
-    while i < q.Count.[0] do
-        let block = q.Block.[0].Words
-        let node = block.[i]
-        let value = block.[i + 1]
-        let edges = w.Edges.[0]
+    while i >= 0 && i < q.Count.[0] && i < evWords.Length - 1 do
+        let node = evWords.[i]
+        let value = evWords.[i + 1]
         let mutable edge = w.Head.[node]
-        while edge >= 0 do
-            let dest = edges.Dest.[edge].Idx
+        while edge >= 0 && edge < edges.Next.Length do
+            let dest = edges.Dest.[edge]
             let kind = ast.Kind.[dest]
             if ccExtentUnsettled value ast then
                 if w.Unsettled.[dest] < 0 then ccExtentEnqueue ast q w dest value
@@ -2905,20 +3092,20 @@ let ccExtentChanges (w: ExtentWork) (src: int array) (tok: TokenSoA) (ast: AstSo
                 // Arithmetic on distinct alternatives needs a new range proof.
                 if kind <> NodeKind.Binop then ccExtentEnqueue ast q w dest value
                 elif w.Unsettled.[dest] < 0 then ccExtentEnqueue ast q w dest (-3 - dest)
-            elif not edges.Indirect.[edge] && kind <> NodeKind.Binop then
+            elif edges.Indirect.[edge] = 0 && kind <> NodeKind.Binop then
                 let mutable next = value
                 if value <= -3 && (kind = NodeKind.Field || kind = NodeKind.PatVar) then
                     let memberN = ccExtentMember w dest value src tok ast ex
                     next <- if memberN >= 0 && memberN < w.Need.Length && w.Need.[memberN] = 0 then w.Size.[memberN] else -1
                 ccExtentEnqueue ast q w dest next
-            edge <- edges.Next.[edge].Idx
+            edge <- edges.Next.[edge]
         i <- i + 3
-    let rstBlock = q.Block.[0].Words
     let mutable riRst = 0
-    while riRst < q.Count.[0] do
-        let rstN = rstBlock.[riRst]
+    while riRst >= 0 && riRst < q.Count.[0] && riRst < evWords.Length do
+        let rstN = evWords.[riRst]
         if rstN >= 0 && rstN < w.Mask.Length then w.Mask.[rstN] <- -1
         riRst <- riRst + 3
+    if evTbl.Meta.Length >= VM_META_LEN then vmTableRelease evTbl
 
 // Each AND with a nonnegative constant bounds its result independently of
 // the other operand. A range is not an exact value. Only propagate it over
@@ -2941,21 +3128,21 @@ let ccExtentMasks (w: ExtentWork) (ast: AstSoA) : unit =
                 w.Order.[tail] <- node
                 tail <- tail + 1
         i <- i + 1
-    let edges = w.Edges.[0]
+    let edges = w.Edges
     i <- 0
     while i < tail do
         let node = w.Order.[i]
         let mutable edge = w.Head.[node]
-        while edge >= 0 do
-            let dest = edges.Dest.[edge].Idx
+        while edge >= 0 && edge < edges.Next.Length do
+            let dest = edges.Dest.[edge]
             let k = ast.Kind.[dest]
-            if not edges.Indirect.[edge] && w.Mask.[dest] < 0 &&
+            if edges.Indirect.[edge] = 0 && w.Mask.[dest] < 0 &&
                (k = NodeKind.TyAnnot || k = NodeKind.Block || k = NodeKind.Var ||
                 (k = NodeKind.Let && ast.F2.[dest].Idx = 0)) then
                 w.Mask.[dest] <- w.Mask.[node]
                 w.Order.[tail] <- dest
                 tail <- tail + 1
-            edge <- edges.Next.[edge].Idx
+            edge <- edges.Next.[edge]
         i <- i + 1
 
 /// A signed integer below zero travels as a reference to its producer.
@@ -3137,14 +3324,14 @@ let ccRefineBranchExtents (w: ExtentWork) (ast: AstSoA) : unit =
     // Every non-seed here has a single producer. Joins and storage
     // transitions keep their independently computed conservative bounds.
     i <- 0
-    let edges = w.Edges.[0]
+    let edges = w.Edges
     while i < tail do
         let node = w.Order.[i]
         let mutable edge = w.Head.[node]
-        while edge >= 0 do
-            let dest = edges.Dest.[edge].Idx
+        while edge >= 0 && edge < edges.Next.Length do
+            let dest = edges.Dest.[edge]
             let kind = ast.Kind.[dest]
-            if not edges.Indirect.[edge] && w.Minimum.[dest] && w.Need.[dest] = 0 && w.Stable.[dest] <> 0 &&
+            if edges.Indirect.[edge] = 0 && w.Minimum.[dest] && w.Need.[dest] = 0 && w.Stable.[dest] <> 0 &&
                w.Size.[dest] >= 0 && w.Size.[dest] < w.Size.[node] &&
                ((kind = NodeKind.Let && ast.F2.[dest].Idx = 0 && isContiguousTy ast.F5.[dest]) ||
                 (isContiguousTy ast.Ty.[dest].Idx &&
@@ -3153,7 +3340,7 @@ let ccRefineBranchExtents (w: ExtentWork) (ast: AstSoA) : unit =
                 w.Size.[dest] <- w.Size.[node]
                 w.Order.[tail] <- dest
                 tail <- tail + 1
-            edge <- edges.Next.[edge].Idx
+            edge <- edges.Next.[edge]
         i <- i + 1
 
 let ccLengthSite (ast: AstSoA) (site: int) : bool =
@@ -3174,18 +3361,18 @@ let ccExternalExtents (ast: AstSoA) (w: ExtentWork) : unit =
             w.Order.[tail] <- node
             tail <- tail + 1
         i <- i + 1
-    let edges = w.Edges.[0]
+    let edges = w.Edges
     i <- 0
     while i < tail do
         let node = w.Order.[i]
         let mutable edge = w.Head.[node]
-        while edge >= 0 do
-            let dest = edges.Dest.[edge].Idx
-            if w.External.[dest] = 0 && (ast.Kind.[dest] <> NodeKind.Index || not edges.Indirect.[edge]) then
+        while edge >= 0 && edge < edges.Next.Length do
+            let dest = edges.Dest.[edge]
+            if w.External.[dest] = 0 && (ast.Kind.[dest] <> NodeKind.Index || edges.Indirect.[edge] = 0) then
                 w.External.[dest] <- w.External.[node]
                 w.Order.[tail] <- dest
                 tail <- tail + 1
-            edge <- edges.Next.[edge].Idx
+            edge <- edges.Next.[edge]
         i <- i + 1
     // Selection of a reference can expose storage inside an external
     // collection. Carry this second origin along aliases after the size
@@ -3196,8 +3383,8 @@ let ccExternalExtents (ast: AstSoA) (w: ExtentWork) : unit =
     while i < tail do
         let node = w.Order.[i]
         let mutable edge = w.Head.[node]
-        while edge >= 0 do
-            let dest = edges.Dest.[edge].Idx
+        while edge >= 0 && edge < edges.Next.Length do
+            let dest = edges.Dest.[edge]
             let kind = ast.Kind.[dest]
             if w.External.[dest] = 0 && (i >= direct || kind = NodeKind.Index) then
                 let alias =
@@ -3214,7 +3401,7 @@ let ccExternalExtents (ast: AstSoA) (w: ExtentWork) : unit =
                     w.External.[dest] <- w.External.[node]
                     w.Order.[tail] <- dest
                     tail <- tail + 1
-            edge <- edges.Next.[edge].Idx
+            edge <- edges.Next.[edge]
         i <- i + 1
 
 /// Check the field and subscript together at each incoming call. Joining the
@@ -3575,7 +3762,7 @@ let ccArenaRegion (q: ArenaBalance) (u: ArenaUses) (w: ExtentWork) (ast: AstSoA)
                 elif ck = int CallKind.User || ck = int CallKind.FnLambda then
                     let cursor = sym.Writes.Current.Cursor
                     let ty = ast.Ty.[site].Idx
-                    if refN + 1 >= cursor.Length || ast.Target.[site] < 0 ||
+                    if refN < 0 || refN >= cursor.Length - 1 || ast.Target.[site] < 0 ||
                        (ty <> int PrimType.Unit && ty <> int PrimType.Int && ty <> int PrimType.Bool) then valid <- false
                     else
                         let bits = cursor.[refN + 1]
@@ -3701,7 +3888,7 @@ let ccVerifyExtentFloors (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: Sym
     let n = w.Need.Length
     // Reuse w.Overflow (dead after line 2986 conflict check) as links buffer after zeroing demanded slots.
     let links = w.Overflow
-    let edges = w.Edges.[0]
+    let edges = w.Edges
     let mutable ok = true
     let mutable i = 0
     let mutable tail = 0
@@ -3720,9 +3907,9 @@ let ccVerifyExtentFloors (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: Sym
         let s = w.Order.[i]
         phgDequeued w.Journal
         let mutable edge = w.Head.[s]
-        while edge >= 0 do
-            let t = edges.Dest.[edge].Idx
-            if not edges.Indirect.[edge] && w.Need.[t] > 0 && low.[t] >= 0 then
+        while edge >= 0 && edge < edges.Next.Length do
+            let t = edges.Dest.[edge]
+            if edges.Indirect.[edge] = 0 && w.Need.[t] > 0 && low.[t] >= 0 then
                 let slice = phgSliceSite ast t
                 let receiver = if slice then (phgSliceParts ast ex t).Receiver else s
                 if s = receiver then
@@ -3740,7 +3927,7 @@ let ccVerifyExtentFloors (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: Sym
                         w.Order.[tail] <- t
                         tail <- tail + 1
                         phgEnqueued w.Journal
-            edge <- edges.Next.[edge].Idx
+            edge <- edges.Next.[edge]
         i <- i + 1
     i <- 0
     while i < w.Count.[0] do
@@ -3769,7 +3956,7 @@ let ccExtentFloors (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore)
     let n = w.Need.Length
     let low = Array.create n (-2)
     let queued : bool array = Array.zeroCreate n
-    let edges = w.Edges.[0]
+    let edges = w.Edges
     let mutable phase = 0
     while phase < 2 do
         let mutable tail = 0
@@ -3791,9 +3978,9 @@ let ccExtentFloors (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore)
             queued.[src] <- false
             phgDequeued w.Journal
             let mutable edge = w.Head.[src]
-            while edge >= 0 do
-                let dst = edges.Dest.[edge].Idx
-                if not edges.Indirect.[edge] && w.Need.[dst] > 0 && low.[dst] <> -1 then
+            while edge >= 0 && edge < edges.Next.Length do
+                let dst = edges.Dest.[edge]
+                if edges.Indirect.[edge] = 0 && w.Need.[dst] > 0 && low.[dst] <> -1 then
                     let mutable value = low.[src]
                     if phgSliceSite ast dst then
                         let parts = phgSliceParts ast ex dst
@@ -3808,7 +3995,7 @@ let ccExtentFloors (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStore)
                             w.Order.[tail] <- dst
                             tail <- tail + 1
                             phgEnqueued w.Journal
-                edge <- edges.Next.[edge].Idx
+                edge <- edges.Next.[edge]
         phase <- phase + 1
     if not (ccVerifyExtentFloors w ast ex sym demand low queued) then
         w.Journal.State.[7] <- 1
@@ -3822,20 +4009,26 @@ let ccReplacedFormal (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: SymStor
     if ast.Kind.[param] <> NodeKind.Param || w.Formal.[param] <= 0 || not (isContiguousTy ast.Ty.[param].Idx) then false
     else
         let fi = ast.Owner.[param]
-        let decl = sym.Core.Fn.DeclNode.[fi]
-        let slot = w.Formal.[param] - 1
-        let mutable site = ast.FirstCaller.[decl]
-        let mutable changed = false
-        while site >= 0 && not changed do
-            if ast.Owner.[site] = fi && ast.Kind.[site] = NodeKind.Call && ast.Target.[site] = fi &&
-               (ast.F4.[site].Idx = int CallKind.User || ast.F4.[site].Idx = int CallKind.FnLambda) then
-                let index = ast.F2.[site].Idx + slot
-                if slot >= ast.F3.[site].Idx || index < 0 || index >= ex.Length then changed <- true
-                else
-                    let arg = ccExtentOrigin w ast ex.[index]
-                    if arg < 0 || ast.Kind.[arg] <> NodeKind.Var || ast.Definition.[arg].Idx <> param + 1 then changed <- true
-            site <- ast.NextCaller.[site]
-        changed
+        if fi < 0 || fi >= sym.Core.Fn.DeclNode.Length then false
+        elif sym.Work.State.[SYM_WORK_REACH_SETTLED] <> 0 &&
+             (sym.Journal.State.Length <= 7 || sym.Journal.State.[7] = 0) &&
+             symFnIsUnreachable sym fi &&
+             not (hasFnFlag (symEffFnFlags sym fi) FnFlag.Eager) then false
+        else
+            let decl = sym.Core.Fn.DeclNode.[fi]
+            let slot = w.Formal.[param] - 1
+            let mutable site = ast.FirstCaller.[decl]
+            let mutable changed = false
+            while site >= 0 && not changed do
+                if ast.Owner.[site] = fi && ast.Kind.[site] = NodeKind.Call && ast.Target.[site] = fi &&
+                   (ast.F4.[site].Idx = int CallKind.User || ast.F4.[site].Idx = int CallKind.FnLambda) then
+                    let index = ast.F2.[site].Idx + slot
+                    if slot >= ast.F3.[site].Idx || index < 0 || index >= ex.Length then changed <- true
+                    else
+                        let arg = ccExtentOrigin w ast ex.[index]
+                        if arg < 0 || ast.Kind.[arg] <> NodeKind.Var || ast.Definition.[arg].Idx <> param + 1 then changed <- true
+                site <- ast.NextCaller.[site]
+            changed
 
 /// A projection can replace the entire storage underlying a value.
 /// If a selected element or slice has no checked extent, follow every
@@ -3857,20 +4050,20 @@ let ccUnresolvedProjections (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: 
             tail <- tail + 1
             phgEnqueued w.Journal
         i <- i + 1
-    let edges = w.Edges.[0]
+    let edges = w.Edges
     i <- 0
     while i < tail do
         let s = w.Order.[i]
         phgDequeued w.Journal
         let mutable edge = w.Head.[s]
-        while edge >= 0 do
-            let t = edges.Dest.[edge].Idx
+        while edge >= 0 && edge < edges.Next.Length do
+            let t = edges.Dest.[edge]
             if low.[t] < 0 && low.[t] >= -2 then
                 low.[t] <- low.[s]
                 w.Order.[tail] <- t
                 tail <- tail + 1
                 phgEnqueued w.Journal
-            edge <- edges.Next.[edge].Idx
+            edge <- edges.Next.[edge]
         i <- i + 1
 
 /// Use settled nonnegative endpoint values and the minimum length over
@@ -3913,8 +4106,23 @@ let ccCommitSliceExtent (w: ExtentWork) (floor: int array) (ast: AstSoA) (ex: in
 let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (ledger: LiveCertLedger) : unit =
     let n = max 0 st.[stSlotIdx StateSlot.AstCnt]
     let cnt = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
-    let initEdgeCap = max 64 (n / 2)
-    let initial : ExtentEdges = { Next = Array.zeroCreate initEdgeCap; Dest = Array.zeroCreate initEdgeCap; Indirect = Array.zeroCreate initEdgeCap }
+    let halfN = n / 2
+    let rawEdge = if halfN < 64 then 64 elif halfN > VM_VSPACE_MAX then VM_VSPACE_MAX else halfN
+    let alignedEdge = vmAlignUpElems rawEdge VM_PAGE_ELEMS
+    let initEdgeCap = if alignedEdge < VM_GROW_MIN_ELEMS then VM_GROW_MIN_ELEMS elif alignedEdge > VM_VSPACE_MAX then VM_VSPACE_MAX else alignedEdge
+    let eTbl = vmTableCreate 3 VM_VSPACE_MAX initEdgeCap
+    let ev = eTbl.ColVSpaceElems
+    let initialEdges : ExtentEdges =
+        if ev >= 1 && ev <= VM_VSPACE_MAX && eTbl.Backing.Length = 3 * ev then
+            { Tbl = eTbl
+              Next = View.slice (0 * ev) (1 * ev - 1) eTbl.Backing
+              Dest = View.slice (1 * ev) (2 * ev - 1) eTbl.Backing
+              Indirect = View.slice (2 * ev) (3 * ev - 1) eTbl.Backing }
+        else
+            let z0 : int array = Array.zeroCreate 0
+            let z1 : int array = Array.zeroCreate 0
+            let z2 : int array = Array.zeroCreate 0
+            { Tbl = eTbl; Next = View.ofArray z0; Dest = View.ofArray z1; Indirect = View.ofArray z2 }
     let w : ExtentWork =
         { Journal = sym.Journal
           Head = Array.create n (-1); Need = Array.create n (-1); Size = Array.create n (-2)
@@ -3927,7 +4135,7 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
           Mask = Array.create n (-1)
           Returned = Array.create (max 0 st.[stSlotIdx StateSlot.FnCnt]) (-2)
           ReturnBranch = Array.create (max 0 st.[stSlotIdx StateSlot.FnCnt]) (-1)
-          Edges = Array.create 1 initial; Count = Array.zeroCreate 3; Order = Array.zeroCreate n }
+          Edges = initialEdges; Count = Array.zeroCreate 3; Order = Array.zeroCreate n }
     let mutable oi = 0
     let mutable arenas = false
     while oi < cnt do
@@ -4004,11 +4212,11 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
         let node = w.Order.[i]
         phgDequeued w.Journal
         let size = w.Size.[node]
-        let edges = w.Edges.[0]
+        let edges = w.Edges
         let mutable edge = w.Head.[node]
-        while edge >= 0 do
-            let dest = edges.Dest.[edge].Idx
-            if not edges.Indirect.[edge] then
+        while edge >= 0 && edge < edges.Next.Length do
+            let dest = edges.Dest.[edge]
+            if edges.Indirect.[edge] = 0 then
                 let old = w.Size.[dest]
                 if w.Stable.[node] = 0 then w.Stable.[dest] <- 0
                 if w.FromElement.[node] then w.FromElement.[dest] <- true
@@ -4068,7 +4276,7 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                     w.Order.[tail] <- dest
                     tail <- tail + 1
                     phgEnqueued w.Journal
-            edge <- edges.Next.[edge].Idx
+            edge <- edges.Next.[edge]
         i <- i + 1
     ccExtentChanges w src tok ast ex
     // Do not commit an overflow until the guard and storage inputs have settled.
@@ -4254,6 +4462,7 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                     if cIdx >= 0 then liveCertRecordObs ledger oi cIdx pOut.[0] gH pOut.[1] pOut.[2]
         oi <- oi + 1
     if arenas then ccCloseArenaCapacity w ast ex sym phgHdr phgObs ledger
+    if eTbl.Meta.Length >= VM_META_LEN then vmTableRelease eTbl
 
 /// Commit shared PHG results before any consumer rewrites expressions for emission.
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.projection@0239

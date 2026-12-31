@@ -82,39 +82,42 @@ let ccFrameRoot (table: PhgValueTable) (key: int) : int =
         if endRow < row then root else 0
 
 /// Join the entry interval with every possible store, including callees and
-/// alternate paths. Save just that consequence, never the input relation.
+/// alternate paths. Save just that consequence into caller-owned `saved`, returning the written word count.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.evidence@0239
-let ccLoopFrame (witness: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) : int array =
+let ccFillLoopFrame (witness: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) (saved: int array) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    ensure fun r -> r >= 0 && r <= saved.Length
     let n = witness - 1
     let count = fMeta.[fmSlot FMetaSlot.VarCnt]
     let fv = fEnv.Var
     if n < 0 || n >= ast.Kind.Length || ast.Kind.[n] <> NodeKind.Int || ast.Ty.[n].Idx <> int PrimType.Int ||
-       count <= 0 || count > fv.Hash.Length || fEnv.Raw.[feSlot FeRegion.Ovf] <> 0 then Array.zeroCreate 0
+       count <= 0 || count > fv.Hash.Length || count > saved.Length / 2 || fEnv.Raw.[feSlot FeRegion.Ovf] <> 0 then 0
     else
         let floor = parseIntVal src tok ast.F1.[n].Idx
-        let saved : int array = Array.zeroCreate (max 0 (count * 2))
+        let mutable outLen = 0
         let mutable i = 0
         while i < count do
-            invariant (0 <= i && i <= count)
+            invariant (0 <= i && i <= count && 0 <= outLen && outLen <= saved.Length)
             decreases (count - i)
             let key = fv.Hash.[i]
             if key < 0 && feHasLo fv i <> 0 then
                 let root = ccFrameRoot ast.Values.[0] key
-                if root > 0 && not (feIsMutHash fEnv fMeta root) && not (feIsAnyTargetRef fEnv root) then
-                    saved.[2 * i] <- key
-                    saved.[2 * i + 1] <- min floor fv.Lo.[i]
+                if root > 0 && not (feIsMutHash fEnv fMeta root) && not (feIsAnyTargetRef fEnv root) && outLen <= saved.Length - 2 then
+                    saved.[outLen] <- key
+                    saved.[outLen + 1] <- min floor fv.Lo.[i]
+                    outLen <- outLen + 2
             i <- i + 1
-        saved
+        outLen
 
 /// Reinstate index incidence along with the bound, so that a later store
 /// inside the body or after exit invalidates the restored premise too.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.evidence@0239
-let ccApplyLoopFrame (saved: int array) (site: int) (witness: int) (ast: AstSoA) (sym: SymStore) (fEnv: FEnvStore) (fMeta: int array) : unit =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+let ccApplyLoopFrame (saved: int array) (savedLen: int) (site: int) (witness: int) (ast: AstSoA) (sym: SymStore) (fEnv: FEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN && savedLen >= 0 && savedLen <= saved.Length)
     let mutable i = 0
-    while i + 1 < saved.Length do
-        decreases (saved.Length - i)
+    while i + 1 < savedLen do
+        invariant (0 <= i)
+        decreases (savedLen - i)
         let key = saved.[i]
         let row = phgValueRow ast.Values.[0] key
         let data = ast.Values.[0].Rows
@@ -505,7 +508,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                         feAddEq fEnv fMeta vh preH effOff
                         feAddRelLe relEnv fMeta vh preH effOff
                         feAddRelLe relEnv fMeta preH vh (-effOff)
-                    elif rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseH] <> vh && not (ccSynthHashInSet rB.[abSlot ArithBoundSlot.BaseH] asgnV asgnCnt) && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM then
+                    elif rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseH] <> vh && pkMagnitudeWithin rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM then
                         feAddRelLe relEnv fMeta vh rB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseOff]
                         feAddRelLe relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] vh (-rB.[abSlot ArithBoundSlot.BaseOff])
                     let svRhs2 = scH.FmInU
@@ -558,9 +561,29 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                     let fJoinCnt = if forIdxH <> 0 && asgnCnt > 0 then asgnCnt else 0
                     let tForOk : int array = Array.zeroCreate (if fJoinCnt > 0 then asgnCnt else 1)
                     let tForOff : int array = Array.zeroCreate (if fJoinCnt > 0 then asgnCnt else 1)
-                    let pLim = if asgnCnt >= 2 && fMeta.[fmSlot FMetaSlot.RelCnt] > 0 then asgnCnt else 0
+                    let pLim = if asgnCnt >= 2 && asgnCnt <= 2147483647 && fMeta.[fmSlot FMetaSlot.RelCnt] > 0 then asgnCnt else 0
                     let tRelOk : int array = Array.zeroCreate (if pLim > 0 then pLim * pLim else 1)
                     let tRelOff : int array = Array.zeroCreate (if pLim > 0 then pLim * pLim else 1)
+                    // Also capture active `asgnV[vi] <= immPartner` upper relations (e.g. `closeP <= e`) across `if` joins!
+                    let rCntIm = fMeta.[fmSlot FMetaSlot.RelCnt]
+                    let immCap = if asgnCnt > 0 && rCntIm > 0 then (if rCntIm > 32 then 32 else rCntIm) else 0
+                    let immP : int array = Array.zeroCreate (if immCap > 0 then immCap else 1)
+                    let mutable immCnt = 0
+                    if immCap > 0 && rCntIm > 0 && immCap <= immP.Length then
+                        let mutable riIm = rCntIm - 1
+                        while riIm >= 0 && immCnt < immCap do
+                            invariant (-1 <= riIm && riIm < rCntIm && 0 <= immCnt && immCnt <= immCap)
+                            decreases (riIm + 1)
+                            if rEdge.Tag.[riIm] = 1 || rEdge.Tag.[riIm] = 3 then
+                                let eL = rEdge.Lhs.[riIm]
+                                let eR = rEdge.Rhs.[riIm]
+                                if eR <> 0 && ccSynthHashInSet eL asgnV asgnCnt && not (ccSynthHashInSet eR asgnV asgnCnt) && not (ccSynthHashInSet eR immP immCnt) then
+                                    immP.[immCnt] <- eR
+                                    immCnt <- immCnt + 1
+                            riIm <- riIm - 1
+                    let immPairCap = if immCnt > 0 && asgnCnt > 0 && asgnCnt <= 1048576 then asgnCnt * immCnt else 0
+                    let tImmOk : int array = Array.zeroCreate (if immPairCap > 0 then immPairCap else 1)
+                    let tImmOff : int array = Array.zeroCreate (if immPairCap > 0 then immPairCap else 1)
                     let mutable vi = 0
                     while vi < asgnCnt do
                         invariant (0 <= vi && vi <= asgnCnt)
@@ -578,6 +601,23 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                             elif feCheckRelLe relEnv fMeta asgnV.[vi] forIdxH 1 then
                                 tForOk.[vi] <- 1
                                 tForOff.[vi] <- 1
+                        if immPairCap > 0 then
+                            let mutable ipi = 0
+                            while ipi < immCnt do
+                                invariant (0 <= ipi && ipi <= immCnt)
+                                decreases (immCnt - ipi)
+                                let idxI = vi * immCnt + ipi
+                                if idxI >= 0 && idxI < tImmOk.Length && idxI < tImmOff.Length then
+                                    if feCheckRelLe relEnv fMeta asgnV.[vi] immP.[ipi] (-1) then
+                                        tImmOk.[idxI] <- 1
+                                        tImmOff.[idxI] <- -1
+                                    elif feCheckRelLe relEnv fMeta asgnV.[vi] immP.[ipi] 0 then
+                                        tImmOk.[idxI] <- 1
+                                        tImmOff.[idxI] <- 0
+                                    elif feCheckRelLe relEnv fMeta asgnV.[vi] immP.[ipi] 1 then
+                                        tImmOk.[idxI] <- 1
+                                        tImmOff.[idxI] <- 1
+                                ipi <- ipi + 1
                         vi <- vi + 1
                     vi <- 0
                     while vi < pLim do
@@ -615,6 +655,8 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                         let eForOff : int array = Array.zeroCreate (if fJoinCnt > 0 then asgnCnt else 1)
                         let eRelOk : int array = Array.zeroCreate (if pLim > 0 then pLim * pLim else 1)
                         let eRelOff : int array = Array.zeroCreate (if pLim > 0 then pLim * pLim else 1)
+                        let eImmOk : int array = Array.zeroCreate (if immPairCap > 0 then immPairCap else 1)
+                        let eImmOff : int array = Array.zeroCreate (if immPairCap > 0 then immPairCap else 1)
                         vi <- 0
                         while vi < asgnCnt do
                             invariant (0 <= vi && vi <= asgnCnt)
@@ -632,6 +674,23 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                                 elif feCheckRelLe relEnv fMeta asgnV.[vi] forIdxH 1 then
                                     eForOk.[vi] <- 1
                                     eForOff.[vi] <- 1
+                            if immPairCap > 0 then
+                                let mutable ipi = 0
+                                while ipi < immCnt do
+                                    invariant (0 <= ipi && ipi <= immCnt)
+                                    decreases (immCnt - ipi)
+                                    let idxI = vi * immCnt + ipi
+                                    if idxI >= 0 && idxI < eImmOk.Length && idxI < eImmOff.Length then
+                                        if feCheckRelLe relEnv fMeta asgnV.[vi] immP.[ipi] (-1) then
+                                            eImmOk.[idxI] <- 1
+                                            eImmOff.[idxI] <- -1
+                                        elif feCheckRelLe relEnv fMeta asgnV.[vi] immP.[ipi] 0 then
+                                            eImmOk.[idxI] <- 1
+                                            eImmOff.[idxI] <- 0
+                                        elif feCheckRelLe relEnv fMeta asgnV.[vi] immP.[ipi] 1 then
+                                            eImmOk.[idxI] <- 1
+                                            eImmOff.[idxI] <- 1
+                                    ipi <- ipi + 1
                             vi <- vi + 1
                         vi <- 0
                         while vi < pLim do
@@ -666,6 +725,17 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                             if fJoinCnt > 0 && vi < fJoinCnt && tForOk.[vi] <> 0 && eForOk.[vi] <> 0 then
                                 let mFOff = if tForOff.[vi] > eForOff.[vi] then tForOff.[vi] else eForOff.[vi]
                                 feAddRelLe relEnv fMeta asgnV.[vi] forIdxH mFOff
+                            if immPairCap > 0 then
+                                let mutable ipi = 0
+                                while ipi < immCnt do
+                                    invariant (0 <= ipi && ipi <= immCnt)
+                                    decreases (immCnt - ipi)
+                                    let idxI = vi * immCnt + ipi
+                                    if idxI >= 0 && idxI < tImmOk.Length && idxI < eImmOk.Length && idxI < tImmOff.Length && idxI < eImmOff.Length &&
+                                       tImmOk.[idxI] <> 0 && eImmOk.[idxI] <> 0 then
+                                        let mIOff = if tImmOff.[idxI] > eImmOff.[idxI] then tImmOff.[idxI] else eImmOff.[idxI]
+                                        feAddRelLe relEnv fMeta asgnV.[vi] immP.[ipi] mIOff
+                                    ipi <- ipi + 1
                             vi <- vi + 1
                         vi <- 0
                         while vi < pLim do
@@ -726,7 +796,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                         let fJoinCntM = if forIdxH <> 0 then asgnCnt else 0
                         let jForOk : int array = Array.create (if fJoinCntM > 0 then asgnCnt else 1) 1
                         let jForOff : int array = Array.zeroCreate (if fJoinCntM > 0 then asgnCnt else 1)
-                        let pLimM = asgnCnt
+                        let pLimM = if asgnCnt <= 2147483647 then asgnCnt else 0
                         let jRelOk : int array = Array.create (if pLimM > 0 then pLimM * pLimM else 1) 1
                         let jRelOff : int array = Array.zeroCreate (if pLimM > 0 then pLimM * pLimM else 1)
                         let mutable allArmsOk = true
@@ -836,6 +906,36 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
 /// Sets `didHavoc.[0] <- 1` when `(fEnv, relEnv, fMeta)` has ALREADY been left in the exact post-havoc state (eliminating duplicate `ccHavocAssigned`!).
 /// 100% sound by construction: any candidate failing entry or inductive preservation is marked inactive (`0`).
 /// @spec-rule: rule.invariant.while.obligation-entry@0041, rule.invariant.while.obligation-step@0041, rule.invariant.for.range.obligation-entry@0041, rule.invariant.for.range.obligation-step@0041
+/// Propagate tight scalar upper bounds across active synthesized `RelLe` invariants (`a <= b + c`) in two passes
+/// so `i <= arr.Length` and `lastSep <= i <= n` immediately materialize `fv.Hi <= PK_MAX_ARR_LEN` for `ccAssumeArithSafe`.
+let ccSynthPropagateRelHi (fEnv: FEnvStore) (fMeta: int array) (cVarH: int array) (cKind: int array) (cVal: int array) (cOff: int array) (cAct: int array) (cnt: int) : unit =
+    require (cnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    let fv = fEnv.Var
+    let l0 = if cnt < cVarH.Length then cnt else cVarH.Length
+    let l1 = if l0 < cKind.Length then l0 else cKind.Length
+    let l2 = if l1 < cVal.Length then l1 else cVal.Length
+    let l3 = if l2 < cOff.Length then l2 else cOff.Length
+    let l4 = if l3 < cAct.Length then l3 else cAct.Length
+    let lim = if l4 > 0 then l4 else 0
+    let mutable pass = 0
+    while pass < 2 do
+        invariant (0 <= pass && pass <= 2)
+        decreases (2 - pass)
+        let mutable ci = 0
+        while ci < lim do
+            invariant (0 <= ci && ci <= lim)
+            decreases (lim - ci)
+            if cAct.[ci] <> 0 && cKind.[ci] = 3 then
+                let rhsH = cVal.[ci]
+                let off = cOff.[ci]
+                if rhsH <> 0 && pkMagnitudeWithin off PK_SAFE_SUM then
+                    let ri = feFind fEnv fMeta rhsH
+                    if ri >= 0 && feHasHi fv ri <> 0 && fv.Hi.[ri] <= PK_INTERVAL_LIM &&
+                       fv.Hi.[ri] >= (0 - PK_INTERVAL_LIM) then
+                        feAddHi fEnv fMeta cVarH.[ci] (fv.Hi.[ri] + off)
+            ci <- ci + 1
+        pass <- pass + 1
+
 let ccSynthLoopInvariants (condN: int) (bodyN: int) (asgnV: int array) (asgnCnt: int) (invList: int array) (invCnt: int) (invAllOk: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (cVarH: int array) (cKind: int array) (cVal: int array) (cOff: int array) (cAct: int array) (didHavoc: int array) : int =
     require (asgnCnt >= 0 && asgnCnt <= asgnV.Length && invCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN && cVarH.Length >= CC_SYNTH_MAX_CANDS && cKind.Length >= CC_SYNTH_MAX_CANDS && cVal.Length >= CC_SYNTH_MAX_CANDS && cOff.Length >= CC_SYNTH_MAX_CANDS && cAct.Length >= CC_SYNTH_MAX_CANDS && didHavoc.Length >= 1)
     ensure fun r -> 0 <= r && r <= cVarH.Length && r <= cKind.Length && r <= cVal.Length && r <= cOff.Length && r <= cAct.Length
@@ -861,6 +961,8 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (asgnV: int array) (asgnCnt:
                     ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 1 fv.Lo.[fi] 0
                 if (feHasHi fv (fi)) <> 0 then
                     ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 2 fv.Hi.[fi] 0
+                    if fv.Hi.[fi] <= PK_MAX_ARR_LEN then
+                        ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 2 PK_MAX_ARR_LEN 0
             let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
             let rLim = ccClampCnt rCnt (feTblCap relEnv.EdgeTbl)
             let mutable ri = 0
@@ -956,8 +1058,9 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (asgnV: int array) (asgnCnt:
                             elif ck = LoopInvCandKind.UpperBound then feAddHi fEnv fMeta cVarH.[ci] cVal.[ci]
                             elif ck = LoopInvCandKind.RelLe then feAddRelLe relEnv fMeta cVarH.[ci] cVal.[ci] cOff.[ci]
                         ci <- ci + 1
+                    ccSynthPropagateRelHi fEnv fMeta cVarH cKind cVal cOff cAct totC
                     if phgMayWrite ast condN then ccHavocAssigned condN src tok ast ex sym fEnv relEnv fMeta ccPool 0
-                    ccAssumePred (ccLoopTest condN ast ex) true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                    ccAssumePredRuntime (ccLoopTest condN ast ex) true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                     // Symbolically step the loop body; fail closed on depth/pool/unsupported constructs!
                     if not (ccSynthStepBody bodyN asgnV asgnCnt 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then
                         stepFailed <- true
@@ -1146,6 +1249,8 @@ let ccSynthForLoopInvariants (forIdxH: int) (elementH: int) (stride: int) (loN: 
                     ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 1 fv.Lo.[fi] 0
                 if (feHasHi fv (fi)) <> 0 then
                     ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 2 fv.Hi.[fi] 0
+                    if fv.Hi.[fi] <= PK_MAX_ARR_LEN then
+                        ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 2 PK_MAX_ARR_LEN 0
                     if forIdxH <> 0 && vh <> forIdxH then
                         if loB.[abSlot ArithBoundSlot.HasLo] <> 0 && fv.Hi.[fi] <= loB.[abSlot ArithBoundSlot.Lo] then
                             ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 3 forIdxH 0

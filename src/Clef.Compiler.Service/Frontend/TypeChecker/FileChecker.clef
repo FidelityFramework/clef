@@ -515,7 +515,7 @@ let tcPreludeEndTok (tkCnt: int) (src: int array) (tok: TokenSoA) : int =
     ensure fun r -> r >= 0
     let mutable last = 0
     let mutable i = 0
-    while i < tkCnt - 2 do
+    while tkCnt >= 2 && i < tkCnt - 2 do
         invariant (0 <= i)
         decreases (tkCnt - i)
         if tok.Kind.[i] = TokenKind.Lattr && tokCol tok i = 0 && tokEqLit src tok (i + 1) "ClefCorePrelude" && tok.Kind.[i + 2] = TokenKind.Rattr then

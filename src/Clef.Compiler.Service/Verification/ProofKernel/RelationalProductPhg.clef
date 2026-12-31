@@ -2818,7 +2818,7 @@ let pkVerifyTraceObs (phgHdr: int array) (phgCts: PhgCtsSoA) (ownerNid: int) (pa
                                 mi <- mi + 1
                             let checkMode = if ck = (int CallKind.TraceSameBranches) then 1 else 2
                             let fnCntCt = st.[(stSlotIdx StateSlot.FnCnt)]
-                            let ctActive : int array = Array.zeroCreate (if fnCntCt > 0 then fnCntCt + 1 else 1)
+                            let ctActive : int array = Array.zeroCreate (if fnCntCt > 0 && fnCntCt <= 4611686018427387903 then fnCntCt + 1 else 1)
                             let resCt = pkCheckConstTimeBody ast.F5.[dn] checkMode src tok ast ex sym tArr tCnt ctActive 0 0
                             if resCt = (int ProofOutcome.Proved) && tCnt.[3] <> 0 then (int ProofOutcome.Unsettled)
                             else resCt

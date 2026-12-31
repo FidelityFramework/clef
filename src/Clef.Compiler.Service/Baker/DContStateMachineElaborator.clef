@@ -648,7 +648,7 @@ let rec dsmLoadValAt (c: DsmCtx) (off: int array) (ty: int) (rem: int) (src: int
                 let fStart = sym.Core.Rec.FldStart.[ro]
                 let fcRaw = sym.Core.Rec.FldCnt.[ro]
                 let fc = if fcRaw > 0 then fcRaw else 0
-                let pairs : int array = Array.create (if fc > 0 then fc * 2 else 1) (-1)
+                let pairs : int array = Array.create (if fc > 0 && fc <= 2305843009213693951 then fc * 2 else 1) (-1)
                 let mutable i = 0
                 while i < fc do
                     invariant (0 <= i && i <= fc)
@@ -1321,7 +1321,7 @@ let dsmAssignSlots (c: DsmCtx) (src: int array) (tok: TokenSoA) (sym: SymStore) 
     let mutable slots = 0
     let mutable i = 0
     while i < n do
-        invariant (0 <= i && i <= n && 0 <= slots)
+        invariant (0 <= i && i <= n && 0 <= slots && slots <= DSM_SLOT_CAP)
         decreases (n - i)
         let fl = c.NmFlag.[i]
         let m = c.NmMask.[i]
@@ -1334,11 +1334,14 @@ let dsmAssignSlots (c: DsmCtx) (src: int array) (tok: TokenSoA) (sym: SymStore) 
                 let ty = c.NmTy.[i]
                 let w = dsmTypeWords ty DSM_TY_DEPTH src tok sym st
                 if (fl &&& (DSM_NF_PAT ||| DSM_NF_CONFLICT)) <> 0 then ok <- false
-                elif w <= 0 || slots + w > DSM_SLOT_CAP then ok <- false
+                elif w <= 0 || w > DSM_SLOT_CAP then ok <- false
                 else
-                    c.NmSlot.[i] <- slots
-                    c.NmWords.[i] <- w
-                    slots <- slots + w
+                    let nextSlots = slots + w
+                    if nextSlots > DSM_SLOT_CAP then ok <- false
+                    else
+                        c.NmSlot.[i] <- slots
+                        c.NmWords.[i] <- w
+                        slots <- nextSlots
         i <- i + 1
     c.W.[DSM_SLOT_CNT] <- slots
     ok
