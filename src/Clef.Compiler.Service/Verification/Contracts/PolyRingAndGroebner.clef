@@ -834,7 +834,7 @@ let ccCheckExactDivMul (divN: int) (targetN: int) (src: int array) (tok: TokenSo
                     let mutable allZero = true
                     let mutable k = 0
                     while k < nC.[0] && allZero do
-                        if k * 4 < 0 || k * 4 >= nT.Words.Length || nT.Words.[k * 4] <> 0 then allZero <- false
+                        if k < 0 || k >= nT.Words.Length || k * 4 >= nT.Words.Length || nT.Words.[k * 4] <> 0 then allZero <- false
                         k <- k + 1
                     allZero
 
@@ -1200,7 +1200,7 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                         let mutable allZero = true
                         let mutable i = 0
                         while i < lC.[0] && allZero do
-                            if i * 4 < 0 || i * 4 >= lT.Words.Length || lT.Words.[i * 4] <> 0 then allZero <- false
+                            if i < 0 || i >= lT.Words.Length || i * 4 >= lT.Words.Length || lT.Words.[i * 4] <> 0 then allZero <- false
                             i <- i + 1
                         allZero
 
@@ -1476,7 +1476,7 @@ let ccGbReduceRows (pT: CcPolynomial) (pC: int array) (basis: CcGbBasis) (basisC
                         let th2 = pT.Words.[ti * 4 + 2]
                         let th3 = pT.Words.[ti * 4 + 3]
                         let betterTerm =
-                            bestT < 0 || (bestT * 4 >= 0 && bestT * 4 + 3 < pT.Words.Length &&
+                            bestT < 0 || (bestT >= 0 && bestT < pT.Words.Length && bestT * 4 + 3 < pT.Words.Length &&
                             ccPolyCompareGrevlex th1 th2 th3 pT.Words.[bestT * 4 + 1] pT.Words.[bestT * 4 + 2] pT.Words.[bestT * 4 + 3] > 0)
                         if betterTerm then
                             let mutable bi = 0

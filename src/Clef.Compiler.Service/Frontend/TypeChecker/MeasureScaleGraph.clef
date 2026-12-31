@@ -552,7 +552,7 @@ let mgFindDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (name
         decreases (cnt - i)
         let o = g.DimNameOff.[i]
         let l = g.DimNameLen.[i]
-        if g.DimImplicit.[i] = 0 && o >= 0 && l >= 0 && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
+        if g.DimImplicit.[i] = 0 && o >= 0 && l >= 0 && o <= src.Length && l <= src.Length && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
         i <- i + 1
     found
 
@@ -569,7 +569,7 @@ let mgFindMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLe
         decreases (cnt - i)
         let o = g.MeasNameOff.[i]
         let l = g.MeasNameLen.[i]
-        if o >= 0 && l >= 0 && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
+        if o >= 0 && l >= 0 && o <= src.Length && l <= src.Length && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
         i <- i + 1
     found
 

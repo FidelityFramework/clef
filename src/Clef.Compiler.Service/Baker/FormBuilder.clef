@@ -423,7 +423,7 @@ let formFloatTokRawBits (src: int array) (tok: TokenSoA) (ti: int) (negated: boo
                         let p5 = if decExp <= 1200 then decExp else 1200
                         numLen <- f64BigMulPow5 num numLen p5
                     elif decExp < 0 then
-                        let p5 = if 0 - decExp <= 1200 then 0 - decExp else 1200
+                        let p5 = if decExp >= -1200 then 0 - decExp else 1200
                         denLen <- f64BigMulPow5 den denLen p5
                     // Compute exact binary exponent `exp2` such that `2^exp2 <= V < 2^(exp2 + 1)`.
                     let blN = f64BigBitLen num numLen

@@ -189,7 +189,7 @@ let lspSameInput (input: LspPrefixInput) (buf: int array) (start: int) (finish: 
     let mutable i = first
     while ok && i < last do
         let k = i * 3
-        ok <- i >= 0 && i < spans.Start.Length && i < spans.End.Length && i < trust.Length && k >= 0 && k + 2 < offsets.Length &&
+        ok <- i >= 0 && i < spans.Start.Length && i < spans.End.Length && i < trust.Length && k >= 0 && k < offsets.Length && k + 2 < offsets.Length &&
               offsets.[k] = spans.Start.[i].Pos && offsets.[k + 1] = spans.End.[i].Pos && offsets.[k + 2] = trust.[i]
         i <- i + 1
     let mutable j = start

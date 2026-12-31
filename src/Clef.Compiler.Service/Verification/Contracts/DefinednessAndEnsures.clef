@@ -2483,13 +2483,13 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
             let tB : int array = Array.zeroCreate 8
             let eB : int array = Array.zeroCreate 8
             if not condStale then
-                ccAssumePred ifCond true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                ccAssumePredRuntime ifCond true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
             let tDead = not condStale && (ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta)
             if not tDead then
                 ccEvalArithJoined ifThen src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool tB (depth + 1)
             ccPoolRestore ccPool spJ fEnv relEnv fMeta
             if not condStale then
-                ccAssumePred ifCond false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                ccAssumePredRuntime ifCond false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
             let eDead = not condStale && (ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta)
             if not eDead then
                 ccEvalArithJoined ifElse src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool eB (depth + 1)
@@ -2619,7 +2619,7 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                         if guardN >= 0 && guardN < ast.Kind.Length then
                             let guardWrites = (ast.StorageEffects.[guardN] >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL
                             if guardWrites = 0 && (matchWrites &&& ast.StorageEffects.[guardN] &&& STORAGE_ALL) = 0 then
-                                ccAssumePred guardN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                                ccAssumePredRuntime guardN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                         let aDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta
                         if not aDead then
                             ccEvalArithJoined armBodyN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool aB (depth + 1)
@@ -2776,13 +2776,13 @@ let rec ccEvalFloatJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
             let tB : int array = Array.zeroCreate 8
             let eB : int array = Array.zeroCreate 8
             if not condStale then
-                ccAssumePred ifCond true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                ccAssumePredRuntime ifCond true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
             let tDead = not condStale && (ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta)
             if not tDead then
                 ccEvalFloatJoined ifThen src tok ast ex sym st fEnv relEnv fMeta ccPool tB (depth + 1)
             ccPoolRestore ccPool spJ fEnv relEnv fMeta
             if not condStale then
-                ccAssumePred ifCond false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                ccAssumePredRuntime ifCond false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
             let eDead = not condStale && (ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta)
             if not eDead then
                 ccEvalFloatJoined ifElse src tok ast ex sym st fEnv relEnv fMeta ccPool eB (depth + 1)
@@ -3444,22 +3444,6 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
                     let delta = fv.Lo.[at] - iB.[abSlot ArithBoundSlot.Hi] - 1
                     if feCheckRelLe relEnv fMeta key lenH delta then ok <- true
                 remaining <- remaining - 1
-        // Relational lower-bound closure for constant/upper-bounded indices:
-        // if live `v >= lo(v)` and `v - lenH <= lo(v) - hi - 1`, then `lenH >= hi + 1 > idx`.
-        if not ok && iB.[abSlot ArithBoundSlot.HasHi] <> 0 &&
-           rgWeightInRange iB.[abSlot ArithBoundSlot.Hi] PK_SAFE_SUM && fMeta.[fmSlot FMetaSlot.RelCnt] > 0 then
-            let hiVal = iB.[abSlot ArithBoundSlot.Hi]
-            let vCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.VarCnt] fv.Hash.Length
-            let mutable vi = 0
-            while not ok && vi < vCnt do
-                invariant (0 <= vi && vi <= vCnt)
-                decreases (vCnt - vi)
-                let vKey = fv.Hash.[vi]
-                if vKey <> 0 && vKey <> lenH && feHasLo fv vi <> 0 && rgWeightInRange fv.Lo.[vi] PK_SAFE_SUM then
-                    let delta = fv.Lo.[vi] - hiVal - 1
-                    if rgWeightInRange delta PK_SAFE_SUM && feCheckRelLe relEnv fMeta vKey lenH delta then
-                        ok <- true
-                vi <- vi + 1
         // (2) Direct symbolic/relational bound (`iB.[5] + iB.[6] <= lenH - 1`)
         if not ok && iB.[abSlot ArithBoundSlot.BaseH] <> 0 then
             if (iB.[abSlot ArithBoundSlot.BaseH] = lenH && iB.[abSlot ArithBoundSlot.BaseOff] < 0) || feCheckRelLe relEnv fMeta iB.[abSlot ArithBoundSlot.BaseH] lenH (-1 - iB.[abSlot ArithBoundSlot.BaseOff]) then
@@ -3494,6 +3478,31 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
                 let offSum = rB.[abSlot ArithBoundSlot.BaseOff] + lB.[abSlot ArithBoundSlot.Hi]
                 if (rB.[abSlot ArithBoundSlot.BaseH] = lenH && offSum < 0) || feCheckRelLe relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] lenH (-1 - offSum) then
                     ok <- true
+        // (3b) Relational lower-bound closure for constant/upper-bounded indices (AFTER direct checks so
+        // trivially discharged symbolic accesses never pay O(|V|) graph scans!):
+        // if live `v >= lo(v)` and `v - lenH <= lo(v) - hi - 1`, then `lenH >= hi + 1 > idx`.
+        if not ok && iB.[abSlot ArithBoundSlot.HasHi] <> 0 &&
+           iB.[abSlot ArithBoundSlot.Hi] < PK_MAX_ARR_LEN &&
+           rgWeightInRange iB.[abSlot ArithBoundSlot.Hi] PK_SAFE_SUM && fMeta.[fmSlot FMetaSlot.RelCnt] > 0 then
+            feEnsureRelGraph relEnv fMeta
+            let dstV = rgLookupVertex relEnv lenH
+            let rgVCnt = relEnv.Raw.[relSlot RelRegion.RelGraphVCnt]
+            if dstV >= 0 && dstV < rgVCnt then
+                let hiVal = iB.[abSlot ArithBoundSlot.Hi]
+                let rgN = relEnv.RgNode
+                let vCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.VarCnt] fv.Hash.Length
+                let mutable vi = 0
+                while not ok && vi < vCnt do
+                    invariant (0 <= vi && vi <= vCnt)
+                    decreases (vCnt - vi)
+                    let vKey = fv.Hash.[vi]
+                    if vKey <> 0 && vKey <> lenH && feHasLo fv vi <> 0 && rgWeightInRange fv.Lo.[vi] PK_SAFE_SUM then
+                        let delta = fv.Lo.[vi] - hiVal - 1
+                        if rgWeightInRange delta PK_SAFE_SUM then
+                            let srcV = rgLookupVertex relEnv vKey
+                            if srcV >= 0 && srcV < rgVCnt && rgN.OutHead.[srcV] >= 0 && feCheckRelLe relEnv fMeta vKey lenH delta then
+                                ok <- true
+                    vi <- vi + 1
         // (4) Affine `linEnv` fallback (ONLY when `linEnv` has constraints, e.g., `nid * 8 + 7 < ast.Length`)
         if not ok && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 then
             let dcRaw = fmGetNonNeg fMeta FMetaSlot.DefCnt

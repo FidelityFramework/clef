@@ -1699,7 +1699,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                         let armTok = ast.F4.[armN].Idx
                         let aOff = if armTok >= 0 then tokStart tok armTok else mOff
                         let aLen = if armTok >= 0 then tokLen tok armTok else mLen
-                        if tpCnt < 0 || tpCnt > CS_MAX_TP || rowCnt < 0 || rowTys.Length < rowCnt * CS_MAX_TP || not (csValidateTypePat patN ownerKind ownerId firstScrutIdx scrutStart scrutCnt constrainedMask unconstrainedMask tpStart tpCnt rowTys rowCnt rIn src tok ast ex sym st 0) then
+                        if tpCnt < 0 || tpCnt > CS_MAX_TP || rowCnt < 0 || rowCnt > rowTys.Length || rowTys.Length < rowCnt * CS_MAX_TP || not (csValidateTypePat patN ownerKind ownerId firstScrutIdx scrutStart scrutCnt constrainedMask unconstrainedMask tpStart tpCnt rowTys rowCnt rIn src tok ast ex sym st 0) then
                             allPatsOk <- false
                         let mutable guardOk = true
                         if guardN >= 0 && not (csGuardIsStatic guardN src tok ast ex sym st 0) then

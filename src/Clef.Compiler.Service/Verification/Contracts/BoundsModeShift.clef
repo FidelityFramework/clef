@@ -1013,7 +1013,8 @@ let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (allowAri
                 invariant (0 <= arm && arm <= 2)
                 decreases (2 - arm)
                 if arm = 1 then ccPoolRestore ccPool frame fEnv relEnv fMeta
-                ccAssumePred guard (arm = 0) src tok ast ex sym st fEnv relEnv fMeta ccPool.Raw ccPool.Raw 0 0
+                if allowArith then ccAssumePred guard (arm = 0) src tok ast ex sym st fEnv relEnv fMeta ccPool.Raw ccPool.Raw 0 0
+                else ccAssumePredRuntime guard (arm = 0) src tok ast ex sym st fEnv relEnv fMeta ccPool.Raw ccPool.Raw 0 0
                 ccCloseBounds fEnv relEnv fMeta
                 if not (ccConflictHolds fEnv relEnv fMeta src tok ast ex) && not (feHasIntervalContradiction fEnv fMeta) && not (ccHasOctagonNegCycleAudited relEnv fMeta sym st) then
                     let child = if arm = 0 then ast.F2.[exprN].Idx else ast.F3.[exprN].Idx

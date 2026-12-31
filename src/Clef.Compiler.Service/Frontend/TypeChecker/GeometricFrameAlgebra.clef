@@ -212,7 +212,7 @@ let gfFindBasis (g: GeometricFrameStore) (src: int array) (nameOff: int) (nameLe
         let o = g.BasisOff.[i]
         let l = g.BasisLen.[i]
         let modOk = modId = GF_ANY_MOD || g.BasisModId.[i] = modId
-        if modOk && g.BasisAlgId.[i] = algId && o >= 0 && l >= 0 && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
+        if modOk && g.BasisAlgId.[i] = algId && o >= 0 && l >= 0 && o <= src.Length && l <= src.Length && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
         i <- i + 1
     found
 
@@ -229,7 +229,7 @@ let gfFindFrame (g: GeometricFrameStore) (src: int array) (nameOff: int) (nameLe
         let o = g.FrameOff.[i]
         let l = g.FrameLen.[i]
         let modOk = modId = GF_ANY_MOD || g.FrameModId.[i] = modId
-        if modOk && o >= 0 && l >= 0 && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
+        if modOk && o >= 0 && l >= 0 && o <= src.Length && l <= src.Length && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
         i <- i + 1
     found
 
@@ -246,7 +246,7 @@ let gfFindAlgebra (g: GeometricFrameStore) (src: int array) (nameOff: int) (name
         let o = g.AlgOff.[i]
         let l = g.AlgLen.[i]
         let modOk = modId = GF_ANY_MOD || g.AlgModId.[i] = modId
-        if modOk && o >= 0 && l >= 0 && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
+        if modOk && o >= 0 && l >= 0 && o <= src.Length && l <= src.Length && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
         i <- i + 1
     found
 

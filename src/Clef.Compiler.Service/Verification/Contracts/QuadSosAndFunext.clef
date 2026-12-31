@@ -395,7 +395,7 @@ let ccPolyEqualSubst2 (lN: int) (lSubP: int array) (lSubA: int array) (lSubCnt: 
             let mutable allZero = true
             let mutable i = 0
             while i < lC.[0] && allZero do
-                if i * 4 < 0 || i * 4 >= lT.Words.Length || lT.Words.[i * 4] <> 0 then allZero <- false
+                if i < 0 || i >= lT.Words.Length || i * 4 >= lT.Words.Length || lT.Words.[i * 4] <> 0 then allZero <- false
                 i <- i + 1
             allZero
 

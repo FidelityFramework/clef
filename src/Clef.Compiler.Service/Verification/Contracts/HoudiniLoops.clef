@@ -359,11 +359,11 @@ let rec ccSynthCollectClampCands (nid: int) (asgnV: int array) (asgnCnt: int) (s
                 let spC = ccPoolPush ccPool fEnv relEnv fMeta
                 if spC >= 0 then
                     if tHasAsg then
-                        ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                        ccAssumePredRuntime condN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                         ccSynthCollectClampCands thenN asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool cVarH cKind cVal cOff cAct cCnt (depth + 1)
                     if eHasAsg then
                         if tHasAsg then ccPoolRestore ccPool spC fEnv relEnv fMeta
-                        ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                        ccAssumePredRuntime condN false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                         ccSynthCollectClampCands elseN asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool cVarH cKind cVal cOff cAct cCnt (depth + 1)
                     ccPoolPop ccPool spC fEnv relEnv fMeta
         elif k = (int NodeKind.AssignVar) then
@@ -548,7 +548,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
               if spS < 0 then false
               else
                 // Branch 1: `condN = true`
-                if not mayWrite then ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                if not mayWrite then ccAssumePredRuntime condN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                 let okT = ccSynthStepBody thenN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
                 if not okT then
                     ccPoolPop ccPool spS fEnv relEnv fMeta
@@ -639,7 +639,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                         vi <- vi + 1
                     // Branch 2: `condN = false`
                     ccPoolRestore ccPool spS fEnv relEnv fMeta
-                    if not mayWrite then ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                    if not mayWrite then ccAssumePredRuntime condN false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                     let okE =
                         if elseN >= 0 then ccSynthStepBody elseN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
                         else true
@@ -812,7 +812,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                                 let guardN = ast.F2.[armN].Idx
                                 let bodyArmN = ast.F3.[armN].Idx
                                 if guardN >= 0 && not (phgMayWrite ast guardN) && (ast.StorageEffects.[guardN] >>> STORAGE_WRITE_SHIFT) = 0 then
-                                    ccAssumePred guardN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                                    ccAssumePredRuntime guardN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                                 if not (ccSynthStepBody bodyArmN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)) then
                                     allArmsOk <- false
                                 else
@@ -1389,7 +1389,7 @@ let rec ccVerifyWhileInvPathSplit (predN: int) (stmts: int array) (sIdx: int) (s
                 false
             else
                 // Branch 1: `cN = true`
-                ccAssumePred cN true src tok ast ex sym st fEnv relEnv fMeta emptyV emptyV 0 0
+                ccAssumePredRuntime cN true src tok ast ex sym st fEnv relEnv fMeta emptyV emptyV 0 0
                 let tDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
                 let okT =
                     if tDead then true
@@ -1399,7 +1399,7 @@ let rec ccVerifyWhileInvPathSplit (predN: int) (stmts: int array) (sIdx: int) (s
                 if okT then
                     // Branch 2: `cN = false`
                     ccPoolRestore ccPool spB fEnv relEnv fMeta
-                    ccAssumePred cN false src tok ast ex sym st fEnv relEnv fMeta emptyV emptyV 0 0
+                    ccAssumePredRuntime cN false src tok ast ex sym st fEnv relEnv fMeta emptyV emptyV 0 0
                     let eDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
                     okE <-
                         if eDead then true

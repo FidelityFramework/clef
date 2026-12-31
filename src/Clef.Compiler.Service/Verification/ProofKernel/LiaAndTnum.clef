@@ -373,8 +373,9 @@ type FeRegion =
     | ClosedBoundSeq = 11
     | ClosedRelSeq = 12
     | RuntimeAssume = 13
+    | RuntimeSkip = 14
 
-/// Length of the compact `FEnvStore.Raw` scalar header (slots `14..15` reserved, zero).
+/// Length of the compact `FEnvStore.Raw` scalar header (slot `15` reserved, zero).
 let literal CC_POOL_FENV_LEN = 16
 
 let feSlot (r: FeRegion) : int =
