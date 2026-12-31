@@ -2959,9 +2959,13 @@ let ccWakeTrackedBoolEqClauses (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                                 selected <- lhs
                         if known <> 0 && selected >= 0 then
                             let expected = (known = 1) = (op = int TokenKind.Eq)
+                            let clauseRt = (fEnv.StableClause.[oi] &&& FE_CLAUSE_RUNTIME_BIT) <> 0
                             let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
                             if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                            let savedRt = fEnv.Raw.[feSlot FeRegion.RuntimeAssume]
+                            if clauseRt then fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- 1
                             ccAssumePred selected expected src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                            fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- savedRt
             oi <- oi - 1
 
 /// Check whether a list of assumed theory atoms `(selAtomN.[0..selCnt-1], selPol.[0..selCnt-1])` is T-UNSAT
@@ -3749,6 +3753,9 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (budget: int array) (nid: int) (
                 decreases (orCnt - oi)
                 let orN = orCol.[oi]
                 if orN >= 0 && orN < ast.Kind.Length && (int ast.Kind.[orN]) = (int NodeKind.Binop) && ast.F1.[orN].Idx = (int TokenKind.Or) then
+                    let clauseRt = (fEnv.StableClause.[oi] &&& FE_CLAUSE_RUNTIME_BIT) <> 0
+                    let savedRt = fEnv.Raw.[feSlot FeRegion.RuntimeAssume]
+                    if clauseRt then fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- 1
                     let qv = ccQuickEvalAtom orN src tok ast ex fEnv relEnv fMeta ccPool.Raw ccPool.Raw 0 0
                     if qv = int ProofOutcome.Refuted then
                         contraFound <- true
@@ -3781,6 +3788,7 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (budget: int array) (nid: int) (
                         elif bestOi < 0 then
                             bestOi <- oi
                             bestLive <- 1000000
+                    fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- savedRt
                 oi <- oi + 1
             if contraFound then
                 if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
@@ -3791,6 +3799,7 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (budget: int array) (nid: int) (
                 res <- (int ProofOutcome.Proved)
             elif bestOi >= 0 && bestOi < orCnt then
                 let orN = orCol.[bestOi]
+                let bestClauseRt = (fEnv.StableClause.[bestOi] &&& FE_CLAUSE_RUNTIME_BIT) <> 0
                 let dSlots = ccConjSlots orN ast
                 let dBuf : int array = Array.zeroCreate dSlots
                 let dCnt = ccFlattenOrDisjuncts orN ast dBuf
@@ -3810,9 +3819,12 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (budget: int array) (nid: int) (
                             if di > 0 then ccPoolRestore ccPool spOr fEnv relEnv fMeta
                             feRemoveClause fEnv bestOi lastIdx
                             let litN = dBuf.[di]
+                            let savedRtB = fEnv.Raw.[feSlot FeRegion.RuntimeAssume]
+                            if bestClauseRt then fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- 1
                             let lv0 = ccQuickEvalAtom litN src tok ast ex fEnv relEnv fMeta emptyOr emptyOr 0 0
                             if lv0 <> int ProofOutcome.Refuted then
                                 ccAssumePred litN true src tok ast ex sym st fEnv relEnv fMeta emptyOr emptyOr 0 0
+                                fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- savedRtB
                                 let bDead = feHasIntervalContradiction fEnv fMeta || ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasOctagonNegCycle relEnv fMeta
                                 if not bDead then
                                     allDead <- false
@@ -3830,6 +3842,8 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (budget: int array) (nid: int) (
                                         aborted <- true
                                         allProved <- false
                                         allRefuted <- false
+                            else
+                                fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- savedRtB
                             di <- di + 1
                         ccClearAutoFailures memo
                         ccPoolPop ccPool spOr fEnv relEnv fMeta

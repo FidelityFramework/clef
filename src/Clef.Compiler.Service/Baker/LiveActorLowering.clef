@@ -1446,15 +1446,17 @@ let rec laDec (c: LaCtx) (readFn: int) (baseTok: int) (baseFld: int) (toks: int 
                 dsmUnit ast st
             else
                 let fStart = sym.Core.Rec.FldStart.[ro]
-                let fcRaw = sym.Core.Rec.FldCnt.[ro]
-                let fc = if fcRaw > 0 then fcRaw else 0
-                let pairs : int array = Array.create (if fc > 0 && fc <= 2305843009213693951 then fc * 2 else 1) (-1)
-                let mutable i = 0
-                while i < fc do
-                    invariant (0 <= i && i <= fc)
-                    decreases (fc - i)
-                    let fo = fStart + i
-                    if fo >= 0 && fo < sym.Core.RecFld.Ty.Length then
+                let fc = sym.Core.Rec.FldCnt.[ro]
+                if fc <= 0 || fStart < 0 || fStart > sym.Core.RecFld.Ty.Length || fc > sym.Core.RecFld.Ty.Length - fStart || fc > 2305843009213693951 then
+                    laFail c
+                    dsmUnit ast st
+                else
+                    let pairs : int array = Array.create (fc * 2) (-1)
+                    let mutable i = 0
+                    while i < fc do
+                        invariant (0 <= i && i <= fc)
+                        decreases (fc - i)
+                        let fo = fStart + i
                         let ft = laFieldTok ty i src tok sym st
                         if ft < 0 then laFail c
                         pairs.[i * 2] <- ft
@@ -1463,15 +1465,14 @@ let rec laDec (c: LaCtx) (readFn: int) (baseTok: int) (baseFld: int) (toks: int 
                             off.[0] <- k + 1
                             pairs.[i * 2 + 1] <- laRead c LA_FN_INC_WORDB baseTok baseFld k ast ex st
                         else pairs.[i * 2 + 1] <- laDec c readFn baseTok baseFld toks tokCnt sym.Core.RecFld.Ty.[fo] off (rem - 1) src tok ast ex sym st
-                    else laFail c
-                    i <- i + 1
-                let at = dsmExList pairs (fc * 2) ex st
-                if fc = 0 || at < 0 then
-                    laFail c
-                    dsmUnit ast st
-                else
-                    // A record literal pinned to its checked record type (`F4 = record id`, `F5 = -2`).
-                    allocAst ast st (int NodeKind.Record) (-1) at fc ro (-2)
+                        i <- i + 1
+                    let at = dsmExList pairs (fc * 2) ex st
+                    if at < 0 then
+                        laFail c
+                        dsmUnit ast st
+                    else
+                        // A record literal pinned to its checked record type (`F4 = record id`, `F5 = -2`).
+                        allocAst ast st (int NodeKind.Record) (-1) at fc ro (-2)
     elif laIsTup ty then
         let ti = ty - (int TypeRange.TupBase)
         let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
@@ -1564,24 +1565,25 @@ let rec laRebuild (c: LaCtx) (ty: int) (leafToks: int array) (leafCnt: int) (idx
                 dsmUnit ast st
             else
                 let fStart = sym.Core.Rec.FldStart.[ro]
-                let fcRaw = sym.Core.Rec.FldCnt.[ro]
-                let fc = if fcRaw > 0 then fcRaw else 0
-                let pairs : int array = Array.create (if fc > 0 && fc <= 2305843009213693951 then fc * 2 else 1) (-1)
-                let mutable i = 0
-                while i < fc do
-                    invariant (0 <= i && i <= fc)
-                    decreases (fc - i)
-                    let fo = fStart + i
-                    if fo >= 0 && fo < sym.Core.RecFld.Ty.Length then
-                        pairs.[i * 2] <- laFieldTok ty i src tok sym st
-                        pairs.[i * 2 + 1] <- laRebuild c sym.Core.RecFld.Ty.[fo] leafToks leafCnt idx (rem - 1) src tok ast ex sym st
-                    else laFail c
-                    i <- i + 1
-                let at = dsmExList pairs (fc * 2) ex st
-                if fc = 0 || at < 0 then
+                let fc = sym.Core.Rec.FldCnt.[ro]
+                if fc <= 0 || fStart < 0 || fStart > sym.Core.RecFld.Ty.Length || fc > sym.Core.RecFld.Ty.Length - fStart || fc > 2305843009213693951 then
                     laFail c
                     dsmUnit ast st
-                else allocAst ast st (int NodeKind.Record) (-1) at fc ro (-2)
+                else
+                    let pairs : int array = Array.create (fc * 2) (-1)
+                    let mutable i = 0
+                    while i < fc do
+                        invariant (0 <= i && i <= fc)
+                        decreases (fc - i)
+                        let fo = fStart + i
+                        pairs.[i * 2] <- laFieldTok ty i src tok sym st
+                        pairs.[i * 2 + 1] <- laRebuild c sym.Core.RecFld.Ty.[fo] leafToks leafCnt idx (rem - 1) src tok ast ex sym st
+                        i <- i + 1
+                    let at = dsmExList pairs (fc * 2) ex st
+                    if at < 0 then
+                        laFail c
+                        dsmUnit ast st
+                    else allocAst ast st (int NodeKind.Record) (-1) at fc ro (-2)
     elif laIsTup ty then
         let ti = ty - (int TypeRange.TupBase)
         let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
@@ -2612,7 +2614,10 @@ let rec laSplitMsgTuples (c: LaCtx) (n: int) (msgTok: int) (msgTy: int) (rem: in
                     let nm = if s + j >= 0 && s + j < ex.Length then ex.[s + j] else -1
                     if nm >= 0 then laSubAdd c nm (laDecodeMsg c ety off src tok ast ex sym st)
                     let w = laWords ety LA_TY_DEPTH src sym st
-                    off <- if w > 0 && w <= 4611686018427387903 && off <= 4611686018427387903 then off + w else off
+                    if w < 0 || w > 4611686018427387903 || off > 4611686018427387903 then
+                        laFail c
+                    else
+                        off <- off + w
                     j <- j + 1
                 ast.Kind.[n] <- toNodeKind ((int NodeKind.Unit))
                 ast.F1.[n] <- nodeIndex (-1)
@@ -2873,7 +2878,8 @@ let laSpawn (c: LaCtx) (behP: int) (initP: int) (checkedBeh: int) (behTy: int) (
                 let stShadowed = laShadowedInPrefix wp0 wrapPreStart wrapPreCnt src tok ast ex
                 let wa = ast.F2.[wrapCall].Idx
                 let wc0 = ast.F3.[wrapCall].Idx
-                let wc = if wc0 < 0 then 0 elif wc0 > ex.Length then ex.Length else wc0
+                if wc0 < 0 || wc0 > ex.Length then laFail c
+                let wc = if wc0 >= 0 && wc0 <= ex.Length then wc0 else 0
                 // Remember original wrapper args before substituting `lb`, so triviality and `m`/`s` detection inspect user syntax.
                 let origArgs : int array = Array.create (if wc > 0 then wc else 1) (-1)
                 let mutable oi = 0
@@ -2904,6 +2910,7 @@ let laSpawn (c: LaCtx) (behP: int) (initP: int) (checkedBeh: int) (behTy: int) (
                 laCaptureComposites c declBody declBound dbc.[0] hoists hc LA_DEPTH src tok ast ex sym st
                 // 3) Map `decl`'s params: `msg` -> `msgTpl`, `state` -> `rtX`, trivial pure args -> direct sub,
                 //    non-trivial or captured-name args -> bound once via `let` statements before `declBody`.
+                if wrapPreCnt < 0 || wrapPreCnt > ex.Length then laFail c
                 let preCnt = if wrapPreCnt > 0 && wrapPreCnt <= ex.Length then wrapPreCnt else 0
                 let preStmts : int array = Array.create (preCnt + wc + 2) (-1)
                 let mutable preLen = 0

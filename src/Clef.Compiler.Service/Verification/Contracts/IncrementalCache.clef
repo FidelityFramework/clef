@@ -1638,201 +1638,511 @@ let ccProofPartitions (ast: AstSoA) (ex: int array) (sym: SymStore) (fnCnt: int)
             fi <- fi - 1
     groups
 
-/// Check whether call argument `nid` in `callerFi` is structurally guaranteed to lie in `[-PK_MAX_ARR_LEN, PK_MAX_ARR_LEN]`
-/// given currently proved bounded parameter masks `candMask`. Used for grounded closed-world non-overflow propagation.
-let rec ccArgIsArrLenBounded (nid: int) (callerFi: int) (allowParam: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (candMask: int array) (depth: int) : bool =
-    require (depth >= 0)
-    if depth > 4 || nid < 0 || nid >= ast.Kind.Length then false
+/// Dynamic per-parameter closed-world interval bounds computed over the authoritative PHG caller graph
+/// (`FirstCaller`/`NextCaller` + `DirectCalls` parity). Zero arbitrary param/depth/round/constant caps!
+type CwBoundedParams : struct =
+    { FnOff: int array
+      FnDigest: int array
+      ParamState: int array
+      ParamLo: int array
+      ParamHi: int array }
+
+/// Iterative cycle-safe argument interval evaluator for closed-world parameter propagation.
+/// Writes `[lo, hi]` into `outB.[0..1]` and returns `true` iff `nid` is structurally proved to lie in `[lo, hi] ⊆ [-PK_INTERVAL_LIM, PK_INTERVAL_LIM]`
+/// given current parameter intervals (`paramState.[slot] = 1`, `[paramLo.[slot], paramHi.[slot]]`).
+/// S6: Only contiguous runtime-allocated Array & String lengths produce `[0, PK_MAX_ARR_LEN]` (NOT ViewLength or ListLen!).
+/// Never propagates `+`/`-` across caller parameters (`allowParam = false`) so recursive `f(x + 1)` cannot drift!
+let ccCwEvalArgInterval (nid0: int) (callerFi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnOff: int array) (paramState: int array) (paramLo: int array) (paramHi: int array) (outB: int array) : bool =
+    require (outB.Length >= 2)
+    outB.[0] <- 0
+    outB.[1] <- 0
+    if nid0 < 0 || nid0 >= ast.Kind.Length then false
     else
-        let k = int ast.Kind.[nid]
-        if k = int NodeKind.Int then
-            let v = parseIntVal src tok ast.F1.[nid].Idx
-            pkMagnitudeWithin v PK_MAX_ARR_LEN
-        elif k = int NodeKind.Unary && ast.F1.[nid].Idx = int TokenKind.Minus then
-            let inn = ast.F2.[nid].Idx
-            if inn >= 0 && inn < ast.Kind.Length && int ast.Kind.[inn] = int NodeKind.Int then
-                let v = parseIntVal src tok ast.F1.[inn].Idx
-                pkMagnitudeWithin v PK_MAX_ARR_LEN
-            else false
-        elif k = int NodeKind.ArrLength then true
-        elif k = int NodeKind.Call then
-            let ck = ast.F4.[nid].Idx
-            ck = int CallKind.ArrLen || ck = int CallKind.ViewLength || ck = int CallKind.StrLen || ck = int CallKind.ListLen
-        elif k = int NodeKind.TyAnnot then
-            ccArgIsArrLenBounded ast.F1.[nid].Idx callerFi allowParam src tok ast ex sym candMask (depth + 1)
-        elif k = int NodeKind.If then
-            let tN = ast.F2.[nid].Idx
-            let eN = ast.F3.[nid].Idx
-            eN >= 0 &&
-            ccArgIsArrLenBounded tN callerFi allowParam src tok ast ex sym candMask (depth + 1) &&
-            ccArgIsArrLenBounded eN callerFi allowParam src tok ast ex sym candMask (depth + 1)
-        elif k = int NodeKind.Binop && (ast.F1.[nid].Idx = int TokenKind.Plus || ast.F1.[nid].Idx = int TokenKind.Minus) then
-            let lN = ast.F2.[nid].Idx
-            let rN = ast.F3.[nid].Idx
-            let lIsSmall = lN >= 0 && lN < ast.Kind.Length && int ast.Kind.[lN] = int NodeKind.Int && pkMagnitudeWithin (parseIntVal src tok ast.F1.[lN].Idx) 1048576
-            let rIsSmall = rN >= 0 && rN < ast.Kind.Length && int ast.Kind.[rN] = int NodeKind.Int && pkMagnitudeWithin (parseIntVal src tok ast.F1.[rN].Idx) 1048576
-            // Never propagate `+c`/`-c` across function parameters (`allowParam = false`) so recursive `f(x + 1)` cannot drift!
-            (rIsSmall && ccArgIsArrLenBounded lN callerFi false src tok ast ex sym candMask (depth + 1)) ||
-            (lIsSmall && ccArgIsArrLenBounded rN callerFi false src tok ast ex sym candMask (depth + 1))
-        elif k = int NodeKind.Var then
-            let defId = ast.Definition.[nid].Idx
-            if defId <= 0 || defId - 1 >= ast.Kind.Length then false
+        let mutable stkN : int array = Array.zeroCreate 16
+        let mutable stkStg : int array = Array.zeroCreate 16
+        let mutable stkAllow : int array = Array.zeroCreate 16
+        let mutable stkSlot : int array = Array.zeroCreate 16
+        let mutable stkC0 : int array = Array.zeroCreate 16
+        let mutable stkC1 : int array = Array.zeroCreate 16
+        let mutable vLo : int array = Array.zeroCreate 32
+        let mutable vHi : int array = Array.zeroCreate 32
+        let mutable vCnt = 1
+        let mutable top = 1
+        stkN.[0] <- nid0; stkStg.[0] <- 0; stkAllow.[0] <- 1; stkSlot.[0] <- 0; stkC0.[0] <- -1; stkC1.[0] <- -1
+        let mutable ok = true
+        let mutable steps = 0
+        let stepLim = ast.Kind.Length * 2 + 16
+        while top > 0 && ok && steps < stepLim do
+            steps <- steps + 1
+            let fi = top - 1
+            let nid = stkN.[fi]
+            let stg = stkStg.[fi]
+            let allowParam = stkAllow.[fi] <> 0
+            let slot = stkSlot.[fi]
+            if nid < 0 || nid >= ast.Kind.Length || slot < 0 || slot >= vLo.Length then ok <- false
+            elif stg = 0 then
+                let k = int ast.Kind.[nid]
+                if k = int NodeKind.Int then
+                    let v = parseIntVal src tok ast.F1.[nid].Idx
+                    if pkMagnitudeWithin v PK_INTERVAL_LIM then
+                        vLo.[slot] <- v; vHi.[slot] <- v
+                        top <- top - 1
+                    else ok <- false
+                elif k = int NodeKind.Unary && ast.F1.[nid].Idx = int TokenKind.Minus then
+                    let inn = ast.F2.[nid].Idx
+                    if inn >= 0 && inn < ast.Kind.Length && int ast.Kind.[inn] = int NodeKind.Int then
+                        let v = parseIntVal src tok ast.F1.[inn].Idx
+                        if pkMagnitudeWithin v PK_INTERVAL_LIM then
+                            vLo.[slot] <- 0 - v; vHi.[slot] <- 0 - v
+                            top <- top - 1
+                        else ok <- false
+                    else ok <- false
+                elif k = int NodeKind.ArrLength then
+                    let rn = ast.F1.[nid].Idx
+                    if rn >= 0 && rn < ast.Ty.Length && (isAnyArrTyPhg ast.Ty.[rn].Idx || ast.Ty.[rn].Idx = int PrimType.Str) then
+                        vLo.[slot] <- 0; vHi.[slot] <- PK_MAX_ARR_LEN
+                        top <- top - 1
+                    else ok <- false
+                elif k = int NodeKind.Call then
+                    let ck = ast.F4.[nid].Idx
+                    if ck = int CallKind.ArrLen || ck = int CallKind.StrLen then
+                        vLo.[slot] <- 0; vHi.[slot] <- PK_MAX_ARR_LEN
+                        top <- top - 1
+                    else ok <- false
+                elif k = int NodeKind.TyAnnot then
+                    stkN.[fi] <- ast.F1.[nid].Idx
+                elif k = int NodeKind.If then
+                    let tN = ast.F2.[nid].Idx
+                    let eN = ast.F3.[nid].Idx
+                    if eN < 0 then ok <- false
+                    else
+                        if top + 2 > stkN.Length then
+                            if stkN.Length <= 2305843009213693951 then
+                                let nl = max (top + 2) (stkN.Length * 2)
+                                let a0 : int array = Array.zeroCreate nl in Array.blit stkN 0 a0 0 top; stkN <- a0
+                                let a1 : int array = Array.zeroCreate nl in Array.blit stkStg 0 a1 0 top; stkStg <- a1
+                                let a2 : int array = Array.zeroCreate nl in Array.blit stkAllow 0 a2 0 top; stkAllow <- a2
+                                let a3 : int array = Array.zeroCreate nl in Array.blit stkSlot 0 a3 0 top; stkSlot <- a3
+                                let a4 : int array = Array.zeroCreate nl in Array.blit stkC0 0 a4 0 top; stkC0 <- a4
+                                let a5 : int array = Array.zeroCreate nl in Array.blit stkC1 0 a5 0 top; stkC1 <- a5
+                            else ok <- false
+                        if ok && vCnt + 2 > vLo.Length then
+                            if vLo.Length <= 2305843009213693951 then
+                                let nl = max (vCnt + 2) (vLo.Length * 2)
+                                let b0 : int array = Array.zeroCreate nl in Array.blit vLo 0 b0 0 vCnt; vLo <- b0
+                                let b1 : int array = Array.zeroCreate nl in Array.blit vHi 0 b1 0 vCnt; vHi <- b1
+                            else ok <- false
+                        if ok && top + 1 < stkN.Length then
+                            let c0 = vCnt
+                            let c1 = vCnt + 1
+                            vCnt <- vCnt + 2
+                            stkStg.[fi] <- 1; stkC0.[fi] <- c0; stkC1.[fi] <- c1
+                            stkN.[top] <- eN; stkStg.[top] <- 0; stkAllow.[top] <- stkAllow.[fi]; stkSlot.[top] <- c1; stkC0.[top] <- -1; stkC1.[top] <- -1
+                            stkN.[top + 1] <- tN; stkStg.[top + 1] <- 0; stkAllow.[top + 1] <- stkAllow.[fi]; stkSlot.[top + 1] <- c0; stkC0.[top + 1] <- -1; stkC1.[top + 1] <- -1
+                            top <- top + 2
+                elif k = int NodeKind.Binop && (ast.F1.[nid].Idx = int TokenKind.Plus || ast.F1.[nid].Idx = int TokenKind.Minus) then
+                    // Never propagate `+`/`-` across caller parameters (`stkAllow = 0`) so recursive `f(x + 1)` cannot drift!
+                    let lN = ast.F2.[nid].Idx
+                    let rN = ast.F3.[nid].Idx
+                    if top + 2 > stkN.Length then
+                        if stkN.Length <= 2305843009213693951 then
+                            let nl = max (top + 2) (stkN.Length * 2)
+                            let a0 : int array = Array.zeroCreate nl in Array.blit stkN 0 a0 0 top; stkN <- a0
+                            let a1 : int array = Array.zeroCreate nl in Array.blit stkStg 0 a1 0 top; stkStg <- a1
+                            let a2 : int array = Array.zeroCreate nl in Array.blit stkAllow 0 a2 0 top; stkAllow <- a2
+                            let a3 : int array = Array.zeroCreate nl in Array.blit stkSlot 0 a3 0 top; stkSlot <- a3
+                            let a4 : int array = Array.zeroCreate nl in Array.blit stkC0 0 a4 0 top; stkC0 <- a4
+                            let a5 : int array = Array.zeroCreate nl in Array.blit stkC1 0 a5 0 top; stkC1 <- a5
+                        else ok <- false
+                    if ok && vCnt + 2 > vLo.Length then
+                        if vLo.Length <= 2305843009213693951 then
+                            let nl = max (vCnt + 2) (vLo.Length * 2)
+                            let b0 : int array = Array.zeroCreate nl in Array.blit vLo 0 b0 0 vCnt; vLo <- b0
+                            let b1 : int array = Array.zeroCreate nl in Array.blit vHi 0 b1 0 vCnt; vHi <- b1
+                        else ok <- false
+                    if ok && top + 1 < stkN.Length then
+                        let c0 = vCnt
+                        let c1 = vCnt + 1
+                        vCnt <- vCnt + 2
+                        stkStg.[fi] <- 1; stkC0.[fi] <- c0; stkC1.[fi] <- c1
+                        stkN.[top] <- rN; stkStg.[top] <- 0; stkAllow.[top] <- 0; stkSlot.[top] <- c1; stkC0.[top] <- -1; stkC1.[top] <- -1
+                        stkN.[top + 1] <- lN; stkStg.[top + 1] <- 0; stkAllow.[top + 1] <- 0; stkSlot.[top + 1] <- c0; stkC0.[top + 1] <- -1; stkC1.[top + 1] <- -1
+                        top <- top + 2
+                elif k = int NodeKind.Var then
+                    if toVarKind ast.F4.[nid].Idx = VarKind.ConstLit && (ast.Ty.[nid].Idx = int PrimType.Int || ast.Ty.[nid].Idx = int PrimType.Char) then
+                        let cv = ast.Aux.[nid]
+                        if pkMagnitudeWithin cv PK_INTERVAL_LIM then
+                            vLo.[slot] <- cv; vHi.[slot] <- cv
+                            top <- top - 1
+                        else ok <- false
+                    else
+                        let defId = ast.Definition.[nid].Idx
+                        if defId <= 0 || defId - 1 >= ast.Kind.Length then ok <- false
+                        else
+                            let decl = defId - 1
+                            let dk = int ast.Kind.[decl]
+                            if dk = int NodeKind.Let && ast.F2.[decl].Idx = 0 && decl < nid then
+                                // Strict PHG ancestor `decl < nid` guarantees finite acyclic `let` resolution with zero cap!
+                                stkN.[fi] <- ast.F4.[decl].Idx
+                            elif allowParam && callerFi >= 0 && callerFi < fnOff.Length && callerFi < sym.Core.Fn.ParamCnt.Length then
+                                let pStart = sym.Core.Fn.ParamStart.[callerFi]
+                                let pCnt = max 0 sym.Core.Fn.ParamCnt.[callerFi]
+                                let pBase = fnOff.[callerFi]
+                                let mutable hitPi = -1
+                                let mutable pi = 0
+                                while pi < pCnt && hitPi < 0 do
+                                    invariant (0 <= pi && pi <= pCnt)
+                                    decreases (pCnt - pi)
+                                    if pStart + pi >= 0 && pStart + pi < ex.Length && ex.[pStart + pi] = decl then hitPi <- pi
+                                    pi <- pi + 1
+                                if hitPi >= 0 && pBase + hitPi >= 0 && pBase + hitPi < paramState.Length && pBase + hitPi < paramLo.Length && pBase + hitPi < paramHi.Length then
+                                    let pTy = ast.Ty.[decl].Idx
+                                    let pSlot = pBase + hitPi
+                                    if not (isByRefTy pTy) && not (isOutRefTy pTy) && paramState.[pSlot] = 1 && paramLo.[pSlot] <= paramHi.[pSlot] then
+                                        vLo.[slot] <- paramLo.[pSlot]
+                                        vHi.[slot] <- paramHi.[pSlot]
+                                        top <- top - 1
+                                    else ok <- false
+                                else ok <- false
+                            else ok <- false
+                else ok <- false
             else
-                let decl = defId - 1
-                let dk = int ast.Kind.[decl]
-                if dk = int NodeKind.Let && ast.F2.[decl].Idx = 0 then
-                    ccArgIsArrLenBounded ast.F4.[decl].Idx callerFi allowParam src tok ast ex sym candMask (depth + 1)
-                elif allowParam && callerFi >= 0 && callerFi < candMask.Length && callerFi < sym.Core.Fn.ParamCnt.Length then
-                    let pStart = sym.Core.Fn.ParamStart.[callerFi]
-                    let pCnt = sym.Core.Fn.ParamCnt.[callerFi]
-                    let lim = if pCnt <= 0 then 0 elif pCnt < 62 then pCnt else 62
-                    let mutable hit = false
-                    let mutable pi = 0
-                    while pi < lim && not hit do
-                        invariant (0 <= pi && pi <= lim)
-                        decreases (lim - pi)
-                        if pStart + pi >= 0 && pStart + pi < ex.Length && ex.[pStart + pi] = decl then
-                            let pTy = ast.Ty.[decl].Idx
-                            if not (isByRefTy pTy) && not (isOutRefTy pTy) && (candMask.[callerFi] &&& (1 <<< pi)) <> 0 then
-                                hit <- true
-                        pi <- pi + 1
-                    hit
-                else false
+                let k = int ast.Kind.[nid]
+                let c0 = stkC0.[fi]
+                let c1 = stkC1.[fi]
+                if c0 >= 0 && c1 >= 0 && c0 < vLo.Length && c1 < vLo.Length then
+                    if k = int NodeKind.If then
+                        vLo.[slot] <- min vLo.[c0] vLo.[c1]
+                        vHi.[slot] <- max vHi.[c0] vHi.[c1]
+                    elif k = int NodeKind.Binop then
+                        let bop = ast.F1.[nid].Idx
+                        if bop = int TokenKind.Plus then
+                            let loS = vLo.[c0] + vLo.[c1]
+                            let hiS = vHi.[c0] + vHi.[c1]
+                            if pkMagnitudeWithin vLo.[c0] PK_INTERVAL_LIM && pkMagnitudeWithin vLo.[c1] PK_INTERVAL_LIM &&
+                               pkMagnitudeWithin vHi.[c0] PK_INTERVAL_LIM && pkMagnitudeWithin vHi.[c1] PK_INTERVAL_LIM &&
+                               pkMagnitudeWithin loS PK_INTERVAL_LIM && pkMagnitudeWithin hiS PK_INTERVAL_LIM then
+                                vLo.[slot] <- loS; vHi.[slot] <- hiS
+                            else ok <- false
+                        elif bop = int TokenKind.Minus then
+                            let loS = vLo.[c0] - vHi.[c1]
+                            let hiS = vHi.[c0] - vLo.[c1]
+                            if pkMagnitudeWithin vLo.[c0] PK_INTERVAL_LIM && pkMagnitudeWithin vLo.[c1] PK_INTERVAL_LIM &&
+                               pkMagnitudeWithin vHi.[c0] PK_INTERVAL_LIM && pkMagnitudeWithin vHi.[c1] PK_INTERVAL_LIM &&
+                               pkMagnitudeWithin loS PK_INTERVAL_LIM && pkMagnitudeWithin hiS PK_INTERVAL_LIM then
+                                vLo.[slot] <- loS; vHi.[slot] <- hiS
+                            else ok <- false
+                        else ok <- false
+                    else ok <- false
+                else ok <- false
+                top <- top - 1
+        if ok && top = 0 && vLo.[0] <= vHi.[0] then
+            outB.[0] <- vLo.[0]
+            outB.[1] <- vHi.[0]
+            true
         else false
 
-/// Grounded closed-world pre-pass computing per-function bitmasks `outMask.[fi]` of `int` parameters proved to lie in
-/// `[-PK_MAX_ARR_LEN, PK_MAX_ARR_LEN]` at EVERY reachable call site of closed-world internal non-escaped function `fi`.
-/// Never assigns bounds to open-world/public/exported/escaped functions or unreachable dead cycles.
-let ccComputeClosedWorldBoundedParams (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ccPool: CcPoolStore) (fnCnt: int) : int array =
+/// Sound symmetric non-overflow envelope limit for a closed-world parameter whose verified exact call-site
+/// hull is `[lo, hi]`: returns `max PK_MAX_ARR_LEN (max |lo| |hi|)` so `[-envLim, +envLim]` is ALWAYS a
+/// sound superset of `[lo, hi]` with zero fixed padding while preserving modular function contract semantics
+/// (never pinning a narrow call-site constant like `n = 5` or `x = 0` onto an unconstrained parameter).
+let ccCwSymmetricEnvLim (lo: int) (hi: int) : int =
+    require (lo <= hi && lo >= (0 - PK_SAFE_SUM) && lo <= PK_SAFE_SUM && hi >= (0 - PK_SAFE_SUM) && hi <= PK_SAFE_SUM)
+    ensure fun r -> r >= PK_MAX_ARR_LEN && r <= PK_SAFE_SUM && (0 - r) <= lo && hi <= r
+    if lo < (0 - PK_MAX_ARR_LEN) && (0 - lo) >= hi then 0 - lo
+    elif hi > PK_MAX_ARR_LEN then hi
+    else PK_MAX_ARR_LEN
+
+/// Zero-cap PHG-caller-graph worklist computing exact closed-world `[lo, hi]` interval bounds on `int` parameters
+/// of grounded internal non-escaped functions using authoritative `FirstCaller`/`NextCaller` + `DirectCalls` parity!
+/// Eliminates all full-AST scans, 62-param masks, depth-4 cutoffs, 16-round caps, and fixed 4 MiB padding.
+let ccComputeClosedWorldBoundedParams (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ccPool: CcPoolStore) (fnCnt: int) : CwBoundedParams =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
-    let fLim =
-        let a = if fnCnt > 0 then fnCnt else 0
-        let b = if a <= ccPool.Conditions.[0].Meta.Flags.Length then a else ccPool.Conditions.[0].Meta.Flags.Length
-        if b <= sym.Core.Fn.ParamCnt.Length then b else sym.Core.Fn.ParamCnt.Length
-    let outMask : int array = Array.zeroCreate (if fLim > 0 then fLim else 1)
-    let astCnt = st.[stSlotIdx StateSlot.AstCnt]
+    let fLim0 = if fnCnt > 0 then fnCnt else 0
+    let fLim1 = if fLim0 <= ccPool.Conditions.[0].Meta.Flags.Length then fLim0 else ccPool.Conditions.[0].Meta.Flags.Length
+    let fLim2 = if fLim1 <= sym.Core.Fn.ParamCnt.Length then fLim1 else sym.Core.Fn.ParamCnt.Length
+    let fLim = if fLim2 <= sym.Core.Fn.DeclNode.Length then fLim2 else sym.Core.Fn.DeclNode.Length
+    let fnOff : int array = Array.zeroCreate (if fLim > 0 then fLim else 1)
+    let fnDig : int array = Array.zeroCreate (if fLim > 0 then fLim else 1)
+    let mutable totalParams = 0
+    let mutable paramOffOverflow = false
+    let mutable fi = 0
+    while fi < fLim do
+        invariant (0 <= fi && fi <= fLim && 0 <= totalParams && totalParams <= PK_SAFE_SUM)
+        decreases (fLim - fi)
+        fnOff.[fi] <- totalParams
+        let pc = sym.Core.Fn.ParamCnt.[fi]
+        if pc > 0 then
+            if pc <= PK_SAFE_SUM then
+                let nextTotal = totalParams + pc
+                if nextTotal <= PK_SAFE_SUM then totalParams <- nextTotal
+                else paramOffOverflow <- true
+            else
+                paramOffOverflow <- true
+        fi <- fi + 1
+    let pCap = if totalParams > 0 && not paramOffOverflow then totalParams else 1
+    let paramState : int array = Array.zeroCreate pCap
+    let paramLo : int array = Array.zeroCreate pCap
+    let paramHi : int array = Array.zeroCreate pCap
     let cMeta = ccPool.Conditions.[0].Meta
-    if fLim > 0 && astCnt > 0 && astCnt <= ast.Kind.Length && astCnt <= ast.Owner.Length then
-        // 1. Collect all direct call sites targeting closed-world internal functions.
-        let mutable edgeCnt = 0
-        let mutable nid = 0
-        while nid < astCnt do
-            invariant (0 <= nid && nid <= astCnt && 0 <= edgeCnt && edgeCnt <= nid)
-            decreases (astCnt - nid)
-            if ast.Kind.[nid] = NodeKind.Call && ast.F4.[nid].Idx = int CallKind.User then
-                let callee = ast.F5.[nid]
-                if callee >= 0 && callee < fLim && (cMeta.Flags.[callee] &&& 1) <> 0 then
-                    edgeCnt <- edgeCnt + 1
-            nid <- nid + 1
-        if edgeCnt > 0 then
-            let eCaller : int array = Array.zeroCreate edgeCnt
-            let eCallee : int array = Array.zeroCreate edgeCnt
-            let eSite : int array = Array.zeroCreate edgeCnt
+    let entryFn = st.[stSlotIdx StateSlot.EntryFn]
+    if not paramOffOverflow && fLim > 0 && totalParams > 0 && ast.FirstCaller.Length > 0 && ast.NextCaller.Length > 0 && ast.DirectCalls.Length > 0 then
+        // 1. Collect authoritative incoming direct-call edges for closed-world internal functions via `FirstCaller`/`NextCaller`
+        //    AND verify exact `DirectCalls.[dn]` count parity (fail closed on any mismatch or escaping/foreign target!).
+        let parityOk : bool array = Array.zeroCreate fLim
+        let mutable eCaller : int array = Array.zeroCreate 64
+        let mutable eCallee : int array = Array.zeroCreate 64
+        let mutable eSite : int array = Array.zeroCreate 64
+        let mutable eCnt = 0
+        fi <- 0
+        while fi < fLim do
+            invariant (0 <= fi && fi <= fLim)
+            decreases (fLim - fi)
+            let dn = sym.Core.Fn.DeclNode.[fi]
+            let flags = sym.Core.Fn.Flags.[fi]
+            if (cMeta.Flags.[fi] &&& 1) <> 0 && not (ccOpenBoundsInputs entryFn fi flags ast dn) &&
+               dn >= 0 && dn < ast.FirstCaller.Length && dn < ast.DirectCalls.Length &&
+               ast.DirectCalls.[dn] > 0 &&
+               (ast.Kind.[dn] = NodeKind.DeclFn || ast.Kind.[dn] = NodeKind.Lambda) &&
+               not (hasAnyForeignFnFlag flags) && not (hasFnFlag flags FnFlag.GenericTmpl) then
+                let pCnt = sym.Core.Fn.ParamCnt.[fi]
+                let mutable seen = 0
+                let mutable arityValid = true
+                let mutable site = ast.FirstCaller.[dn]
+                let mutable walkSteps = 0
+                let walkLim = ast.Kind.Length
+                while site >= 0 && site < ast.Kind.Length && site < ast.NextCaller.Length && walkSteps < walkLim do
+                    walkSteps <- walkSteps + 1
+                    if ast.Kind.[site] = NodeKind.Call &&
+                       (ast.F4.[site].Idx = int CallKind.User || ast.F4.[site].Idx = int CallKind.FnLambda) &&
+                       ast.Target.[site] = fi then
+                        seen <- seen + 1
+                        if pCnt > ast.F3.[site].Idx then arityValid <- false
+                        if eCnt >= eCaller.Length && eCaller.Length <= 2305843009213693951 then
+                            let nl = eCaller.Length * 2
+                            let a0 : int array = Array.zeroCreate nl in Array.blit eCaller 0 a0 0 eCnt; eCaller <- a0
+                            let a1 : int array = Array.zeroCreate nl in Array.blit eCallee 0 a1 0 eCnt; eCallee <- a1
+                            let a2 : int array = Array.zeroCreate nl in Array.blit eSite 0 a2 0 eCnt; eSite <- a2
+                        if eCnt < eCaller.Length then
+                            eCaller.[eCnt] <- if site < ast.Owner.Length then ast.Owner.[site] else -1
+                            eCallee.[eCnt] <- fi
+                            eSite.[eCnt] <- site
+                            eCnt <- eCnt + 1
+                    site <- ast.NextCaller.[site]
+                if arityValid && seen = ast.DirectCalls.[dn] && site < 0 then
+                    parityOk.[fi] <- true
+            fi <- fi + 1
+        if eCnt > 0 then
+            // Build forward adjacency CSR (`outHead`/`outNext`) from `caller -> edgeIdx` so BFS & worklist are O(V + E)!
+            let outHead : int array = Array.create fLim (-1)
+            let outNext : int array = Array.create eCnt (-1)
+            let inHead : int array = Array.create fLim (-1)
+            let inNext : int array = Array.create eCnt (-1)
             let mutable ei = 0
-            nid <- 0
-            while nid < astCnt && ei < edgeCnt do
-                invariant (0 <= nid && nid <= astCnt && 0 <= ei && ei <= edgeCnt)
-                decreases (astCnt - nid)
-                if ast.Kind.[nid] = NodeKind.Call && ast.F4.[nid].Idx = int CallKind.User then
-                    let callee = ast.F5.[nid]
-                    if callee >= 0 && callee < fLim && (cMeta.Flags.[callee] &&& 1) <> 0 then
-                        eCaller.[ei] <- ast.Owner.[nid]
-                        eCallee.[ei] <- callee
-                        eSite.[ei] <- nid
-                        ei <- ei + 1
-                nid <- nid + 1
-            let eLim = ei
-            // 2. Grounded reachability BFS from open-world/entry roots (`(cMeta.Flags.[fi] &&& 1) = 0`) so dead cycles stay 0.
+            while ei < eCnt do
+                invariant (0 <= ei && ei <= eCnt)
+                decreases (eCnt - ei)
+                let cr = eCaller.[ei]
+                let ce = eCallee.[ei]
+                if cr >= 0 && cr < fLim then
+                    outNext.[ei] <- outHead.[cr]
+                    outHead.[cr] <- ei
+                if ce >= 0 && ce < fLim then
+                    inNext.[ei] <- inHead.[ce]
+                    inHead.[ce] <- ei
+                ei <- ei + 1
+            // 2. Exact grounded reachability BFS from open-world/entry roots (ZERO 16-round cap!).
             let grounded : bool array = Array.zeroCreate fLim
-            let mutable fi = 0
+            let bfsQ : int array = Array.zeroCreate fLim
+            let mutable qHead = 0
+            let mutable qTail = 0
+            fi <- 0
             while fi < fLim do
-                invariant (0 <= fi && fi <= fLim)
+                invariant (0 <= fi && fi <= fLim && 0 <= qTail && qTail <= fi)
                 decreases (fLim - fi)
-                if (cMeta.Flags.[fi] &&& 1) = 0 then grounded.[fi] <- true
+                if (cMeta.Flags.[fi] &&& 1) = 0 || not parityOk.[fi] then
+                    grounded.[fi] <- true
+                    bfsQ.[qTail] <- fi
+                    qTail <- qTail + 1
                 fi <- fi + 1
-            let mutable gChanged = true
-            let mutable gRound = 0
-            while gChanged && gRound < 16 do
-                invariant (0 <= gRound && gRound <= 16)
-                decreases (16 - gRound)
-                gChanged <- false
-                let mutable k = 0
-                while k < eLim do
-                    invariant (0 <= k && k <= eLim)
-                    decreases (eLim - k)
-                    let cr = eCaller.[k]
-                    let ce = eCallee.[k]
-                    if (cr < 0 || (cr < fLim && grounded.[cr])) && ce >= 0 && ce < fLim && not grounded.[ce] then
+            // Also seed callees invoked from top-level module code (`cr < 0`).
+            ei <- 0
+            while ei < eCnt do
+                invariant (0 <= ei && ei <= eCnt)
+                decreases (eCnt - ei)
+                let cr = eCaller.[ei]
+                let ce = eCallee.[ei]
+                if cr < 0 && ce >= 0 && ce < fLim && not grounded.[ce] && qTail < fLim then
+                    grounded.[ce] <- true
+                    bfsQ.[qTail] <- ce
+                    qTail <- qTail + 1
+                ei <- ei + 1
+            while qHead < qTail do
+                let u = bfsQ.[qHead]
+                qHead <- qHead + 1
+                let mutable e = outHead.[u]
+                while e >= 0 && e < eCnt do
+                    let ce = eCallee.[e]
+                    if ce >= 0 && ce < fLim && not grounded.[ce] && qTail < fLim then
                         grounded.[ce] <- true
-                        gChanged <- true
-                    k <- k + 1
-                gRound <- gRound + 1
-            // 3. Seed candidate masks ONLY for grounded closed-world functions' `int` non-ref params (`0..61`).
+                        bfsQ.[qTail] <- ce
+                        qTail <- qTail + 1
+                    e <- outNext.[e]
+            // 3. Seed eligible `int` non-ref params for grounded parity-verified closed-world functions (`state = 1`).
+            let wlQ : int array = Array.zeroCreate fLim
+            let inWl : bool array = Array.zeroCreate fLim
+            let mutable wlHead = 0
+            let mutable wlTail = 0
+            let mutable wlCnt = 0
             fi <- 0
             while fi < fLim do
                 invariant (0 <= fi && fi <= fLim)
                 decreases (fLim - fi)
-                if (cMeta.Flags.[fi] &&& 1) <> 0 && grounded.[fi] then
+                if parityOk.[fi] && grounded.[fi] then
                     let pStart = sym.Core.Fn.ParamStart.[fi]
-                    let pCnt = sym.Core.Fn.ParamCnt.[fi]
-                    let lim = if pCnt <= 0 then 0 elif pCnt < 62 then pCnt else 62
-                    let mutable m = 0
+                    let pCnt = max 0 sym.Core.Fn.ParamCnt.[fi]
+                    let pBase = fnOff.[fi]
+                    let mutable anyElig = false
                     let mutable pi = 0
-                    while pi < lim do
-                        invariant (0 <= pi && pi <= lim)
-                        decreases (lim - pi)
-                        if pStart + pi >= 0 && pStart + pi < ex.Length then
+                    while pi < pCnt do
+                        invariant (0 <= pi && pi <= pCnt)
+                        decreases (pCnt - pi)
+                        let pSlot = pBase + pi
+                        if pStart + pi >= 0 && pStart + pi < ex.Length && pSlot >= 0 && pSlot < paramState.Length then
                             let pn = ex.[pStart + pi]
                             if pn >= 0 && pn < ast.Ty.Length && ast.Ty.[pn].Idx = int PrimType.Int then
-                                m <- m ||| (1 <<< pi)
+                                paramState.[pSlot] <- 1
+                                paramLo.[pSlot] <- PK_I64_MAX
+                                paramHi.[pSlot] <- 0 - PK_I64_MAX
+                                anyElig <- true
                         pi <- pi + 1
-                    outMask.[fi] <- m
+                    if anyElig then
+                        wlQ.[wlTail] <- fi
+                        wlTail <- if wlTail + 1 = fLim then 0 else wlTail + 1
+                        inWl.[fi] <- true
+                        wlCnt <- wlCnt + 1
                 fi <- fi + 1
-            // 4. Monotonic bit-clearing fixed point over ALL incoming call sites (fail closed if not converged in 16 rounds).
-            let mutable changed = true
-            let mutable round = 0
-            while changed && round < 16 do
-                invariant (0 <= round && round <= 16)
-                decreases (16 - round)
-                changed <- false
-                let mutable k = 0
-                while k < eLim do
-                    invariant (0 <= k && k <= eLim)
-                    decreases (eLim - k)
-                    let ce = eCallee.[k]
-                    if ce >= 0 && ce < fLim && outMask.[ce] <> 0 then
-                        let cr = eCaller.[k]
-                        let site = eSite.[k]
-                        let aStart = ast.F2.[site].Idx
-                        let aCnt = ast.F3.[site].Idx
-                        let mutable m = outMask.[ce]
-                        let pCnt = sym.Core.Fn.ParamCnt.[ce]
-                        let lim = if pCnt <= 0 then 0 elif pCnt < 62 then pCnt else 62
-                        let mutable pi = 0
-                        while pi < lim && m <> 0 do
-                            invariant (0 <= pi && pi <= lim)
-                            decreases (lim - pi)
-                            let bit = 1 <<< pi
-                            if (m &&& bit) <> 0 then
-                                let argOk =
-                                    cr >= 0 && cr < fLim && grounded.[cr] &&
-                                    pi < aCnt && aStart >= 0 && aStart + pi < ex.Length &&
-                                    ccArgIsArrLenBounded ex.[aStart + pi] cr true src tok ast ex sym outMask 0
-                                if not argOk then m <- m &&& (~~~bit)
-                            pi <- pi + 1
-                        if m <> outMask.[ce] then
-                            outMask.[ce] <- m
-                            changed <- true
-                    k <- k + 1
-                round <- round + 1
-            if changed then
-                fi <- 0
-                while fi < fLim do
-                    invariant (0 <= fi && fi <= fLim)
-                    decreases (fLim - fi)
-                    outMask.[fi] <- 0
-                    fi <- fi + 1
-    outMask
+            // 4. Monotonic worklist fixed-point over incoming call sites (ZERO round cap!):
+            //    Every eligible parameter monotonically widens its `[lo, hi]` hull over finite non-param call-site
+            //    intervals or transitions `1 -> -1` (rejected) on any ungrounded/unbounded call site.
+            let argIv : int array = Array.zeroCreate 2
+            while wlCnt > 0 do
+                let ce = wlQ.[wlHead]
+                wlHead <- if wlHead + 1 = fLim then 0 else wlHead + 1
+                wlCnt <- wlCnt - 1
+                inWl.[ce] <- false
+                let pCnt = max 0 sym.Core.Fn.ParamCnt.[ce]
+                let pBase = fnOff.[ce]
+                let mutable ceChanged = false
+                let mutable e = inHead.[ce]
+                while e >= 0 && e < eCnt do
+                    let cr = eCaller.[e]
+                    let site = eSite.[e]
+                    let aStart = ast.F2.[site].Idx
+                    let aCnt = ast.F3.[site].Idx
+                    let mutable pi = 0
+                    while pi < pCnt do
+                        invariant (0 <= pi && pi <= pCnt)
+                        decreases (pCnt - pi)
+                        let pSlot = pBase + pi
+                        if pSlot >= 0 && pSlot < paramState.Length && paramState.[pSlot] = 1 then
+                            let argValid =
+                                cr >= 0 && cr < fLim && grounded.[cr] &&
+                                pi < aCnt && aStart >= 0 && aStart + pi < ex.Length &&
+                                ccCwEvalArgInterval ex.[aStart + pi] cr src tok ast ex sym fnOff paramState paramLo paramHi argIv
+                            if argValid then
+                                let aLo = argIv.[0]
+                                let aHi = argIv.[1]
+                                if aLo < paramLo.[pSlot] then
+                                    paramLo.[pSlot] <- aLo
+                                    ceChanged <- true
+                                if aHi > paramHi.[pSlot] then
+                                    paramHi.[pSlot] <- aHi
+                                    ceChanged <- true
+                            else
+                                // Check whether argument is purely waiting on a not-yet-seeded grounded caller param
+                                // vs genuinely unbounded/invalid.
+                                let waitingOnSeed =
+                                    if cr >= 0 && cr < fLim && grounded.[cr] && pi < aCnt && aStart >= 0 && aStart + pi < ex.Length then
+                                        let an = ex.[aStart + pi]
+                                        if an >= 0 && an < ast.Kind.Length && ast.Kind.[an] = NodeKind.Var then
+                                            let dId = ast.Definition.[an].Idx
+                                            if dId > 0 && dId - 1 < ast.Kind.Length then
+                                                let decl = dId - 1
+                                                let cpStart = sym.Core.Fn.ParamStart.[cr]
+                                                let cpCnt = sym.Core.Fn.ParamCnt.[cr]
+                                                let cpBase = fnOff.[cr]
+                                                let mutable foundWait = false
+                                                let mutable cpi = 0
+                                                while cpi < cpCnt && not foundWait do
+                                                    if cpStart + cpi >= 0 && cpStart + cpi < ex.Length && ex.[cpStart + cpi] = decl &&
+                                                       cpBase + cpi >= 0 && cpBase + cpi < paramState.Length &&
+                                                       paramState.[cpBase + cpi] = 1 && paramLo.[cpBase + cpi] > paramHi.[cpBase + cpi] then
+                                                        foundWait <- true
+                                                    cpi <- cpi + 1
+                                                foundWait
+                                            else false
+                                        else false
+                                    else false
+                                if not waitingOnSeed then
+                                    paramState.[pSlot] <- -1
+                                    ceChanged <- true
+                        pi <- pi + 1
+                    e <- inNext.[e]
+                if ceChanged then
+                    // Wake every outgoing callee of `ce` (plus `ce` itself if self-recursive).
+                    let mutable oe = outHead.[ce]
+                    while oe >= 0 && oe < eCnt do
+                        let nxt = eCallee.[oe]
+                        if nxt >= 0 && nxt < fLim && parityOk.[nxt] && grounded.[nxt] && not inWl.[nxt] then
+                            wlQ.[wlTail] <- nxt
+                            wlTail <- if wlTail + 1 = fLim then 0 else wlTail + 1
+                            inWl.[nxt] <- true
+                            wlCnt <- wlCnt + 1
+                        oe <- outNext.[oe]
+            // 5. Final strict verification pass: reject any parameter whose interval stayed empty (`lo > hi`)
+            //    or whose incoming call sites cannot ALL be re-verified against the converged intervals (100% sound!).
+            fi <- 0
+            while fi < fLim do
+                invariant (0 <= fi && fi <= fLim)
+                decreases (fLim - fi)
+                let pCnt = max 0 sym.Core.Fn.ParamCnt.[fi]
+                let pBase = fnOff.[fi]
+                let mutable dig = 0
+                let mutable pi = 0
+                while pi < pCnt do
+                    invariant (0 <= pi && pi <= pCnt)
+                    decreases (pCnt - pi)
+                    let pSlot = pBase + pi
+                    if pSlot >= 0 && pSlot < paramState.Length && paramState.[pSlot] = 1 then
+                        let loV = paramLo.[pSlot]
+                        let hiV = paramHi.[pSlot]
+                        if loV > hiV || loV < (0 - PK_SAFE_SUM) || loV > PK_SAFE_SUM ||
+                           hiV < (0 - PK_SAFE_SUM) || hiV > PK_SAFE_SUM then
+                            paramState.[pSlot] <- -1
+                        else
+                            let mutable allOk = true
+                            let mutable ie = inHead.[fi]
+                            while ie >= 0 && ie < eCnt && allOk do
+                                let cr = eCaller.[ie]
+                                let site = eSite.[ie]
+                                let aStart = ast.F2.[site].Idx
+                                let aCnt = ast.F3.[site].Idx
+                                if cr >= 0 && cr < fLim && grounded.[cr] && pi < aCnt && aStart >= 0 && aStart + pi < ex.Length &&
+                                   ccCwEvalArgInterval ex.[aStart + pi] cr src tok ast ex sym fnOff paramState paramLo paramHi argIv &&
+                                   argIv.[0] >= loV && argIv.[1] <= hiV then ()
+                                else allOk <- false
+                                ie <- inNext.[ie]
+                            if not allOk then paramState.[pSlot] <- -1
+                            else
+                                let envLim = ccCwSymmetricEnvLim loV hiV
+                                let mix = ((pi + 1) * 2654435761) ^^^ (envLim * 1099511628211)
+                                dig <- ((if dig = 0 then 1469598103934665603 else dig) ^^^ mix) * 1099511628211
+                                if dig = 0 then dig <- 1
+                    pi <- pi + 1
+                fnDig.[fi] <- dig
+                fi <- fi + 1
+    { FnOff = fnOff; FnDigest = fnDig; ParamState = paramState; ParamLo = paramLo; ParamHi = paramHi }
 
 /// @spec-rule: rule.proof-view.immutable-and-stale-rejected@0209, rule.contracts.erased-clauses-proof-only@0038, rule.require.at-module-level@0012, rule.enumeration.open@0057, rule.standing.exactly-one@0009, rule.saturation.delta@0239, rule.saturation.closure@0239, rule.invariant.type.required@0159
 /// @spec-diag: CLEF5002@0159, CLEF5005@0037, CLEF3031@0166
@@ -1867,6 +2177,12 @@ let checkContractsIncrementalSharded
         let foldMaskVal = sym.Raw.[tcFlagIdx TcFlagSlot.FoldMask]
         if fEnv.FoldMask.Length >= 1 then fEnv.FoldMask.[0] <- foldMaskVal
         if modFEnv.FoldMask.Length >= 1 then modFEnv.FoldMask.[0] <- foldMaskVal
+        relEnv.PhgHdrRef <- phgHdr
+        relEnv.PhgCtsBound <- true
+        relEnv.PhgCtsRef <- phgCts
+        modRelEnv.PhgHdrRef <- phgHdr
+        modRelEnv.PhgCtsBound <- true
+        modRelEnv.PhgCtsRef <- phgCts
         if ccPool.WholeFits.Counts.[1] + ccPool.WholeFits.Counts.[2] + ccPool.WholeFits.Counts.[3] > 0 then
             let wfR = ccPool.WholeFits
             let mutable wfi = 0
@@ -2465,7 +2781,7 @@ let checkContractsIncrementalSharded
         let cMeta = ccPool.Conditions.[0].Meta
         let partitions = ccProofPartitions ast ex sym fnCnt shardCnt
         ccCondScanEscapes ast sym st ccPool
-        let fnParamBoundedMask = ccComputeClosedWorldBoundedParams src tok ast ex sym st ccPool fnCnt
+        let cwParams = ccComputeClosedWorldBoundedParams src tok ast ex sym st ccPool fnCnt
         // Package-modular `rwChainDigest` (`digBox.[0]`): seeded at FNV offset basis; bare `prove (P)` declarations interleave in
         // strict topological declaration order (`mdn < dn`) so downstream packages NEVER poison upstream `.fnproof` certificates!
         let digBox : int array = Array.zeroCreate 2
@@ -2644,7 +2960,7 @@ let checkContractsIncrementalSharded
                 if (hAcc5.[4] &&& 16) <> 0 then
                     hAcc5.[0] <- (hAcc5.[0] ^^^ ceCsHash) * 1099511628211
                 let bodyDigestBase = if hAcc5.[0] = 0 then 1 else hAcc5.[0]
-                let cwParamMask = if fi >= 0 && fi < fnParamBoundedMask.Length then fnParamBoundedMask.[fi] else 0
+                let cwParamMask = if fi >= 0 && fi < cwParams.FnDigest.Length then cwParams.FnDigest.[fi] else 0
                 if cwParamMask <> 0 then
                     hAcc5.[0] <- (hAcc5.[0] ^^^ (cwParamMask * 2654435761)) * 1099511628211
                 if (hAcc5.[4] &&& 2) <> 0 && fi < fnHasCheck.Length then
@@ -2922,13 +3238,24 @@ let checkContractsIncrementalSharded
                             let ph = pkTokenKey src tok pnt
                             let _ = feFindOrAdd fEnv fMeta ph
                             let pTy = ast.Ty.[pn].Idx
-                            if isContiguousTy pTy then
+                            if isAnyArrTyPhg pTy || pTy = (int PrimType.Str) then
                                 let pLenH = pkProjection ast.Values ph ".Length"
                                 feAddLo fEnv fMeta pLenH 0
                                 feAddHi fEnv fMeta pLenH PK_MAX_ARR_LEN
-                            elif pTy = int PrimType.Int && pi < 62 && (cwParamMask &&& (1 <<< pi)) <> 0 then
-                                feAddLo fEnv fMeta ph (0 - (PK_MAX_ARR_LEN + 4194304))
-                                feAddHi fEnv fMeta ph (PK_MAX_ARR_LEN + 4194304)
+                            elif isAnyViewTy pTy then
+                                let pLenH = pkProjection ast.Values ph ".Length"
+                                feAddLo fEnv fMeta pLenH 0
+                            elif pTy = int PrimType.Int && fi >= 0 && fi < cwParams.FnOff.Length then
+                                let pSlot = cwParams.FnOff.[fi] + pi
+                                if pSlot >= 0 && pSlot < cwParams.ParamState.Length && pSlot < cwParams.ParamLo.Length && pSlot < cwParams.ParamHi.Length &&
+                                   cwParams.ParamState.[pSlot] = 1 then
+                                    let pLoV = cwParams.ParamLo.[pSlot]
+                                    let pHiV = cwParams.ParamHi.[pSlot]
+                                    if pLoV <= pHiV && pLoV >= (0 - PK_SAFE_SUM) && pLoV <= PK_SAFE_SUM &&
+                                       pHiV >= (0 - PK_SAFE_SUM) && pHiV <= PK_SAFE_SUM then
+                                        let envLim = ccCwSymmetricEnvLim pLoV pHiV
+                                        feAddLo fEnv fMeta ph (0 - envLim)
+                                        feAddHi fEnv fMeta ph envLim
                             elif isEnumTy pTy then
                                 let pei = pTy - (int TypeRange.EnumBase)
                                 if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] then

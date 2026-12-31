@@ -731,8 +731,22 @@ type RelEnvStore =
       mutable ExplainPathB: int array
       ExplainBox: int array
       LinScratch: PkLinear
-      mutable PathScratchRow: int array }
-    invariant (Raw.Length >= REL_LIA_ALLOC_LEN && EgEpochs.Length = 4 && ExplainBox.Length = 4)
+      mutable PathScratchRow: int array
+      mutable PhgHdrRef: int array
+      mutable PhgCtsBound: bool
+      mutable PhgCtsRef: PhgCtsSoA
+      mutable BranchUpStamp: int array
+      mutable BranchDownStamp: int array
+      mutable BranchStampSeq: int
+      mutable EnsureCacheCtCnt: int
+      mutable EnsureCacheState: int array
+      mutable EnsureCacheHi: int array
+      mutable LinSnapKeys: int array
+      mutable LinSnapPosC: int array
+      mutable LinSnapNegC: int array
+      mutable LinSnapTop: int
+      EdgeHint: int array }
+    invariant (Raw.Length >= REL_LIA_ALLOC_LEN && EgEpochs.Length = 4 && ExplainBox.Length = 4 && EdgeHint.Length = 2048)
 
 let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
     ensure fun r -> r.Raw.Length >= REL_LIA_ALLOC_LEN
@@ -835,7 +849,21 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       ExplainPathB = Array.zeroCreate 64
       ExplainBox = Array.zeroCreate 4
       LinScratch = pkNewLinear ()
-      PathScratchRow = Array.zeroCreate 0 }
+      PathScratchRow = Array.zeroCreate 0
+      PhgHdrRef = Array.zeroCreate 0
+      PhgCtsBound = false
+      PhgCtsRef = phgCtsSoaCreate 0
+      BranchUpStamp = Array.zeroCreate 0
+      BranchDownStamp = Array.zeroCreate 0
+      BranchStampSeq = 0
+      EnsureCacheCtCnt = -1
+      EnsureCacheState = Array.zeroCreate 0
+      EnsureCacheHi = Array.zeroCreate 0
+      LinSnapKeys = Array.zeroCreate 64
+      LinSnapPosC = Array.zeroCreate 64
+      LinSnapNegC = Array.zeroCreate 64
+      LinSnapTop = 0
+      EdgeHint = Array.create 2048 (-1) }
 
 /// Independent proof witnesses have no enclosing compiler revision.
 let relEnvStoreCreate (cap: int) : RelEnvStore =
@@ -2556,16 +2584,6 @@ let egIsSingleIntStructTy (sym: SymStore) (ty: int) : bool =
 /// Intern an AST expression into the SoA e-graph with capture-avoiding e-node substitutions and
 /// fuel-bounded acyclic symbolic ADT beta-reduction.
 /// @spec-rule: rule.index.required@0062
-let rec egCountAcLeaves (nid: int) (op: int) (ty: int) (ast: AstSoA) (depth: int) : int =
-    require (0 <= depth && depth <= ast.Kind.Length)
-    ensure fun r -> r >= 1
-    decreases (ast.Kind.Length - depth)
-    if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length && ast.Ty.[nid].Idx = ty && (int ast.Kind.[nid]) = (int NodeKind.Binop) && ast.F1.[nid].Idx = op then
-        let lC = egCountAcLeaves ast.F2.[nid].Idx op ty ast (depth + 1)
-        let rC = egCountAcLeaves ast.F3.[nid].Idx op ty ast (depth + 1)
-        if lC <= PK_SAFE_SUM && rC <= PK_SAFE_SUM then lC + rC else 1
-    else 1
-
 let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subH: int array) (subEg: int array) (subCnt: int) (fuel: int) (depth: int) (closedScope: bool) : int =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let _sConst = sym.Core.Const
@@ -2654,33 +2672,45 @@ let rec egInternExprCore (nid: int) (eg: RelEnvStore) (src: int array) (tok: Tok
                 ((lAst >= 0 && (int ast.Kind.[lAst]) = (int NodeKind.Binop) && ast.F1.[lAst].Idx = op) ||
                  (rAst >= 0 && (int ast.Kind.[rAst]) = (int NodeKind.Binop) && ast.F1.[rAst].Idx = op))
             if hasNestedAc then
-                // Canonical AC flattening + sorting by canonical e-class root ID (`(a + b) + c == c + (b + a)`!)
-                let acTotalL = egCountAcLeaves lAst op ast.Ty.[o].Idx ast 0
-                let acTotalR = egCountAcLeaves rAst op ast.Ty.[o].Idx ast 0
-                let acCap = if acTotalL <= PK_SAFE_SUM && acTotalR <= PK_SAFE_SUM then acTotalL + acTotalR else 2
-                let acNodes : int array = Array.zeroCreate acCap
-                let acStk : int array = Array.zeroCreate (acCap + 1)
-                let mutable acTop = 0
+                // Single-pass iterative AC flattening with growable scratch + sorting by canonical e-class root ID (`(a + b) + c == c + (b + a)`!).
+                let mutable acNodes : int array = Array.zeroCreate 16
+                let mutable acStk : int array = Array.zeroCreate 16
+                let mutable acTop = 2
                 let mutable acCnt = 0
                 let mutable acOk = true
                 acStk.[0] <- rAst
                 acStk.[1] <- lAst
-                acTop <- 2
-                while acTop > 0 && acOk do
+                let mutable visited = 0
+                let visitLim = ast.Kind.Length
+                while acTop > 0 && acOk && visited < visitLim do
                     acTop <- acTop - 1
+                    visited <- visited + 1
                     let curN = acStk.[acTop]
                     if curN >= 0 && curN < ast.Kind.Length && ast.Ty.[curN].Idx = ast.Ty.[o].Idx && (int ast.Kind.[curN]) = (int NodeKind.Binop) && ast.F1.[curN].Idx = op then
-                        if acTop + 2 > acStk.Length then acOk <- false
-                        else
+                        if acTop + 2 > acStk.Length then
+                            if acStk.Length <= PK_SAFE_SUM then
+                                let nStk : int array = Array.zeroCreate (acStk.Length * 2)
+                                Array.blit acStk 0 nStk 0 acTop
+                                acStk <- nStk
+                            else acOk <- false
+                        if acOk && acTop + 2 <= acStk.Length then
                             acStk.[acTop] <- ast.F3.[curN].Idx
                             acStk.[acTop + 1] <- ast.F2.[curN].Idx
                             acTop <- acTop + 2
                     else
                         let lid = egInternExprCore curN eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) closedScope
-                        if lid < 0 || acCnt < 0 || acCnt >= acNodes.Length then acOk <- false
+                        if lid < 0 then acOk <- false
                         else
-                            acNodes.[acCnt] <- egFind eg lid
-                            acCnt <- acCnt + 1
+                            if acCnt >= acNodes.Length then
+                                if acNodes.Length <= PK_SAFE_SUM then
+                                    let nNodes : int array = Array.zeroCreate (acNodes.Length * 2)
+                                    Array.blit acNodes 0 nNodes 0 acCnt
+                                    acNodes <- nNodes
+                                else acOk <- false
+                            if acOk && acCnt < acNodes.Length then
+                                acNodes.[acCnt] <- egFind eg lid
+                                acCnt <- acCnt + 1
+                if acTop > 0 then acOk <- false
                 if acOk && acCnt >= 2 && acCnt <= acNodes.Length then
                     // Insertion sort canonical leaf e-class IDs ascending
                     let mutable si = 1

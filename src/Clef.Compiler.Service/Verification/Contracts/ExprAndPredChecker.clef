@@ -2690,9 +2690,10 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if linMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && vc > 0 && vc <= 7 && vc <= linTerms.Keys.Length && vc <= linTerms.Coeffs.Length then
                     // Snapshot immediately out of shared `relEnv.LinScratch` / `LinMeta4` BEFORE
                     // `ccIsRuntimeArithSafe` / `ccJoinBranches` / `ccAssumePred` can reuse them!
-                    let pH : int array = Array.zeroCreate (vc + 1)
-                    let pC : int array = Array.zeroCreate (vc + 1)
-                    let nC : int array = Array.zeroCreate (vc + 1)
+                    // Fixed-size 8-element arrays lower to stack `memref.alloca` (zero heap alloc, disjoint across recursion!).
+                    let pH : int array = Array.zeroCreate 8
+                    let pC : int array = Array.zeroCreate 8
+                    let nC : int array = Array.zeroCreate 8
                     pH.[0] <- vh
                     pC.[0] <- 1
                     nC.[0] <- -1
@@ -2977,22 +2978,73 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let thenN = ast.F2.[o].Idx
             let elseN = ast.F3.[o].Idx
             ccCheckExpr condN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
-            let canJoinMut = (not isRetPos) && (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Mut)) = 0 && fMeta.[fmSlot FMetaSlot.MutCnt] > 0
-            // Join the bindings live on entry. Branch-local declarations have
-            // distinct keys and cannot contribute to this frame. An assignment
-            // can transfer a bound from one binding to another on either arm.
+            let thenEffIf = if thenN >= 0 && thenN < ast.StorageEffects.Length then ast.StorageEffects.[thenN] else (STORAGE_ALL <<< STORAGE_WRITE_SHIFT)
+            let elseEffIf = if elseN < 0 then 0 elif elseN < ast.StorageEffects.Length then ast.StorageEffects.[elseN] else (STORAGE_ALL <<< STORAGE_WRITE_SHIFT)
+            let thenWritesCell = ((thenEffIf >>> STORAGE_WRITE_SHIFT) &&& STORAGE_CELL) <> 0
+            let elseWritesCell = ((elseEffIf >>> STORAGE_WRITE_SHIFT) &&& STORAGE_CELL) <> 0
+            let canJoinMut =
+                (not isRetPos) && (thenWritesCell || elseWritesCell) &&
+                (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Mut)) = 0 && fMeta.[fmSlot FMetaSlot.MutCnt] > 0
+            // Join only the live mutable bindings that this `if` can actually drop (when neither arm has an
+            // impure call/field write or active byref alias, PHG `WriteSites` gives the exact modified subset!).
             let ifScr = ccPool.IfBuf
             let keys = ccPool.Raw.[ccPoolSlot CcPoolRegion.IfTop]
-            let mCnt = if canJoinMut then fMeta.[fmSlot FMetaSlot.MutCnt] else 0
+            let allMCnt = if canJoinMut then fMeta.[fmSlot FMetaSlot.MutCnt] else 0
             let rCnt0 = if canJoinMut then fMeta.[fmSlot FMetaSlot.RelCnt] else 0
+            let directWriteOnly =
+                canJoinMut &&
+                (((thenEffIf >>> STORAGE_WRITE_SHIFT) &&& STORAGE_FIELD) = 0) &&
+                (((elseEffIf >>> STORAGE_WRITE_SHIFT) &&& STORAGE_FIELD) = 0) &&
+                thenN >= 0 && thenN < ast.WriteCount.Length && thenN < ast.WriteStart.Length &&
+                (elseN < 0 || (elseN < ast.WriteCount.Length && elseN < ast.WriteStart.Length))
+            let mutable mCnt = 0
+            let keysReady =
+                canJoinMut && keys >= 0 && allMCnt <= fEnv.Mut.Length && rCnt0 >= 0 &&
+                keys + allMCnt >= keys && keys + allMCnt <= ifScr.Length && ccVmEnsure ccPool.IfTbl (keys + allMCnt)
+            if keysReady then
+                let mutable fallAllIf = not directWriteOnly
+                if directWriteOnly then
+                    let tWS = ast.WriteStart.[thenN]
+                    let tWC = ast.WriteCount.[thenN]
+                    let eWS = if elseN >= 0 then ast.WriteStart.[elseN] else 0
+                    let eWC = if elseN >= 0 then ast.WriteCount.[elseN] else 0
+                    let mutView = fEnv.Mut
+                    let mutable wi = 0
+                    while wi < tWC && not fallAllIf && tWS >= 0 && tWS + wi < ast.WriteSites.Length do
+                        let ws = ast.WriteSites.[tWS + wi]
+                        if ws >= 0 && ws < ast.F1.Length then
+                            let wt = ast.F1.[ws].Idx
+                            if wt >= 0 then
+                                let wh = pkTokenKey src tok wt
+                                if feIsAnyTargetRef fEnv wh then fallAllIf <- true
+                                elif wh <> 0 && Simd.findEq4 mutView 0 allMCnt wh >= 0 &&
+                                     Simd.findEq4 ifScr keys mCnt wh < 0 && keys + mCnt < ifScr.Length then
+                                    ifScr.[keys + mCnt] <- wh
+                                    mCnt <- mCnt + 1
+                        wi <- wi + 1
+                    wi <- 0
+                    while wi < eWC && not fallAllIf && eWS >= 0 && eWS + wi < ast.WriteSites.Length do
+                        let ws = ast.WriteSites.[eWS + wi]
+                        if ws >= 0 && ws < ast.F1.Length then
+                            let wt = ast.F1.[ws].Idx
+                            if wt >= 0 then
+                                let wh = pkTokenKey src tok wt
+                                if feIsAnyTargetRef fEnv wh then fallAllIf <- true
+                                elif wh <> 0 && Simd.findEq4 mutView 0 allMCnt wh >= 0 &&
+                                     Simd.findEq4 ifScr keys mCnt wh < 0 && keys + mCnt < ifScr.Length then
+                                    ifScr.[keys + mCnt] <- wh
+                                    mCnt <- mCnt + 1
+                        wi <- wi + 1
+                if fallAllIf then
+                    ccBlitViewToView fEnv.Mut 0 ifScr keys allMCnt
+                    mCnt <- allMCnt
             let partners = keys + mCnt
             let edges = partners + rCnt0
             let ready =
-                canJoinMut && keys >= 0 && mCnt <= fEnv.Mut.Length && rCnt0 >= 0 &&
+                keysReady && mCnt > 0 &&
                 edges >= keys && edges <= ifScr.Length && ccVmEnsure ccPool.IfTbl edges
             let mutable partnerCnt = 0
             if ready then
-                ccBlitViewToView fEnv.Mut 0 ifScr keys mCnt
                 let mutable ri = 0
                 while ri < rCnt0 do
                     invariant (ri >= 0 && partnerCnt >= 0 && partnerCnt <= ri)
@@ -3000,8 +3052,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     if rEdge.Tag.[ri] <> 0 then
                         let lhs = rEdge.Lhs.[ri]
                         let rhs = rEdge.Rhs.[ri]
-                        let l = Simd.findEq4 fEnv.Mut 0 mCnt lhs
-                        let r = if l < 0 then Simd.findEq4 fEnv.Mut 0 mCnt rhs else -1
+                        let l = Simd.findEq4 fEnv.Mut 0 allMCnt lhs
+                        let r = if l < 0 then Simd.findEq4 fEnv.Mut 0 allMCnt rhs else -1
                         let partner = if l >= 0 then rhs elif r >= 0 then lhs else 0
                         if partner <> 0 && Simd.findEq4 ifScr partners partnerCnt partner < 0 then
                             ifScr.[partners + partnerCnt] <- partner
@@ -3021,7 +3073,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         pi <- pi + 1
                     mi <- mi + 1
                 ccPool.Raw.[ccPoolSlot CcPoolRegion.IfTop] <- stop
-            elif canJoinMut then
+            elif canJoinMut && (not keysReady || mCnt > 0) then
                 feRecordSat fEnv (int SatMaskBit.Aux)
             let mutable tDead = false
             let mutable eDead = false
@@ -3484,6 +3536,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let synCnt = ccSynthLoopInvariants condN bodyN assigned assignedCnt invList safeInvCnt invAllOk src tok ast ex sym st fEnv relEnv fMeta ccPool synVarH synKind synVal synOff synAct synDidHav
                 if synDidHav.[0] = 0 then
                     ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                let mutable synRelAdded = false
                 let mutable syi = 0
                 while syi < synCnt do
                     invariant (0 <= syi && syi <= synCnt)
@@ -3492,9 +3545,11 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let sk = synKind.[syi]
                         if sk = 1 then feAddLo fEnv fMeta synVarH.[syi] synVal.[syi]
                         elif sk = 2 then feAddHi fEnv fMeta synVarH.[syi] synVal.[syi]
-                        elif sk = 3 then feAddRelLe relEnv fMeta synVarH.[syi] synVal.[syi] synOff.[syi]
+                        elif sk = 3 then
+                            feAddRelLe relEnv fMeta synVarH.[syi] synVal.[syi] synOff.[syi]
+                            synRelAdded <- true
                     syi <- syi + 1
-                ccSynthPropagateRelHi fEnv fMeta synVarH synKind synVal synOff synAct synCnt
+                if synRelAdded then ccSynthPropagateRelHi fEnv relEnv fMeta
                 if frameLen > 0 then ccApplyLoopFrame frameBuf frameLen o loops.StoreFloor.[row] ast sym fEnv fMeta
                 // Restore verified overflow-safe monotone counter invariants after havoc!
                 mi <- 0
@@ -4323,30 +4378,25 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             ccLinkSoaColLen arrN src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
             let lenH = if arrH <> 0 then pkProjection ast.Values arrH ".Length" else 0
             let mutable ge0 = iB.Length >= 8 && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
-            // Relational lower-bound closure for `ge0`:
-            // if `idx = base + off`, `v >= lo(v)`, and `v - base <= lo(v) + off`, then `base + off >= 0`.
+            // Incremental relational lower-bound closure for `ge0` (Axis 3 Top #1):
+            // Replaces the old per-access O(V) `feCheckRelLe` scan with memoized `ccCloseBounds` + O(1) lookup,
+            // skipping O(V) closure completely when `baseH` has no incoming relational edges!
             if not ge0 && iB.Length >= 8 && iB.[abSlot ArithBoundSlot.BaseH] <> 0 &&
                rgWeightInRange iB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM && fMeta.[fmSlot FMetaSlot.RelCnt] > 0 then
-                let baseH = iB.[abSlot ArithBoundSlot.BaseH]
-                feEnsureRelGraph relEnv fMeta
-                let dstVG = rgLookupVertex relEnv baseH
-                let rgVCntG = relEnv.Raw.[relSlot RelRegion.RelGraphVCnt]
-                if dstVG >= 0 && dstVG < rgVCntG then
-                    let baseOff = iB.[abSlot ArithBoundSlot.BaseOff]
-                    let rgNG = relEnv.RgNode
-                    let vCntG = ccClampCnt fMeta.[fmSlot FMetaSlot.VarCnt] fv.Hash.Length
-                    let mutable viG = 0
-                    while not ge0 && viG < vCntG do
-                        invariant (0 <= viG && viG <= vCntG)
-                        decreases (vCntG - viG)
-                        let vKey = fv.Hash.[viG]
-                        if vKey <> 0 && vKey <> baseH && feHasLo fv viG <> 0 && rgWeightInRange fv.Lo.[viG] PK_SAFE_SUM then
-                            let delta = fv.Lo.[viG] + baseOff
-                            if rgWeightInRange delta PK_SAFE_SUM then
-                                let srcVG = rgLookupVertex relEnv vKey
-                                if srcVG >= 0 && srcVG < rgVCntG && rgNG.OutHead.[srcVG] >= 0 && feCheckRelLe relEnv fMeta vKey baseH delta then
-                                    ge0 <- true
-                        viG <- viG + 1
+                let baseHG = iB.[abSlot ArithBoundSlot.BaseH]
+                let needCloseG =
+                    if relEnv.Raw.[relSlot RelRegion.RelPotDirty] = 0 &&
+                       relEnv.Raw.[relSlot RelRegion.RelGraphEpoch] = relEnv.Raw.[relSlot RelRegion.RelMutSeq] &&
+                       relEnv.Raw.[relSlot RelRegion.RelGraphRCnt] = fMeta.[fmSlot FMetaSlot.RelCnt] then
+                        let bv = rgLookupVertex relEnv baseHG
+                        bv >= 0 && bv < relEnv.Raw.[relSlot RelRegion.RelGraphVCnt] && relEnv.RgNode.InHead.[bv] >= 0
+                    else true
+                if needCloseG then
+                    ccCloseBounds fEnv relEnv fMeta
+                    let biG = feFind fEnv fMeta baseHG
+                    if biG >= 0 && feHasLo fv biG <> 0 && rgWeightInRange fv.Lo.[biG] PK_SAFE_SUM &&
+                       fv.Lo.[biG] + iB.[abSlot ArithBoundSlot.BaseOff] >= 0 then
+                        ge0 <- true
             if not ge0 && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && idxN >= 0 then
                 let dcG = fmGetNonNeg fMeta FMetaSlot.DefCnt
                 let tTermsG = pkNewLinear ()

@@ -480,9 +480,11 @@ let ccCondSynthesizeLeaf (fi: int) (siteNid: int) (arrN: int) (arrH: int) (idxN:
                 let mutable synthesized = false
                 let mutable linkP1 = -1
                 let mutable linkP2 = -1
-                // Pattern 0: Non-negative constant/upper-bounded index (`st.[stSlotIdx ...]` or `r.Meta.[2]`) -> `ArrMinLen` / `RecFldLtLen(pA = -1)`!
+                // Pattern 0 (exact constant): `st.[3]` / `r.Meta.[2]` (`Lo = Hi >= 0`) -> `ArrMinLen` / `RecFldLtLen(pA = -1)` immediately.
+                // For non-constant indices (`Lo < Hi`), try symbolic Patterns 1 & 2 FIRST so `arr.[j]` and `arr.[off + k]`
+                // synthesize tight `LtLen`/`SumLeLen` instead of being hijacked by a wide interval `ArrMinLen(Hi + 1)`!
                 if iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0 &&
-                   iB.[abSlot ArithBoundSlot.HasHi] <> 0 && iB.[abSlot ArithBoundSlot.Hi] >= 0 &&
+                   iB.[abSlot ArithBoundSlot.HasHi] <> 0 && iB.[abSlot ArithBoundSlot.Hi] = iB.[abSlot ArithBoundSlot.Lo] &&
                    iB.[abSlot ArithBoundSlot.Hi] < PK_SAFE_SUM then
                     let needLen = iB.[abSlot ArithBoundSlot.Hi] + 1
                     let idx0 =
@@ -597,6 +599,22 @@ let ccCondSynthesizeLeaf (fi: int) (siteNid: int) (arrN: int) (arrH: int) (idxN:
                                         linkP2 <- pHi
                                         synthesized <- true
                         side <- side + 1
+                // Pattern 0b fallback (bounded non-constant index like `st.[slotIdx k]` when Patterns 1 & 2 did not match):
+                if not synthesized && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0 &&
+                   iB.[abSlot ArithBoundSlot.HasHi] <> 0 && iB.[abSlot ArithBoundSlot.Hi] >= 0 &&
+                   iB.[abSlot ArithBoundSlot.Hi] < PK_SAFE_SUM then
+                    let needLen = iB.[abSlot ArithBoundSlot.Hi] + 1
+                    let idx0 =
+                        if isRecPath then
+                            if fldPath <> rawFldPath && needLen - fldAncDelta >= 1 && pkMagnitudeWithin (needLen - fldAncDelta) PK_SAFE_SUM then
+                                ccCondAddPremise ccPool fi (int CondPremKind.RecFldLtLen) recP (-1) fldPath (needLen - fldAncDelta)
+                            else
+                                ccCondAddPremise ccPool fi (int CondPremKind.RecFldLtLen) recP (-1) rawFldPath needLen
+                        else ccCondAddPremise ccPool fi (int CondPremKind.ArrMinLen) arrP (-1) (-1) needLen
+                    if idx0 >= 0 then
+                        linkP1 <- idx0
+                        linkP2 <- -1
+                        synthesized <- true
                 if synthesized then
                     let obIdx = ccCondFindOblIdx siteNid (int ObligationKind.ArrBounds) phgHdr phgObs
                     let cond = ccPool.Conditions.[0]
@@ -804,57 +822,57 @@ let ccBranchStart (empty: int array) (count: int) : BranchRelations =
 let literal CC_NO_DISTANCE = 9223372036854775807
 
 /// Propagate the leaf's difference bound along incoming or outgoing PHG
-/// incidence. The caller has ruled out negative cycles and invalid potentials.
-let ccBranchDistances (relEnv: RelEnvStore) (n: int) (start: int) (reverse: bool) : int array =
-    require (relEnv.Raw.Length >= REL_ENV_LEN && n >= 0)
+/// incidence using generation-stamped scratch (O(reachable vertices), ZERO O(V) clearing per call!).
+/// The caller has ruled out negative cycles and invalid potentials.
+let ccBranchDistances (relEnv: RelEnvStore) (n: int) (start: int) (reverse: bool) (genOut: int array) (genIdx: int) : int array =
+    require (relEnv.Raw.Length >= REL_ENV_LEN && n >= 0 && genIdx >= 0 && genIdx < genOut.Length)
     let sc = relEnv.AuditScratch
+    let stamp = relEnv.BranchStampSeq + 1
+    relEnv.BranchStampSeq <- stamp
+    genOut.[genIdx] <- stamp
     let dist =
         if reverse then
             if n > sc.BranchDown.Length then sc.BranchDown <- pkAuditEnsureInt sc.BranchDown n
+            if n > relEnv.BranchDownStamp.Length then relEnv.BranchDownStamp <- pkAuditEnsureInt relEnv.BranchDownStamp n
             sc.BranchDown
         else
             if n > sc.BranchUp.Length then sc.BranchUp <- pkAuditEnsureInt sc.BranchUp n
+            if n > relEnv.BranchUpStamp.Length then relEnv.BranchUpStamp <- pkAuditEnsureInt relEnv.BranchUpStamp n
             sc.BranchUp
-    let mutable di0 = 0
-    while di0 < n && di0 < dist.Length do
-        invariant (0 <= di0 && di0 <= n)
-        decreases (n - di0)
-        dist.[di0] <- CC_NO_DISTANCE
-        di0 <- di0 + 1
-    if start >= 0 && start < n && n <= dist.Length then
+    let dStamp = if reverse then relEnv.BranchDownStamp else relEnv.BranchUpStamp
+    if start >= 0 && start < n && n <= dist.Length && n <= dStamp.Length then
         let nodes = relEnv.RgNode
         let arcs = relEnv.RgEdge
         let work = relEnv.RgWork
         let limit = relEnv.Raw.[relSlot RelRegion.RgECnt]
-        let mutable i = 0
-        while i < n do
-            invariant (0 <= i && i <= n)
-            decreases (n - i)
-            work.InQueue.[i] <- 0
-            i <- i + 1
+        let qStamp = relEnv.Raw.[relSlot RelRegion.RelQueryStamp] + 1
+        relEnv.Raw.[relSlot RelRegion.RelQueryStamp] <- qStamp
         let mutable head = 0
         let mutable tail = if n = 1 then 0 else 1
         let mutable pending = 1
         work.Queue.[0] <- start
-        work.InQueue.[start] <- 1
+        work.InQueue.[start] <- qStamp
         dist.[start] <- 0
+        dStamp.[start] <- stamp
         while pending > 0 do
             let u = work.Queue.[head]
             head <- if head + 1 = n then 0 else head + 1
             pending <- pending - 1
             work.InQueue.[u] <- 0
+            let du = dist.[u]
             let mutable e = if reverse then nodes.InHead.[u] else nodes.OutHead.[u]
             while e >= 0 && e < limit do
                 let v = if reverse then arcs.EdgeSrcV.[e] else arcs.EdgeDstV.[e]
                 let w = arcs.EdgeW.[e]
-                if v >= 0 && v < n && rgWeightInRange w PK_SAFE_SUM && rgWeightInRange dist.[u] PK_SAFE_SUM &&
+                if v >= 0 && v < n && rgWeightInRange w PK_SAFE_SUM && rgWeightInRange du PK_SAFE_SUM &&
                    nodes.Pi.[arcs.EdgeDstV.[e]] <= nodes.Pi.[arcs.EdgeSrcV.[e]] + w then
-                    let next = dist.[u] + w
-                    if next < dist.[v] then
+                    let next = du + w
+                    if dStamp.[v] <> stamp || next < dist.[v] then
                         dist.[v] <- next
-                        if work.InQueue.[v] = 0 then
+                        dStamp.[v] <- stamp
+                        if work.InQueue.[v] <> qStamp then
                             work.Queue.[tail] <- v
-                            work.InQueue.[v] <- 1
+                            work.InQueue.[v] <- qStamp
                             tail <- if tail + 1 = n then 0 else tail + 1
                             pending <- pending + 1
                 e <- if reverse then arcs.EdgePrev.[e] else arcs.EdgeNext.[e]
@@ -911,8 +929,13 @@ let ccBranchLeaf (prior: BranchRelations) (vh: int) (b: int array) (fEnv: FEnvSt
     let offset = b.[abSlot ArithBoundSlot.BaseOff]
     let n = max 0 relEnv.Raw.[relSlot RelRegion.RelGraphVCnt]
     let start = if h <> 0 && n > 0 then rgLookupVertex relEnv h else -1
-    let up = ccBranchDistances relEnv n start false
-    let down = ccBranchDistances relEnv n start true
+    let gens : int array = Array.zeroCreate 2
+    let up = ccBranchDistances relEnv n start false gens 0
+    let down = ccBranchDistances relEnv n start true gens 1
+    let upGen = gens.[0]
+    let downGen = gens.[1]
+    let upStamp = relEnv.BranchUpStamp
+    let downStamp = relEnv.BranchDownStamp
     let first = prior.Count < 0
     let rows = if first then ccBranchPartners h n fEnv relEnv fMeta else prior
     let fv = fEnv.Var
@@ -929,8 +952,8 @@ let ccBranchLeaf (prior: BranchRelations) (vh: int) (b: int array) (fEnv: FEnvSt
                     upper <- offset
                     lower <- 0 - offset
                 elif v >= 0 && v < n then
-                    if rgWeightInRange up.[v] PK_SAFE_SUM then upper <- up.[v] + offset
-                    if rgWeightInRange down.[v] PK_SAFE_SUM then lower <- down.[v] - offset
+                    if v < upStamp.Length && upStamp.[v] = upGen && rgWeightInRange up.[v] PK_SAFE_SUM then upper <- up.[v] + offset
+                    if v < downStamp.Length && downStamp.[v] = downGen && rgWeightInRange down.[v] PK_SAFE_SUM then lower <- down.[v] - offset
             let connected = rows.Connected.[i] <> 0 || upper <> CC_NO_DISTANCE || lower <> CC_NO_DISTANCE
             let j = feFind fEnv fMeta key
             if j >= 0 then
@@ -952,52 +975,169 @@ let ccBranchLeaf (prior: BranchRelations) (vh: int) (b: int array) (fEnv: FEnvSt
         i <- i + 1
     { rows with Count = count }
 
-let rec ccAssumePairLe (loN: int) (hiN: int) (allowArith: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= ast.Kind.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    decreases (ast.Kind.Length - depth)
-    if depth >= ast.Kind.Length || loN < 0 || hiN < 0 || loN >= ast.Kind.Length || hiN >= ast.Kind.Length then ()
-    elif ast.Kind.[hiN] = NodeKind.Call && ast.Ty.[hiN].Idx = int PrimType.Int && ast.F3.[hiN].Idx = 2 && ast.F4.[hiN].Idx = int CallKind.Min then
-        let s = ast.F2.[hiN].Idx
-        if s >= 0 && s + 1 < ex.Length then
-            ccAssumePairLe loN ex.[s] allowArith src tok ast ex fEnv relEnv fMeta (depth + 1)
-            ccAssumePairLe loN ex.[s + 1] allowArith src tok ast ex fEnv relEnv fMeta (depth + 1)
-    elif ast.Kind.[loN] = NodeKind.Call && ast.Ty.[loN].Idx = int PrimType.Int && ast.F3.[loN].Idx = 2 && ast.F4.[loN].Idx = int CallKind.Max then
-        let s = ast.F2.[loN].Idx
-        if s >= 0 && s + 1 < ex.Length then
-            ccAssumePairLe ex.[s] hiN allowArith src tok ast ex fEnv relEnv fMeta (depth + 1)
-            ccAssumePairLe ex.[s + 1] hiN allowArith src tok ast ex fEnv relEnv fMeta (depth + 1)
-    else
-        let loArithOk = allowArith || not (ccExprHasArithOp loN ast 0) || ccIsRuntimeArithSafe loN src tok ast fEnv relEnv fMeta 0
-        let hiArithOk = allowArith || not (ccExprHasArithOp hiN ast 0) || ccIsRuntimeArithSafe hiN src tok ast fEnv relEnv fMeta 0
-        if loArithOk && hiArithOk then
-            let loB : int array = Array.zeroCreate 8
-            let hiB : int array = Array.zeroCreate 8
-            ccEvalArith loN src tok ast fEnv fMeta fMeta fMeta 0 loB 0
-            ccEvalArith hiN src tok ast fEnv fMeta fMeta fMeta 0 hiB 0
-            let loH = loB.[abSlot ArithBoundSlot.BaseH]
-            let hiH = hiB.[abSlot ArithBoundSlot.BaseH]
-            let loOff = loB.[abSlot ArithBoundSlot.BaseOff]
-            let hiOff = hiB.[abSlot ArithBoundSlot.BaseOff]
-            if loH <> 0 && hiH <> 0 && rgWeightInRange loOff PK_SAFE_SUM && rgWeightInRange hiOff PK_SAFE_SUM then
-                let diff = hiOff - loOff
-                if rgWeightInRange diff PK_SAFE_SUM then
-                    feAddRelLe relEnv fMeta loH hiH diff
-            let loK = ccKeyHash loN src tok ast fMeta fMeta 0 0
-            let hiK = ccKeyHash hiN src tok ast fMeta fMeta 0 0
-            if loK <> 0 && hiK <> 0 && (loK <> loH || hiK <> hiH || loOff <> 0 || hiOff <> 0) then
-                feAddRelLe relEnv fMeta loK hiK 0
-            if hiB.[abSlot ArithBoundSlot.HasHi] <> 0 then
-                if loH <> 0 && loOff = 0 then feAddHi fEnv fMeta loH hiB.[abSlot ArithBoundSlot.Hi]
-                if loK <> 0 && loK <> loH then feAddHi fEnv fMeta loK hiB.[abSlot ArithBoundSlot.Hi]
-            if loB.[abSlot ArithBoundSlot.HasLo] <> 0 then
-                if hiH <> 0 && hiOff = 0 then feAddLo fEnv fMeta hiH loB.[abSlot ArithBoundSlot.Lo]
-                if hiK <> 0 && hiK <> hiH then feAddLo fEnv fMeta hiK loB.[abSlot ArithBoundSlot.Lo]
+/// Iterative O(1)-stack pairwise inequality assumption over nested `min`/`max` expressions.
+let ccAssumePairLe (loN0: int) (hiN0: int) (allowArith: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (_depth: int) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if loN0 >= 0 && hiN0 >= 0 && loN0 < ast.Kind.Length && hiN0 < ast.Kind.Length then
+        let mutable stkLo : int array = Array.zeroCreate 16
+        let mutable stkHi : int array = Array.zeroCreate 16
+        stkLo.[0] <- loN0
+        stkHi.[0] <- hiN0
+        let mutable top = 1
+        let mutable steps = 0
+        let stepLim = ast.Kind.Length * 4 + 16
+        let loB : int array = Array.zeroCreate 8
+        let hiB : int array = Array.zeroCreate 8
+        while top > 0 && steps < stepLim do
+            top <- top - 1
+            steps <- steps + 1
+            let loN = stkLo.[top]
+            let hiN = stkHi.[top]
+            if loN >= 0 && hiN >= 0 && loN < ast.Kind.Length && hiN < ast.Kind.Length then
+                if ast.Kind.[hiN] = NodeKind.Call && ast.Ty.[hiN].Idx = int PrimType.Int && ast.F3.[hiN].Idx = 2 && ast.F4.[hiN].Idx = int CallKind.Min then
+                    let s = ast.F2.[hiN].Idx
+                    if s >= 0 && s + 1 < ex.Length then
+                        if top + 2 > stkLo.Length && stkLo.Length <= 2305843009213693951 then
+                            let nl = stkLo.Length * 2
+                            let a0 : int array = Array.zeroCreate nl in Array.blit stkLo 0 a0 0 top; stkLo <- a0
+                            let a1 : int array = Array.zeroCreate nl in Array.blit stkHi 0 a1 0 top; stkHi <- a1
+                        if top + 2 <= stkLo.Length then
+                            stkLo.[top] <- loN; stkHi.[top] <- ex.[s + 1]
+                            stkLo.[top + 1] <- loN; stkHi.[top + 1] <- ex.[s]
+                            top <- top + 2
+                elif ast.Kind.[loN] = NodeKind.Call && ast.Ty.[loN].Idx = int PrimType.Int && ast.F3.[loN].Idx = 2 && ast.F4.[loN].Idx = int CallKind.Max then
+                    let s = ast.F2.[loN].Idx
+                    if s >= 0 && s + 1 < ex.Length then
+                        if top + 2 > stkLo.Length && stkLo.Length <= 2305843009213693951 then
+                            let nl = stkLo.Length * 2
+                            let a0 : int array = Array.zeroCreate nl in Array.blit stkLo 0 a0 0 top; stkLo <- a0
+                            let a1 : int array = Array.zeroCreate nl in Array.blit stkHi 0 a1 0 top; stkHi <- a1
+                        if top + 2 <= stkLo.Length then
+                            stkLo.[top] <- ex.[s + 1]; stkHi.[top] <- hiN
+                            stkLo.[top + 1] <- ex.[s]; stkHi.[top + 1] <- hiN
+                            top <- top + 2
+                else
+                    let loOk =
+                        if allowArith then
+                            ccEvalArith loN src tok ast fEnv fMeta fMeta fMeta 0 loB 0
+                            true
+                        else ccEvalArithSafePure loN src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 loB
+                    let hiOk =
+                        if not loOk then false
+                        elif allowArith then
+                            ccEvalArith hiN src tok ast fEnv fMeta fMeta fMeta 0 hiB 0
+                            true
+                        else ccEvalArithSafePure hiN src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 hiB
+                    if loOk && hiOk then
+                        let loH = loB.[abSlot ArithBoundSlot.BaseH]
+                        let hiH = hiB.[abSlot ArithBoundSlot.BaseH]
+                        let loOff = loB.[abSlot ArithBoundSlot.BaseOff]
+                        let hiOff = hiB.[abSlot ArithBoundSlot.BaseOff]
+                        if loH <> 0 && hiH <> 0 && rgWeightInRange loOff PK_SAFE_SUM && rgWeightInRange hiOff PK_SAFE_SUM then
+                            let diff = hiOff - loOff
+                            if rgWeightInRange diff PK_SAFE_SUM then
+                                feAddRelLe relEnv fMeta loH hiH diff
+                        let loK = ccKeyHash loN src tok ast fMeta fMeta 0 0
+                        let hiK = ccKeyHash hiN src tok ast fMeta fMeta 0 0
+                        if loK <> 0 && hiK <> 0 && (loK <> loH || hiK <> hiH || loOff <> 0 || hiOff <> 0) then
+                            feAddRelLe relEnv fMeta loK hiK 0
+                        if hiB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                            if loH <> 0 && loOff = 0 then feAddHi fEnv fMeta loH hiB.[abSlot ArithBoundSlot.Hi]
+                            if loK <> 0 && loK <> loH then feAddHi fEnv fMeta loK hiB.[abSlot ArithBoundSlot.Hi]
+                        if loB.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                            if hiH <> 0 && hiOff = 0 then feAddLo fEnv fMeta hiH loB.[abSlot ArithBoundSlot.Lo]
+                            if hiK <> 0 && hiK <> hiH then feAddLo fEnv fMeta hiK loB.[abSlot ArithBoundSlot.Lo]
+
+let ccIsBranchLeafExpr (n: int) (ast: AstSoA) : bool =
+    if n < 0 || n >= ast.Kind.Length then false
+    elif ast.Kind.[n] = NodeKind.If then false
+    elif ast.Kind.[n] = NodeKind.Call && ast.Ty.[n].Idx = int PrimType.Int && ast.F3.[n].Idx = 2 &&
+         (ast.F4.[n].Idx = int CallKind.Min || ast.F4.[n].Idx = int CallKind.Max) then false
+    else true
 
 let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (allowArith: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (depth: int) : BranchRelations =
     require (0 <= depth && depth <= ast.Kind.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     decreases (ast.Kind.Length - depth)
     let empty = ccBranchStart fMeta 0
     if prior.Count = 0 || exprN < 0 || exprN >= ast.Kind.Length || depth >= ast.Kind.Length || ast.StorageEffects.[exprN] >>> STORAGE_WRITE_SHIFT <> 0 then empty
+    // Axis 3 Top #4: O(1) direct extrema transfer for top-level `z = min(a, b)` / `z = max(a, b)` with pure,
+    // non-branching, runtime-safe operands (eliminates `ccPoolPush`, 3x `ccCloseBounds`, and 4x `ccBranchDistances`!).
+    elif prior.Count < 0 && ast.Kind.[exprN] = NodeKind.Call && ast.Ty.[exprN].Idx = int PrimType.Int && ast.F3.[exprN].Idx = 2 &&
+         (ast.F4.[exprN].Idx = int CallKind.Min || ast.F4.[exprN].Idx = int CallKind.Max) &&
+         ast.F2.[exprN].Idx >= 0 && ast.F2.[exprN].Idx + 1 < ex.Length &&
+         ccIsBranchLeafExpr ex.[ast.F2.[exprN].Idx] ast && ccIsBranchLeafExpr ex.[ast.F2.[exprN].Idx + 1] ast then
+        let argS = ast.F2.[exprN].Idx
+        let aN = ex.[argS]
+        let bN = ex.[argS + 1]
+        let isMin = ast.F4.[exprN].Idx = int CallKind.Min
+        ccLinkSoaLenInExpr exprN src tok ast ex sym fEnv relEnv fMeta ccPool.Raw ccPool.Raw 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] 0
+        let aB : int array = Array.zeroCreate 8
+        let bB : int array = Array.zeroCreate 8
+        let aOk =
+            if allowArith then
+                ccEvalArith aN src tok ast fEnv fMeta fMeta fMeta 0 aB 0
+                true
+            else ccEvalArithSafePure aN src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 aB
+        let bOk =
+            if not aOk then false
+            elif allowArith then
+                ccEvalArith bN src tok ast fEnv fMeta fMeta fMeta 0 bB 0
+                true
+            else ccEvalArithSafePure bN src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 bB
+        if not bOk then empty
+        else
+            let aH = aB.[abSlot ArithBoundSlot.BaseH]
+            let aOff = aB.[abSlot ArithBoundSlot.BaseOff]
+            let bH = bB.[abSlot ArithBoundSlot.BaseH]
+            let bOff = bB.[abSlot ArithBoundSlot.BaseOff]
+            let sc = relEnv.AuditScratch
+            if 4 > sc.BranchKeys.Length then sc.BranchKeys <- pkAuditEnsureInt sc.BranchKeys 4
+            if 4 > sc.BranchUpper.Length then sc.BranchUpper <- pkAuditEnsureInt sc.BranchUpper 4
+            if 4 > sc.BranchLower.Length then sc.BranchLower <- pkAuditEnsureInt sc.BranchLower 4
+            if 4 > sc.BranchConn.Length then sc.BranchConn <- pkAuditEnsureInt sc.BranchConn 4
+            let keys = sc.BranchKeys
+            let upperArr = sc.BranchUpper
+            let lowerArr = sc.BranchLower
+            let connArr = sc.BranchConn
+            let mutable cnt = 0
+            let dBox : int array = Array.zeroCreate 1
+            if aH <> 0 && aH <> vh && rgWeightInRange aOff PK_SAFE_SUM then
+                let mutable upA = if isMin then aOff else CC_NO_DISTANCE
+                let mutable loA = if not isMin then (0 - aOff) else CC_NO_DISTANCE
+                if aH = bH && rgWeightInRange bOff PK_SAFE_SUM then
+                    let extOff = if isMin then min aOff bOff else max aOff bOff
+                    upA <- extOff
+                    loA <- 0 - extOff
+                elif bH <> 0 && rgWeightInRange bOff PK_SAFE_SUM then
+                    if isMin then
+                        // `aH - bH <= d` => `aH <= bH + d`; combined with `aH <= aH + aOff`:
+                        // `aH - min(a, b) <= max(-aOff, d - bOff)`!
+                        if feShortestRelDist relEnv fMeta aH bH PK_SAFE_SUM dBox && rgWeightInRange dBox.[0] PK_SAFE_SUM then
+                            let cand = max (0 - aOff) (dBox.[0] - bOff)
+                            if rgWeightInRange cand PK_SAFE_SUM then loA <- cand
+                    else
+                        // `bH - aH <= d` => `bH + bOff <= aH + d + bOff`; combined with `a <= aH + aOff`:
+                        // `max(a, b) - aH <= max(aOff, d + bOff)`!
+                        if feShortestRelDist relEnv fMeta bH aH PK_SAFE_SUM dBox && rgWeightInRange dBox.[0] PK_SAFE_SUM then
+                            let cand = max aOff (dBox.[0] + bOff)
+                            if rgWeightInRange cand PK_SAFE_SUM then upA <- cand
+                keys.[cnt] <- aH; upperArr.[cnt] <- upA; lowerArr.[cnt] <- loA; connArr.[cnt] <- 1
+                cnt <- cnt + 1
+            if bH <> 0 && bH <> vh && bH <> aH && rgWeightInRange bOff PK_SAFE_SUM then
+                let mutable upB = if isMin then bOff else CC_NO_DISTANCE
+                let mutable loB = if not isMin then (0 - bOff) else CC_NO_DISTANCE
+                if aH <> 0 && rgWeightInRange aOff PK_SAFE_SUM then
+                    if isMin then
+                        if feShortestRelDist relEnv fMeta bH aH PK_SAFE_SUM dBox && rgWeightInRange dBox.[0] PK_SAFE_SUM then
+                            let cand = max (0 - bOff) (dBox.[0] - aOff)
+                            if rgWeightInRange cand PK_SAFE_SUM then loB <- cand
+                    else
+                        if feShortestRelDist relEnv fMeta aH bH PK_SAFE_SUM dBox && rgWeightInRange dBox.[0] PK_SAFE_SUM then
+                            let cand = max bOff (dBox.[0] + aOff)
+                            if rgWeightInRange cand PK_SAFE_SUM then upB <- cand
+                keys.[cnt] <- bH; upperArr.[cnt] <- upB; lowerArr.[cnt] <- loB; connArr.[cnt] <- 1
+                cnt <- cnt + 1
+            { Keys = keys; Upper = upperArr; Lower = lowerArr; Connected = connArr; Count = cnt }
     else
     if prior.Count < 0 then
         ccLinkSoaLenInExpr exprN src tok ast ex sym fEnv relEnv fMeta ccPool.Raw ccPool.Raw 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] 0
@@ -1054,11 +1194,15 @@ let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (allowAri
         feEnsureRelGraph relEnv fMeta
         if relEnv.Raw.[relSlot RelRegion.RelGraphSat] <> 0 || relEnv.Raw.[relSlot RelRegion.RelPotOverflow] <> 0 ||
            relEnv.Raw.[relSlot RelRegion.RelContradiction] <> 0 then empty
-        elif not allowArith && ccExprHasArithOp exprN ast 0 && not (ccIsRuntimeArithSafe exprN src tok ast fEnv relEnv fMeta 0) then empty
         else
             let bounds : int array = Array.zeroCreate 8
-            ccEvalArith exprN src tok ast fEnv fMeta fMeta fMeta 0 bounds 0
-            ccBranchLeaf prior vh bounds fEnv relEnv fMeta
+            let okLeaf =
+                if allowArith then
+                    ccEvalArith exprN src tok ast fEnv fMeta fMeta fMeta 0 bounds 0
+                    true
+                else ccEvalArithSafePure exprN src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 bounds
+            if not okLeaf then empty
+            else ccBranchLeaf prior vh bounds fEnv relEnv fMeta
 
 let ccPublishBranchRelations (rows: BranchRelations) (vh: int) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)

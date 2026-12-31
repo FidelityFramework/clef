@@ -1710,9 +1710,15 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let fEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let relEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
+    relEnv.PhgHdrRef <- phgHdr
+    relEnv.PhgCtsBound <- true
+    relEnv.PhgCtsRef <- phgCts
     let fMeta : int array = Array.zeroCreate FMETA_LEN
     let modFEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let modRelEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
+    modRelEnv.PhgHdrRef <- phgHdr
+    modRelEnv.PhgCtsBound <- true
+    modRelEnv.PhgCtsRef <- phgCts
     let modFMeta : int array = Array.zeroCreate FMETA_LEN
     let astCntInit = st.[stSlotIdx StateSlot.AstCnt]
     let ccObsInit = if astCntInit >= 32768 then astCntInit / 8 else 4096
@@ -1811,10 +1817,13 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                     let ph = pkTokenKey src tok pnt
                     let _ = feFindOrAdd fEnv fMeta ph
                     let pTy = ast.Ty.[pn].Idx
-                    if isContiguousTy pTy then
+                    if isAnyArrTyPhg pTy || pTy = (int PrimType.Str) then
                         let pLenH = pkProjection ast.Values ph ".Length"
                         feAddLo fEnv fMeta pLenH 0
                         feAddHi fEnv fMeta pLenH PK_MAX_ARR_LEN
+                    elif isAnyViewTy pTy then
+                        let pLenH = pkProjection ast.Values ph ".Length"
+                        feAddLo fEnv fMeta pLenH 0
                     elif isEnumTy pTy then
                         let pei = pTy - (int TypeRange.EnumBase)
                         if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && pei < sym.Ext.Enum.NameOff.Length then

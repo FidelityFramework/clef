@@ -960,7 +960,8 @@ let pkCutSatSearchStep (cs: CutSatStore) (nVars: int) (remLim: int) (lvl: int) (
                         if j > lvl then isHighest <- false
                         elif j < lvl then
                             let uv = cs.Assign.[u]
-                            if not (pkMagnitudeWithin uv PK_SAFE_LIM) || not (pkMagnitudeWithin cf PK_SAFE_LIM) then evalOvf <- true
+                            let mag = pkAbs cf
+                            if mag <= 0 || mag > PK_SAFE_LIM || not (pkMagnitudeWithin uv (PK_SAFE_SUM / mag)) then evalOvf <- true
                             else
                                 let prod = cf * uv
                                 if not (pkMagnitudeWithin prod PK_SAFE_SUM) || not (pkMagnitudeWithin (pSum + prod) PK_SAFE_SUM) then evalOvf <- true
@@ -1002,7 +1003,8 @@ let pkCutSatSearchStep (cs: CutSatStore) (nVars: int) (remLim: int) (lvl: int) (
                     if cf <> 0 then
                         jumpLvl <- j
                         let uv = cs.Assign.[u]
-                        if not (pkMagnitudeWithin uv PK_SAFE_LIM) || not (pkMagnitudeWithin cf PK_SAFE_LIM) then cOvf <- true
+                        let mag = pkAbs cf
+                        if mag <= 0 || mag > PK_SAFE_LIM || not (pkMagnitudeWithin uv (PK_SAFE_SUM / mag)) then cOvf <- true
                         else
                             let prod = cf * uv
                             if not (pkMagnitudeWithin prod PK_SAFE_SUM) || not (pkMagnitudeWithin (pSumC + prod) PK_SAFE_SUM) then cOvf <- true

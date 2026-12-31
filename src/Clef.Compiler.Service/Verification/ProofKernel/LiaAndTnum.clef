@@ -650,13 +650,14 @@ type FEnvStore : struct =
       ArithStk: int array
       DefH: int array
       DefN: int array
-      FoldMask: int array }
-    invariant (Raw.Length >= CC_POOL_FENV_LEN && ArithStk.Length >= 320 && DefH.Length >= FE_DEF_SCRATCH && DefN.Length >= FE_DEF_SCRATCH && FoldMask.Length >= 2)
+      FoldMask: int array
+      VarHint: int array }
+    invariant (Raw.Length >= CC_POOL_FENV_LEN && ArithStk.Length >= 320 && DefH.Length >= FE_DEF_SCRATCH && DefN.Length >= FE_DEF_SCRATCH && FoldMask.Length >= 2 && VarHint.Length = 2048)
 
 /// Reserves all 10 FactEnv tables (warm floor `FE_WARM_ELEMS` per column) and slices every column exactly once.
 /// A failed reservation leaves that table retired over 0-length columns, so every later `feTblEnsure` fails closed.
 let fEnvStoreCreate (values: PhgValueTable array) (cap: int) : FEnvStore =
-    ensure fun r -> r.Raw.Length >= CC_POOL_FENV_LEN && r.ArithStk.Length >= 320 && r.DefH.Length >= FE_DEF_SCRATCH && r.DefN.Length >= FE_DEF_SCRATCH && r.FoldMask.Length >= 2
+    ensure fun r -> r.Raw.Length >= CC_POOL_FENV_LEN && r.ArithStk.Length >= 320 && r.DefH.Length >= FE_DEF_SCRATCH && r.DefN.Length >= FE_DEF_SCRATCH && r.FoldMask.Length >= 2 && r.VarHint.Length = 2048
     let n = if cap >= CC_POOL_FENV_LEN then cap else CC_POOL_FENV_LEN
     let raw : int array = Array.zeroCreate n
     let fm : int array = Array.zeroCreate 2
@@ -705,7 +706,8 @@ let fEnvStoreCreate (values: PhgValueTable array) (cap: int) : FEnvStore =
       ArithStk = Array.zeroCreate 320
       DefH = Array.zeroCreate FE_DEF_SCRATCH
       DefN = Array.zeroCreate FE_DEF_SCRATCH
-      FoldMask = fm }
+      FoldMask = fm
+      VarHint = Array.create 2048 (-1) }
 
 let feTblTrim (t: VmSoaTable) : unit =
     if t.Meta.Length >= VM_META_LEN then vmTableTrimToWarm t
@@ -905,13 +907,14 @@ let rec pkTnumEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                         res <- pkTnumMeetVal res dT
                     else
                         let defId = ast.Definition.[o].Idx
-                        if defId > 0 && defId - 1 < ast.Kind.Length && depth < 16 then
+                        if defId > 0 && defId - 1 < ast.Kind.Length && depth < ast.Kind.Length then
                             let decl = defId - 1
-                            if ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0 then
+                            if decl < o && ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0 then
                                 let rhs = ast.F4.[decl].Idx
-                                if rhs >= 0 && rhs < ast.Kind.Length && (ast.StorageEffects.[rhs] >>> STORAGE_WRITE_SHIFT) = 0 then
+                                if rhs >= 0 && rhs < decl && (ast.StorageEffects.[rhs] >>> STORAGE_WRITE_SHIFT) = 0 then
                                     // Structural 64-bit modular bit-algebra only (`fCnt=0, defCnt=0`): sound even under
                                     // wrapping arithmetic and never reads mutable variables' current `fEnv` state!
+                                    // Strict PHG ancestor order `rhs < decl < o` guarantees finite acyclic termination with zero cap.
                                     let dT = pkTnumEvalVal rhs src tok ast ex sym st fEnv 0 0 subParamH subArgNode 0 (depth + 1)
                                     res <- pkTnumMeetVal res dT
                         if res.Mask = -1 then

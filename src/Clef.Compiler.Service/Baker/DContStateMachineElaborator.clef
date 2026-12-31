@@ -646,31 +646,32 @@ let rec dsmLoadValAt (c: DsmCtx) (off: int array) (ty: int) (rem: int) (src: int
                 if pk = 2 then call else dsmPinTy c ty call ast ex st
             else
                 let fStart = sym.Core.Rec.FldStart.[ro]
-                let fcRaw = sym.Core.Rec.FldCnt.[ro]
-                let fc = if fcRaw > 0 then fcRaw else 0
-                let pairs : int array = Array.create (if fc > 0 && fc <= 2305843009213693951 then fc * 2 else 1) (-1)
-                let mutable i = 0
-                while i < fc do
-                    invariant (0 <= i && i <= fc)
-                    decreases (fc - i)
-                    let fo = fStart + i
-                    if fo >= 0 && fo < sym.Core.RecFld.Ty.Length then
+                let fc = sym.Core.Rec.FldCnt.[ro]
+                if fc <= 0 || fStart < 0 || fStart > sym.Core.RecFld.Ty.Length || fc > sym.Core.RecFld.Ty.Length - fStart || fc > 2305843009213693951 then
+                    dsmFail c
+                    -1
+                else
+                    let pairs : int array = Array.create (fc * 2) (-1)
+                    let mutable i = 0
+                    while i < fc do
+                        invariant (0 <= i && i <= fc)
+                        decreases (fc - i)
+                        let fo = fStart + i
                         let ft = dsmFindTokBytes sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo] src tok st
                         if ft < 0 then dsmFail c
                         let fv = dsmLoadValAt c off sym.Core.RecFld.Ty.[fo] (rem - 1) src tok ast ex sym st
                         if fv < 0 then dsmFail c
                         pairs.[i * 2] <- ft
                         pairs.[i * 2 + 1] <- fv
-                    else dsmFail c
-                    i <- i + 1
-                let at = if fc = 0 then -1 else dsmExList pairs (fc * 2) ex st
-                if fc = 0 || at < 0 then
-                    dsmFail c
-                    -1
-                else
-                    let r = allocAst ast st (int NodeKind.Record) (-1) at fc ro (-2)
-                    if r < 0 then dsmFail c
-                    r
+                        i <- i + 1
+                    let at = dsmExList pairs (fc * 2) ex st
+                    if at < 0 then
+                        dsmFail c
+                        -1
+                    else
+                        let r = allocAst ast st (int NodeKind.Record) (-1) at fc ro (-2)
+                        if r < 0 then dsmFail c
+                        r
     elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
         let ti = ty - (int TypeRange.TupBase)
         let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]

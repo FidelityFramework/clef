@@ -2837,36 +2837,55 @@ let rec ccEvalFloatJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
     else
         ccEvalFloat nid src tok ast ex fEnv fMeta emptyP emptyA 0 outB 0
 
-/// Recursively extract constant lower/upper return bounds from callee `ensure fun r -> ...`
-/// into synthetic call-node key `ck`, handling `&&` conjunctions and both operand orders (`r op c` & `c op r`).
-let rec ccCollectEqDisj (n: int) (rh: int) (bOut: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (d: int) : bool =
-    require (bOut.Length >= 3 && 0 <= d && d <= 12)
-    decreases (12 - d)
-    if n < 0 || n >= ast.Kind.Length || d >= 12 || (int ast.Kind.[n]) <> (int NodeKind.Binop) then false
+/// Iteratively extract constant lower/upper return bounds from a callee's `ensure fun r -> r = c1 || r = c2 || ...`
+/// (zero depth cap, O(1) native stack, strictly scoped checked constant evaluation via `ccEvalEnsureConstStrict`).
+let ccCollectEqDisj (n0: int) (rh: int) (bOut: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (_sym: SymStore) (_st: int array) (_d: int) : bool =
+    require (bOut.Length >= 3)
+    if n0 < 0 || n0 >= ast.Kind.Length then false
     else
-        let op = ast.F1.[n].Idx
-        let nl = ast.F2.[n].Idx
-        let nr = ast.F3.[n].Idx
-        if op = (int TokenKind.Or) then
-            ccCollectEqDisj nl rh bOut src tok ast sym st (d + 1) && ccCollectEqDisj nr rh bOut src tok ast sym st (d + 1)
-        elif op = (int TokenKind.Eq) then
-            let lR = nl >= 0 && nl < ast.Kind.Length && (int ast.Kind.[nl]) = (int NodeKind.Var) && ast.F1.[nl].Idx >= 0 && pkTokenKey src tok ast.F1.[nl].Idx = rh
-            let rR = nr >= 0 && nr < ast.Kind.Length && (int ast.Kind.[nr]) = (int NodeKind.Var) && ast.F1.[nr].Idx >= 0 && pkTokenKey src tok ast.F1.[nr].Idx = rh
-            let cNode = if lR && not rR then nr elif rR && not lR then nl else -1
-            if cNode >= 0 then
-                let cv = evalConstInt cNode src tok ast sym st
-                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
-                    if bOut.[0] = 0 then
-                        bOut.[0] <- 1
-                        bOut.[1] <- cv
-                        bOut.[2] <- cv
-                    else
-                        if cv < bOut.[1] then bOut.[1] <- cv
-                        if cv > bOut.[2] then bOut.[2] <- cv
-                    true
-                else false
-            else false
-        else false
+        let mutable stk : int array = Array.zeroCreate 16
+        stk.[0] <- n0
+        let mutable top = 1
+        let mutable ok = true
+        let mutable steps = 0
+        let stepLim = ast.Kind.Length
+        let cOut : int array = Array.zeroCreate 1
+        while top > 0 && ok && steps < stepLim do
+            top <- top - 1
+            steps <- steps + 1
+            let n = stk.[top]
+            if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Binop) then ok <- false
+            else
+                let op = ast.F1.[n].Idx
+                let nl = ast.F2.[n].Idx
+                let nr = ast.F3.[n].Idx
+                if op = (int TokenKind.Or) then
+                    if top + 2 > stk.Length then
+                        if stk.Length <= 2305843009213693951 then
+                            let nStk : int array = Array.zeroCreate (stk.Length * 2)
+                            Array.blit stk 0 nStk 0 top
+                            stk <- nStk
+                        else ok <- false
+                    if ok && top + 2 <= stk.Length then
+                        stk.[top] <- nr
+                        stk.[top + 1] <- nl
+                        top <- top + 2
+                elif op = (int TokenKind.Eq) then
+                    let lR = nl >= 0 && nl < ast.Kind.Length && (int ast.Kind.[nl]) = (int NodeKind.Var) && ast.F1.[nl].Idx >= 0 && pkTokenKey src tok ast.F1.[nl].Idx = rh
+                    let rR = nr >= 0 && nr < ast.Kind.Length && (int ast.Kind.[nr]) = (int NodeKind.Var) && ast.F1.[nr].Idx >= 0 && pkTokenKey src tok ast.F1.[nr].Idx = rh
+                    let cNode = if lR && not rR then nr elif rR && not lR then nl else -1
+                    if cNode >= 0 && ccEvalEnsureConstStrict cNode src tok ast cOut then
+                        let cv = cOut.[0]
+                        if bOut.[0] = 0 then
+                            bOut.[0] <- 1
+                            bOut.[1] <- cv
+                            bOut.[2] <- cv
+                        else
+                            if cv < bOut.[1] then bOut.[1] <- cv
+                            if cv > bOut.[2] then bOut.[2] <- cv
+                    else ok <- false
+                else ok <- false
+        ok && top = 0 && bOut.[0] <> 0
 
 let rec ccRecordCallRetEnsure (ePred: int) (rh: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -2893,12 +2912,15 @@ let rec ccRecordCallRetEnsure (ePred: int) (rh: int) (ck: int) (src: int array) 
                 eR >= 0 && (int ast.Kind.[eR]) = (int NodeKind.Var) && ast.F1.[eR].Idx >= 0 &&
                 pkTokenKey src tok ast.F1.[eR].Idx = rh
             if lIsR && not rIsR then
-                let cv = evalConstInt eR src tok ast sym st
-                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
+                let cOut : int array = Array.zeroCreate 1
+                if ccEvalEnsureConstStrict eR src tok ast cOut then
+                    let cv = cOut.[0]
                     if eOp = (int TokenKind.Ge) then feAddLo fEnv fMeta ck cv
-                    elif eOp = (int TokenKind.Gt) then feAddLo fEnv fMeta ck (cv + 1)
+                    elif eOp = (int TokenKind.Gt) then
+                        if cv < PK_I64_MAX then feAddLo fEnv fMeta ck (cv + 1)
                     elif eOp = (int TokenKind.Le) then feAddHi fEnv fMeta ck cv
-                    elif eOp = (int TokenKind.Lt) then feAddHi fEnv fMeta ck (cv - 1)
+                    elif eOp = (int TokenKind.Lt) then
+                        if cv > -9223372036854775807 then feAddHi fEnv fMeta ck (cv - 1)
                     elif eOp = (int TokenKind.Eq) then
                         feAddLo fEnv fMeta ck cv
                         feAddHi fEnv fMeta ck cv
@@ -2915,12 +2937,15 @@ let rec ccRecordCallRetEnsure (ePred: int) (rh: int) (ck: int) (src: int array) 
                         feAddFloatHi fEnv fMeta ck fB.[abSlot ArithBoundSlot.Lo] false
                     elif eOp = (int TokenKind.Neq) && fB.[abSlot ArithBoundSlot.HasLo] = 1 && fB.[abSlot ArithBoundSlot.HasHi] = 1 && fB.[abSlot ArithBoundSlot.Lo] = 0 && fB.[abSlot ArithBoundSlot.Hi] = 0 then feAddNeq0 fEnv fMeta ck
             elif rIsR && not lIsR then
-                let cv = evalConstInt eL src tok ast sym st
-                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
+                let cOut : int array = Array.zeroCreate 1
+                if ccEvalEnsureConstStrict eL src tok ast cOut then
+                    let cv = cOut.[0]
                     if eOp = (int TokenKind.Le) then feAddLo fEnv fMeta ck cv
-                    elif eOp = (int TokenKind.Lt) then feAddLo fEnv fMeta ck (cv + 1)
+                    elif eOp = (int TokenKind.Lt) then
+                        if cv < PK_I64_MAX then feAddLo fEnv fMeta ck (cv + 1)
                     elif eOp = (int TokenKind.Ge) then feAddHi fEnv fMeta ck cv
-                    elif eOp = (int TokenKind.Gt) then feAddHi fEnv fMeta ck (cv - 1)
+                    elif eOp = (int TokenKind.Gt) then
+                        if cv > -9223372036854775807 then feAddHi fEnv fMeta ck (cv - 1)
                     elif eOp = (int TokenKind.Eq) then
                         feAddLo fEnv fMeta ck cv
                         feAddHi fEnv fMeta ck cv
@@ -3011,7 +3036,8 @@ let ccMinRelDelta (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: in
         let n = relEnv.Raw.[relSlot RelRegion.RelGraphVCnt]
         let srcV = rgLookupVertex relEnv lhsH
         let dstV = rgLookupVertex relEnv rhsH
-        if srcV >= 0 && srcV < n && dstV >= 0 && dstV < n then
+        if srcV >= 0 && srcV < n && dstV >= 0 && dstV < n &&
+           relEnv.RgNode.OutHead.[srcV] >= 0 && relEnv.RgNode.InHead.[dstV] >= 0 then
             let row = rgCloseSource relEnv srcV n relEnv.Raw.[relSlot RelRegion.RgECnt] PK_SAFE_SUM
             let p = pkCheckDistancePath relEnv row srcV dstV lhsH rhsH fMeta.[fmSlot FMetaSlot.RelCnt] false
             if p >= 0 then
@@ -3064,6 +3090,17 @@ let ccSnapMutVarsStateAt (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int arr
                             dstBuf.[so + 2] <- 1
                             dstBuf.[so + 3] <- cHi
         mi <- mi + 1
+    if pCnt > 0 then feEnsureRelGraph relEnv fMeta
+    let nG = relEnv.Raw.[relSlot RelRegion.RelGraphVCnt]
+    let eLimG = relEnv.Raw.[relSlot RelRegion.RgECnt]
+    let rgNG = relEnv.RgNode
+    let rgEG = relEnv.RgEdge
+    let rgWG = relEnv.RgWork
+    let mutable lastVh = 0
+    let mutable lastVhV = -1
+    let mutable hasOutVh = false
+    let mutable hasRevVh = false
+    let mutable revStamp = 0
     let mutable pi = 0
     while pi < pCnt do
         let index = dstBuf.[edges + 2 * pi]
@@ -3071,12 +3108,51 @@ let ccSnapMutVarsStateAt (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int arr
         let so = scalOff + index * 5
         let u = dstBuf.[edges + 2 * pi + 1]
         let ro = pi * 2
-        ccMinRelDelta relEnv fMeta vh u pair
-        dstBuf.[relHiOff + ro] <- pair.[0]
-        dstBuf.[relHiOff + ro + 1] <- pair.[1]
-        ccMinRelDelta relEnv fMeta u vh pair
-        dstBuf.[relLoOff + ro] <- pair.[0]
-        dstBuf.[relLoOff + ro + 1] <- pair.[1]
+        if vh <> lastVh then
+            lastVh <- vh
+            lastVhV <- if vh <> 0 && nG > 0 then rgLookupVertex relEnv vh else -1
+            hasOutVh <- lastVhV >= 0 && lastVhV < nG && rgNG.OutHead.[lastVhV] >= 0
+            hasRevVh <- false
+            if lastVhV >= 0 && lastVhV < nG && rgNG.InHead.[lastVhV] >= 0 then
+                if nG > relEnv.BranchDownStamp.Length then
+                    relEnv.BranchDownStamp <- pkAuditEnsureInt relEnv.BranchDownStamp nG
+                if nG <= relEnv.BranchDownStamp.Length then
+                    let stR = relEnv.BranchStampSeq + 1
+                    relEnv.BranchStampSeq <- stR
+                    revStamp <- stR
+                    let dSt = relEnv.BranchDownStamp
+                    dSt.[lastVhV] <- stR
+                    rgWG.Queue.[0] <- lastVhV
+                    let mutable qH = 0
+                    let mutable qT = 1
+                    while qH < qT do
+                        let curV = rgWG.Queue.[qH]
+                        qH <- qH + 1
+                        let mutable e = rgNG.InHead.[curV]
+                        while e >= 0 && e < eLimG do
+                            let pv = rgEG.EdgeSrcV.[e]
+                            if pv >= 0 && pv < nG && dSt.[pv] <> stR then
+                                dSt.[pv] <- stR
+                                if qT < nG then
+                                    rgWG.Queue.[qT] <- pv
+                                    qT <- qT + 1
+                            e <- rgEG.EdgePrev.[e]
+                    hasRevVh <- true
+        if hasOutVh && u <> 0 && u <> vh then
+            ccMinRelDelta relEnv fMeta vh u pair
+            dstBuf.[relHiOff + ro] <- pair.[0]
+            dstBuf.[relHiOff + ro + 1] <- pair.[1]
+        else
+            dstBuf.[relHiOff + ro] <- 0
+            dstBuf.[relHiOff + ro + 1] <- 0
+        let uV = if hasRevVh && u <> 0 && u <> vh && nG > 0 then rgLookupVertex relEnv u else -1
+        if uV >= 0 && uV < relEnv.BranchDownStamp.Length && relEnv.BranchDownStamp.[uV] = revStamp then
+            ccMinRelDelta relEnv fMeta u vh pair
+            dstBuf.[relLoOff + ro] <- pair.[0]
+            dstBuf.[relLoOff + ro + 1] <- pair.[1]
+        else
+            dstBuf.[relLoOff + ro] <- 0
+            dstBuf.[relLoOff + ro + 1] <- 0
         // Sound interval-to-relational bridge: `vh <= hi(vh)` & `lo(u) <= u` => `vh <= u + (hi(vh) - lo(u))`
         // (and symmetrically `u <= hi(u)` & `lo(vh) <= vh` => `u <= vh + (hi(u) - lo(vh))`), preserving relational
         // invariants across branches that reset a scalar mutable to a constant (e.g., `aDepth <- 0` with `steps >= 0`)!
@@ -3478,31 +3554,25 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
                 let offSum = rB.[abSlot ArithBoundSlot.BaseOff] + lB.[abSlot ArithBoundSlot.Hi]
                 if (rB.[abSlot ArithBoundSlot.BaseH] = lenH && offSum < 0) || feCheckRelLe relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] lenH (-1 - offSum) then
                     ok <- true
-        // (3b) Relational lower-bound closure for constant/upper-bounded indices (AFTER direct checks so
-        // trivially discharged symbolic accesses never pay O(|V|) graph scans!):
-        // if live `v >= lo(v)` and `v - lenH <= lo(v) - hi - 1`, then `lenH >= hi + 1 > idx`.
+        // (3b) Incremental relational lower/upper bound closure (Axis 3 Top #1):
+        // Replaces the old per-access O(V) `feCheckRelLe` scan with memoized `ccCloseBounds` + O(1) lookup,
+        // skipping O(V) closure completely when `lenH` is absent or has no incoming relational edges!
         if not ok && iB.[abSlot ArithBoundSlot.HasHi] <> 0 &&
            iB.[abSlot ArithBoundSlot.Hi] < PK_MAX_ARR_LEN &&
-           rgWeightInRange iB.[abSlot ArithBoundSlot.Hi] PK_SAFE_SUM && fMeta.[fmSlot FMetaSlot.RelCnt] > 0 then
-            feEnsureRelGraph relEnv fMeta
-            let dstV = rgLookupVertex relEnv lenH
-            let rgVCnt = relEnv.Raw.[relSlot RelRegion.RelGraphVCnt]
-            if dstV >= 0 && dstV < rgVCnt then
-                let hiVal = iB.[abSlot ArithBoundSlot.Hi]
-                let rgN = relEnv.RgNode
-                let vCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.VarCnt] fv.Hash.Length
-                let mutable vi = 0
-                while not ok && vi < vCnt do
-                    invariant (0 <= vi && vi <= vCnt)
-                    decreases (vCnt - vi)
-                    let vKey = fv.Hash.[vi]
-                    if vKey <> 0 && vKey <> lenH && feHasLo fv vi <> 0 && rgWeightInRange fv.Lo.[vi] PK_SAFE_SUM then
-                        let delta = fv.Lo.[vi] - hiVal - 1
-                        if rgWeightInRange delta PK_SAFE_SUM then
-                            let srcV = rgLookupVertex relEnv vKey
-                            if srcV >= 0 && srcV < rgVCnt && rgN.OutHead.[srcV] >= 0 && feCheckRelLe relEnv fMeta vKey lenH delta then
-                                ok <- true
-                    vi <- vi + 1
+           rgWeightInRange iB.[abSlot ArithBoundSlot.Hi] PK_SAFE_SUM &&
+           fMeta.[fmSlot FMetaSlot.RelCnt] > 0 then
+            let needCloseL =
+                if relEnv.Raw.[relSlot RelRegion.RelPotDirty] = 0 &&
+                   relEnv.Raw.[relSlot RelRegion.RelGraphEpoch] = relEnv.Raw.[relSlot RelRegion.RelMutSeq] &&
+                   relEnv.Raw.[relSlot RelRegion.RelGraphRCnt] = fMeta.[fmSlot FMetaSlot.RelCnt] then
+                    let lv = rgLookupVertex relEnv lenH
+                    lv >= 0 && lv < relEnv.Raw.[relSlot RelRegion.RelGraphVCnt] && relEnv.RgNode.InHead.[lv] >= 0
+                else true
+            if needCloseL then
+                ccCloseBounds fEnv relEnv fMeta
+                let liCl = feFind fEnv fMeta lenH
+                if liCl >= 0 && feHasLo fv liCl <> 0 && iB.[abSlot ArithBoundSlot.Hi] < fv.Lo.[liCl] then
+                    ok <- true
         // (4) Affine `linEnv` fallback (ONLY when `linEnv` has constraints, e.g., `nid * 8 + 7 < ast.Length`)
         if not ok && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 then
             let dcRaw = fmGetNonNeg fMeta FMetaSlot.DefCnt

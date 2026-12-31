@@ -407,6 +407,10 @@ let formFloatTokRawBits (src: int array) (tok: TokenSoA) (ti: int) (negated: boo
             if numLen <= 0 || digits <= 0 then
                 // Canonicalize `-0.0` -> `+0.0` (`0`)
                 0
+            elif decExp > 310 then
+                (sign <<< 63) ||| (2047 <<< 52)
+            elif decExp < -1200 then
+                0
             else
                 // `sciExp` satisfies `10^sciExp <= V < 10^(sciExp + 1)`.
                 let sciExp = (digits - 1) + decExp
@@ -423,7 +427,7 @@ let formFloatTokRawBits (src: int array) (tok: TokenSoA) (ti: int) (negated: boo
                         let p5 = if decExp <= 1200 then decExp else 1200
                         numLen <- f64BigMulPow5 num numLen p5
                     elif decExp < 0 then
-                        let p5 = if decExp >= -1200 then 0 - decExp else 1200
+                        let p5 = if 0 - decExp <= 1200 then 0 - decExp else 1200
                         denLen <- f64BigMulPow5 den denLen p5
                     // Compute exact binary exponent `exp2` such that `2^exp2 <= V < 2^(exp2 + 1)`.
                     let blN = f64BigBitLen num numLen
@@ -452,7 +456,7 @@ let formFloatTokRawBits (src: int array) (tok: TokenSoA) (ti: int) (negated: boo
                         let shiftS = targetBit - decExp
                         if shiftS > 0 && shiftS <= 2800 then
                             denLen <- f64BigShiftLeft den denLen shiftS
-                        elif shiftS < 0 && shiftS >= -2800 then
+                        elif shiftS < 0 && 0 - shiftS <= 2800 then
                             numLen <- f64BigShiftLeft num numLen (0 - shiftS)
                         // Exact integer quotient `q = floor(num / den)` (`0 <= q < 2^53`) + exact remainder `num`.
                         let mutable q = 0
