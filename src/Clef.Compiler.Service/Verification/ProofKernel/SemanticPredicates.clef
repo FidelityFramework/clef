@@ -1,0 +1,709 @@
+module Clef.Compiler.Service.Verification.ProofKernel.SemanticPredicates
+
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open Clef.Arena.SyntaxKinds
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+
+/// Substitutions evaluate actuals in the caller's scope and arithmetic mode.
+/// Zero never denotes a Boolean constant.
+/// @spec-rule: rule.saturation.identity@0239, rule.read.evaluated-where-passed@0063
+let sdPredicate (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (params: int array) (actuals: int array) (subCnt: int) : int =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    if nid < 0 || nid >= ast.Ty.Length || nid >= ast.Erased.Length || ast.Ty.[nid].Idx <> int PrimType.Bool then 0
+    else
+        let value = sdEvaluateSub params actuals subCnt (-1) 0 false nid src tok ast ex sym env rel meta ast.Erased.[nid]
+        if rel.Summaries.Safety = SdSafety.Safe then value else 0
+
+let sdBeginPredicate (t: SdFnSummaryTable) : SdPredicateWork =
+    let saved = t.PredicateWork
+    if saved.InUse then t.PredicateWork <- sdNewPredicateWork ()
+    let work = t.PredicateWork
+    work.InUse <- true
+    pkClearVisits work.Origins
+    pkClearVisits work.Reads
+    work.Calls <- false
+    work.Indexed <- false
+    work.Equality <- false
+    work.Tracking <- true
+    saved
+
+let sdEndPredicate (t: SdFnSummaryTable) (saved: SdPredicateWork) : unit =
+    t.PredicateWork.Tracking <- false
+    t.PredicateWork.InUse <- false
+    t.PredicateWork <- saved
+
+type SdSignedAtom : struct =
+    { Value: int; Flipped: bool }
+
+/// For c + sum(k*x) <= 0 the complementary row is 1 - c - sum(k*x) <= 0.
+/// Orient by the leading coefficient. A failed exact negation is unavailable.
+/// @spec-rule: rule.saturation.equivalence@0239, rule.arithmetic.integer-exact@0044
+let sdSignedAtom (t: SdFnSummaryTable) (ast: AstSoA) (id: int) : SdSignedAtom =
+    let tag = sdPart ast id 0
+    let left = sdPart ast id 2
+    let right = sdPart ast id 3
+    let op = sdPart ast id 1
+    if tag = SD_NE || tag = SD_MIN_NE || (tag = SD_LE && sdPart ast right 1 < 0) then
+        { Value = sdNegate t ast id; Flipped = true }
+    elif tag = SD_OP && (op = int TokenKind.Eq || op = int TokenKind.Neq) && left <> 0 && right <> 0 then
+        { Value = phgInternValue ast.Values SD_OP (int TokenKind.Eq) (min left right) (max left right)
+          Flipped = op = int TokenKind.Neq }
+    elif tag = SD_LE || tag = SD_EQ || tag = SD_MIN_EQ || tag = SD_VALUE then
+        { Value = id; Flipped = false }
+    else { Value = 0; Flipped = false }
+
+let sdVisitIndex (table: PkVisitTable) (key: int) : int =
+    if table.Count <= 0 then -1
+    else
+        let pos = pkVisitSlot table key
+        if pos < 0 || pos >= table.Slots.Length then -1 else table.Slots.[pos] - 1
+
+let sdPredicateRow (table: PkVisitTable) (key: int) : int =
+    let slot = sdVisitIndex table key
+    if slot < 0 || slot >= table.Values.Length then -1 else table.Values.[slot] - 1
+
+/// Comparison origins are optional. Derived atoms without an occurrence
+/// carry their exact interned ID into the theory projection instead.
+/// @spec-rule: rule.saturation.evidence@0239, rule.saturation.identity@0239
+let sdAtomLiteral (t: SdFnSummaryTable) (ast: AstSoA) (id: int) : int =
+    let work = t.PredicateWork
+    let atom = sdSignedAtom t ast id
+    let row = if atom.Value = 0 then -1 else pkVisit work.Atoms atom.Value
+    if row < 0 || row >= work.Atoms.Values.Length || row >= PK_I64_MAX then 0
+    else
+        if work.Atoms.Values.[row] = 0 then
+            let sources = sdGrow work.Sources (row + 1)
+            let flips = sdGrow work.Flips (row + 1)
+            let source = sdPredicateRow work.Origins id
+            sources.[row] <- if source >= 0 then source else id
+            flips.[row] <- if atom.Flipped then 1 else 0
+            work.Sources <- sources
+            work.Flips <- flips
+            work.Atoms.Values.[row] <- 1
+        if atom.Flipped then -1 - row else row + 1
+
+/// Compile each distinct semantic row once in child-before-parent order.
+/// Columns hold the connective, first and second input and optional guard.
+/// An atom has a signed, one-based literal in the first input column.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.dependencies@0239
+let sdPredicateDag (t: SdFnSummaryTable) (ast: AstSoA) (root: int) : int =
+    let work = t.PredicateWork
+    pkClearVisits work.Nodes
+    pkClearVisits work.Atoms
+    let mutable pending = sdGrow t.Work 2
+    pending.[0] <- root
+    pending.[1] <- 0
+    let mutable top = 2
+    let mutable used = 0
+    let mutable ok = root <> 0
+    while ok && top >= 2 && top <= pending.Length do
+        invariant (used >= 0)
+        let at = top - 2
+        let id = pending.[at]
+        let finish = pending.[at + 1] <> 0
+        let slot = pkVisit work.Nodes id
+        let tag = sdPart ast id 0
+        let a = sdPart ast id 2
+        let b = sdPart ast id 3
+        let guard = sdPart ast id 1
+        let spine = tag = SD_AND || tag = SD_OR
+        let branch = tag = SD_IF
+        let compound = spine || branch || tag = SD_NOT
+        if slot < 0 || slot >= work.Nodes.Values.Length || id = 0 then ok <- false
+        elif work.Nodes.Values.[slot] > 0 then top <- at
+        elif not finish && work.Nodes.Values.[slot] < 0 then ok <- false
+        elif not finish && compound then
+            if top > PK_I64_MAX - 6 || a = 0 || (branch && (guard = 0 || b = 0)) then ok <- false
+            else
+                work.Nodes.Values.[slot] <- -1
+                let block = sdGrow pending (top + 6)
+                pending <- block
+                if top < 2 || top > block.Length - 6 then ok <- false
+                else
+                    block.[top - 1] <- 1
+                    block.[top] <- a
+                    block.[top + 1] <- 0
+                    if (spine && b <> 0) || branch then
+                        block.[top + 2] <- b
+                        block.[top + 3] <- 0
+                    if branch then
+                        block.[top + 4] <- guard
+                        block.[top + 5] <- 0
+                        top <- top + 6
+                    elif spine && b <> 0 then top <- top + 4
+                    else top <- top + 2
+        elif used >= PK_I64_MAX / 4 then ok <- false
+        else
+            let offset = used * 4
+            let rows = sdGrow work.Rows (offset + 4)
+            work.Rows <- rows
+            rows.[offset] <- tag
+            if compound then
+                let first = sdPredicateRow work.Nodes a
+                let second = if branch || (spine && b <> 0) then sdPredicateRow work.Nodes b else -1
+                let condition = if branch then sdPredicateRow work.Nodes guard else -1
+                ok <- first >= 0 && first < used &&
+                      (not (branch || (spine && b <> 0)) || (second >= 0 && second < used)) &&
+                      (not branch || (condition >= 0 && condition < used))
+                rows.[offset + 1] <- first
+                rows.[offset + 2] <- second
+                rows.[offset + 3] <- condition
+            elif tag = SD_BOOL then
+                ok <- a = 0 || a = 1
+                rows.[offset + 1] <- a
+            else
+                let literalId = sdAtomLiteral t ast id
+                ok <- literalId <> 0
+                rows.[offset] <- SD_VALUE
+                rows.[offset + 1] <- literalId
+            used <- used + 1
+            work.Nodes.Values.[slot] <- used
+            top <- at
+    t.Work <- pending
+    if ok && top = 0 && used > 0 && used = work.Nodes.Count then used else 0
+
+type SdPredicateKey : struct =
+    { Valid: bool; Formula: int; Body: int }
+
+/// Alpha slots come from evaluated reads, including substituted actuals and
+/// reads cancelled by simplification. Repeated subgraphs reference their
+/// first traversal position. The digest only selects a candidate for replay.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+let sdPredicateKey (t: SdFnSummaryTable) (ast: AstSoA) (root: int) : SdPredicateKey =
+    let work = t.PredicateWork
+    pkClearVisits work.Nodes
+    let mutable stack = sdGrow t.Work 1
+    stack.[0] <- root
+    let mutable top = 1
+    let mutable formula = 1469598103934665603
+    let mutable body = 2166136261
+    let mutable ok = root <> 0
+    while top > 0 && top <= stack.Length && ok do
+        top <- top - 1
+        let id = stack.[top]
+        let slot = pkVisit work.Nodes id
+        if slot < 0 || slot >= work.Nodes.Values.Length || top > PK_I64_MAX - 3 then ok <- false
+        elif work.Nodes.Values.[slot] <> 0 then
+            formula <- (formula ^^^ (slot + 1)) * 1099511628211
+            body <- (body ^^^ (slot + 1)) * 16777619
+        else
+            work.Nodes.Values.[slot] <- 1
+            let tag = sdPart ast id 0
+            let op = sdPart ast id 1
+            let a = sdPart ast id 2
+            let b = sdPart ast id 3
+            let mutable payload = 0
+            let mutable first = 0
+            let mutable second = 0
+            let mutable third = 0
+            if tag = SD_BOOL then payload <- a
+            elif tag = SD_LE || tag = SD_EQ || tag = SD_NE || tag = SD_VALUE then
+                payload <- a
+                first <- b
+            elif tag = SD_TERM then
+                payload <- op
+                second <- b
+                let kind = sdPart ast a 0
+                if kind = SD_PRODUCT || kind = SD_OP || kind = SD_IF then first <- a
+                elif a = 0 then ok <- false
+                else
+                    let binding = pkVisit work.Reads a
+                    if binding < 0 then ok <- false
+                    else payload <- (op * 1099511628211) ^^^ (binding + 1)
+            elif tag = SD_AND || tag = SD_OR || tag = SD_PRODUCT || tag = SD_OP || tag = SD_IF then
+                first <- a
+                second <- b
+                if tag = SD_IF then third <- op
+                else payload <- op
+            elif tag = SD_NOT || tag = SD_MIN_EQ || tag = SD_MIN_NE then first <- a
+            else ok <- false
+            formula <- ((formula ^^^ tag) * 1099511628211 ^^^ payload) * 1099511628211
+            body <- ((body ^^^ payload) * 16777619 ^^^ tag) * 16777619
+            let block = sdGrow stack (top + 3)
+            stack <- block
+            if third <> 0 then
+                if top < 0 || top >= block.Length then ok <- false
+                else
+                    block.[top] <- third
+                    top <- top + 1
+            if second <> 0 then
+                if top < 0 || top >= block.Length then ok <- false
+                else
+                    block.[top] <- second
+                    top <- top + 1
+            if first <> 0 then
+                if top < 0 || top >= block.Length then ok <- false
+                else
+                    block.[top] <- first
+                    top <- top + 1
+    t.Work <- stack
+    { Valid = ok && top = 0; Formula = formula; Body = body }
+
+
+type SdTrigger : struct =
+    { Valid: bool; Call: bool; Head: int; Receiver: int; Argument: int; Source: int }
+
+/// Head is the one-based resolved declaration used in the quantified fact.
+/// @spec-rule: rule.saturation.identity@0239, rule.index.required@0062
+let sdTrigger (ast: AstSoA) (ex: int array) (n: int) : SdTrigger =
+    if n < 0 || n >= ast.Kind.Length then
+        { Valid = false; Call = false; Head = 0; Receiver = -1; Argument = -1; Source = -1 }
+    else
+    let call = ast.Kind.[n] = NodeKind.Call && ast.F4.[n].Idx = int CallKind.User &&
+               ast.F3.[n].Idx = 1 && ast.F5.[n] >= 0 && ast.F5.[n] < PK_I64_MAX && ast.Target.[n] = ast.F5.[n]
+    let read = ast.Kind.[n] = NodeKind.Index
+    let start = if call then phgValueArgs ast n else -1
+    let arg = if read then ast.F2.[n].Idx elif start >= 0 && start < ex.Length then ex.[start] else -1
+    let receiver = if read then ast.F1.[n].Idx else -1
+    let valid = arg >= 0 && arg < ast.Kind.Length && (call || (receiver >= 0 && receiver < ast.Kind.Length))
+    { Valid = valid; Call = call; Head = (if valid && call then ast.F5.[n] + 1 else 0)
+      Receiver = receiver; Argument = arg; Source = n }
+
+/// An occurrence in an actual is already in caller scope. Visit the two
+/// scopes separately, even when they share a syntax node. The worklist
+/// enumerates PHG operands only. No arithmetic identity is derived here.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.unbounded@0239, rule.read.evaluated-where-passed@0063
+let sdTriggerTerms (root: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                   (params: int array) (actuals: int array) (sc: int) (indices: bool) (calls: bool)
+                   (bound: int) (count: int array) (t: SdFnSummaryTable) : int array =
+    require (sc >= 0 && count.Length >= 1)
+    let mutable todo = sdGrow t.Work 1
+    let mutable terms = t.Results
+    let mutable top = 1
+    let mutable used = 0
+    let mutable free = 0
+    let mutable ok = root >= 0 && sc <= params.Length && sc <= actuals.Length
+    pkClearVisits t.Visits
+    todo.[0] <- root
+    while ok && top > 0 && top <= todo.Length do
+        invariant (used >= 0)
+        top <- top - 1
+        let entry = todo.[top]
+        let ground = entry < 0
+        let n = if ground then -1 - entry else entry
+        let slot = pkVisit t.Visits entry
+        if slot < 0 || slot >= t.Visits.Values.Length || n < 0 || n >= ast.Kind.Length then ok <- false
+        elif t.Visits.Values.[slot] = 0 then
+            t.Visits.Values.[slot] <- 1
+            let key = sdLocalKey ast tok n
+            let mutable i = 0
+            while not ground && key > 0 && i >= 0 && i < sc && i < params.Length && params.[i] <> key do
+                invariant (0 <= i)
+                decreases (sc - i)
+                i <- i + 1
+            if not ground && key > 0 && i >= 0 && i < sc && i < actuals.Length then
+                let actual = actuals.[i]
+                if actual < 0 || actual >= ast.Kind.Length then ok <- false
+                else
+                    todo.[top] <- -1 - actual
+                    top <- top + 1
+            else
+                if key > 0 && (ground || key <> bound) then
+                    if free = 0 then free <- key
+                    elif free <> key then free <- -1
+                let term = sdTrigger ast ex n
+                if term.Valid && (if term.Call then calls else indices) then
+                    if used < 0 || used >= PK_I64_MAX then ok <- false
+                    else
+                        let next = used + 1
+                        let grown = sdGrow terms next
+                        if next <= 0 || used >= grown.Length then ok <- false
+                        else
+                            grown.[used] <- entry
+                            terms <- grown
+                            used <- next
+                // A declaration or an immutable predicate parameter is fixed
+                // for this scope. Its evaluated arguments remain dependencies.
+                let fixedHead = ast.Kind.[n] = NodeKind.Call &&
+                                (ast.F4.[n].Idx = int CallKind.User || ccIsParametricPredCall n ast ex)
+                let first = if fixedHead then 1 else 0
+                let mutable j = acChildCnt n ast
+                if count.Length >= 2 && key = 0 && j = 0 then
+                    let kind = ast.Kind.[n]
+                    let fixedLeaf = kind = NodeKind.Int || kind = NodeKind.Bool || kind = NodeKind.Float ||
+                                    kind = NodeKind.Str || kind = NodeKind.Unit ||
+                                    (kind = NodeKind.Var && (ast.F4.[n].Idx = int VarKind.ConstLit ||
+                                     ast.F4.[n].Idx = int VarKind.NullaryDu || ast.F4.[n].Idx = int VarKind.OptionNone))
+                    if not fixedLeaf then free <- -1
+                if top < 0 || j < 0 || j > PK_I64_MAX - top then ok <- false
+                else
+                    let space = sdGrow todo (top + j)
+                    todo <- space
+                    if top > space.Length || j > space.Length - top then ok <- false
+                    else
+                        while j > 0 && j > first do
+                            invariant (0 <= top && top <= space.Length && 0 <= j && j <= space.Length - top)
+                            decreases j
+                            j <- j - 1
+                            let child =
+                                if j > 0 && ast.Kind.[n] = NodeKind.Call && ast.F4.[n].Idx = int CallKind.User then acExAt ex (phgValueArgs ast n + j - 1)
+                                else acChildAt n j ast ex
+                            if child >= 0 then
+                                let next = top + 1
+                                if top < 0 || top >= space.Length || next <= 0 || next > space.Length || j > space.Length - next then ok <- false
+                                else
+                                    space.[top] <- if ground then -1 - child else child
+                                    top <- next
+    t.Work <- todo
+    t.Results <- terms
+    let size = if ok && top = 0 && used >= 0 && used <= terms.Length then used else 0
+    count.[0] <- size
+    if count.Length >= 2 then count.[1] <- if ok then free else -1
+    // The caller may suspend while another instantiation reuses this scratch.
+    let result : int array = Array.zeroCreate size
+    Array.blit terms 0 result 0 size
+    result
+
+type SdGround : struct =
+    { Key: int; Value: int; Source: int }
+
+/// A source is reusable only in caller scope. Generated values can be
+/// bound directly in the evaluator without allocating a syntax occurrence.
+/// @spec-rule: rule.saturation.identity@0239, rule.read.evaluated-where-passed@0063
+let sdGroundTerm (n: int) (binder: int) (boundValue: int) (params: int array) (actuals: int array) (sc: int)
+                 (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                 (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : SdGround =
+    require (sc >= 0 && env.Raw.Length >= CC_POOL_FENV_LEN)
+    if n < 0 || n >= ast.Kind.Length || sc > params.Length || sc > actuals.Length || phgMayWrite ast n then
+        { Key = 0; Value = 0; Source = -1 }
+    else
+        let local = sdLocalKey ast tok n
+        let mutable i = 0
+        while local > 0 && i >= 0 && i < sc && params.[i] <> local do
+            invariant (0 <= i)
+            decreases (sc - i)
+            i <- i + 1
+        let direct =
+            if local > 0 && local = binder then -1
+            elif local > 0 && i >= 0 && i < sc && i < actuals.Length then actuals.[i]
+            elif (sc = 0 && binder = 0) || local > 0 then n
+            else -1
+        let v =
+            if binder = 0 then sdEvaluateSub params actuals sc (-1) 0 false n src tok ast ex sym env rel meta ast.Erased.[n]
+            else sdEvaluateFrames false binder boundValue false params actuals sc (-1) 0 false n src tok ast ex sym env rel meta ast.Erased.[n]
+        let value = if rel.Summaries.Safety = SdSafety.Safe then v else 0
+        let ty = ast.Ty.[n].Idx
+        let mutable origin = direct
+        if direct < 0 && value <> 0 then
+            let plain = sdEvaluateSub params actuals 0 (-1) 0 false n src tok ast ex sym env rel meta ast.Erased.[n]
+            if rel.Summaries.Safety = SdSafety.Safe && plain = value then origin <- n
+        let valid = origin >= 0 && origin < ast.Kind.Length && not (phgMayWrite ast origin)
+        let key =
+            if value <> 0 then phgInternValue ast.Values SD_TRIGGER ty value 0
+            elif valid then phgInternValue ast.Values SD_TRIGGER ty 0 (origin + 1)
+            else 0
+        { Key = key; Value = value; Source = if valid then origin else -1 }
+
+/// Evaluate a template with an optional, already distilled iteration value.
+/// The evaluator releases that binding on entry to any actual or callee.
+/// @spec-rule: rule.scope.fixed-where-written@0046, rule.read.evaluated-where-passed@0063
+let sdInstanceValue (n: int) (binder: int) (value: int) (params: int array) (actuals: int array) (sc: int)
+                    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                    (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : int =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    if n < 0 || n >= ast.Erased.Length || (binder <> 0 && value = 0) then 0
+    else
+        let id =
+            if binder = 0 then sdEvaluateSub params actuals sc (-1) 0 false n src tok ast ex sym env rel meta ast.Erased.[n]
+            else sdEvaluateFrames false binder value false params actuals sc (-1) 0 false n src tok ast ex sym env rel meta ast.Erased.[n]
+        if rel.Summaries.Safety = SdSafety.Safe then id else 0
+
+/// Registration splits conjunctions. A comparison about f(i) transfers
+/// only to the same resolved head at the very same typed argument.
+/// @spec-rule: rule.premise.only-what-holds@0033, rule.saturation.identity@0239
+let sdProjectTrigger (pred: int) (site: SdTrigger) (ground: SdGround) (binder: int) (boundValue: int)
+                     (params: int array) (actuals: int array) (sc: int)
+                     (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                     (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : unit =
+    require (sc >= 0 && env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && meta.Length >= FMETA_LEN)
+    let plan = sdNumericPlan ast pred
+    if site.Valid && site.Call && site.Source >= 0 && site.Source < ast.Ty.Length && ground.Key <> 0 &&
+       plan.Signs <> 0 && plan.SafetyOp >= 0 && ast.Ty.[site.Source].Idx = int PrimType.Int then
+        let mutable side = 0
+        while side < 2 do
+            decreases (2 - side)
+            let operand = if side = 0 then plan.First else plan.Second
+            let other = if side = 0 then plan.Second else plan.First
+            let candidate = sdTrigger ast ex operand
+            if candidate.Valid && candidate.Call && candidate.Head = site.Head && operand >= 0 && operand < ast.Ty.Length &&
+               ast.Ty.[operand].Idx = ast.Ty.[site.Source].Idx then
+                let arg = sdGroundTerm candidate.Argument binder boundValue params actuals sc src tok ast ex sym env rel meta
+                if arg.Key = ground.Key then
+                    let rhs = sdInstanceValue other binder boundValue params actuals sc src tok ast ex sym env rel meta
+                    let result = sdAtom ast (CC_CALL_RET_TAG ^^^ (site.Source + 1))
+                    let op = sdComparisonToken plan.Signs
+                    let row = if side = 0 then sdCompare rel.Summaries ast op result rhs else sdCompare rel.Summaries ast op rhs result
+                    if row <> 0 then sdProjectPred row true ast env rel meta
+            side <- side + 1
+
+type SdFormalApplication : struct =
+    { Site: int; Head: int; Argument: int; Flipped: bool }
+
+/// Normalize the sign of a literal comparison while preserving the
+/// occurrence that must be evaluated. An absent operand has no truth value.
+/// @spec-rule: rule.saturation.equivalence@0239, rule.saturation.dependencies@0239
+type SdBooleanOperand : struct =
+    { Operand: int; Negative: bool }
+
+let sdBooleanOperand (ast: AstSoA) (n: int) : SdBooleanOperand =
+    let logical = sdLogical ast n
+    let a = logical.First
+    let b = logical.Second
+    let missing = { Operand = -1; Negative = false }
+    if (logical.Op <> int TokenKind.Eq && logical.Op <> int TokenKind.Neq) ||
+       a < 0 || b < 0 || a >= ast.Kind.Length || b >= ast.Kind.Length ||
+       ast.Ty.[a].Idx <> int PrimType.Bool || ast.Ty.[b].Idx <> int PrimType.Bool then missing
+    else
+        let left = (sdNumericPlan ast a).Literal
+        let literalValue = if left >= 0 then left else (sdNumericPlan ast b).Literal
+        if literalValue <> 0 && literalValue <> 1 then missing
+        else
+            { Operand = (if left >= 0 then b else a)
+              Negative = (logical.Op = int TokenKind.Eq) = (literalValue = 0) }
+
+let sdFormalHead (n: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : SdFormalApplication =
+    let mutable head = 0
+    let mutable arg = -1
+    if ccIsParametricPredCall n ast ex then
+        let callee = ast.F1.[n].Idx
+        let nt = ast.F1.[callee].Idx
+        if nt >= 0 && nt < tok.Binder.Length then
+            head <- tok.Binder.[nt]
+            arg <- ex.[ast.F2.[n].Idx]
+    { Site = n; Head = head; Argument = arg; Flipped = false }
+
+/// An application through a formal predicate is opaque. Its identity is
+/// the resolved parameter and the actual value at the point of use.
+/// @spec-rule: rule.saturation.identity@0239, rule.scope.fixed-where-written@0046
+let sdFormalApplication (root: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                        (t: SdFnSummaryTable) : SdFormalApplication =
+    let mutable n = root
+    let mutable flipped = false
+    let mutable more = true
+    pkClearVisits t.Visits
+    while more && n >= 0 && n < ast.Kind.Length do
+        let slot = pkVisit t.Visits n
+        let plan = sdNumericPlan ast n
+        if slot < 0 || slot >= t.Visits.Values.Length || t.Visits.Values.[slot] <> 0 then
+            n <- -1
+        else
+            t.Visits.Values.[slot] <- 1
+            if plan.SafetyOp = int TokenKind.Not then
+                flipped <- not flipped
+                n <- plan.First
+            elif plan.SafetyOp >= 0 && (plan.Signs = 2 || plan.Signs = 5) then
+                let term = sdBooleanOperand ast n
+                if term.Operand < 0 then more <- false
+                else
+                    flipped <- flipped <> term.Negative
+                    n <- term.Operand
+            else more <- false
+    let app = sdFormalHead n tok ast ex
+    { Site = n; Head = app.Head; Argument = app.Argument; Flipped = flipped }
+
+let sdParametricProjection (root: int) (binder: int) (receiver: int) (element: int)
+                           (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                           (t: SdFnSummaryTable) : SdSignedAtom =
+    let app = sdFormalApplication root tok ast ex t
+    let read = sdTrigger ast ex app.Argument
+    let mutable value = 0
+    if app.Head > 0 && binder > 0 && receiver <> 0 && element <> 0 && read.Valid && not read.Call &&
+       sdLocalKey ast tok read.Argument = binder && ccKeyHash read.Receiver src tok ast ex ex 0 0 = receiver then
+        let atom = phgInternValue ast.Values (-31) (int PrimType.Bool) app.Head element
+        value <- sdAtom ast atom
+    { Value = value; Flipped = app.Flipped }
+
+let sdInstanceBounds (n: int) (binder: int) (boundValue: int) (params: int array) (actuals: int array) (sc: int)
+                     (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                     (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (bounds: int array) : int =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && bounds.Length >= 8)
+    if n < 0 || n >= ast.Erased.Length then 0
+    elif binder = 0 && sc = 0 && ast.Kind.[n] <> NodeKind.Index then sdDistillScalar ast.Erased.[n] n src tok ast ex sym env rel meta bounds
+    else
+        let id =
+            if ast.Kind.[n] = NodeKind.Index then
+                sdEvaluateFrames true binder boundValue false params actuals sc (-1) 0 false n src tok ast ex sym env rel meta ast.Erased.[n]
+            else sdInstanceValue n binder boundValue params actuals sc src tok ast ex sym env rel meta
+        if id = 0 || rel.Summaries.Safety <> SdSafety.Safe then 0
+        else
+            let result = sdCheckedResult n ast rel ast.Erased.[n] id
+            let value = sdReadBounds ast result bounds
+            sdSnapshotBounds ast value env meta bounds
+            value
+
+/// A full, unit-stride projection has the same element domain as its
+/// receiver. Resolve both receiver uses before following the caller binding.
+/// @spec-rule: rule.saturation.equivalence@0239, rule.range.step-required@0183
+let sdCallbackDomain (q: SdQuantifier) (app: SdFormalApplication) (src: int array) (tok: TokenSoA)
+                     (ast: AstSoA) (ex: int array) : int =
+    let key = if q.Binder >= 0 && q.Binder < tok.Binder.Length then tok.Binder.[q.Binder] else 0
+    if key <= 0 || app.Head <= 0 || (q.Tag <> SD_FORALL && q.Tag <> SD_EXISTS) || q.Step >= 0 then -1
+    elif q.Domain = SD_COLLECTION then
+        if sdLocalKey ast tok app.Argument = key then q.First else -1
+    else
+        let read = sdTrigger ast ex app.Argument
+        let hi = sdNumericPlan ast q.Last
+        let point : int array = Array.zeroCreate 1
+        if not read.Valid || read.Call || sdLocalKey ast tok read.Argument <> key ||
+           hi.SafetyOp <> int TokenKind.Minus || hi.First < 0 || hi.First >= ast.Kind.Length ||
+           ast.Kind.[hi.First] <> NodeKind.ArrLength || not (sdClosedInteger q.First src tok ast false point point 0 point) ||
+           point.[0] <> 0 || not (sdClosedInteger hi.Second src tok ast false point point 0 point) || point.[0] <> 1 then -1
+        else
+            let receiver = sdLocalKey ast tok read.Receiver
+            if receiver > 0 && sdLocalKey ast tok ast.F1.[hi.First].Idx = receiver then read.Receiver else -1
+
+/// The callback, receiver and both polarities are part of the proposition.
+/// Local binder spelling and operand orientation do not enter the identity.
+/// @spec-rule: rule.saturation.identity@0239, rule.scope.fixed-where-written@0046
+let sdQuantifiedDefinition (d: SdReturn) (params: int array) (actuals: int array) (sc: int)
+                           (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (rel: RelEnvStore) : int =
+    let q = sdQuantifier ast d.Rhs
+    if q.Tag = 0 || sc < 0 || sc > params.Length || sc > actuals.Length then 0
+    else
+        let app = sdFormalApplication q.Body tok ast ex rel.Summaries
+        let domain = sdCallbackDomain q app src tok ast ex
+        let receiver = sdLocalKey ast tok domain
+        let mutable head = if sc = 0 then app.Head else 0
+        let mutable owner = if sc = 0 then receiver else 0
+        let mutable i = 0
+        while i < sc do
+            invariant (0 <= i && i <= sc)
+            decreases (sc - i)
+            let actual = actuals.[i]
+            let key = sdLocalKey ast tok actual
+            let decl = if key > 0 then ast.Definition.[actual].Idx - 1 else -1
+            if decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Param then
+                if params.[i] = app.Head then head <- key
+                if params.[i] = receiver then owner <- key
+            i <- i + 1
+        if head <= 0 || owner <= 0 || receiver <= 0 || app.Head <= 0 then 0
+        else
+            let polarity = (if app.Flipped then 1 else 0) + (if (q.Tag = SD_EXISTS) <> d.Negated then 2 else 0)
+            phgInternValue ast.Values SD_COLLECTION polarity owner head
+
+
+/// Rebuild both propositions from the live call. Only direct, immutable
+/// parameters can cross this boundary without a captured evaluation frame.
+/// @spec-rule: rule.ensure.premise@0038, rule.saturation.revision@0239
+let sdForwardedValue (owner: int) (call: int) (d: SdReturn) (src: int array) (tok: TokenSoA)
+                     (ast: AstSoA) (ex: int array) (sym: SymStore) (rel: RelEnvStore) : int =
+    let f = sym.Core.Fn
+    if d.Use < 0 || d.Negated || (sdQuantifier ast d.Rhs).Tag = 0 ||
+       call < 0 || call >= ast.Kind.Length || ast.Kind.[call] <> NodeKind.Call ||
+       ast.Ty.[call].Idx <> int PrimType.Bool || ast.F4.[call].Idx <> int CallKind.User then 0
+    else
+        let fi = ast.F5.[call]
+        let start = phgValueArgs ast call
+        let count = ast.F3.[call].Idx
+        if fi < 0 || fi >= f.DeclNode.Length || ast.Target.[call] <> fi ||
+           f.DeclNode.[fi] < 0 || f.DeclNode.[fi] >= ast.Kind.Length || f.DeclNode.[fi] + 1 = owner ||
+           hasFnFlag f.Flags.[fi] FnFlag.LawSchema || not (ccCallHofArgsObsPureSym call ast ex sym) ||
+           count <> f.ParamCnt.[fi] || count <= 0 || start < 0 || count > ex.Length - start ||
+           f.ParamStart.[fi] < 0 || count > ex.Length - f.ParamStart.[fi] then 0
+        else
+            let exit = sdExitSummary false ast ex tok f.DeclNode.[fi] (ccFnBodyNode fi ast sym) call
+            let goal = sdQuantifiedDefinition d ex ex 0 src tok ast ex rel
+            if goal = 0 || exit.Use < 0 then 0
+            else
+                let params : int array = Array.zeroCreate count
+                let actuals : int array = Array.zeroCreate count
+                let mutable i = 0
+                let mutable valid = true
+                while i < count && valid do
+                    invariant (0 <= i && i <= count)
+                    decreases (count - i)
+                    let formal = ex.[f.ParamStart.[fi] + i]
+                    let nt = if formal >= 0 && formal < ast.Kind.Length && ast.Kind.[formal] = NodeKind.Param then ast.F1.[formal].Idx else -1
+                    let arg = ex.[start + i]
+                    let def = if sdLocalKey ast tok arg > 0 then ast.Definition.[arg].Idx - 1 else -1
+                    valid <- nt >= 0 && nt < tok.Binder.Length && tok.Binder.[nt] > 0 &&
+                             def >= 0 && def < ast.Kind.Length && ast.Kind.[def] = NodeKind.Param
+                    if valid then
+                        params.[i] <- tok.Binder.[nt]
+                        actuals.[i] <- arg
+                    i <- i + 1
+                if valid && sdQuantifiedDefinition exit params actuals count src tok ast ex rel = goal then goal else 0
+
+/// Match the exact typed library contract, including both binders. A tag
+/// alone cannot turn an arbitrary predicate into a sequence operation.
+/// @spec-rule: rule.saturation.identity@0239, rule.ensure.premise@0038
+let sdSequenceDefinition (d: SdReturn) (tag: int) (fi: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    let q = sdQuantifier ast d.Rhs
+    let f = sym.Core.Fn
+    let plan = sdLogical ast q.Body
+    let call = if tag = SD_EXISTS && plan.Op = int TokenKind.Not then plan.First else q.Body
+    if d.Negated || q.Tag <> tag || q.Domain <> SD_COLLECTION || fi < 0 || fi >= f.ParamCnt.Length ||
+       f.ParamCnt.[fi] <> 2 || f.ParamStart.[fi] < 0 || f.ParamStart.[fi] > ex.Length - 2 ||
+       not (ccIsParametricPredCall call ast ex) || q.Binder < 0 || q.Binder >= tok.Binder.Length ||
+       (tag = SD_EXISTS && call = q.Body) then false
+    else
+        let callee = ast.F1.[call].Idx
+        let arg = ex.[ast.F2.[call].Idx]
+        let key = tok.Binder.[q.Binder]
+        key > 0 && sdLocalKey ast tok arg = key && sdLocalKey ast tok q.First > 0 &&
+        ast.Definition.[callee].Idx - 1 = ex.[f.ParamStart.[fi]] &&
+        ast.Definition.[q.First].Idx - 1 = ex.[f.ParamStart.[fi] + 1]
+
+/// Literal elements and repeated initializers use different evidence.
+/// Keep the declared count and the exact source span together.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.identity@0239
+type SdCollectionSource : struct =
+    { Literal: bool; Repeat: bool; Empty: bool; Start: int; Count: int }
+
+let sdCollectionSource (ast: AstSoA) (ex: int array) (n: int) : SdCollectionSource =
+    let valid = n >= 0 && n < ast.Kind.Length
+    let literalArray = valid && ast.Kind.[n] = NodeKind.ArrLit
+    let repeat = valid && ast.Kind.[n] = NodeKind.Call && ast.F4.[n].Idx = int CallKind.ArrCreate && ast.F3.[n].Idx = 2
+    let start = if literalArray then ast.F1.[n].Idx elif repeat then phgValueArgs ast n else -1
+    let size = if literalArray then ast.F2.[n].Idx elif repeat then 2 else -1
+    let span = size >= 0 && start >= 0 && size <= ex.Length - start
+    { Literal = literalArray && span; Repeat = repeat && span
+      Empty = valid && ast.Kind.[n] = NodeKind.Var && ast.F4.[n].Idx = int VarKind.ListEmpty
+      Start = start; Count = size }
+
+
+/// A mutable Boolean may carry facts only while its local storage has
+/// not escaped. Only immutable initializers can be followed after a write.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
+type SdBooleanBinding : struct =
+    { Tracked: bool; Initializer: int }
+
+let sdBooleanBinding (ast: AstSoA) (n: int) : SdBooleanBinding =
+    let local = n >= 0 && n < ast.Kind.Length && ast.Kind.[n] = NodeKind.Var &&
+                ast.F4.[n].Idx = int VarKind.Local && ast.Ty.[n].Idx = int PrimType.Bool
+    let decl = if local then ast.Definition.[n].Idx - 1 else -1
+    if decl < 0 || decl >= ast.Kind.Length then { Tracked = false; Initializer = -1 }
+    else
+        let kind = ast.Kind.[decl]
+        let tracked = kind = NodeKind.Param || kind = NodeKind.Ensure || kind = NodeKind.PatVar ||
+                      kind = NodeKind.RequireLet || kind = NodeKind.ProveLet || (kind = NodeKind.Let && not ast.Escapes.[decl])
+        let value = if tracked && kind = NodeKind.Let && ast.F2.[decl].Idx = 0 then ast.F4.[decl].Idx else -1
+        { Tracked = tracked; Initializer = value }
+
+/// The order of the two terms is unchanged. Only the required polarity
+/// determines whether both can be used as premises.
+/// @spec-rule: rule.shortcut.and@0030, rule.shortcut.or@0030
+let sdBothRequired (op: int) (truth: bool) : bool =
+    op = (if truth then int TokenKind.And else int TokenKind.Or)
+
+let sdComplement (ast: AstSoA) (n: int) : int =
+    let d = sdLogical ast n
+    if d.Op = int TokenKind.Not then d.First
+    else
+        let term = sdBooleanOperand ast n
+        if term.Negative then term.Operand else -1
+
+let sdBooleanApplication (ast: AstSoA) (n: int) : bool =
+    if n < 0 || n >= ast.Kind.Length || ast.Kind.[n] <> NodeKind.Call || ast.Ty.[n].Idx <> int PrimType.Bool then false
+    else
+        let op = ast.F4.[n].Idx
+        op = int CallKind.User || op = int CallKind.FnLambda || op = int CallKind.ArrExists || op = int CallKind.ListExists

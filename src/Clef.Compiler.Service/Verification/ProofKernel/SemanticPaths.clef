@@ -771,3 +771,53 @@ let sdMinimumJoin (ast: AstSoA) (site: int) : bool =
 
 let sdLiteralExtent (ast: AstSoA) (node: int) (size: int) : bool =
     size >= 0 && ast.Kind.[node] = NodeKind.Int
+
+
+/// Substitute one lexical scope at a time. Compound actuals which still
+/// refer to outer formals need the evaluator's full capture environment.
+/// @spec-rule: rule.scope.fixed-where-written@0046, rule.read.evaluated-where-passed@0063
+let sdApplicationFrame (call: int) (fi: int) (projectView: bool)
+                       (outer: int array) (values: int array) (sc: int)
+                       (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                       (sym: SymStore) (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : SdClause =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && meta.Length >= FMETA_LEN)
+    ensure fun frame -> frame.Count >= 0
+    let f = sym.Core.Fn
+    let missing = { Result = -1; Site = -1; Params = meta; Args = meta; Count = 0 }
+    if call < 0 || call >= ast.Kind.Length || ast.Kind.[call] <> NodeKind.Call || ast.F5.[call] <> fi ||
+       fi < 0 || fi >= f.ParamCnt.Length || sc < 0 || sc > outer.Length || sc > values.Length then missing
+    else
+        let start = phgValueArgs ast call
+        let first = f.ParamStart.[fi]
+        let count = f.ParamCnt.[fi]
+        if count < 0 || count <> ast.F3.[call].Idx || first < 0 || start < 0 ||
+           count > ex.Length - first || count > ex.Length - start then missing
+        else
+            let params : int array = Array.zeroCreate count
+            let args : int array = Array.zeroCreate count
+            let mutable valid = true
+            let mutable i = 0
+            while valid && i < count do
+                invariant (0 <= i && i <= count)
+                decreases (count - i)
+                let formal = ex.[first + i]
+                let token = if formal >= 0 && formal < ast.Kind.Length then ast.F1.[formal].Idx else -1
+                let input = ex.[start + i]
+                let arg = if projectView then sdViewSource input ast ex else input
+                let key = sdLocalKey ast tok arg
+                let mutable mapped = arg
+                let mutable j = 0
+                while valid && j < sc do
+                    invariant (0 <= j && j <= sc)
+                    decreases (sc - j)
+                    if key > 0 then
+                        if outer.[j] = key then mapped <- values.[j]
+                    elif outer.[j] <> 0 && sdFreeBindings arg outer.[j] 0 false false src tok ast ex env rel meta then valid <- false
+                    j <- j + 1
+                if mapped < 0 || mapped >= ast.Kind.Length then valid <- false
+                if valid then
+                    params.[i] <- if token >= 0 && token < tok.Binder.Length then pkTokenKey src tok token else 0
+                    args.[i] <- mapped
+                i <- i + 1
+            if valid then { Result = -1; Site = call; Params = params; Args = args; Count = count }
+            else missing

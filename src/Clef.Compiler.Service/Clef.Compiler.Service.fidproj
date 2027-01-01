@@ -59,6 +59,7 @@ sources = [
     "Verification/Contracts/EnvAndState.clef",
     "Verification/Contracts/Tier12Folding.clef",
     "Verification/ProofKernel/SemanticDistillation.clef",
+    "Verification/ProofKernel/SemanticPredicates.clef",
     "Verification/ProofKernel/SemanticPaths.clef",
     "Verification/ProofKernel/SemanticReductions.clef",
     "Verification/ProofKernel/RelationalProductPhg.clef",

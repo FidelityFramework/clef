@@ -99,8 +99,9 @@ let sdOperands (ast: AstSoA) (node: int) : SdOperands =
 /// A two-input transfer keeps both dependencies even when an intervening
 /// write prevents their values from being compared. Unary transfers use
 /// the same input in both slots so consumers can share readiness checks.
+/// SafetyOp is absent for unsupported domains and conflicting reads.
 type SdScalarPlan : struct =
-    { Arity: int; First: int; Second: int; Arithmetic: int
+    { Arity: int; First: int; Second: int; Arithmetic: int; SafetyOp: int
       Signs: int; Literal: int; Mask: bool; RoundedProduct: bool }
 
 /// @spec-rule: rule.saturation.dependencies@0239, rule.read.evaluated-where-passed@0063
@@ -110,17 +111,27 @@ let sdScalarPlan (ast: AstSoA) (node: int) : SdScalarPlan =
     let binary = args.Kind = NodeKind.Binop
     let unary = args.Kind = NodeKind.Unary
     let ready = binary && args.Ordered
-    let scalar = ast.Ty.[node].Idx = int PrimType.Int
+    let ty = ast.Ty.[node].Idx
+    let scalar = ty = int PrimType.Int
     let integer = (unary && op = int TokenKind.Minus) ||
                   (ready && (op = int TokenKind.Plus || op = int TokenKind.Minus ||
                              op = int TokenKind.Star || op = int TokenKind.Slash || op = int TokenKind.Mod))
+    let signs = if ready then phgSigns op else 0
+    let bitwise = (unary && op = int TokenKind.Bnot) ||
+                  (ready && (op = int TokenKind.Band || op = int TokenKind.Bor || op = int TokenKind.Bxor ||
+                             op = int TokenKind.Shl || op = int TokenKind.Shr))
+    let predicate = (unary && op = int TokenKind.Not) ||
+                    (ready && (signs <> 0 || op = int TokenKind.And || op = int TokenKind.Or))
+    let supported = ((integer || bitwise) && (scalar || isIntDimType ty)) ||
+                    (predicate && ty = int PrimType.Bool)
     { Arity = if binary then 2 elif unary then 1 else 0
       First = args.First
       Second = if unary then args.First else args.Second
       Arithmetic = if scalar && integer then op else -1
-      Signs = if ready then phgSigns op else 0
+      SafetyOp = if supported then op else -1
+      Signs = signs
       Literal = if args.Kind = NodeKind.Bool then op else -1
-      RoundedProduct = ready && isFloatTy ast.Ty.[node].Idx && (op = int TokenKind.Star || op = int TokenKind.Slash)
+      RoundedProduct = ready && isFloatTy ty && (op = int TokenKind.Star || op = int TokenKind.Slash)
       Mask = ready && op = int TokenKind.Band }
 
 type SdIntegerPoint : struct =
@@ -329,7 +340,7 @@ let sdShortCircuit (ast: AstSoA) (node: int) : int =
 let sdNumericPlan (ast: AstSoA) (node: int) : SdScalarPlan =
     if node >= 0 && node < ast.Kind.Length then sdScalarPlan ast node
     else
-        { Arity = 0; First = -1; Second = -1; Arithmetic = -1
+        { Arity = 0; First = -1; Second = -1; Arithmetic = -1; SafetyOp = -1
           Signs = 0; Literal = -1; Mask = false; RoundedProduct = false }
 
 let sdAbsoluteArgument (ast: AstSoA) (ex: int array) (node: int) : int =
@@ -371,5 +382,5 @@ let sdImmediateScalar (nid: int) (ast: AstSoA) : bool =
     if sdImmediateLeaf nid ast then true
     elif nid < 0 || nid >= ast.Kind.Length then false
     else
-        let op = sdOperands ast nid
-        op.Kind = NodeKind.Unary && op.Operation = int TokenKind.Minus && sdHasLiteralMagnitude ast op.First
+        let plan = sdScalarPlan ast nid
+        plan.Arity = 1 && plan.SafetyOp = int TokenKind.Minus && sdHasLiteralMagnitude ast plan.First

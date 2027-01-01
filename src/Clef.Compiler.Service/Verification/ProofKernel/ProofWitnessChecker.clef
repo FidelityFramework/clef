@@ -2074,6 +2074,46 @@ let pkBindBakerStaticAndFormCerts (phgHdr: int array) (phgObs: PhgObsSoA) (form:
                 di <- di + 1
         liveCertResetLast ledger
 
+type SdBoundEvidence : struct =
+    { Row: int; Site: int; Owner: int; Revision: int
+      Receiver: int; First: int; Last: int; Slice: bool; Direct: bool }
+
+/// Source occurrences are distinct even when their normalized values coincide.
+/// @spec-rule: rule.saturation.identity@0239, rule.index.required@0062, rule.slice.required@0067
+let sdDescribeBound (ast: AstSoA) (ex: int array) (row: int) (site: int) (revision: int) : SdBoundEvidence =
+    let n = site - 1
+    if site <= 0 || site > ast.Kind.Length then
+        { Row = row; Site = site; Owner = -1; Revision = revision
+          Receiver = -1; First = -1; Last = -1; Slice = false; Direct = false }
+    else
+        let slice = phgSliceSite ast n
+        let parts = phgSliceParts ast ex n
+        let direct = ast.Kind.[n] = NodeKind.Index || ast.Kind.[n] = NodeKind.AssignIdx
+        let start = if ast.Kind.[n] = NodeKind.Call then phgValueArgs ast n else -1
+        let call = start >= 0 && start <= ex.Length - 2 && ast.F3.[n].Idx >= 2
+        let receiver = if slice then parts.Receiver elif direct then ast.F1.[n].Idx elif call then ex.[start] else -1
+        let first = if slice then parts.Lower elif direct then ast.F2.[n].Idx elif call then ex.[start + 1] else -1
+        { Row = row; Site = site; Owner = ast.Owner.[n] + 1; Revision = revision
+          Receiver = receiver; First = first; Last = if slice then parts.Upper else first
+          Slice = slice; Direct = direct }
+
+/// @spec-rule: rule.saturation.evidence@0239, rule.saturation.identity@0239
+let sdReplayBound (ast: AstSoA) (ex: int array) (bound: SdBoundEvidence) (aux: int) (owner: int)
+                  (facts: int array) (premises: int array) (pOff: int) (pLen: int) : int =
+    if bound.Owner <> owner || bound.Receiver < 0 || bound.Receiver >= ast.Kind.Length ||
+       bound.First <> aux || bound.First < (if bound.Slice then -1 else 0) || bound.First >= ast.Kind.Length ||
+       bound.Last < -1 || bound.Last >= ast.Kind.Length || pLen <> CSEQ_INDEX_FACTS ||
+       pOff < 0 || pOff > premises.Length - CSEQ_INDEX_FACTS || facts.Length <> 15 ||
+       facts.[1] <> owner || facts.[2] <> bound.Revision || facts.[3] <> premises.[pOff + 3] ||
+       facts.[11] <> bound.Receiver + 1 ||
+       premises.[pOff + 4] <> certIndexStorage ast bound.Receiver ||
+       premises.[pOff + 5] <> certIndexStorage ast bound.First ||
+       premises.[pOff + 6] <> certIndexStorage ast bound.Last then 0
+    else
+        let mode = certSourceMode ast ex bound.Site facts
+        if mode < 0 then 0
+        else certIndexGoal bound.Row bound.Site owner bound.Revision bound.Receiver bound.First bound.Last mode
+
 /// @spec-rule: rule.saturation.identity@0239, rule.index.required@0062
 let pkLiveObligationGoal (ast: AstSoA) (ex: int array) (rev: int) (cb: CertBufSoA) (cIdx: int)
                          (oi: int) (site: int) (k: ObligationKind) (aux: int) (premises: int array) (pOff: int) (pLen: int) : int =
@@ -2090,34 +2130,59 @@ let pkLiveObligationGoal (ast: AstSoA) (ex: int array) (rev: int) (cb: CertBufSo
                not (certCoverMatches cb cIdx ast ex (site - 1) (ast.Owner.[site - 1] + 1) rev rowGoal) then
                 expectGoalH <- 0
         elif boundIndex then
-            expectGoalH <- 0
-            let n = site - 1
-            if k = ObligationKind.ArrBounds && n >= 0 && n < ast.Kind.Length then
-                let slice = phgSliceSite ast n
-                let parts = phgSliceParts ast ex n
-                let call = ast.Kind.[n] = NodeKind.Call
-                let start = if call then phgValueArgs ast n else ast.F2.[n].Idx
-                let argsOk = call && ast.F3.[n].Idx >= 2 && start >= 0 && start <= ex.Length - 2
-                let indexed = ast.Kind.[n] = NodeKind.Index || ast.Kind.[n] = NodeKind.AssignIdx
-                let receiver = if slice then parts.Receiver elif indexed then ast.F1.[n].Idx elif argsOk then ex.[start] else -1
-                let first = if slice then parts.Lower elif indexed then start elif argsOk then ex.[start + 1] else -1
-                let last = if slice then parts.Upper else first
-                if receiver >= 0 && receiver < ast.Kind.Length && first = aux &&
-                   first >= -1 && first < ast.Kind.Length && last >= -1 && last < ast.Kind.Length &&
-                   pLen = CSEQ_INDEX_FACTS && pOff >= 0 && pOff <= premises.Length - CSEQ_INDEX_FACTS &&
-                   premises.[pOff + 4] = certIndexStorage ast receiver &&
-                   premises.[pOff + 5] = certIndexStorage ast first &&
-                   premises.[pOff + 6] = certIndexStorage ast last &&
-                   cb.CertOwner.[cIdx].Idx = ast.Owner.[n] + 1 then
-                    let facts = cb.SourceFacts.[cIdx]
-                    let mode = certSourceMode ast ex site facts
-                    if mode >= 0 && facts.Length >= 3 && facts.[1] = ast.Owner.[n] + 1 && facts.[2] = rev then
-                        expectGoalH <- certIndexGoal oi site (ast.Owner.[n] + 1) rev receiver first last mode
+            let bound = sdDescribeBound ast ex oi site rev
+            expectGoalH <-
+                if k <> ObligationKind.ArrBounds then 0
+                else sdReplayBound ast ex bound aux cb.CertOwner.[cIdx].Idx cb.SourceFacts.[cIdx] premises pOff pLen
         elif k = ObligationKind.ArrBounds &&
              (site <= 0 || site > ast.Kind.Length || ast.Kind.[site - 1] <> NodeKind.PatCons ||
               cb.CertFamily.[cIdx].Val <> CFAM_SEQ || cb.CertFlags.[cIdx].Bits <> CSEQ_SLICE_LEN) then
             expectGoalH <- 0
         expectGoalH
+
+/// Ordered triples preserve the formal, the evaluated argument occurrence
+/// and its storage. Proof-local result references name the enclosing exit.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+let sdDescribeApplication (ast: AstSoA) (row: int) (site: int) (owner: int) (kind: int) (pred: int)
+                          (goal: int) (rev: int) (sp: int array) (sa: int array) (sc: int) : int array =
+    require (sc >= 0 && sc <= sp.Length && sc <= sa.Length)
+    let source : int array = Array.zeroCreate (7 + 3 * sc)
+    source.[0] <- goal
+    source.[1] <- owner
+    source.[2] <- rev
+    source.[3] <- site
+    source.[4] <- kind
+    source.[5] <- pred
+    source.[6] <- certIndexStorage ast (pred - 1)
+    let mutable j = 0
+    while j < sc do
+        invariant (0 <= j && j <= sc)
+        decreases (sc - j)
+        source.[7 + 3 * j] <- sp.[j]
+        let arg = sa.[j]
+        let resultRef = kind = int ContractKind.Ensure && arg >= 0 && arg < ast.Kind.Length &&
+                        site > 0 && site <= ast.Kind.Length && ast.Kind.[site - 1] = NodeKind.Ensure &&
+                        arg >= ast.Work.[0].State.[AST_WORK_FROZEN_AST_CNT] &&
+                        (ast.Kind.[arg] = NodeKind.Param || ast.Kind.[arg] = NodeKind.Var) &&
+                        ast.Control.[arg] = site - 1 && ast.F1.[arg].Idx = ast.F3.[site - 1].Idx
+        if resultRef && row >= 0 && row < ast.Checks.[0].Contracts.Rows.Aux.Length then
+            source.[8 + 3 * j] <- -site
+            source.[9 + 3 * j] <- certResultStorage ast site ast.Checks.[0].Contracts.Rows.Aux.[row].Idx
+        else
+            source.[8 + 3 * j] <- arg + 1
+            source.[9 + 3 * j] <- certIndexStorage ast arg
+        j <- j + 1
+    source
+
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+let sdDescribeQuantifier (ast: AstSoA) (pred: int) : SdQuantifier =
+    sdQuantifier ast pred
+
+/// @spec-rule: rule.saturation.evidence@0239, rule.saturation.revision@0239
+let sdReplayQuantifier (ast: AstSoA) (ex: int array) (pred: int) (domain: int) (owner: int) (rev: int) : bool =
+    let q = sdDescribeQuantifier ast pred
+    q.Tag = SD_FORALL && q.Domain = SD_COLLECTION && q.First = domain && q.Step < 0 &&
+    certEmptySupport ast ex pred owner rev
 
 /// Resolve the result binder and normalize the two typed terms independently
 /// of the e-graph edges. No certificate payload participates in evaluation.
@@ -2126,7 +2191,8 @@ let pkReturnInputs (ast: AstSoA) (ex: int array) (cts: PhgCtsSoA) (row: int)
                    (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (facts: int array) : bool =
     require (env.Raw.Length >= CC_POOL_FENV_LEN && facts.Length >= 11)
     if row < 0 || row >= cts.Rows.Clause.Length || cts.ProofSym.Length = 0 ||
-       cts.Rows.Packed.[row].Kind <> int ContractKind.Ensure then false
+       cts.Rows.Packed.[row].Kind <> int ContractKind.Ensure ||
+       cts.Rows.Packed.[row].Discharge <> int ContractDischarge.Proved then false
     else
         let site = cts.Rows.Clause.[row].Idx - 1
         let pred = cts.Rows.Pred.[row].Idx - 1
@@ -2135,40 +2201,48 @@ let pkReturnInputs (ast: AstSoA) (ex: int array) (cts: PhgCtsSoA) (row: int)
         let limit = ast.Kind.Length
         if site < 0 || site >= limit || pred < 0 || pred >= limit || ret < 0 || ret >= limit ||
            ast.Kind.[site] <> NodeKind.Ensure || ast.F2.[site].Idx <> pred ||
-           ast.Kind.[pred] <> NodeKind.Binop || ast.F1.[pred].Idx <> int TokenKind.Eq ||
            ast.Ty.[ret].Idx <> int PrimType.Bool then false
         else
-            let rt = ast.F3.[site].Idx
-            let key = if rt >= 0 && rt < tok.Binder.Length then tok.Binder.[rt] else 0
-            let mutable side = 0
-            let mutable matched = false
-            while side < 2 && key > 0 && not matched do
-                decreases (2 - side)
-                let useN = if side = 0 then ast.F2.[pred].Idx else ast.F3.[pred].Idx
-                let rhs = if side = 0 then ast.F3.[pred].Idx else ast.F2.[pred].Idx
-                if useN >= 0 && useN < limit && rhs >= 0 && rhs < limit &&
-                   ast.Kind.[useN] = NodeKind.Var && ast.F4.[useN].Idx = int VarKind.Local &&
-                   ast.Ty.[useN].Idx = int PrimType.Bool && ast.Ty.[rhs].Idx = int PrimType.Bool &&
-                   ast.F1.[useN].Idx >= 0 && ast.F1.[useN].Idx < tok.Binder.Length && tok.Binder.[ast.F1.[useN].Idx] = key then
-                    let left = sdEvaluate ret cts.ProofSource tok ast ex cts.ProofSym.[0] env rel meta false
-                    let right = sdEvaluate rhs cts.ProofSource tok ast ex cts.ProofSym.[0] env rel meta true
-                    let a = phgValueRow ast.Values.[0] left
-                    let b = phgValueRow ast.Values.[0] right
-                    if a >= 0 && b >= 0 && left = right then
-                        facts.[0] <- certComputeGoalHash CGOAL_CONTRACT row (site + 1) (int ContractKind.Ensure) (pred + 1)
-                        facts.[1] <- cts.Rows.Owner.[row].Idx
-                        facts.[2] <- cts.Revision
-                        facts.[3] <- site + 1
-                        facts.[4] <- pred + 1
-                        facts.[5] <- ret + 1
-                        facts.[6] <- rhs + 1
-                        facts.[7] <- useN + 1
-                        facts.[8] <- key
-                        facts.[9] <- a + 1
-                        facts.[10] <- b + 1
-                        matched <- true
-                side <- side + 1
-            matched
+            let d = sdDescribeReturn ast ex tok pred ast.F3.[site].Idx
+            if d.Use < 0 || d.Equality <> pred || d.Negated || ast.Ty.[d.Use].Idx <> int PrimType.Bool then false
+            else
+                let forwarded = sdForwardedValue cts.Rows.Owner.[row].Idx ret d cts.ProofSource tok ast ex cts.ProofSym.[0] rel
+                let left =
+                    if forwarded <> 0 then forwarded
+                    else sdEvaluate ret cts.ProofSource tok ast ex cts.ProofSym.[0] env rel meta false
+                let right =
+                    if forwarded <> 0 then sdQuantifiedDefinition d ex ex 0 cts.ProofSource tok ast ex rel
+                    else sdEvaluate d.Rhs cts.ProofSource tok ast ex cts.ProofSym.[0] env rel meta true
+                let a = phgValueRow ast.Values.[0] left
+                let b = phgValueRow ast.Values.[0] right
+                if a < 0 || b < 0 || left <> right then false
+                else
+                    facts.[0] <- certComputeGoalHash CGOAL_CONTRACT row (site + 1) (int ContractKind.Ensure) (pred + 1)
+                    facts.[1] <- cts.Rows.Owner.[row].Idx
+                    facts.[2] <- cts.Revision
+                    facts.[3] <- site + 1
+                    facts.[4] <- pred + 1
+                    facts.[5] <- ret + 1
+                    facts.[6] <- d.Rhs + 1
+                    facts.[7] <- d.Use + 1
+                    facts.[8] <- d.Binder
+                    facts.[9] <- a + 1
+                    facts.[10] <- b + 1
+                    true
+
+/// Only the first nine words identify source inputs across workers. The last
+/// two must agree independently in each worker's structural value table.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.revision@0239
+let sdReplayReturn (live: int array) (frozen: int array) (revision: int) : bool =
+    if live.Length <> 11 || frozen.Length <> 11 || live.[2] <> revision ||
+       live.[9] <= 0 || live.[9] <> live.[10] || frozen.[9] <= 0 || frozen.[9] <> frozen.[10] then false
+    else
+        let mutable i = 0
+        while i < 9 && live.[i] = frozen.[i] do
+            invariant (0 <= i && i <= 9)
+            decreases (9 - i)
+            i <- i + 1
+        i = 9
 
 /// Gate 2 strict honest shadow/diff kernel verification (`--shadow-kernel`):
 ///   - ZERO synthetic witness generation!
@@ -2327,7 +2401,7 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                                      a >= 0 && a <= cb.I32Pool.Length - 19 && b >= 0 && b < cb.I64Pool.Length &&
                                      cb.I64Pool.[b] = replayFacts.[2] && cb.CertOwner.[cIdx].Idx = replayFacts.[1] &&
                                      cb.I32Pool.[a + 4].Idx = replayFacts.[5] && cb.I32Pool.[a + 10].Idx = replayFacts.[6] &&
-                                     replayFacts.[9] > 0 && replayFacts.[9] = replayFacts.[10])
+                                     sdReplayReturn replayFacts cb.SourceFacts.[cIdx] phgHdr.[phgHdrSlot PhgHdrSlot.RevId])
                 let instance = cb.CertFamily.[cIdx].Val = CFAM_SEQUENT_DAG && a >= 0 && a <= cb.I32Pool.Length - 6 &&
                                cb.I32Pool.[a + 3].Idx = CDAG_STEP_INSTANCE
                 let facts = cb.SourceFacts.[cIdx]
@@ -2352,10 +2426,8 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                              (cb.CertOwner.[cIdx].Idx = phgContractOwner phgCts ci &&
                               a >= 0 && a <= cb.I32Pool.Length - 2 && b >= 0 && b <= cb.I64Pool.Length - 3 &&
                               cb.I32Pool.[a + 1].Idx = predNode && cb.I64Pool.[b + 2] = phgHdr.[phgHdrSlot PhgHdrSlot.RevId] &&
-                              predNode > 0 && predNode <= ast.Kind.Length && ast.Kind.[predNode - 1] = NodeKind.Forall &&
-                              ast.F2.[predNode - 1].Idx + 1 = cb.I32Pool.[a].Idx && ast.F3.[predNode - 1].Idx < 0 &&
-                              cb.I32Pool.[a].Idx > 0 && cb.I32Pool.[a].Idx <= ast.Kind.Length &&
-                              certDomainLength ast ex (cb.I32Pool.[a].Idx - 1) = 0)
+                              sdReplayQuantifier ast ex (predNode - 1) (cb.I32Pool.[a].Idx - 1)
+                                  (phgContractOwner phgCts ci) phgHdr.[phgHdrSlot PhgHdrSlot.RevId])
                 let v = if current && scoped then certVerifyBoundOne cb cb.Scratch cIdx ci site premH expectGoalH ledger.SitePremPool pOff pLen else CERT_VERDICT_REJECTED
                 if v = CERT_VERDICT_ACCEPTED then
                     boundAccepted <- boundAccepted + 1

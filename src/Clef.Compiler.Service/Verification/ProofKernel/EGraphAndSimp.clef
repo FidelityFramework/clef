@@ -675,6 +675,30 @@ type SdSafety =
     | Safe = 1
     | Unsafe = 2
 
+/// The query owns these rows until the SAT solver or theorem lookup returns.
+/// A nested query borrows a separate set so its origins cannot replace ours.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.unbounded@0239
+type SdPredicateWork =
+    { Origins: PkVisitTable
+      Reads: PkVisitTable
+      Nodes: PkVisitTable
+      Atoms: PkVisitTable
+      mutable Rows: int array
+      mutable Sources: int array
+      mutable Flips: int array
+      mutable Values: int array
+      mutable Tracking: bool
+      mutable InUse: bool
+      mutable Calls: bool
+      mutable Indexed: bool
+      mutable Equality: bool }
+
+let sdNewPredicateWork () : SdPredicateWork =
+    let empty : int array = Array.zeroCreate 0
+    { Origins = pkNewVisits (); Reads = pkNewVisits (); Nodes = pkNewVisits (); Atoms = pkNewVisits ()
+      Rows = empty; Sources = empty; Flips = empty; Values = empty
+      Tracking = false; InUse = false; Calls = false; Indexed = false; Equality = false }
+
 type SdFnSummaryTable =
     { mutable Measure: int array
       mutable Loops: int array
@@ -689,6 +713,7 @@ type SdFnSummaryTable =
       mutable Keys: int array
       mutable Coeff: int array
       mutable Safety: SdSafety
+      mutable PredicateWork: SdPredicateWork
       Visits: PkVisitTable
       LengthVisits: PkVisitTable
       AffineTerms: PkLinear
@@ -896,6 +921,7 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       Summaries = { Measure = Array.zeroCreate 0; Loops = Array.zeroCreate 0; SeenLoops = egEmptyColumn; Risk = Array.zeroCreate 0; Pattern = Array.zeroCreate 0; Decl = Array.zeroCreate 0; Body = Array.zeroCreate 0
                     Work = Array.zeroCreate 0; Args = Array.zeroCreate 0; Bind = Array.zeroCreate 0
                     Keys = Array.zeroCreate 0; Coeff = Array.zeroCreate 0; Safety = SdSafety.Unsupported
+                    PredicateWork = sdNewPredicateWork ()
                     AffineTerms = pkNewLinear (); AffineMeta = Array.zeroCreate 4; Difference = pkNewLinear ()
                     LengthVisits = pkNewVisits (); LengthWork = Array.zeroCreate 1
                     DivisorBounds = Array.zeroCreate 8

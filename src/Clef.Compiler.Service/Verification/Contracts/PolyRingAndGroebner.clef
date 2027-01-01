@@ -16,6 +16,9 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticPredicates
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.CutSat
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
@@ -2367,206 +2370,6 @@ let ccThmInternKey (store: ThmFrontier array) (count: int array) (key: int) : in
                 count.[0] <- used + 1
                 used
 
-type CcThmNode : struct =
-    { Node: int
-      Subs: int
-      Depth: int }
-
-type CcThmWalk =
-    { mutable Jobs: CcThmNode array
-      mutable Top: int }
-
-let ccThmStart (nid: int) (subs: int) (depth: int) : CcThmWalk =
-    let first : CcThmNode = { Node = nid; Subs = subs; Depth = depth }
-    { Jobs = Array.create 1 first; Top = 1 }
-
-let ccThmPush (work: CcThmWalk) (nid: int) (subs: int) (depth: int) : bool =
-    let job : CcThmNode = { Node = nid; Subs = subs; Depth = depth }
-    let top = work.Top
-    if top = work.Jobs.Length && top > 0 then
-        let grown = Array.create (top * 2) job
-        Array.blit work.Jobs 0 grown 0 top
-        work.Jobs <- grown
-    if top < 0 || top >= work.Jobs.Length then false
-    else
-        work.Jobs.[top] <- job
-        work.Top <- top + 1
-        true
-
-/// Push children in reverse order. The hash and canonical slots are
-/// assigned in source order, including repeated occurrences of a node.
-/// @spec-rule: rule.saturation.identity@0239, rule.saturation.unbounded@0239
-let ccThmHashOne (work: CcThmWalk) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (keys: ThmFrontier array) (kCnt: int array) (hAcc: int array) (depth: int) : bool =
-    require (subCnt >= 0 && depth >= 0 && keys.Length >= 1 && kCnt.Length >= 2 && hAcc.Length >= 2)
-    let _sFn = sym.Core.Fn
-    let _sDuCase = sym.Core.DuCase
-    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || depth >= 9223372036854775807 then false
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = int NodeKind.Var && ast.F4.[o].Idx = int VarKind.NullaryDu then
-            // A constructor is a typed constant, never an alpha-renamable
-            // binder. The candidate still requires replay in this context.
-            let tag = ast.F5.[o]
-            let ty = ast.Ty.[o].Idx
-            if tag < 0 || tag >= _sDuCase.NameOff.Length || ty = int PrimType.Unknown then false
-            else
-                hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + ty * 37 + tag)) * 1099511628211
-                hAcc.[1] <- (hAcc.[1] ^^^ (tag * 97 + ty * 17 + int VarKind.NullaryDu)) * 1099511628211
-                true
-        elif k = (int NodeKind.Var) && subCnt > 0 then
-            let nt = ast.F1.[o].Idx
-            if nt >= 0 then
-                let vh = pkTokenKey src tok nt
-                let mutable si = 0
-                let mutable hit = -1
-                while si < subCnt && hit < 0 do
-                    if subParamH.[si] = vh then hit <- subArgNode.[si]
-                    si <- si + 1
-                if hit >= 0 then
-                    ccThmPush work hit 0 (depth + 1)
-                else
-                    let slot = ccThmInternKey keys kCnt vh
-                    if slot < 0 then false
-                    else
-                        hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + slot + 1)) * 1099511628211
-                        hAcc.[1] <- (hAcc.[1] ^^^ ((slot + 1) * 131 + k)) * 1099511628211
-                        true
-            else false
-        elif k = (int NodeKind.Int) then
-            let v = parseIntVal src tok ast.F1.[o].Idx
-            hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + v)) * 1099511628211
-            hAcc.[1] <- (hAcc.[1] ^^^ (v * 17 + 7)) * 1099511628211
-            true
-        elif k = (int NodeKind.Bool) then
-            let bv = if ast.F1.[o].Idx <> 0 then 1 else 0
-            hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + bv)) * 1099511628211
-            hAcc.[1] <- (hAcc.[1] ^^^ (bv * 29 + 11)) * 1099511628211
-            true
-        elif k = (int NodeKind.Var) || k = (int NodeKind.Field) || k = (int NodeKind.ArrLength) || k = (int NodeKind.Index) then
-            let kh = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
-            if kh = 0 then false
-            else
-                let slot = ccThmInternKey keys kCnt kh
-                if slot < 0 then false
-                else
-                    hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + slot + 1)) * 1099511628211
-                    hAcc.[1] <- (hAcc.[1] ^^^ ((slot + 1) * 131 + k)) * 1099511628211
-                    true
-        elif k = (int NodeKind.Unary) then
-            let op = ast.F1.[o].Idx
-            hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + op)) * 1099511628211
-            hAcc.[1] <- (hAcc.[1] ^^^ (op * 53 + 19)) * 1099511628211
-            ccThmPush work ast.F2.[o].Idx subCnt (depth + 1)
-        elif k = (int NodeKind.Binop) then
-            let op = ast.F1.[o].Idx
-            hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + op)) * 1099511628211
-            hAcc.[1] <- (hAcc.[1] ^^^ (op * 59 + 23)) * 1099511628211
-            ccThmPush work ast.F3.[o].Idx subCnt (depth + 1) &&
-            ccThmPush work ast.F2.[o].Idx subCnt (depth + 1)
-        elif k = (int NodeKind.Call) then
-            let ck = ast.F4.[o].Idx
-            let aStart = ast.F2.[o].Idx
-            let aCnt = ast.F3.[o].Idx
-            if (ck = (int CallKind.User) || ck = (int CallKind.CtorDu) || ck = (int CallKind.CtorSome) || ck = (int CallKind.CtorOk) || ck = (int CallKind.CtorErr)) && aCnt >= 0 then
-                // Sound canonical identity: skip cache on monomorphized/witness specializations (`FN_AUX_MONO_TAG` or `sym.[fo + 7] < 0`),
-                // and mix owner module + return/param types into callee identity so distinct modules/overloads never collide!
-                let rawTag = ast.F5.[o]
-                let mutable canHashCall = true
-                let canonTag =
-                    if ck = (int CallKind.User) && rawTag >= 0 then
-                        let fo = rawTag
-                        let isMonoC = fo < _sFn.Aux.Length && _sFn.Aux.[fo] >= 0 && (_sFn.Aux.[fo] &&& (int FnAuxFlag.MonoTag)) <> 0
-                        if fo < _sFn.NameOff.Length && _sFn.NameLen.[fo] > 0 && not isMonoC && (_sFn.Flags.[fo] &&& (int FnFlag.CsLaw)) = 0 then
-                            let cdnT = _sFn.DeclNode.[fo]
-                            if cdnT >= 0 && cdnT < ast.Kind.Length && (int ast.Kind.[cdnT]) = (int NodeKind.DeclFn) then
-                                kCnt.[1] <- 1
-                            let mutable hC = ccHashSlice src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-                            let ownerTagC = (_sFn.Flags.[fo] >>> 16) &&& 4095
-                            hC <- (hC ^^^ (ownerTagC * 131 + _sFn.RetTy.[fo] * 17 + _sFn.ParamCnt.[fo])) * 1099511628211
-                            let pStartC = _sFn.ParamStart.[fo]
-                            let pCntC = _sFn.ParamCnt.[fo]
-                            let mutable piC = 0
-                            while piC < pCntC do
-                                invariant (0 <= piC)
-                                decreases (pCntC - piC)
-                                let pnC = ex.[pStartC + piC]
-                                if pnC >= 0 then
-                                    hC <- (hC ^^^ (ast.Ty.[pnC].Idx + piC * 37 + 1)) * 1099511628211
-                                piC <- piC + 1
-                            if hC = 0 then 1 else hC
-                        else
-                            canHashCall <- false
-                            0
-                    elif ck = (int CallKind.CtorDu) && rawTag >= 0 then
-                        let co = rawTag
-                        if co < _sDuCase.NameOff.Length && _sDuCase.NameLen.[co] > 0 then
-                            ccHashSlice src _sDuCase.NameOff.[co] _sDuCase.NameLen.[co]
-                        else 0
-                    else rawTag + 1
-                if not canHashCall || ((ck = (int CallKind.User) || ck = (int CallKind.CtorDu)) && canonTag = 0) then false
-                else
-                    hAcc.[0] <- (hAcc.[0] ^^^ (k * 31 + ck * 13 + canonTag)) * 1099511628211
-                    hAcc.[1] <- (hAcc.[1] ^^^ (canonTag * 97 + ck * 19 + aCnt)) * 1099511628211
-                    let mutable ok = aCnt = 0 || (aStart >= 0 && aCnt <= ex.Length - aStart)
-                    let mutable ai = aCnt
-                    while ai > 0 && ok do
-                        decreases ai
-                        ai <- ai - 1
-                        ok <- ccThmPush work ex.[aStart + ai] subCnt (depth + 1)
-                    ok
-            else false
-        else false
-
-/// Alpha-normalized fingerprints select replay candidates only.
-/// Canonical slots are assigned on first use of each resolved key.
-/// Sets `kCnt.[1] <- 1` when the expression invokes a runtime `DeclFn` (for targeted theorem invalidation).
-let ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (keys: ThmFrontier array) (kCnt: int array) (hAcc: int array) (depth: int) : bool =
-    require (subCnt >= 0 && depth >= 0 && keys.Length >= 1 && kCnt.Length >= 2 && hAcc.Length >= 2)
-    let work = ccThmStart nid subCnt depth
-    let mutable ok = subCnt <= subParamH.Length && subCnt <= subArgNode.Length
-    while work.Top > 0 && work.Top <= work.Jobs.Length && ok do
-        let pos = work.Top - 1
-        let job = work.Jobs.[pos]
-        work.Top <- pos
-        ok <- job.Subs >= 0 && job.Depth >= 0 &&
-              ccThmHashOne work job.Node src tok ast ex sym subParamH subArgNode job.Subs keys kCnt hAcc job.Depth
-    ok && work.Top = 0
-
-type CcThmQuery =
-    | Equality
-    | Quantified
-
-/// The quantified-fact guard rejects indices and all unrecognized forms,
-/// including calls. This includes every unary user-call trigger.
-/// A failed traversal cannot nominate a theorem for reuse.
-/// @spec-rule: rule.saturation.dependencies@0239
-let ccThmSensitive (query: CcThmQuery) (nid: int) (ast: AstSoA) : bool =
-    let work = ccThmStart nid 0 0
-    let mutable hit = false
-    while work.Top > 0 && work.Top <= work.Jobs.Length && not hit do
-        let pos = work.Top - 1
-        let job = work.Jobs.[pos]
-        work.Top <- pos
-        let o = job.Node
-        let next = job.Depth + 1
-        if o < 0 || o >= ast.Kind.Length || job.Depth > ast.Kind.Length then hit <- true
-        else
-            let k = ast.Kind.[o]
-            if k = NodeKind.Unary then
-                hit <- not (ccThmPush work ast.F2.[o].Idx 0 next)
-            elif k = NodeKind.Binop then
-                let op = ast.F1.[o].Idx
-                hit <- (query = CcThmQuery.Equality && (op = int TokenKind.Eq || op = int TokenKind.Neq)) ||
-                       not (ccThmPush work ast.F3.[o].Idx 0 next && ccThmPush work ast.F2.[o].Idx 0 next)
-            elif k = NodeKind.Index then
-                hit <- query = CcThmQuery.Quantified
-            elif k = NodeKind.Field || k = NodeKind.ArrLength then
-                if query <> CcThmQuery.Equality then hit <- not (ccThmPush work ast.F1.[o].Idx 0 next)
-            elif k <> NodeKind.Int && k <> NodeKind.Bool && k <> NodeKind.Var then
-                hit <- true
-    hit || work.Top <> 0
-
 /// Check whether `fEnv` contains an interval contradiction (`lo > hi`, or `lo = hi = 0` with `neq0 = 1`).
 let feHasIntervalContradiction (fEnv: FEnvStore) (fMeta: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -2850,8 +2653,8 @@ let ccThmOrderPath (work: ThmFrontier) (relEnv: RelEnvStore) (count: int) (op: i
 /// + `Proved`-only core fingerprints `outKey.[4] = relCoreFp`, `outKey.[5] = ivCoreFp`, `outKey.[6] = hasRelOnly`, `outKey.[7] = hasIvOnly`.
 /// Returns `false` if predicate should bypass cache.
 /// Opt 7a + 7b-core: Connected-component slicing over `relEnv` + bridge-vertex interval hashing + upfront disconnected `ex falso` guard!
-let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outKey: int array) : bool =
-    require (subCnt >= 0 && ccPool.Raw.Length >= CC_POOL_LEN && outKey.Length >= 8)
+let ccThmComputeKey (predicate: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (outKey: int array) : bool =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && outKey.Length >= 8)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fMeta.Length >= FMETA_LEN)
@@ -2860,24 +2663,22 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
     let fDef = fEnv.Def
     let fBm = fEnv.BmEq
     let fv = fEnv.Var
-    // Skip caching on ANY contradictory state (prevents disconnected `ex falso` cache poisoning!) or unsupported theory mix.
-    if relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 then false
-    elif fMeta.[fmSlot FMetaSlot.QFactCnt] <> 0 && (ccThmSensitive CcThmQuery.Quantified nid ast) then false
-    elif relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] <> 0 && ccThmSensitive CcThmQuery.Equality nid ast then false
+    let work = relEnv.Summaries.PredicateWork
+    if predicate = 0 || not work.InUse || work.Tracking then false
+    elif relEnv.Raw.[egHdrIdx EgHeaderSlot.Contradiction] <> 0 then false
+    elif fMeta.[fmSlot FMetaSlot.QFactCnt] <> 0 && (work.Indexed || work.Calls) then false
+    elif relEnv.Raw.[egHdrIdx EgHeaderSlot.Cnt] <> 0 && (work.Equality || work.Calls) then false
     elif feHasIntervalContradiction fEnv fMeta || feHasNeqContradiction fEnv relEnv fMeta || feHasOctagonNegCycle relEnv fMeta then false
     elif fMeta.[fmSlot FMetaSlot.LinCnt] >= 1 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta then false
     else
         let keys = ccPool.Frontier
         let kCnt : int array = Array.zeroCreate 2
-        let hAcc : int array = Array.zeroCreate 2
-        kCnt.[0] <- 0
-        kCnt.[1] <- 0
-        hAcc.[0] <- 1469598103934665603
-        hAcc.[1] <- 2166136261
-        let hashOk = keys.Length >= 1 && ccThmHashExpr nid src tok ast ex sym subParamH subArgNode subCnt keys kCnt hAcc 0
-        if not hashOk then false
+        let digest = sdPredicateKey relEnv.Summaries ast predicate
+        let nKeys = work.Reads.Count
+        if not digest.Valid || nKeys < 0 || nKeys > work.Reads.Keys.Length || not (ccThmReserve keys 0 nKeys) then false
         else
-            let nKeys = kCnt.[0]
+            kCnt.[0] <- nKeys
+            if nKeys > 0 then Array.blit work.Reads.Keys 0 keys.[0].Keys 0 nKeys
             let compOk = ccThmCollectRelComponent keys kCnt fEnv relEnv fMeta
             let comp = keys.[0].Keys
             let cCnt = kCnt.[0]
@@ -2909,7 +2710,7 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     while oik < orLimK && not hasKeyDef do
                         invariant (0 <= oik && oik <= orLimK)
                         decreases (orLimK - oik)
-                        if cCnt = 0 || ccExprMentionsAny orColK.[oik] src tok ast ex comp cCnt 0 then
+                        if cCnt = 0 || orColK.[oik] >= ast.Kind.Length || ccExprMentionsAny orColK.[oik] src tok ast ex comp cCnt 0 then
                             hasKeyDef <- true
                         oik <- oik + 1
                 if not hasKeyDef && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
@@ -3035,15 +2836,18 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         pfp <- (pfp ^^^ neqXor) * 1099511628211
                     let relCoreRaw = if relXor <> 0 then ((relXor ^^^ (cCnt * 17 + nKeys)) * 1099511628211 ^^^ 79194321) else 0
                     let route =
-                        if nKeys = 2 && rCnt > 0 && nid >= 0 && ast.Kind.[nid] = NodeKind.Binop then
-                            ccThmOrderPath keys.[0] relEnv cCnt ast.F1.[nid].Idx
+                        let order = sdOrder ast predicate
+                        if nKeys = 2 && rCnt > 0 && order.Valid && order.Positive <> 0 && order.Negative <> 0 then
+                            if comp.[0] = order.Positive && comp.[1] = order.Negative then ccThmOrderPath keys.[0] relEnv cCnt (int TokenKind.Le)
+                            elif comp.[0] = order.Negative && comp.[1] = order.Positive then ccThmOrderPath keys.[0] relEnv cCnt (int TokenKind.Ge)
+                            else 0
                         else 0
                     let relCore = if route <> 0 then route elif relXor = 0 then 0 elif relCoreRaw = 0 then 2 else relCoreRaw
                     let ivCore = if not anyIvBound then 0 elif ivCoreFp = 0 then 3 else ivCoreFp
-                    outKey.[0] <- if hAcc.[0] = 0 then 1 else hAcc.[0]
+                    outKey.[0] <- if digest.Formula = 0 then 1 else digest.Formula
                     outKey.[1] <- if relationalOnly then 0 elif pfp = 0 then 1 else pfp
-                    outKey.[2] <- if hAcc.[1] = 0 then 1 else hAcc.[1]
-                    outKey.[3] <- kCnt.[1]
+                    outKey.[2] <- if digest.Body = 0 then 1 else digest.Body
+                    outKey.[3] <- if work.Calls then 1 else 0
                     outKey.[4] <- relCore
                     outKey.[5] <- if relationalOnly then 0 else ivCore
                     outKey.[6] <- if relXor <> 0 && linXor = 0 && neqXor = 0 && not anyCompScalar then 1 else 0
@@ -3065,29 +2869,12 @@ let ccThmLookupProvedCore (ccPool: CcPoolStore) (thmId: int) (corePremFp: int) (
         let v = ccThmLookup ccPool thmId corePremFp bodyFp outFlags
         if v = (int ProofOutcome.Proved) then v else -1
 
-/// Certify whether a comparison goal `nid` (`lN op rN`) is entailed by `relEnv.Edge` ALONE (zero scalar bounds used!).
-let ccGoalEntailedByRelCoreOnly (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
-    require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    if nid < 0 || (int ast.Kind.[nid]) <> (int NodeKind.Binop) then false
-    else
-        let op = ast.F1.[nid].Idx
-        if op <> (int TokenKind.Le) && op <> (int TokenKind.Lt) && op <> (int TokenKind.Ge) && op <> (int TokenKind.Gt) then false
-        else
-            let lN = ast.F2.[nid].Idx
-            let rN = ast.F3.[nid].Idx
-            let lB : int array = Array.zeroCreate 8
-            let rB : int array = Array.zeroCreate 8
-            ccEvalArith lN src tok ast fEnv fMeta subParamH subArgNode subCnt lB 0
-            ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rB 0
-            let lh = lB.[abSlot ArithBoundSlot.BaseH]
-            let rh = rB.[abSlot ArithBoundSlot.BaseH]
-            let lo = lB.[abSlot ArithBoundSlot.BaseOff]
-            let ro = rB.[abSlot ArithBoundSlot.BaseOff]
-            if lh = 0 || rh = 0 || lh = rh || not (pkMagnitudeWithin lo PK_SAFE_SUM) || not (pkMagnitudeWithin ro PK_SAFE_SUM) then false
-            elif op = (int TokenKind.Le) then feCheckRelLe relEnv fMeta lh rh (ro - lo)
-            elif op = (int TokenKind.Lt) then feCheckRelLe relEnv fMeta lh rh (ro - lo - 1)
-            elif op = (int TokenKind.Ge) then feCheckRelLe relEnv fMeta rh lh (lo - ro)
-            else feCheckRelLe relEnv fMeta rh lh (lo - ro - 1)
+/// @spec-rule: rule.saturation.evidence@0239, rule.arithmetic.integer-exact@0044
+let ccGoalEntailedByRelCoreOnly (predicate: int) (ast: AstSoA) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+    require (relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let order = sdOrder ast predicate
+    order.Valid && order.Positive <> 0 && order.Negative <> 0 && order.Positive <> order.Negative &&
+    pkMagnitudeWithin order.Offset PK_SAFE_SUM && feCheckRelLe relEnv fMeta order.Positive order.Negative (-order.Offset)
 
 /// Check if the current `(fEnv, relEnv, linEnv, neqEnv, e-graph)` state is provably contradictory.
 let ccStateIsContradictory (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
@@ -3105,15 +2892,12 @@ let ccTryProveByContra (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let rEdge = relEnv.Edge
     if nid < 0 then false
     else
-        // Fast skip: integer order comparisons (`<, <=, >, >=`) with empty `linEnv`/`neqEnv`/`e-graph` were already completely
-        // decided for interval + difference-graph contradictions by `ccEvalPredCore`.
-        let k0 = (int ast.Kind.[nid])
-        let op0 = if k0 = (int NodeKind.Binop) then ast.F1.[nid].Idx else 0
+        let plan = sdNumericPlan ast nid
         let skipRedundantOrder =
-            k0 = (int NodeKind.Binop) && (op0 = (int TokenKind.Lt) || op0 = (int TokenKind.Le) || op0 = (int TokenKind.Gt) || op0 = (int TokenKind.Ge)) &&
-            fMeta.[fmSlot FMetaSlot.LinCnt] = 0 && relEnv.Raw.[(relSlot RelRegion.NeqCnt)] = 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] = 0 &&
-            not (ccIsFloatExpr ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt 0) &&
-            not (ccIsFloatExpr ast.F3.[nid].Idx src tok ast subParamH subArgNode subCnt 0)
+            plan.Signs <> 0 && plan.Signs <> 2 && plan.Signs <> 5 &&
+            fMeta.[fmSlot FMetaSlot.LinCnt] = 0 && relEnv.Raw.[relSlot RelRegion.NeqCnt] = 0 && relEnv.Raw.[egHdrIdx EgHeaderSlot.Cnt] = 0 &&
+            not (ccIsFloatExpr plan.First src tok ast subParamH subArgNode subCnt 0) &&
+            not (ccIsFloatExpr plan.Second src tok ast subParamH subArgNode subCnt 0)
         if skipRedundantOrder then false
         else
             let prevRelCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
@@ -3153,149 +2937,3 @@ let ccTryProveByContra (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         contra <- true
                 ccPoolPop ccPool sp fEnv relEnv fMeta
                 contra
-
-/// Canonicalize an atomic boolean sub-predicate `(canonHash, flipped)` so symmetric & negated comparisons
-/// (`a <= b` == `b >= a` == `not (a > b)` == `not (b < a)`, `a = b` == `b = a` == `not (a <> b)`) collapse to the exact same SAT atom (Sin #9).
-let ccCanonBoolAtomKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outPair: int array) : bool =
-    require (subCnt >= 0 && outPair.Length >= 2)
-    if nid < 0 then false
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Binop) then
-            let op = ast.F1.[o].Idx
-            let lN = ast.F2.[o].Idx
-            let rN = ast.F3.[o].Idx
-            if op = (int TokenKind.Le) || op = (int TokenKind.Ge) || op = (int TokenKind.Lt) || op = (int TokenKind.Gt) then
-                let lh = pkBvLeafHash lN src tok ast ex subParamH subArgNode subCnt 0
-                let rh = pkBvLeafHash rN src tok ast ex subParamH subArgNode subCnt 0
-                if lh = 0 || rh = 0 then false
-                else
-                    // Canonicalize all 4 orderings to `a <= b` (flip = 0) or `not (a <= b)` (flip = 1)
-                    let aH = if op = (int TokenKind.Le) || op = (int TokenKind.Gt) then lh else rh
-                    let bH = if op = (int TokenKind.Le) || op = (int TokenKind.Gt) then rh else lh
-                    let fl = if op = (int TokenKind.Gt) || op = (int TokenKind.Lt) then 1 else 0
-                    let h = (((2166136261 ^^^ 901) * 16777619 ^^^ aH) * 16777619 ^^^ bH) * 16777619
-                    outPair.[0] <- if h = 0 then 1 else h
-                    outPair.[1] <- fl
-                    true
-            elif op = (int TokenKind.Eq) || op = (int TokenKind.Neq) then
-                let lh = pkBvLeafHash lN src tok ast ex subParamH subArgNode subCnt 0
-                let rh = pkBvLeafHash rN src tok ast ex subParamH subArgNode subCnt 0
-                if lh = 0 || rh = 0 then false
-                else
-                    let aH = if lh <= rh then lh else rh
-                    let bH = if lh <= rh then rh else lh
-                    let fl = if op = (int TokenKind.Neq) then 1 else 0
-                    let h = (((2166136261 ^^^ 902) * 16777619 ^^^ aH) * 16777619 ^^^ bH) * 16777619
-                    outPair.[0] <- if h = 0 then 1 else h
-                    outPair.[1] <- fl
-                    true
-            else false
-        else
-            let h = pkBvLeafHash nid src tok ast ex subParamH subArgNode subCnt 0
-            if h = 0 then false
-            else
-                outPair.[0] <- h
-                outPair.[1] <- 0
-                true
-
-let ccIsBoolConnective (nid: int) (ast: AstSoA) : bool =
-    if nid < 0 then false
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Bool) then true
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then true
-        elif k = (int NodeKind.If) && ast.F3.[o].Idx >= 0 then true
-        elif k = (int NodeKind.Binop) then
-            let op = ast.F1.[o].Idx
-            if op = (int TokenKind.And) || op = (int TokenKind.Or) then true
-            elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && ast.F2.[o].Idx >= 0 && ast.F3.[o].Idx >= 0 &&
-                 ast.Ty.[ast.F2.[o].Idx].Idx = (int PrimType.Bool) && ast.Ty.[ast.F3.[o].Idx].Idx = (int PrimType.Bool) then true
-            else false
-        else false
-
-/// Collect distinct canonical boolean atoms from a propositional formula into `atomH/atomN/atomFlip` (up to `atomH.Length`).
-let rec ccSatCollectAtoms (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (atomH: int array) (atomN: int array) (atomFlip: int array) (atomCnt: int array) (depth: int) : bool =
-    require (subCnt >= 0 && depth >= 0 && atomH.Length >= 1 && atomN.Length >= atomH.Length && atomFlip.Length >= atomH.Length && atomCnt.Length >= 1)
-    if nid < 0 || depth > ast.Kind.Length || depth >= 9223372036854775807 then false
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Bool) then true
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
-            ccSatCollectAtoms ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomN atomFlip atomCnt (depth + 1)
-        elif k = (int NodeKind.If) && ast.F3.[o].Idx >= 0 then
-            ccSatCollectAtoms ast.F1.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomN atomFlip atomCnt (depth + 1) &&
-            ccSatCollectAtoms ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomN atomFlip atomCnt (depth + 1) &&
-            ccSatCollectAtoms ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomN atomFlip atomCnt (depth + 1)
-        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.And) || ast.F1.[o].Idx = (int TokenKind.Or) ||
-             ((ast.F1.[o].Idx = (int TokenKind.Eq) || ast.F1.[o].Idx = (int TokenKind.Neq)) && ast.F2.[o].Idx >= 0 && ast.F3.[o].Idx >= 0 &&
-              ast.Ty.[ast.F2.[o].Idx].Idx = (int PrimType.Bool) && ast.Ty.[ast.F3.[o].Idx].Idx = (int PrimType.Bool))) then
-            ccSatCollectAtoms ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomN atomFlip atomCnt (depth + 1) &&
-            ccSatCollectAtoms ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomN atomFlip atomCnt (depth + 1)
-        else
-            let pair : int array = Array.zeroCreate 2
-            if not (ccCanonBoolAtomKey nid src tok ast ex subParamH subArgNode subCnt pair) then false
-            else
-                let ch = pair.[0]
-                let ac = atomCnt.[0]
-                let mutable found = -1
-                let mutable i = 0
-                while i < ac && i < atomH.Length && found < 0 do
-                    if atomH.[i] = ch then found <- i
-                    i <- i + 1
-                if found >= 0 then true
-                elif ac >= 0 && ac < atomH.Length then
-                    atomH.[ac] <- ch
-                    atomN.[ac] <- nid
-                    atomFlip.[ac] <- pair.[1]
-                    atomCnt.[0] <- ac + 1
-                    true
-                else false
-
-/// Bit-parallel 64-bit truth-table evaluator for formulas with <= 6 canonical atoms (~50 ns).
-let rec ccSatEval64 (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (atomH: int array) (atomCnt: int) (depth: int) : int =
-    require (subCnt >= 0 && depth >= 0 && atomH.Length >= 64 && 0 <= atomCnt && atomCnt <= 6)
-    if nid < 0 || depth > ast.Kind.Length || depth >= 9223372036854775807 then 0
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Bool) then
-            if ast.F1.[o].Idx <> 0 then -1 else 0
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
-            ~~~(ccSatEval64 ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1))
-        elif k = (int NodeKind.If) && ast.F3.[o].Idx >= 0 then
-            let cv = ccSatEval64 ast.F1.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1)
-            let tv = ccSatEval64 ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1)
-            let ev = ccSatEval64 ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1)
-            (cv &&& tv) ||| ((~~~cv) &&& ev)
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.And) then
-            (ccSatEval64 ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1)) &&&
-            (ccSatEval64 ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1))
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Or) then
-            (ccSatEval64 ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1)) |||
-            (ccSatEval64 ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1))
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Eq) && ast.F2.[o].Idx >= 0 && ast.F3.[o].Idx >= 0 &&
-             ast.Ty.[ast.F2.[o].Idx].Idx = (int PrimType.Bool) && ast.Ty.[ast.F3.[o].Idx].Idx = (int PrimType.Bool) then
-            let lv = ccSatEval64 ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1)
-            let rv = ccSatEval64 ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1)
-            ~~~(lv ^^^ rv)
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Neq) && ast.F2.[o].Idx >= 0 && ast.F3.[o].Idx >= 0 &&
-             ast.Ty.[ast.F2.[o].Idx].Idx = (int PrimType.Bool) && ast.Ty.[ast.F3.[o].Idx].Idx = (int PrimType.Bool) then
-            let lv = ccSatEval64 ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1)
-            let rv = ccSatEval64 ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt (depth + 1)
-            lv ^^^ rv
-        else
-            let pair : int array = Array.zeroCreate 2
-            if not (ccCanonBoolAtomKey nid src tok ast ex subParamH subArgNode subCnt pair) then 0
-            else
-                let ch = pair.[0]
-                let mutable idx = 0
-                let mutable i = 0
-                while i < atomCnt do
-                    if atomH.[i] = ch then idx <- i
-                    i <- i + 1
-                let m = if idx >= 0 && idx < 6 then pkTtMask idx else 0
-                if pair.[1] <> 0 then ~~~m else m

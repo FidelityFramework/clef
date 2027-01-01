@@ -708,36 +708,341 @@ let sdProvedExit (ast: AstSoA) (dn: int) (en: int) (call: int) : bool =
         edge <- cts.Support.[edge - 1]
     found && phgReturnUnrefuted ast checkView.Header cts (dn + 1) en call
 
-// Only equalities defining the return variable authorize substitution.
-// A one-way implication is never expanded as a definition.
-let sdFindDefinition (intrinsic: bool) (ast: AstSoA) (ex: int array) (tok: TokenSoA) (dn: int) (body: int) (call: int) : int =
-    let mutable value = -1
-    if body >= 0 && body < ast.Kind.Length && ast.Kind.[body] = NodeKind.Block then
-        let start = ast.F1.[body].Idx
-        let count = ast.F2.[body].Idx
+let literal SD_FORALL = -201
+let literal SD_EXISTS = -202
+let literal SD_RANGE = -203
+let literal SD_COLLECTION = -204
+let literal SD_BOUND_VAR = -205
+let literal SD_APPLICATION = -206
+let literal SD_TRIGGER = -207
+
+/// Deferred clauses keep the source occurrence and its lexical arguments
+/// together. Only the worker-local fact store sees the interned handle.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.revision@0239
+type SdClause : struct =
+    { Result: int; Site: int; Params: int array; Args: int array; Count: int }
+
+let literal SD_ARGUMENT = -209
+let literal SD_RESULT = -210
+
+let sdDeferResult (ast: AstSoA) (env: FEnvStore) (result: int) (call: int) : unit =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    if result >= 0 && result < ast.Kind.Length && call >= 0 && call < ast.Kind.Length &&
+       ast.Ty.[result].Idx = int PrimType.Bool && ast.Ty.[call].Idx = int PrimType.Bool then
+        let handle = 0 - phgInternValue ast.Values SD_RESULT (int PrimType.Bool) result call
+        if handle >= 0 && handle >= ast.Kind.Length then feAddClause env handle 0
+
+/// Links between assumed Boolean facts are logical implications. Their
+/// execution safety is checked at the originating site and again at each
+/// runtime use. Decoding the link itself grants no arithmetic permission.
+type SdLogical : struct =
+    { Op: int; First: int; Second: int }
+
+let sdLogical (ast: AstSoA) (site: int) : SdLogical =
+    if site < 0 || site >= ast.Kind.Length then { Op = -1; First = -1; Second = -1 }
+    else
+        let source = sdOperands ast site
+        let op = source.Operation
+        let binary = source.Kind = NodeKind.Binop &&
+                     (op = int TokenKind.And || op = int TokenKind.Or || phgSigns op <> 0)
+        let unary = source.Kind = NodeKind.Unary && op = int TokenKind.Not
+        { Op = (if binary || unary then op else -1); First = source.First; Second = source.Second }
+
+let sdClausePlan (ast: AstSoA) (cl: SdClause) : SdLogical =
+    if cl.Result < 0 then sdLogical ast cl.Site
+    else { Op = int TokenKind.Eq; First = cl.Result; Second = cl.Site }
+
+let sdDeferClause (ast: AstSoA) (env: FEnvStore) (site: int) (params: int array) (args: int array) (count: int) : unit =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    if site >= 0 && site < ast.Kind.Length && count > 0 && count <= params.Length && count <= args.Length then
+        let mutable i = count
+        let mutable link = 0
+        let mutable valid = true
+        while i > 0 && valid do
+            decreases i
+            i <- i - 1
+            let a = args.[i]
+            if a < 0 || a >= ast.Kind.Length then valid <- false
+            else
+                link <- phgInternValue ast.Values SD_ARGUMENT params.[i] a link
+                valid <- link < 0
+        if valid then
+            let id = phgInternValue ast.Values SD_APPLICATION count site link
+            let handle = 0 - id
+            if handle >= 0 && handle >= ast.Kind.Length then feAddClause env handle 0
+
+let sdOpenClause (ast: AstSoA) (handle: int) (empty: int array) : SdClause =
+    ensure fun d -> d.Count >= 0
+    if handle >= 0 && handle < ast.Kind.Length then
+        { Result = -1; Site = handle; Params = empty; Args = empty; Count = 0 }
+    elif handle > 0 && sdPart ast (-handle) 0 = SD_RESULT then
+        { Result = sdPart ast (-handle) 2; Site = sdPart ast (-handle) 3; Params = empty; Args = empty; Count = 0 }
+    elif handle < 0 || sdPart ast (-handle) 0 <> SD_APPLICATION then
+        { Result = -1; Site = -1; Params = empty; Args = empty; Count = 0 }
+    else
+        let count = sdPart ast (-handle) 1
+        let site = sdPart ast (-handle) 2
+        let mutable link = sdPart ast (-handle) 3
+        let size = max 0 count
+        let params : int array = Array.zeroCreate size
+        let args : int array = Array.zeroCreate size
         let mutable i = 0
-        while start >= 0 && count <= ex.Length - start && i < count && value < 0 do
+        while i < size && sdPart ast link 0 = SD_ARGUMENT do
+            decreases (size - i)
+            params.[i] <- sdPart ast link 1
+            args.[i] <- sdPart ast link 2
+            link <- sdPart ast link 3
+            i <- i + 1
+        { Result = -1; Site = if count > 0 && i = count && link = 0 then site else -1
+          Params = params; Args = args; Count = size }
+
+type SdQuantifier : struct =
+    { Tag: int; Domain: int; Binder: int; First: int; Last: int; Step: int; Body: int; Source: int }
+
+/// Retain the signed progression and source binder. The two endpoints are
+/// never exchanged in the identity, even when the interval is descending.
+/// @spec-rule: rule.range.step-required@0183, rule.saturation.identity@0239
+let sdQuantifier (ast: AstSoA) (n: int) : SdQuantifier =
+    let count = ast.Kind.Length
+    let neg = n >= 0 && n < count && ast.Kind.[n] = NodeKind.Unary && ast.F1.[n].Idx = int TokenKind.Not
+    let q = if neg then ast.F2.[n].Idx else n
+    if q < 0 || q >= count || ast.Kind.[q] <> NodeKind.Forall then
+        { Tag = 0; Domain = 0; Binder = -1; First = -1; Last = -1; Step = -1; Body = -1; Source = n }
+    else
+        let first = ast.F2.[q].Idx
+        let last = ast.F3.[q].Idx
+        let body = ast.F4.[q].Idx
+        let stride = ast.F5.[q]
+        let valid = first >= 0 && first < count && last >= -1 && last < count && body >= 0 && body < count &&
+                    stride >= 0 && stride <= count && (last >= 0 || stride = 0) && ast.F1.[q].Idx >= 0
+        { Tag = if not valid then 0 elif neg then SD_EXISTS else SD_FORALL
+          Domain = if last < 0 then SD_COLLECTION else SD_RANGE
+          Binder = ast.F1.[q].Idx; First = first; Last = last; Step = stride - 1; Body = body; Source = n }
+
+/// Quantified ranges evaluate the signed step before the endpoint. The
+/// binder belongs only to the body, never to a domain operand.
+/// @spec-rule: rule.scope.fixed-where-written@0046, rule.saturation.dependencies@0239
+let sdOrderedChildren (ast: AstSoA) (n: int) : int =
+    if ast.Kind.[n] <> NodeKind.Forall then acChildCnt n ast
+    else
+        let q = sdQuantifier ast n
+        if q.Tag = 0 then -1 elif q.Domain = SD_COLLECTION then 2 elif q.Step < 0 then 3 else 4
+
+let sdOrderedChild (ast: AstSoA) (ex: int array) (n: int) (i: int) : int =
+    if ast.Kind.[n] <> NodeKind.Forall then acChildAt n i ast ex
+    else
+        let q = sdQuantifier ast n
+        if i = 0 then q.First
+        elif i = 1 && q.Step >= 0 then q.Step
+        elif q.Last >= 0 && i = (if q.Step < 0 then 1 else 2) then q.Last
+        else q.Body
+
+/// The same binding walk answers substitution, template and wake-up
+/// queries. Unsupported scalar dependencies conservatively wake the clause.
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.dependencies@0239
+let sdFreeBindings (root: int) (key: int) (seen: int) (templates: bool) (scalar: bool)
+                   (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                   (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : bool =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && meta.Length >= FMETA_LEN)
+    let t = rel.Summaries
+    pkClearVisits t.Visits
+    t.Work <- sdGrow t.Work 1
+    t.Work.[0] <- root
+    let mutable top = 1
+    let mutable found = false
+    while top > 0 && not found do
+        top <- top - 1
+        let n = t.Work.[top]
+        if n < 0 || n >= ast.Kind.Length then found <- true
+        else
+            let row = pkVisit t.Visits n
+            if row < 0 then found <- true
+            elif t.Visits.Values.[row] = 0 then
+                t.Visits.Values.[row] <- 1
+                let k = ast.Kind.[n]
+                if templates && (k = NodeKind.Forall || (k = NodeKind.Call && ast.F4.[n].Idx = int CallKind.FnIndirect)) then
+                    found <- true
+                elif scalar && (k = NodeKind.Var || k = NodeKind.ArrLength) then
+                    let h = pkKeyHash n src tok ast meta meta 0 0
+                    let slot = feFind env meta h
+                    let basis = if slot >= 0 then env.Var.EqBase.[slot] else 0
+                    let baseSlot = if basis <> 0 then feFind env meta basis else -1
+                    found <- h = 0 || (if key <> 0 then h = key || basis = key
+                                       else (slot >= 0 && env.Var.Version.[slot] > seen) ||
+                                            (baseSlot >= 0 && env.Var.Version.[baseSlot] > seen))
+                elif scalar && k <> NodeKind.Int && k <> NodeKind.Bool && k <> NodeKind.Unary &&
+                     k <> NodeKind.Binop && k <> NodeKind.If then found <- true
+                elif k = NodeKind.Var then
+                    found <- not templates && ccHashTokSynth src tok ast.F1.[n].Idx = key
+                else
+                    let count = sdOrderedChildren ast n
+                    if count < 0 then found <- true
+                    else
+                        t.Work <- sdGrow t.Work (top + count)
+                        let mutable i = 0
+                        while i < count do
+                            decreases (count - i)
+                            let child = sdOrderedChild ast ex n i
+                            if child >= 0 then
+                                t.Work.[top] <- child
+                                top <- top + 1
+                            i <- i + 1
+    found
+
+let sdFloatEndpoint (ast: AstSoA) (n: int) : bool =
+    if n < 0 || n >= ast.Kind.Length then false
+    else
+        let op = sdOperands ast n
+        op.Kind = NodeKind.Float || (op.Kind = NodeKind.Unary && op.Operation = int TokenKind.Minus &&
+            op.First >= 0 && op.First < ast.Kind.Length && ast.Kind.[op.First] = NodeKind.Float)
+
+let sdComparisonToken (mask: int) : int =
+    if mask = 1 then int TokenKind.Lt
+    elif mask = 2 then int TokenKind.Eq
+    elif mask = 3 then int TokenKind.Le
+    elif mask = 4 then int TokenKind.Gt
+    elif mask = 5 then int TokenKind.Neq
+    elif mask = 6 then int TokenKind.Ge
+    else 0
+
+let sdSignedComparison (op: int) (truth: bool) : int =
+    let signs = phgSigns op
+    if signs = 0 then 0 else sdComparisonToken (if truth then signs else 7 - signs)
+
+type SdReturn : struct =
+    { Use: int; Rhs: int; Binder: int; Negated: bool; Equality: int; Signs: int }
+
+let sdNoReturn () : SdReturn =
+    { Use = -1; Rhs = -1; Binder = 0; Negated = false; Equality = -1; Signs = 0 }
+
+let sdLocalKey (ast: AstSoA) (tok: TokenSoA) (n: int) : int =
+    if n < 0 || n >= ast.Kind.Length || ast.Kind.[n] <> NodeKind.Var || ast.F4.[n].Idx <> int VarKind.Local then 0
+    else
+        let nt = ast.F1.[n].Idx
+        if nt >= 0 && nt < tok.Binder.Length then tok.Binder.[nt] else 0
+
+/// The relation always has the resolved result on the left. A relation
+/// between two result uses cannot supply an independent endpoint.
+/// @spec-rule: rule.ensure.obligation@0038, rule.saturation.identity@0239
+let sdExitRelation (ast: AstSoA) (tok: TokenSoA) (n: int) (key: int) : SdReturn =
+    let plan = sdNumericPlan ast n
+    if key <= 0 || plan.Signs = 0 || plan.First < 0 || plan.Second < 0 ||
+       plan.First >= ast.Kind.Length || plan.Second >= ast.Kind.Length then sdNoReturn ()
+    else
+        let lhs = sdLocalKey ast tok plan.First = key
+        let rhs = sdLocalKey ast tok plan.Second = key
+        if lhs = rhs then sdNoReturn ()
+        else
+            let mask = if lhs then plan.Signs else phgReverseSigns plan.Signs
+            { Use = if lhs then plan.First else plan.Second
+              Rhs = if lhs then plan.Second else plan.First
+              Binder = key; Negated = mask = 5; Equality = n; Signs = mask }
+
+/// An occurrence in a branch simplified away by the evaluator still makes
+/// the definition circular. Compare resolved binders before normalization.
+/// @spec-rule: rule.saturation.dependencies@0239
+let sdBinderOccurrence (ast: AstSoA) (ex: int array) (tok: TokenSoA) (root: int) (key: int) : int =
+    let mutable stack : int array = Array.zeroCreate 8
+    stack.[0] <- root
+    let mutable top = 1
+    let mutable found = if key > 0 then -1 else -2
+    while top > 0 && found = -1 do
+        top <- top - 1
+        let n = stack.[top]
+        if n < 0 || n >= ast.Kind.Length then found <- -2
+        elif sdLocalKey ast tok n = key then found <- n
+        else
+            let count = sdOrderedChildren ast n
+            if count < 0 then found <- -2
+            else
+                stack <- sdGrow stack (top + count)
+                let mutable i = 0
+                while i < count do
+                    decreases (count - i)
+                    let child = sdOrderedChild ast ex n i
+                    if child >= 0 then
+                        stack.[top] <- child
+                        top <- top + 1
+                    i <- i + 1
+    found
+
+/// @spec-rule: rule.saturation.dependencies@0239
+let sdDescribeReturn (ast: AstSoA) (ex: int array) (tok: TokenSoA) (pred: int) (rt: int) : SdReturn =
+    let key = if rt >= 0 && rt < tok.Binder.Length then tok.Binder.[rt] else 0
+    let d = sdExitRelation ast tok pred key
+    if d.Use < 0 || (d.Signs <> 2 && d.Signs <> 5) || ast.Ty.[d.Use].Idx <> ast.Ty.[d.Rhs].Idx ||
+       (d.Negated && ast.Ty.[d.Use].Idx <> int PrimType.Bool) || sdBinderOccurrence ast ex tok d.Rhs key <> -1 then sdNoReturn ()
+    else d
+
+/// Only proved conjunctions can be projected. A single conjunct cannot
+/// certify its enclosing postcondition.
+/// @spec-rule: rule.ensure.premise@0038, rule.saturation.evidence@0239
+let rec sdExitDefinition (ast: AstSoA) (ex: int array) (tok: TokenSoA) (pred: int) (rt: int) (remaining: int) : SdReturn =
+    require (remaining >= 0)
+    decreases remaining
+    if remaining = 0 || pred < 0 || pred >= ast.Kind.Length then sdNoReturn ()
+    else
+        let plan = sdNumericPlan ast pred
+        if plan.SafetyOp <> int TokenKind.And then sdDescribeReturn ast ex tok pred rt
+        else
+            let left = sdExitDefinition ast ex tok plan.First rt (remaining - 1)
+            if left.Use >= 0 then left else sdExitDefinition ast ex tok plan.Second rt (remaining - 1)
+
+let sdExitSummary (intrinsic: bool) (ast: AstSoA) (ex: int array) (tok: TokenSoA) (dn: int) (body: int) (call: int) : SdReturn =
+    let mutable value = sdNoReturn ()
+    if body >= 0 && body < ast.Kind.Length then
+        let block = ast.Kind.[body] = NodeKind.Block
+        let start = if block then ast.F1.[body].Idx else 0
+        let count = if block then ast.F2.[body].Idx else 1
+        let mutable i = 0
+        while start >= 0 && (not block || count <= ex.Length - start) && i < count && value.Use < 0 do
             decreases (count - i)
-            let en = ex.[start + i]
-            if en >= 0 && en < ast.Kind.Length && ast.Kind.[en] = NodeKind.Ensure then
-                let rt = ast.F3.[en].Idx
-                let pred = ast.F2.[en].Idx
-                if rt >= 0 && rt < tok.Binder.Length && tok.Binder.[rt] > 0 && pred >= 0 && pred < ast.Kind.Length &&
-                   ast.Kind.[pred] = NodeKind.Binop && ast.F1.[pred].Idx = int TokenKind.Eq && (intrinsic || sdProvedExit ast dn en call) then
-                    let mutable side = 0
-                    while side < 2 do
-                        decreases (2 - side)
-                        let lhs = if side = 0 then ast.F2.[pred].Idx else ast.F3.[pred].Idx
-                        if lhs >= 0 && lhs < ast.Kind.Length && ast.Kind.[lhs] = NodeKind.Var then
-                            let nt = ast.F1.[lhs].Idx
-                            if nt >= 0 && nt < tok.Binder.Length && tok.Binder.[nt] = tok.Binder.[rt] then
-                                value <- if side = 0 then ast.F3.[pred].Idx else ast.F2.[pred].Idx
-                        side <- side + 1
+            let en = if block then ex.[start + i] else body
+            if en >= 0 && en < ast.Kind.Length && ast.Kind.[en] = NodeKind.Ensure && (intrinsic || sdProvedExit ast dn en call) then
+                value <- sdExitDefinition ast ex tok ast.F2.[en].Idx ast.F3.[en].Idx ast.Kind.Length
             i <- i + 1
     value
 
+/// A finite choice contributes an interval only when every alternative
+/// supplies an independent exact result. Conjunction takes intersection.
+/// @spec-rule: rule.ensure.premise@0038, rule.arithmetic.integer-exact@0044
+type SdExitInterval : struct =
+    { HasLow: bool; Low: int; HasHigh: bool; High: int; Nonzero: bool }
+
+let sdOpenInterval () : SdExitInterval =
+    { HasLow = false; Low = 0; HasHigh = false; High = 0; Nonzero = false }
+
+let sdJoinExits (a: SdExitInterval) (b: SdExitInterval) (choice: bool) : SdExitInterval =
+    let low = if choice then min a.Low b.Low elif not a.HasLow then b.Low elif not b.HasLow then a.Low else max a.Low b.Low
+    let high = if choice then max a.High b.High elif not a.HasHigh then b.High elif not b.HasHigh then a.High else min a.High b.High
+    { HasLow = if choice then a.HasLow && b.HasLow else a.HasLow || b.HasLow
+      Low = low; HasHigh = if choice then a.HasHigh && b.HasHigh else a.HasHigh || b.HasHigh
+      High = high; Nonzero = if choice then a.Nonzero && b.Nonzero else a.Nonzero || b.Nonzero }
+
+let rec sdExitInterval (root: int) (key: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
+                       (point: int array) (remaining: int) : SdExitInterval =
+    require (remaining >= 0 && point.Length >= 1)
+    decreases remaining
+    let p = sdNumericPlan ast root
+    if remaining = 0 then sdOpenInterval ()
+    elif p.SafetyOp = int TokenKind.Or || p.SafetyOp = int TokenKind.And then
+        let a = sdExitInterval p.First key src tok ast point (remaining - 1)
+        let b = sdExitInterval p.Second key src tok ast point (remaining - 1)
+        sdJoinExits a b (p.SafetyOp = int TokenKind.Or)
+    else
+        let d = sdExitRelation ast tok root key
+        if d.Rhs < 0 || not (sdClosedInteger d.Rhs src tok ast false point point 0 point) then sdOpenInterval ()
+        else
+            let v = point.[0]
+            let lo = d.Signs = 2 || d.Signs = 6 || (d.Signs = 4 && v < PK_I64_MAX)
+            let hi = d.Signs = 2 || d.Signs = 3 || (d.Signs = 1 && v > -9223372036854775807)
+            { HasLow = lo; Low = if lo && d.Signs = 4 then v + 1 else v
+              HasHigh = hi; High = if hi && d.Signs = 1 then v - 1 else v
+              Nonzero = (d.Signs = 5 && v = 0) || (d.Signs = 2 && v <> 0) }
+
 let sdEnsureValue (ast: AstSoA) (ex: int array) (tok: TokenSoA) (dn: int) (body: int) (call: int) : int =
-    sdFindDefinition false ast ex tok dn body call
+    let d = sdExitSummary false ast ex tok dn body call
+    if d.Negated then -1 else d.Rhs
 
 let sdLoadTerms (t: SdFnSummaryTable) (ast: AstSoA) (head: int) (scale: int) (used: int) : int =
     let mutable node = head
@@ -913,6 +1218,9 @@ let sdArgAt (t: SdFnSummaryTable) (i: int) : int =
 
 let sdReadAtom (t: SdFnSummaryTable) (ast: AstSoA) (env: FEnvStore) (meta: int array) (at: int) (key: int) (length: bool) : unit =
     require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    if t.PredicateWork.Tracking then
+        let _ = pkVisit t.PredicateWork.Reads key
+        ()
     let i = feFind env meta key
     let mutable lo = if i >= 0 && feHasLo env.Var i <> 0 then env.Var.Lo.[i] elif length then 0 else -PK_I64_MAX - 1
     let mutable hi = if i >= 0 && feHasHi env.Var i <> 0 then env.Var.Hi.[i] else PK_I64_MAX
@@ -1375,8 +1683,24 @@ let sdRefinePath (t: SdFnSummaryTable) (ast: AstSoA) (at: int) (path: int) : uni
             frame <- t.Work.[frame + 9]
         if frame >= 0 then t.Safety <- SdSafety.Unsafe
 
+/// A pending read can supply a transient trigger bound when both interval
+/// endpoints have been independently established in the current frame.
+/// This query never changes the obligation or exports a certificate.
+/// @spec-rule: rule.index.required@0062, rule.saturation.evidence@0239
+let sdCurrentIndexBound (t: SdFnSummaryTable) (ast: AstSoA) (env: FEnvStore) (meta: int array)
+                        (receiver: int) (at: int) : bool =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    let pos = at + SD_ARG
+    if receiver = 0 || pos < 0 || pos > t.Args.Length - SD_ARG || meta.Length < FMETA_LEN then false
+    else
+        let lo = t.Args.[pos + 1]
+        let hi = t.Args.[pos + 2]
+        let length = pkProjection ast.Values receiver ".Length"
+        let fi = feFind env meta length
+        lo >= 0 && hi >= lo && fi >= 0 && fi < env.Var.Lo.Length && feHasLo env.Var fi <> 0 && hi < env.Var.Lo.[fi]
+
 /// @spec-rule: rule.saturation.unbounded@0239, rule.scope.fixed-where-written@0046, rule.enumeration.to-integer@0072
-let sdEvaluateFrames (readCurrent: bool) (params: int array) (actuals: int array) (subCnt: int)
+let sdEvaluateFrames (indexQuery: bool) (boundKey: int) (boundValue: int) (readCurrent: bool) (params: int array) (actuals: int array) (subCnt: int)
                (clause: int) (resultKey: int) (fixedResult: bool) (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
                (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (erased: bool) : int =
     require (env.Raw.Length >= CC_POOL_FENV_LEN)
@@ -1433,6 +1757,11 @@ let sdEvaluateFrames (readCurrent: bool) (params: int array) (actuals: int array
             elif kind = NodeKind.Var && tagN = int VarKind.ConstLit && (tyN = int PrimType.Int || tyN = int PrimType.Char) then
                 let v = ast.Aux.[n]
                 sdWrite t at (phgInternValue ast.Values SD_VALUE 0 v 0) v v
+            elif (kind = NodeKind.Var && tagN = int VarKind.FnRef) || (kind = NodeKind.Field && tagN = int FieldKind.ModFnRef) then
+                let fi = ast.F5.[n]
+                let dn = if fi >= 0 && fi < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[fi] else -1
+                if not (sdEligibleFn ast sym fi dn) || sdLookupSummary t ast fi dn < 0 || hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.Rec then ok <- false
+                else sdWrite t at (phgInternValue ast.Values SD_CLOSURE tyN n 0) 0 0
             elif kind = NodeKind.Var && tagN = int VarKind.ZeroArgFn then
                 if step = 0 then
                     let fi = ast.F5.[n]
@@ -1456,6 +1785,7 @@ let sdEvaluateFrames (readCurrent: bool) (params: int array) (actuals: int array
                     pos <- pos - SD_BIND
                 if key = 0 || tagN <> int VarKind.Local then ok <- false
                 elif pos >= 0 && pos >= scope then sdWrite t at t.Bind.[pos + 1] t.Bind.[pos + 2] t.Bind.[pos + 3]
+                elif scope = -1 && key = boundKey && boundValue <> 0 then sdReadValue t ast env meta at boundValue
                 elif scope < 0 && step = 0 then
                     // An actual belongs to the caller. It must not inherit
                     // the substitution or erased mode of the enclosing clause.
@@ -1481,6 +1811,37 @@ let sdEvaluateFrames (readCurrent: bool) (params: int array) (actuals: int array
                 else ok <- false
             elif kind = NodeKind.Str && ast.Extent.[n] > 0 then
                 sdWrite t at (phgInternValue ast.Values SD_LENGTH tyN (sdConstant ast (ast.Extent.[n] - 1)) 0) 0 0
+            elif kind = NodeKind.Forall then
+                let q = sdQuantifier ast n
+                let range = q.Domain = SD_RANGE
+                let inputs = if not range then 1 elif q.Step < 0 then 2 else 3
+                if q.Tag <> SD_FORALL || q.Binder >= tok.Binder.Length || tok.Binder.[q.Binder] <= 0 then ok <- false
+                elif step < inputs then
+                    child <- if step = 0 then q.First elif step = 1 && inputs = 3 then q.Step else q.Last
+                elif step = inputs then
+                    let mutable level = 0
+                    let mutable outer = 0
+                    while outer < f do
+                        decreases (f - outer)
+                        let parent = t.Work.[outer]
+                        if parent >= 0 && parent < ast.Kind.Length && ast.Kind.[parent] = NodeKind.Forall then level <- level + 1
+                        outer <- outer + SD_FRAME
+                    let key = phgInternValue ast.Values SD_BOUND_VAR ast.Ty.[q.First].Idx level q.Domain
+                    if key = 0 then ok <- false
+                    else
+                        sdWrite t args (sdAtom ast key) (-9223372036854775807 - 1) PK_I64_MAX
+                        sdBindValue t bindings tok.Binder.[q.Binder] args false
+                        bindings <- bindings + SD_BIND
+                        child <- q.Body
+                elif step = inputs + 1 then
+                    let lower = sdArgAt t at
+                    let upper = if range then sdArgAt t (at + (inputs - 1) * SD_ARG) else 0
+                    let stride = if q.Step >= 0 then sdArgAt t (at + SD_ARG) else sdConstant ast 1
+                    let domain = phgInternValue ast.Values q.Domain lower upper stride
+                    let formula = sdArgAt t (at + inputs * SD_ARG)
+                    if domain = 0 || formula = 0 || lower = 0 || (range && (upper = 0 || stride = 0 || stride = sdConstant ast 0)) then ok <- false
+                    else sdWrite t at (phgInternValue ast.Values q.Tag ast.Ty.[q.First].Idx domain formula) 0 1
+                else ok <- false
             elif kind = NodeKind.Lambda then
                 let mutable closure = 0
                 let mutable pos = bindings
@@ -1509,9 +1870,24 @@ let sdEvaluateFrames (readCurrent: bool) (params: int array) (actuals: int array
                     let simple = sdPart ast term 1 = 1 && sdPart ast term 3 = 0 && key > 0
                     let view = ast.Checks.[0]
                     let obligation = phgUniqueObligation view.Header view.Obligations (n + 1) ObligationKind.ArrBounds
-                    if obligation < 0 || view.Obligations.Status.[obligation] <> ObligationStatus.Static ||
+                    let live = indexQuery && scope < 0 && obligation >= 0 && obligation < view.Obligations.Aux.Length &&
+                               view.Obligations.Aux.[obligation].Idx = y &&
+                               (n >= ast.Work.[0].BoundsConflict.Length || not ast.Work.[0].BoundsConflict.[n]) &&
+                               sdCurrentIndexBound t ast env meta receiver at
+                    let kind = sdPart ast key 0
+                    let nested = kind = -23 || kind = -24 || kind = -25
+                    if obligation < 0 || obligation >= view.Obligations.Status.Length ||
+                       (view.Obligations.Status.[obligation] <> ObligationStatus.Static &&
+                        (view.Obligations.Status.[obligation] <> ObligationStatus.Pending || not live)) ||
                        receiver = 0 || sdPart ast index 0 <> SD_VALUE ||
                        not (pkMagnitudeWithin offset PK_SAFE_SUM) then ok <- false
+                    elif live && nested && sdAtomKey ast index = key then
+                        // Only read an existing interval in the current proof. A
+                        // nested address must not create a persistent alias.
+                        let elem = pkIndexSym ast.Values receiver key
+                        if elem = 0 || feFind env meta elem < 0 ||
+                           (env.Raw.[feSlot FeRegion.Ovf] &&& (int FeOvfBit.Idx ||| int FeOvfBit.Fld)) <> 0 then ok <- false
+                        else sdReadAtom t ast env meta at elem false
                     else
                         // Index facts are about the value read at this site. Resolve
                         // a live equality before registering the address for invalidation.
@@ -1853,8 +2229,18 @@ let sdEvaluateFrames (readCurrent: bool) (params: int array) (actuals: int array
                     let pos = at + z * SD_ARG
                     let fn = sdArgAt t pos
                     let lam = sdPart ast fn 2
-                    if sdPart ast fn 0 <> SD_CLOSURE || lam < 0 || lam >= ast.Kind.Length || ast.Kind.[lam] <> NodeKind.Lambda ||
-                       ast.F2.[lam].Idx <> z || not (isObservationallyPureFn ast.F5.[lam] sym) || not (sdTerminationCurrent ast lam) then ok <- false
+                    let valid = sdPart ast fn 0 = SD_CLOSURE && lam >= 0 && lam < ast.Kind.Length
+                    let lambda = valid && ast.Kind.[lam] = NodeKind.Lambda
+                    let named = valid && ((ast.Kind.[lam] = NodeKind.Var && ast.F4.[lam].Idx = int VarKind.FnRef) ||
+                                          (ast.Kind.[lam] = NodeKind.Field && ast.F4.[lam].Idx = int FieldKind.ModFnRef))
+                    let fi = if valid then ast.F5.[lam] else -1
+                    let decl = if named && fi >= 0 && fi < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[fi] else -1
+                    let start = if lambda then ast.F1.[lam].Idx elif decl >= 0 then sym.Core.Fn.ParamStart.[fi] else -1
+                    let arity = if lambda then ast.F2.[lam].Idx elif decl >= 0 then sym.Core.Fn.ParamCnt.[fi] else -1
+                    let body = if lambda then ast.F3.[lam].Idx else sdLookupSummary t ast fi decl
+                    if start < 0 || z > ex.Length - start || arity <> z || body < 0 || body >= ast.Kind.Length ||
+                       not (isObservationallyPureFn fi sym) || (lambda && not (sdTerminationCurrent ast lam)) ||
+                       (named && (not (sdEligibleFn ast sym fi decl) || hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.Rec)) then ok <- false
                     else
                         // A caller-created closure can read immutable lexical
                         // captures in the caller, never a callee's formals.
@@ -1869,7 +2255,7 @@ let sdEvaluateFrames (readCurrent: bool) (params: int array) (actuals: int array
                         let mutable i = 0
                         while i < z && ok do
                             decreases (z - i)
-                            let param = ex.[ast.F1.[lam].Idx + i]
+                            let param = ex.[start + i]
                             let nt = ast.F1.[param].Idx
                             if nt < 0 || nt >= tok.Binder.Length || tok.Binder.[nt] <= 0 then ok <- false
                             else
@@ -1877,7 +2263,7 @@ let sdEvaluateFrames (readCurrent: bool) (params: int array) (actuals: int array
                                 bindings <- bindings + SD_BIND
                             i <- i + 1
                         args <- at
-                        child <- ast.F3.[lam].Idx
+                        child <- body
                         nextGhost <- 0
             elif kind = NodeKind.Call && tagN = int CallKind.User && z >= 0 then
                 let start = phgValueArgs ast n
@@ -1956,8 +2342,9 @@ let sdEvaluateFrames (readCurrent: bool) (params: int array) (actuals: int array
         if ok && child < 0 then
             // A missing operand must not consume a previous request's value.
             let k = ast.Kind.[n]
-            let ready = k = NodeKind.Qname || (scope = -2 && (k = NodeKind.Invariant || k = NodeKind.Param || k = NodeKind.Forall)) ||
+            let ready = k = NodeKind.Qname || (k = NodeKind.Forall && step > 1) || (scope = -2 && (k = NodeKind.Invariant || k = NodeKind.Param || k = NodeKind.Forall)) ||
                      k = NodeKind.Var || k = NodeKind.Int || k = NodeKind.Bool || k = NodeKind.Unit || k = NodeKind.Str || k = NodeKind.Lambda ||
+                     (k = NodeKind.Field && ast.F4.[n].Idx = int FieldKind.ModFnRef && step = 0) ||
                      (k = NodeKind.Field && ast.F4.[n].Idx = int FieldKind.EnumMember && isEnumTy ast.Ty.[n].Idx && step = 0) ||
                      (k = NodeKind.Call && ast.F4.[n].Idx = int CallKind.CastInt && step = 1) ||
                      (k = NodeKind.Index && step = 2) || (k = NodeKind.EnumCast && step = 1) ||
@@ -1977,6 +2364,18 @@ let sdEvaluateFrames (readCurrent: bool) (params: int array) (actuals: int array
             sp <- sp + SD_FRAME
         elif ok then
             ok <- at >= 0 && at < t.Args.Length && (sdArgAt t at) <> 0
+            if ok && t.PredicateWork.Tracking then
+                let capture = t.PredicateWork
+                if ast.Kind.[n] = NodeKind.Call || (ast.Kind.[n] = NodeKind.Var && ast.F4.[n].Idx = int VarKind.ZeroArgFn) then capture.Calls <- true
+                if ast.Kind.[n] = NodeKind.Index then capture.Indexed <- true
+                if ast.Kind.[n] = NodeKind.Binop then
+                    let signs = phgSigns ast.F1.[n].Idx
+                    if signs = 2 || signs = 5 then capture.Equality <- true
+                    // Only a comparison in the original substitution scope
+                    // can be replayed at the caller's theory boundary.
+                    if scope = -1 && mark = 0 && signs <> 0 && ast.Ty.[n].Idx = int PrimType.Bool then
+                        let origin = pkVisit capture.Origins (sdArgAt t at)
+                        if origin >= 0 && capture.Origins.Values.[origin] = 0 then capture.Origins.Values.[origin] <- n + 1
             if ok && t.Work.[f + 9] >= 0 && ast.Ty.[n].Idx = int PrimType.Int then
                 sdRefinePath t ast at t.Work.[f + 9]
             if t.Work.[f + 7] >= 0 then t.Visits.Values.[t.Work.[f + 7]] <- 0
@@ -2028,7 +2427,7 @@ let sdEvaluateRequest (readCurrent: bool) (params: int array) (actuals: int arra
         sdWrite t 0 id v v
         t.Safety <- if id <> 0 then SdSafety.Safe else SdSafety.Unsupported
         id
-    else sdEvaluateFrames readCurrent params actuals subCnt clause resultKey fixedResult root src tok ast ex sym env rel meta erased
+    else sdEvaluateFrames false 0 0 readCurrent params actuals subCnt clause resultKey fixedResult root src tok ast ex sym env rel meta erased
 
 let sdEvaluateSub (params: int array) (actuals: int array) (subCnt: int)
                (clause: int) (resultKey: int) (fixedResult: bool) (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
@@ -2443,10 +2842,7 @@ type SdResult : struct =
 /// The PHG occurrence owns the ordered reads, including operands cancelled
 /// from the value. Both handles are local to this revision and binding frame.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.identity@0239
-let sdEvaluateChecked (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
-                      (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (erased: bool) : SdResult =
-    require (env.Raw.Length >= CC_POOL_FENV_LEN)
-    let id = sdEvaluate root src tok ast ex sym env rel meta erased
+let sdCheckedResult (root: int) (ast: AstSoA) (rel: RelEnvStore) (erased: bool) (id: int) : SdResult =
     let t = rel.Summaries
     let safety = t.Safety
     let valid = id <> 0 && safety = SdSafety.Safe && t.Args.Length >= SD_ARG && root >= 0 && root < ast.Kind.Length
@@ -2472,6 +2868,12 @@ let sdEvaluateChecked (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
       Dependencies = if valid then root + 1 else 0
       Origin = if root >= 0 && root < ast.Kind.Length then root + 1 else 0
       Evidence = if valid then id else 0 }
+
+let sdEvaluateChecked (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                      (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (erased: bool) : SdResult =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    let id = sdEvaluate root src tok ast ex sym env rel meta erased
+    sdCheckedResult root ast rel erased id
 
 /// @spec-rule: rule.arithmetic.integer-exact@0044, rule.saturation.projection@0239
 let sdReadBounds (ast: AstSoA) (result: SdResult) (bounds: int array) : int =
@@ -2595,29 +2997,19 @@ let sdExportAffine (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
 
 /// Compare a runtime boolean return with the erased predicate defining
 /// its result. Both sides must have independently reached the same row.
-let sdReturnEquality (ret: int) (pred: int) (rt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
-                     (sym: SymStore) (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (sides: int array) : int =
+let sdCheckReturn (ret: int) (pred: int) (rt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                  (sym: SymStore) (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (sides: int array) : int =
     require (env.Raw.Length >= CC_POOL_FENV_LEN)
-    let mutable result = 0
-    if ret >= 0 && ret < ast.Kind.Length && ast.Ty.[ret].Idx = int PrimType.Bool &&
-       pred >= 0 && pred < ast.Kind.Length && ast.Kind.[pred] = NodeKind.Binop && ast.F1.[pred].Idx = int TokenKind.Eq &&
-       rt >= 0 && rt < tok.Binder.Length && tok.Binder.[rt] > 0 then
-        let mutable side = 0
-        while side < 2 && result = 0 do
-            decreases (2 - side)
-            let lhs = if side = 0 then ast.F2.[pred].Idx else ast.F3.[pred].Idx
-            let rhs = if side = 0 then ast.F3.[pred].Idx else ast.F2.[pred].Idx
-            if lhs >= 0 && lhs < ast.Kind.Length && ast.Kind.[lhs] = NodeKind.Var then
-                let nt = ast.F1.[lhs].Idx
-                if nt >= 0 && nt < tok.Binder.Length && tok.Binder.[nt] = tok.Binder.[rt] then
-                    let runtime = sdEvaluate ret src tok ast ex sym env rel meta false
-                    if runtime <> 0 && runtime = sdEvaluate rhs src tok ast ex sym env rel meta true then
-                        if sides.Length >= 2 then
-                            sides.[0] <- ret + 1
-                            sides.[1] <- rhs + 1
-                        result <- phgValueRow ast.Values.[0] runtime + 1
-            side <- side + 1
-    result
+    let d = sdDescribeReturn ast ex tok pred rt
+    if ret < 0 || ret >= ast.Kind.Length || ast.Ty.[ret].Idx <> int PrimType.Bool || d.Use < 0 ||
+       d.Negated || ast.Ty.[d.Use].Idx <> int PrimType.Bool || sides.Length < 2 then 0
+    else
+        let runtime = sdEvaluate ret src tok ast ex sym env rel meta false
+        if runtime = 0 || runtime <> sdEvaluate d.Rhs src tok ast ex sym env rel meta true then 0
+        else
+            sides.[0] <- ret + 1
+            sides.[1] <- d.Rhs + 1
+            phgValueRow ast.Values.[0] runtime + 1
 
 /// Let nodes themselves have unit type. For them the initializer fixes
 /// the type of the bound value. Never identify a read through a writable
@@ -2847,6 +3239,22 @@ let sdUnitOffset (ast: AstSoA) (value: int) (key: int) : bool =
     let term = sdPart ast value 3
     key <> 0 && sdPart ast value 0 = SD_VALUE && sdPart ast term 0 = SD_TERM &&
     sdPart ast term 1 = 1 && sdPart ast term 2 = key && sdPart ast term 3 = 0
+
+type SdIndexTranslation : struct =
+    { Valid: bool; Delta: int; Direct: bool }
+
+/// A translated read has exactly one unit coefficient. Capture the
+/// displacement before looking up any domain or write exclusions.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.index.required@0062
+let sdIndexTranslation (node: int) (key: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                       (sym: SymStore) (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : SdIndexTranslation =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    if key > 0 && sdLocalKey ast tok node = key then { Valid = true; Delta = 0; Direct = true }
+    else
+        let id = sdEvaluate node src tok ast ex sym env rel meta true
+        let offset = sdPart ast id 2
+        let valid = rel.Summaries.Safety = SdSafety.Safe && sdUnitOffset ast id key && pkMagnitudeWithin offset PK_SAFE_SUM
+        { Valid = valid; Delta = (if valid then offset else 0); Direct = false }
 
 let sdIndexOffset (node: int) (key: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
                   (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : int =
@@ -3133,3 +3541,119 @@ let sdArrayQuery (ast: AstSoA) (row: int) (receiver: int) (indices: int array) (
             count <- count + 1
         term <- sdPart ast term 3
     if ok then count else 0
+
+/// @spec-rule: rule.range.step-required@0183
+let sdRangeMembership (step: int) (lo: int array) (hi: int array) (arg: int array) : bool =
+    if step = 0 || step = 1 then true
+    else
+        let origin = if step < 0 then hi else lo
+        let a = origin.[abSlot ArithBoundSlot.Lo]
+        let b = arg.[abSlot ArithBoundSlot.Lo]
+        origin.[abSlot ArithBoundSlot.HasLo] <> 0 && origin.[abSlot ArithBoundSlot.HasHi] <> 0 && a = origin.[abSlot ArithBoundSlot.Hi] &&
+        arg.[abSlot ArithBoundSlot.HasLo] <> 0 && arg.[abSlot ArithBoundSlot.HasHi] <> 0 && b = arg.[abSlot ArithBoundSlot.Hi] &&
+        pkMagnitudeWithin a PK_SAFE_SUM && pkMagnitudeWithin b PK_SAFE_SUM && (b - a) % step = 0
+
+/// @spec-rule: rule.range.step-required@0183, rule.premise.only-what-holds@0033
+let sdQuantifiedStride (q: SdQuantifier) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                       (sym: SymStore) (env: FEnvStore) (rel: RelEnvStore) (meta: int array)
+                       (sp: int array) (sa: int array) (sc: int) : int =
+    require (sc >= 0 && env.Raw.Length >= CC_POOL_FENV_LEN && meta.Length >= FMETA_LEN)
+    if q.Tag = 0 then 0
+    elif q.Step < 0 then 1
+    else
+        let v = sdEvaluateSub sp sa sc (-1) 0 false q.Step src tok ast ex sym env rel meta true
+        let t = rel.Summaries
+        if v = 0 || t.Safety <> SdSafety.Safe || t.Args.Length < SD_ARG || t.Args.[1] <> t.Args.[2] ||
+           not (pkMagnitudeWithin t.Args.[1] PK_SAFE_SUM) then 0
+        else t.Args.[1]
+
+
+/// A projection is usable only for the receiver and translated argument
+/// proved by the originating universal. Preserve source polarity.
+/// @spec-rule: rule.saturation.identity@0239, rule.index.required@0062
+type SdReadTest : struct =
+    { Receiver: int; Index: int; Signs: int; Limit: int }
+
+let sdReadTest (pred: int) (ast: AstSoA) (tok: TokenSoA) (src: int array) : SdReadTest =
+    let plan = sdNumericPlan ast pred
+    let left = plan.First
+    let right = plan.Second
+    let rev = right >= 0 && right < ast.Kind.Length && ast.Kind.[right] = NodeKind.Index
+    let read = if rev then right else left
+    let limit = if rev then left else right
+    let point : int array = Array.zeroCreate 1
+    if plan.Signs = 0 || read < 0 || read >= ast.Kind.Length || ast.Kind.[read] <> NodeKind.Index ||
+       ast.Ty.[read].Idx <> int PrimType.Int || limit < 0 || limit >= ast.Kind.Length ||
+       not (sdClosedInteger limit src tok ast false point point 0 point) then
+        { Receiver = -1; Index = -1; Signs = 0; Limit = 0 }
+    else
+        { Receiver = ast.F1.[read].Idx; Index = ast.F2.[read].Idx
+          Signs = (if rev then phgReverseSigns plan.Signs else plan.Signs); Limit = point.[0] }
+
+/// Subtract the translation before testing membership. The inverse must
+/// lie on the progression as well as in its enclosing interval.
+/// @spec-rule: rule.range.step-required@0183, rule.saturation.equivalence@0239
+let sdInstantiateQuantifier (low: int) (high: int) (stride: int) (offset: int) (index: int) : bool =
+    if not (pkMagnitudeWithin low PK_SAFE_SUM && pkMagnitudeWithin high PK_SAFE_SUM &&
+            pkMagnitudeWithin offset PK_SAFE_SUM && pkMagnitudeWithin index PK_SAFE_SUM) then false
+    else
+        let argument = index - offset
+        let origin = if stride < 0 then high else low
+        low <= argument && argument <= high && (stride = 0 || stride = 1 || (argument - origin) % stride = 0)
+
+/// Preserve source demand order for conjunctions. A disjunction split
+/// tries the last alternative first without reordering execution.
+/// @spec-rule: rule.shortcut.and@0030, rule.saturation.unbounded@0239
+let sdConnectiveTerms (conjunction: bool) (nid: int) (ast: AstSoA) (outC: int array) (stk: int array) : int =
+    require (outC.Length >= 2 && stk.Length >= 2)
+    ensure fun r -> 0 <= r && r <= outC.Length
+    let op = if conjunction then int TokenKind.And else int TokenKind.Or
+    if (sdLogical ast nid).Op <> op then 0
+    else
+        stk.[0] <- nid
+        let mutable top = 1
+        let mutable cnt = 0
+        let mutable steps = 0
+        let mutable ok = true
+        while top > 0 && steps < ast.Kind.Length && ok do
+            invariant (0 <= top && top <= stk.Length && 0 <= cnt && cnt <= outC.Length && 0 <= steps && steps <= ast.Kind.Length)
+            decreases (ast.Kind.Length - steps)
+            let cur = stk.[top - 1]
+            let d = sdLogical ast cur
+            if d.Op = op then
+                if top < stk.Length then
+                    stk.[top - 1] <- if conjunction then d.Second else d.First
+                    stk.[top] <- if conjunction then d.First else d.Second
+                    top <- top + 1
+                else
+                    ok <- false
+            else
+                top <- top - 1
+                if cnt < outC.Length then
+                    outC.[cnt] <- cur
+                    cnt <- cnt + 1
+                else
+                    ok <- false
+            steps <- steps + 1
+        if ok && top = 0 && cnt >= 2 && cnt <= outC.Length then cnt else 0
+
+/// @spec-rule: rule.saturation.equivalence@0239
+let sdSignedVerdict (negative: bool) (verdict: int) : int =
+    if not negative then verdict
+    elif verdict = int ProofOutcome.Proved then int ProofOutcome.Refuted
+    elif verdict = int ProofOutcome.Refuted then int ProofOutcome.Proved
+    else verdict
+
+/// A collection has no stride. Its saved flag carries the truth of the
+/// callback body and travels with the quantified fact through snapshots.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.revision@0239
+let sdRecordCollection (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (key: int) (receiver: int)
+                       (domain: int) (body: int) (negative: bool) (params: int array) (args: int array) (count: int) : unit =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && meta.Length >= FMETA_LEN)
+    let row = meta.[fmSlot FMetaSlot.QFactCnt]
+    if key <> 0 && receiver <> 0 && body >= 0 && row >= 0 && row < env.QBnd.Flags.Length then
+        feAddQFact env rel meta QFactKind.Coll key receiver domain (-1) body params args count
+        if row < meta.[fmSlot FMetaSlot.QFactCnt] then env.QBnd.Flags.[row] <- if negative then 1 else 0
+
+let sdFactTruth (env: FEnvStore) (row: int) (kind: int) : bool =
+    kind <> int QFactKind.Coll || env.QBnd.Flags.[row] = 0

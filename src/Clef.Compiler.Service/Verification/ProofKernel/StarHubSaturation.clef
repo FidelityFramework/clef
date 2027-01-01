@@ -444,14 +444,30 @@ let pkEmitBoundEquality (ledger: LiveCertLedger) (needId: int) (site: int) (owne
             let leafH = certHashEqBaseEdge cb CEQ_COMPACT (i32Off + 4) 0 1
             pkCommitAndVerifySinglePrem ledger CFAM_EQUALITY_EGRAPH CEQ_COMPACT needId site owner goalTag goalHash i32Off i32Len i64Off 0 bOff 1 leafH premOut
 
+/// A partial write cannot be used as support for the next certificate.
+/// @spec-rule: rule.saturation.evidence@0239, rule.saturation.dependencies@0239
+let sdFreezeSupport (ledger: LiveCertLedger) (facts: int array) : unit =
+    let cb = ledger.Buf
+    let ci = cb.Hdr.[CH_CERT_CNT]
+    let before = ledger.SitePremTop.[0]
+    if ci >= 0 && ci < cb.SourceFacts.Length then
+        liveCertFreezeInputs ledger facts
+        if before < 0 || facts.Length = 0 || ledger.SitePremTop.[0] - before <> facts.Length + 1 then
+            cb.SourceFacts.[ci] <- Array.zeroCreate 0
+
 /// The two independently normalized boolean expressions share one
 /// structural value row. Keep both source endpoints in the equality path.
 /// @spec-rule: rule.ensure.obligation@0038, rule.saturation.evidence@0239
 let pkEmitReturnEquality (ledger: LiveCertLedger) (row: int) (site: int) (owner: int) (goal: int)
                          (rev: int) (sides: int array) (normal: int) (p: int array) : int =
     liveCertResetLast ledger
+    let next = ledger.Buf.Hdr.[CH_CERT_CNT]
     if sides.Length < 2 || sides.[0] <= 0 || sides.[1] <= 0 || normal <= 0 || p.Length < 3 ||
-       not (liveCertIsEnabled ledger) || not (liveCertEnsureBuf ledger 1 19 3 2) then -1
+       not (liveCertIsEnabled ledger) || not (liveCertEnsureBuf ledger 1 19 3 2) ||
+       next < 0 || next >= ledger.Buf.SourceFacts.Length ||
+       ledger.Buf.SourceFacts.[next].Length <> 11 ||
+       ledger.Buf.SourceFacts.[next].[5] <> sides.[0] || ledger.Buf.SourceFacts.[next].[6] <> sides.[1] ||
+       ledger.Buf.SourceFacts.[next].[9] <> normal || ledger.Buf.SourceFacts.[next].[10] <> normal then -1
     else
         let cb = ledger.Buf
         let a = certPushI32 cb 3
