@@ -1652,9 +1652,9 @@ type CwBoundedParams : struct =
 ///   `1`  = `nid` is structurally proved to lie in `[outB.[0], outB.[1]] ⊆ [-PK_INTERVAL_LIM, PK_INTERVAL_LIM]`;
 ///   `0`  = depends on at least one not-yet-seeded (`state = 1 && lo > hi`) grounded caller parameter, with NO unbounded leaves;
 ///   `-1` = genuinely unbounded or invalid (fail closed).
-/// S6: Only contiguous runtime-allocated Array & String lengths produce `[0, PK_MAX_ARR_LEN]` (NOT ViewLength or ListLen!).
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.identity@0239
 /// Never propagates `+`/`-` across caller parameters (`allowParam = false`) so recursive `f(x + 1)` cannot drift!
-let ccCwEvalArgInterval (nid0: int) (callerFi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnOff: int array) (paramState: int array) (paramLo: int array) (paramHi: int array) (outB: int array) : int =
+let ccCwEvalArgInterval (paramIndex: SymIntMap) (lengthLimit: int) (nid0: int) (callerFi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnOff: int array) (paramState: int array) (paramLo: int array) (paramHi: int array) (outB: int array) : int =
     require (outB.Length >= 2)
     outB.[0] <- 0
     outB.[1] <- 0
@@ -1668,13 +1668,13 @@ let ccCwEvalArgInterval (nid0: int) (callerFi: int) (src: int array) (tok: Token
             else -1
         elif rk = int NodeKind.ArrLength then
             let rn = ast.F1.[nid0].Idx
-            if rn >= 0 && rn < ast.Ty.Length && (isAnyArrTyPhg ast.Ty.[rn].Idx || ast.Ty.[rn].Idx = int PrimType.Str) then
-                outB.[0] <- 0; outB.[1] <- PK_MAX_ARR_LEN; 1
+            if lengthLimit > 0 && rn >= 0 && rn < ast.Ty.Length && (isAnyArrTyPhg ast.Ty.[rn].Idx || ast.Ty.[rn].Idx = int PrimType.Str) then
+                outB.[0] <- 0; outB.[1] <- lengthLimit; 1
             else -1
         elif rk = int NodeKind.Call then
             let ck = ast.F4.[nid0].Idx
-            if ck = int CallKind.ArrLen || ck = int CallKind.StrLen then
-                outB.[0] <- 0; outB.[1] <- PK_MAX_ARR_LEN; 1
+            if lengthLimit > 0 && (ck = int CallKind.ArrLen || ck = int CallKind.StrLen) then
+                outB.[0] <- 0; outB.[1] <- lengthLimit; 1
             else -1
         else
         let mutable stkN : int array = Array.zeroCreate 16
@@ -1690,17 +1690,28 @@ let ccCwEvalArgInterval (nid0: int) (callerFi: int) (src: int array) (tok: Token
         let mutable top = 1
         stkN.[0] <- nid0; stkStg.[0] <- 0; stkAllow.[0] <- 1; stkSlot.[0] <- 0; stkC0.[0] <- -1; stkC1.[0] <- -1
         let mutable ok = true
-        let mutable steps = 0
-        let stepLim = ast.Kind.Length * 2 + 16
-        while top > 0 && ok && steps < stepLim do
-            steps <- steps + 1
+        // A value slot is shared by all transparent aliases on the descent.
+        // -1 marks an active path. A back edge cannot justify its own interval.
+        let memo = symIntMapCreate 32
+        while top > 0 && ok do
             let fi = top - 1
             let nid = stkN.[fi]
             let stg = stkStg.[fi]
             let allowParam = stkAllow.[fi] <> 0
             let slot = stkSlot.[fi]
+            let key = nid * 2 + stkAllow.[fi]
+            let prior = if stg = 0 then symIntMapGet memo key - 1 else -1
             if nid < 0 || nid >= ast.Kind.Length || slot < 0 || slot >= vLo.Length then ok <- false
+            elif prior >= 0 then
+                if prior >= vWait.Length || vWait.[prior] < 0 then ok <- false
+                else
+                    vLo.[slot] <- vLo.[prior]
+                    vHi.[slot] <- vHi.[prior]
+                    vWait.[slot] <- vWait.[prior]
+                    top <- top - 1
             elif stg = 0 then
+                symIntMapSet memo key (slot + 1)
+                vWait.[slot] <- -1
                 let k = int ast.Kind.[nid]
                 if k = int NodeKind.Int then
                     let v = parseIntVal src tok ast.F1.[nid].Idx
@@ -1719,14 +1730,14 @@ let ccCwEvalArgInterval (nid0: int) (callerFi: int) (src: int array) (tok: Token
                     else ok <- false
                 elif k = int NodeKind.ArrLength then
                     let rn = ast.F1.[nid].Idx
-                    if rn >= 0 && rn < ast.Ty.Length && (isAnyArrTyPhg ast.Ty.[rn].Idx || ast.Ty.[rn].Idx = int PrimType.Str) then
-                        vLo.[slot] <- 0; vHi.[slot] <- PK_MAX_ARR_LEN; vWait.[slot] <- 0
+                    if lengthLimit > 0 && rn >= 0 && rn < ast.Ty.Length && (isAnyArrTyPhg ast.Ty.[rn].Idx || ast.Ty.[rn].Idx = int PrimType.Str) then
+                        vLo.[slot] <- 0; vHi.[slot] <- lengthLimit; vWait.[slot] <- 0
                         top <- top - 1
                     else ok <- false
                 elif k = int NodeKind.Call then
                     let ck = ast.F4.[nid].Idx
-                    if ck = int CallKind.ArrLen || ck = int CallKind.StrLen then
-                        vLo.[slot] <- 0; vHi.[slot] <- PK_MAX_ARR_LEN; vWait.[slot] <- 0
+                    if lengthLimit > 0 && (ck = int CallKind.ArrLen || ck = int CallKind.StrLen) then
+                        vLo.[slot] <- 0; vHi.[slot] <- lengthLimit; vWait.[slot] <- 0
                         top <- top - 1
                     else ok <- false
                 elif k = int NodeKind.TyAnnot then
@@ -1807,17 +1818,10 @@ let ccCwEvalArgInterval (nid0: int) (callerFi: int) (src: int array) (tok: Token
                                 // Strict PHG ancestor `decl < nid` guarantees finite acyclic `let` resolution with zero cap!
                                 stkN.[fi] <- ast.F4.[decl].Idx
                             elif allowParam && callerFi >= 0 && callerFi < fnOff.Length && callerFi < sym.Core.Fn.ParamCnt.Length then
-                                let pStart = sym.Core.Fn.ParamStart.[callerFi]
                                 let pCnt = max 0 sym.Core.Fn.ParamCnt.[callerFi]
                                 let pBase = fnOff.[callerFi]
-                                let mutable hitPi = -1
-                                let mutable pi = 0
-                                while pi < pCnt && hitPi < 0 do
-                                    invariant (0 <= pi && pi <= pCnt)
-                                    decreases (pCnt - pi)
-                                    if pStart + pi >= 0 && pStart + pi < ex.Length && ex.[pStart + pi] = decl then hitPi <- pi
-                                    pi <- pi + 1
-                                if hitPi >= 0 && pBase + hitPi >= 0 && pBase + hitPi < paramState.Length && pBase + hitPi < paramLo.Length && pBase + hitPi < paramHi.Length then
+                                let hitPi = symIntMapGet paramIndex decl - 1 - pBase
+                                if hitPi >= 0 && hitPi < pCnt && pBase + hitPi >= 0 && pBase + hitPi < paramState.Length && pBase + hitPi < paramLo.Length && pBase + hitPi < paramHi.Length then
                                     let pTy = ast.Ty.[decl].Idx
                                     let pSlot = pBase + hitPi
                                     if not (isByRefTy pTy) && not (isOutRefTy pTy) && paramState.[pSlot] = 1 then
@@ -1875,7 +1879,7 @@ let ccCwEvalArgInterval (nid0: int) (callerFi: int) (src: int array) (tok: Token
         else -1
 
 /// Sound symmetric non-overflow envelope limit for a closed-world parameter whose verified exact call-site
-/// hull is `[lo, hi]`: returns `max PK_MAX_ARR_LEN (max |lo| |hi|)` so `[-envLim, +envLim]` is ALWAYS a
+/// hull is `[lo, hi]`: returns `max lengthLimit (max |lo| |hi|)` so `[-envLim, +envLim]` is ALWAYS a
 /// sound superset of `[lo, hi]` with zero fixed padding while preserving modular function contract semantics
 /// (never pinning a narrow call-site constant like `n = 5` or `x = 0` onto an unconstrained parameter).
 let ccCwSymmetricEnvLim (lo: int) (hi: int) : int =
@@ -1890,6 +1894,7 @@ let ccCwSymmetricEnvLim (lo: int) (hi: int) : int =
 /// Eliminates all full-AST scans, 62-param masks, depth-4 cutoffs, 16-round caps, and fixed 4 MiB padding.
 let ccComputeClosedWorldBoundedParams (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ccPool: CcPoolStore) (fnCnt: int) : CwBoundedParams =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
+    let lengthLimit = pkContiguousLengthLimit st.[stSlotIdx StateSlot.WordSize]
     let fLim0 = if fnCnt > 0 then fnCnt else 0
     let fLim1 = if fLim0 <= ccPool.Conditions.[0].Meta.Flags.Length then fLim0 else ccPool.Conditions.[0].Meta.Flags.Length
     let fLim2 = if fLim1 <= sym.Core.Fn.ParamCnt.Length then fLim1 else sym.Core.Fn.ParamCnt.Length
@@ -2021,6 +2026,7 @@ let ccComputeClosedWorldBoundedParams (src: int array) (tok: TokenSoA) (ast: Ast
                         qTail <- qTail + 1
                     e <- outNext.[e]
             // 3. Seed eligible `int` non-ref params for grounded parity-verified closed-world functions (`state = 1`).
+            let paramIndex = symIntMapCreate 32
             let wlQ : int array = Array.zeroCreate fLim
             let inWl : bool array = Array.zeroCreate fLim
             let mutable wlHead = 0
@@ -2043,6 +2049,7 @@ let ccComputeClosedWorldBoundedParams (src: int array) (tok: TokenSoA) (ast: Ast
                         if pStart + pi >= 0 && pStart + pi < ex.Length && pSlot >= 0 && pSlot < paramState.Length then
                             let pn = ex.[pStart + pi]
                             if pn >= 0 && pn < ast.Ty.Length && ast.Ty.[pn].Idx = int PrimType.Int then
+                                symIntMapSet paramIndex pn (pSlot + 1)
                                 paramState.[pSlot] <- 1
                                 paramLo.[pSlot] <- PK_I64_MAX
                                 paramHi.[pSlot] <- 0 - PK_I64_MAX
@@ -2080,7 +2087,7 @@ let ccComputeClosedWorldBoundedParams (src: int array) (tok: TokenSoA) (ast: Ast
                         if pSlot >= 0 && pSlot < paramState.Length && paramState.[pSlot] = 1 then
                             let argStatus =
                                 if cr >= 0 && cr < fLim && grounded.[cr] && pi < aCnt && aStart >= 0 && aStart + pi < ex.Length then
-                                    ccCwEvalArgInterval ex.[aStart + pi] cr src tok ast ex sym fnOff paramState paramLo paramHi argIv
+                                    ccCwEvalArgInterval paramIndex lengthLimit ex.[aStart + pi] cr src tok ast ex sym fnOff paramState paramLo paramHi argIv
                                 else -1
                             if argStatus = 1 then
                                 let aLo = argIv.[0]
@@ -2162,7 +2169,7 @@ let ccComputeClosedWorldBoundedParams (src: int array) (tok: TokenSoA) (ast: Ast
                                 let aStart = ast.F2.[site].Idx
                                 let aCnt = ast.F3.[site].Idx
                                 if cr >= 0 && cr < fLim && grounded.[cr] && pi < aCnt && aStart >= 0 && aStart + pi < ex.Length &&
-                                   ccCwEvalArgInterval ex.[aStart + pi] cr src tok ast ex sym fnOff paramState paramLo paramHi argIv = 1 &&
+                                   ccCwEvalArgInterval paramIndex lengthLimit ex.[aStart + pi] cr src tok ast ex sym fnOff paramState paramLo paramHi argIv = 1 &&
                                    argIv.[0] >= loV && argIv.[1] <= hiV then ()
                                 else allOk <- false
                                 ie <- inNext.[ie]
@@ -2240,9 +2247,11 @@ let checkContractsIncrementalSharded
         let foldMaskVal = sym.Raw.[tcFlagIdx TcFlagSlot.FoldMask]
         if fEnv.FoldMask.Length >= 1 then fEnv.FoldMask.[0] <- foldMaskVal
         if modFEnv.FoldMask.Length >= 1 then modFEnv.FoldMask.[0] <- foldMaskVal
+        ccBindProofRevision fEnv relEnv st
         relEnv.PhgHdrRef <- phgHdr
         relEnv.PhgCtsBound <- true
         relEnv.PhgCtsRef <- phgCts
+        ccBindProofRevision modFEnv modRelEnv st
         modRelEnv.PhgHdrRef <- phgHdr
         modRelEnv.PhgCtsBound <- true
         modRelEnv.PhgCtsRef <- phgCts
@@ -3304,7 +3313,7 @@ let checkContractsIncrementalSharded
                             if isAnyArrTyPhg pTy || pTy = (int PrimType.Str) then
                                 let pLenH = pkProjection ast.Values ph ".Length"
                                 feAddLo fEnv fMeta pLenH 0
-                                feAddHi fEnv fMeta pLenH PK_MAX_ARR_LEN
+                                if fEnv.Eval.LengthLimit > 0 then feAddHi fEnv fMeta pLenH fEnv.Eval.LengthLimit
                             elif isAnyViewTy pTy then
                                 let pLenH = pkProjection ast.Values ph ".Length"
                                 feAddLo fEnv fMeta pLenH 0

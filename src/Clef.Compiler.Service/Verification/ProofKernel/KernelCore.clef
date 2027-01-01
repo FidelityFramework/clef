@@ -702,11 +702,15 @@ let literal PK_SAFE_SUM = 1000000000000000
 let literal PK_FM_MAX_COEFF = 1000000
 let literal PK_I64_MAX = 9223372036854775807
 let literal PK_INTERVAL_LIM = 4611686018427387903
-/// Structural upper bound on live contiguous array/view/string `.Length` in Clef's 64-bit
-/// user virtual address space (`2^47 = 128 TiB`, strictly `<= PK_SAFE_SUM / 4`, so Octagon
-/// `2 * len`, pairwise sums `len1 + len2`, and constant-stride products `len * K` for `K <= 16384`
-/// never overflow `i64`).
+/// Largest supported contiguous allocation envelope, also used for solver widening.
+/// Only a known target supplies a length premise. Zero means no upper bound.
+/// @spec-rule: rule.saturation.identity@0239
 let literal PK_MAX_ARR_LEN = 140737488355328
+let pkContiguousLengthLimit (bits: int) : int =
+    ensure fun r -> r >= 0 && r <= PK_MAX_ARR_LEN
+    if bits = 64 then PK_MAX_ARR_LEN
+    elif bits = 32 then 1073741824
+    else 0
 
 // Phase 1.5 R3: Solver Arithmetic Envelope Theorem (zero runtime MLIR ops)
 // Guarantees Fourier-Motzkin coefficient scaling (`FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM`),

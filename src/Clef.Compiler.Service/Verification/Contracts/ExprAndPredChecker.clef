@@ -796,7 +796,7 @@ let ccRecordAllocLenLinear (lh: int) (lenArg: int) (ownerIsProve: bool) (src: in
                                 // each summand satisfies `key_i <= arr.Length - constTerm` and
                                 // `key_i <= (PK_MAX_ARR_LEN - constTerm) / nC.[1 + si]`.
                                 let constTerm = 0 - c0
-                                if constTerm >= 0 && constTerm <= PK_MAX_ARR_LEN then
+                                if fEnv.Eval.LengthLimit > 0 && constTerm >= 0 && constTerm <= fEnv.Eval.LengthLimit then
                                     let fvL = fEnv.Var
                                     let mutable allNonNeg = true
                                     let mutable si = 0
@@ -815,7 +815,7 @@ let ccRecordAllocLenLinear (lh: int) (lenArg: int) (ownerIsProve: bool) (src: in
                                             let cPos = nC.[1 + si]
                                             feAddRelLe relEnv fMeta pH.[1 + si] lh (0 - constTerm)
                                             if cPos > 0 then
-                                                feAddHi fEnv fMeta pH.[1 + si] ((PK_MAX_ARR_LEN - constTerm) / cPos)
+                                                feAddHi fEnv fMeta pH.[1 + si] ((fEnv.Eval.LengthLimit - constTerm) / cPos)
                                             si <- si + 1
         if (int ast.Kind.[lenArg]) = (int NodeKind.If) && ast.F3.[lenArg].Idx >= 0 then
             // Common guard pattern `Array.zeroCreate (if n > 0 then n * K else 1)`:
@@ -2195,7 +2195,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     let lB : int array = Array.zeroCreate 8
                     ccEvalArithJoined lenArg src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool lB 0
                     feAddLo fEnv fMeta lh 0
-                    feAddHi fEnv fMeta lh PK_MAX_ARR_LEN
+                    if fEnv.Eval.LengthLimit > 0 then feAddHi fEnv fMeta lh fEnv.Eval.LengthLimit
                     if lB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta lh lB.[abSlot ArithBoundSlot.Lo]
                     if lB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta lh lB.[abSlot ArithBoundSlot.Hi]
                     if lB.[abSlot ArithBoundSlot.BaseH] <> 0 && lB.[abSlot ArithBoundSlot.BaseH] <> lh then
@@ -2211,7 +2211,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     let lB : int array = Array.zeroCreate 8
                     ccEvalArithJoined lenArg src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool lB 0
                     feAddLo fEnv fMeta lh 0
-                    feAddHi fEnv fMeta lh PK_MAX_ARR_LEN
+                    if fEnv.Eval.LengthLimit > 0 then feAddHi fEnv fMeta lh fEnv.Eval.LengthLimit
                     if lB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta lh lB.[abSlot ArithBoundSlot.Lo]
                     if lB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta lh lB.[abSlot ArithBoundSlot.Hi]
                     if lB.[abSlot ArithBoundSlot.BaseH] <> 0 && lB.[abSlot ArithBoundSlot.BaseH] <> lh then
@@ -2250,7 +2250,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     let lB : int array = Array.zeroCreate 8
                     ccEvalArithJoined lenArg src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool lB 0
                     feAddLo fEnv fMeta lh 0
-                    feAddHi fEnv fMeta lh PK_MAX_ARR_LEN
+                    if fEnv.Eval.LengthLimit > 0 then feAddHi fEnv fMeta lh fEnv.Eval.LengthLimit
                     if lB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta lh lB.[abSlot ArithBoundSlot.Lo]
                     if lB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta lh lB.[abSlot ArithBoundSlot.Hi]
                     if lB.[abSlot ArithBoundSlot.BaseH] <> 0 && lB.[abSlot ArithBoundSlot.BaseH] <> lh then

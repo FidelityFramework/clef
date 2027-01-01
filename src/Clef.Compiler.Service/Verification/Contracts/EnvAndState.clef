@@ -1,6 +1,7 @@
 module Clef.Compiler.Service.Verification.Contracts.EnvAndState
 
 open Clef.Arena.SyntaxKinds
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
 open Clef.Arena.VmSoaArena
 open PHG.PhgTypes
 open PHG.PhgCompilerSlots
@@ -4786,6 +4787,23 @@ let ccTrackFieldPath (fMeta: int array) (key: int) (nid: int) (src: int array) (
 /// (used for read-only pure calls whose transitive effect summary reads `STORAGE_FIELD`).
 let literal FE_WILDCARD_FLD = -73
 
+/// The substitution edge consumes the entire formal context. A shared node can
+/// therefore have two readings, the original expression and the actual argument.
+/// @spec-rule: rule.saturation.dependencies@0239
+let ccFirstDependency (seen: SymIntMap) (node: int) (subCnt: int) : bool =
+    let bit = if subCnt > 0 then 2 else 1
+    let flags = symIntMapGet seen node
+    if (flags &&& bit) <> 0 then false
+    else
+        symIntMapSet seen node (flags ||| bit)
+        true
+
+/// Every PHG rebind starts a new lifetime, even for equal-sized document edits.
+/// @spec-rule: rule.saturation.revision@0239
+let ccBindProofRevision (fEnv: FEnvStore) (relEnv: RelEnvStore) (st: int array) : unit =
+    fEnv.Eval.LengthLimit <- pkContiguousLengthLimit st.[stSlotIdx StateSlot.WordSize]
+    relEnv.EnsureCacheRev <- relEnv.EnsureCacheRev + 1
+
 let ccPushWorkPair (stkN: CcIndexNodes array) (stkSub: CcIndexNodes array) (topBox: int array) (cn: int) (cSub: int) : unit =
     if cn >= 0 && stkN.Length >= 1 && stkSub.Length >= 1 && topBox.Length >= 1 then
         let top = topBox.[0]
@@ -4825,15 +4843,13 @@ let ccTrackReadOnlyArgDeps (fMeta: int array) (key: int) (exprN0: int) (src: int
             let stkSub : CcIndexNodes array = Array.create 1 { Items = initS }
             let topBox : int array = Array.zeroCreate 1
             topBox.[0] <- 1
-            let mutable steps = 0
-            let stepLim = ast.Kind.Length * 2 + 16
-            while topBox.[0] > 0 && steps < stepLim do
+            let seen = symIntMapCreate 32
+            while topBox.[0] > 0 do
                 let top = topBox.[0] - 1
                 topBox.[0] <- top
-                steps <- steps + 1
                 let exprN = if top < stkN.[0].Items.Length then stkN.[0].Items.[top] else -1
                 let subCnt = if top < stkSub.[0].Items.Length then stkSub.[0].Items.[top] else 0
-                if exprN >= 0 && exprN < ast.Kind.Length then
+                if exprN >= 0 && exprN < ast.Kind.Length && ccFirstDependency seen exprN subCnt then
                     match ast.Kind.[exprN] with
                     | NodeKind.Var ->
                         let vTok = ast.F1.[exprN].Idx
@@ -4894,7 +4910,11 @@ let ccTrackReadOnlyArgDeps (fMeta: int array) (key: int) (exprN0: int) (src: int
                                 while ci >= 0 do
                                     ccPushWorkPair stkN stkSub topBox ex.[fC + ci] subCnt
                                     ci <- ci - 1
-                    | _ -> ()
+                    | _ ->
+                        let mutable ci = acChildCnt exprN ast
+                        while ci > 0 do
+                            ci <- ci - 1
+                            ccPushWorkPair stkN stkSub topBox (acChildAt exprN ci ast ex) subCnt
 
 /// Register full sound invalidation dependencies for a write-free pure `CallKind.User` key `key`
 /// at AST node `nid` (reads of indexed storage, mutable record fields, or mutable argument vars).

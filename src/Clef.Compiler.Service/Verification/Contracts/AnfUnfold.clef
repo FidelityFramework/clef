@@ -1710,12 +1710,14 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let fEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let relEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
+    ccBindProofRevision fEnv relEnv st
     relEnv.PhgHdrRef <- phgHdr
     relEnv.PhgCtsBound <- true
     relEnv.PhgCtsRef <- phgCts
     let fMeta : int array = Array.zeroCreate FMETA_LEN
     let modFEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let modRelEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
+    ccBindProofRevision modFEnv modRelEnv st
     modRelEnv.PhgHdrRef <- phgHdr
     modRelEnv.PhgCtsBound <- true
     modRelEnv.PhgCtsRef <- phgCts
@@ -1820,7 +1822,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                     if isAnyArrTyPhg pTy || pTy = (int PrimType.Str) then
                         let pLenH = pkProjection ast.Values ph ".Length"
                         feAddLo fEnv fMeta pLenH 0
-                        feAddHi fEnv fMeta pLenH PK_MAX_ARR_LEN
+                        if fEnv.Eval.LengthLimit > 0 then feAddHi fEnv fMeta pLenH fEnv.Eval.LengthLimit
                     elif isAnyViewTy pTy then
                         let pLenH = pkProjection ast.Values ph ".Length"
                         feAddLo fEnv fMeta pLenH 0

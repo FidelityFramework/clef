@@ -1020,14 +1020,16 @@ let ccAssumePairLe (loN0: int) (hiN0: int) (allowArith: bool) (src: int array) (
         stkLo.[0] <- loN0
         stkHi.[0] <- hiN0
         let mutable top = 1
-        let mutable steps = 0
-        let stepLim = ast.Kind.Length * 4 + 16
-        while top > 0 && steps < stepLim do
+        // The two endpoints form the key. One endpoint alone would lose
+        // comparisons in the Cartesian product of max and min leaves.
+        let seen = symIntMapCreate 32
+        while top > 0 do
             top <- top - 1
-            steps <- steps + 1
             let loN = stkLo.[top]
             let hiN = stkHi.[top]
-            if loN >= 0 && hiN >= 0 && loN < ast.Kind.Length && hiN < ast.Kind.Length then
+            let pair = loN * ast.Kind.Length + hiN
+            if loN >= 0 && hiN >= 0 && loN < ast.Kind.Length && hiN < ast.Kind.Length && symIntMapGet seen pair = 0 then
+                symIntMapSet seen pair 1
                 if ast.Kind.[hiN] = NodeKind.Call && ast.Ty.[hiN].Idx = int PrimType.Int && ast.F3.[hiN].Idx = 2 && ast.F4.[hiN].Idx = int CallKind.Min then
                     let s = ast.F2.[hiN].Idx
                     if s >= 0 && s + 1 < ex.Length then
