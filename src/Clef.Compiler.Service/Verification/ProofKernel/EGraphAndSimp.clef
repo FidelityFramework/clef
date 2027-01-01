@@ -667,6 +667,11 @@ let makeEgUseColumns (t: VmSoaTable) : EgUseSoA =
 
 // Owned by the checker, shared by its branch frames. No evaluated
 // caller facts survive a distillation request.
+type SdSafety =
+    | Unsupported = 0
+    | Safe = 1
+    | Unsafe = 2
+
 type SdFnSummaryTable =
     { mutable Decl: int array
       mutable Body: int array
@@ -675,7 +680,9 @@ type SdFnSummaryTable =
       mutable Bind: int array
       mutable Keys: int array
       mutable Coeff: int array
-      mutable Unsafe: bool }
+      mutable Safety: SdSafety
+      Visits: PkVisitTable
+      mutable Results: int array }
 
 type RelEnvStore =
     { Raw: int array
@@ -836,7 +843,8 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       AuditScratch = pkAuditScratchCreate ()
       Summaries = { Decl = Array.zeroCreate 0; Body = Array.zeroCreate 0
                     Work = Array.zeroCreate 0; Args = Array.zeroCreate 0; Bind = Array.zeroCreate 0
-                    Keys = Array.zeroCreate 0; Coeff = Array.zeroCreate 0; Unsafe = false }
+                    Keys = Array.zeroCreate 0; Coeff = Array.zeroCreate 0; Safety = SdSafety.Unsupported
+                    Visits = pkNewVisits (); Results = Array.zeroCreate 0 }
       DomTrail = domTrailCreate ()
       EgEpochs = Array.zeroCreate 4
       PotTry = Array.zeroCreate 64

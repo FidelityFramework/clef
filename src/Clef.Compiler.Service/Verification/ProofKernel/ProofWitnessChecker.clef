@@ -2060,22 +2060,36 @@ let pkShadowVerifyProject (ast: AstSoA) (ex: int array) (phgHdr: int array) (phg
                     let pLen = if oi < ledger.ObsPremLen.Length then ledger.ObsPremLen.[oi].Idx else 0
                     let boundIndex = cb.CertFamily.[cIdx].Val = CFAM_SEQ && cb.CertFlags.[cIdx].Bits = CSEQ_SYMBOLIC_SIZED
                     let mutable expectGoalH = rowGoal
-                    if boundIndex then
+                    let cover = cb.CertFamily.[cIdx].Val = CFAM_SEQ && cb.CertFlags.[cIdx].Bits = CSEQ_COVER
+                    if cover then
+                        if k <> ObligationKind.ArrBounds || site <= 0 || site > ast.Kind.Length ||
+                           not (certCoverMatches cb cIdx ast ex (site - 1) (ast.Owner.[site - 1] + 1) phgHdr.[phgHdrSlot PhgHdrSlot.RevId] rowGoal) then
+                            expectGoalH <- 0
+                    elif boundIndex then
                         expectGoalH <- 0
                         let n = site - 1
                         if k = ObligationKind.ArrBounds && n >= 0 && n < ast.Kind.Length then
                             let slice = phgSliceSite ast n
                             let parts = phgSliceParts ast ex n
                             let call = ast.Kind.[n] = NodeKind.Call
-                            let start = ast.F2.[n].Idx
+                            let start = if call then phgValueArgs ast n else ast.F2.[n].Idx
                             let argsOk = call && ast.F3.[n].Idx >= 2 && start >= 0 && start <= ex.Length - 2
                             let indexed = ast.Kind.[n] = NodeKind.Index || ast.Kind.[n] = NodeKind.AssignIdx
                             let receiver = if slice then parts.Receiver elif indexed then ast.F1.[n].Idx elif argsOk then ex.[start] else -1
                             let first = if slice then parts.Lower elif indexed then start elif argsOk then ex.[start + 1] else -1
                             let last = if slice then parts.Upper else first
                             if receiver >= 0 && receiver < ast.Kind.Length && first = phgObs.Aux.[oi].Idx &&
+                               first >= -1 && first < ast.Kind.Length && last >= -1 && last < ast.Kind.Length &&
+                               pLen = CSEQ_INDEX_FACTS && pOff >= 0 && pOff <= ledger.SitePremPool.Length - CSEQ_INDEX_FACTS &&
+                               ledger.SitePremPool.[pOff + 4] = certIndexStorage ast receiver &&
+                               ledger.SitePremPool.[pOff + 5] = certIndexStorage ast first &&
+                               ledger.SitePremPool.[pOff + 6] = certIndexStorage ast last &&
                                cb.CertOwner.[cIdx].Idx = ast.Owner.[n] + 1 then
                                 expectGoalH <- certIndexGoal oi site (ast.Owner.[n] + 1) phgHdr.[phgHdrSlot PhgHdrSlot.RevId] receiver first last (if slice then CSEQ_INCLUSIVE else CSEQ_INDEX)
+                    elif k = ObligationKind.ArrBounds &&
+                         (site <= 0 || site > ast.Kind.Length || ast.Kind.[site - 1] <> NodeKind.PatCons ||
+                          cb.CertFamily.[cIdx].Val <> CFAM_SEQ || cb.CertFlags.[cIdx].Bits <> CSEQ_SLICE_LEN) then
+                        expectGoalH <- 0
                     let v = certVerifyBoundOne cb cb.Scratch cIdx oi site premH expectGoalH ledger.SitePremPool pOff pLen
                     if v = CERT_VERDICT_ACCEPTED then
                         boundAccepted <- boundAccepted + 1
@@ -2132,7 +2146,18 @@ let pkShadowVerifyProject (ast: AstSoA) (ex: int array) (phgHdr: int array) (phg
                 let expectGoalH = certComputeGoalHash CGOAL_CONTRACT ci site ck predNode
                 let pOff = if ci < ledger.CtPremOff.Length then ledger.CtPremOff.[ci].Idx else 0
                 let pLen = if ci < ledger.CtPremLen.Length then ledger.CtPremLen.[ci].Idx else 0
-                let v = certVerifyBoundOne cb cb.Scratch cIdx ci site premH expectGoalH ledger.SitePremPool pOff pLen
+                let empty = cb.CertFamily.[cIdx].Val = CFAM_SEQ && cb.CertFlags.[cIdx].Bits = CSEQ_SYMBOLIC_SIZED
+                let a = cb.CertI32Off.[cIdx].Idx
+                let b = cb.CertI64Off.[cIdx].Idx
+                let cover = cb.CertFamily.[cIdx].Val = CFAM_SEQ && cb.CertFlags.[cIdx].Bits = CSEQ_COVER
+                let current = not cover || certCoverMatches cb cIdx ast ex (predNode - 1) (phgContractOwner phgCts ci) phgHdr.[phgHdrSlot PhgHdrSlot.RevId] expectGoalH
+                let scoped = not empty ||
+                             (cb.CertOwner.[cIdx].Idx = phgContractOwner phgCts ci &&
+                              a >= 0 && a <= cb.I32Pool.Length - 2 && b >= 0 && b <= cb.I64Pool.Length - 3 &&
+                              cb.I32Pool.[a + 1].Idx = predNode && cb.I64Pool.[b + 2] = phgHdr.[phgHdrSlot PhgHdrSlot.RevId] &&
+                              predNode > 0 && predNode <= ast.Kind.Length && ast.Kind.[predNode - 1] = NodeKind.Forall &&
+                              ast.F2.[predNode - 1].Idx + 1 = cb.I32Pool.[a].Idx && ast.F3.[predNode - 1].Idx < 0)
+                let v = if current && scoped then certVerifyBoundOne cb cb.Scratch cIdx ci site premH expectGoalH ledger.SitePremPool pOff pLen else CERT_VERDICT_REJECTED
                 if v = CERT_VERDICT_ACCEPTED then
                     boundAccepted <- boundAccepted + 1
                     let fam = cb.CertFamily.[cIdx].Val

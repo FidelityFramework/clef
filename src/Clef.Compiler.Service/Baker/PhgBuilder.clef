@@ -4270,7 +4270,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ast.F1.[ao].Idx)
             ()
         elif k = (int NodeKind.Call) && (ast.F4.[ao].Idx = (int CallKind.AtomicLoadAt) || ast.F4.[ao].Idx = (int CallKind.AtomicStoreAt) || ast.F4.[ao].Idx = (int CallKind.AtomicFetchAddAt) || ast.F4.[ao].Idx = (int CallKind.AtomicExchangeAt) || ast.F4.[ao].Idx = (int CallKind.AtomicCompareExchangeAt) || ast.F4.[ao].Idx = (int CallKind.ViewItemRef)) && ast.F3.[ao].Idx >= 2 then
-            let idxN = ex.[ast.F2.[ao].Idx + 1]
+            let idxN = ex.[phgValueArgs ast ao + 1]
             let mutable obSt = (int ObligationStatus.Pending)
             let mutable lo = 1
             let mutable hi = 0
@@ -4285,7 +4285,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
              (ast.F4.[ao].Idx = (int CallKind.SimdBarrettButterflyFwd4) || ast.F4.[ao].Idx = (int CallKind.SimdBarrettButterflyInv4) ||
               ast.F4.[ao].Idx = (int CallKind.SimdBarrettScale4) || ast.F4.[ao].Idx = (int CallKind.SimdBarrettMac4) ||
               ast.F4.[ao].Idx = (int CallKind.SimdBarrettMulVec4)) && ast.F3.[ao].Idx >= 9 then
-            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ex.[ast.F2.[ao].Idx + 1])
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ex.[phgValueArgs ast ao + 1])
             ()
         elif k = (int NodeKind.Call) &&
              (ast.F4.[ao].Idx = (int CallKind.Sqrt) || ast.F4.[ao].Idx = (int CallKind.Log) || ast.F4.[ao].Idx = (int CallKind.Log10) ||

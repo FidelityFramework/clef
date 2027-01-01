@@ -246,7 +246,7 @@ let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
             if not (ge0 && (ltLenConst || ltLenRel)) then
                 ccReportDiagAt "CCS8481 [ContractUndefinedOperation]: unguarded array indexing in contract expression" tok ast nid (int DiagKind.ContractUndef) sym st
             else
-                ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid arrN lenH idxN idxN iB iB fEnv relEnv fMeta
+                ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid src tok ex sym subParamH subArgNode subCnt fEnv relEnv fMeta
         | NodeKind.If ->
             let condN = ast.F1.[o].Idx
             let thenN = ast.F2.[o].Idx
@@ -558,8 +558,16 @@ let rec ccExprHasArithOp (nid: int) (ast: AstSoA) (depth: int) : bool =
             let op = ast.F1.[o].Idx
             if op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star) then true
             else ccExprHasArithOp ast.F2.[o].Idx ast (depth + 1) || ccExprHasArithOp ast.F3.[o].Idx ast (depth + 1)
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
-            ast.F2.[o].Idx >= 0 && (int ast.Kind.[ast.F2.[o].Idx]) <> (int NodeKind.Int)
+        elif k = int NodeKind.Unary then
+            ast.F1.[o].Idx = int TokenKind.Minus || ccExprHasArithOp ast.F2.[o].Idx ast (depth + 1)
+        elif k = int NodeKind.Call then
+            ast.F4.[o].Idx = int CallKind.User || ast.F4.[o].Idx = int CallKind.FnLambda ||
+            (ast.F4.[o].Idx = int CallKind.CastInt && ccExprHasArithOp ast.F5.[o] ast (depth + 1))
+        elif k = int NodeKind.TyAnnot then ccExprHasArithOp ast.F1.[o].Idx ast (depth + 1)
+        elif k = int NodeKind.EnumCast then ccExprHasArithOp ast.F3.[o].Idx ast (depth + 1)
+        elif k = int NodeKind.If then
+            ccExprHasArithOp ast.F1.[o].Idx ast (depth + 1) || ccExprHasArithOp ast.F2.[o].Idx ast (depth + 1) ||
+            ccExprHasArithOp ast.F3.[o].Idx ast (depth + 1)
         else false
 
 /// Check if `relEnv` contains an edge `varH <= someOtherI64 - needGap` (proves `varH + needGap <= Int64.MaxValue`).
@@ -712,7 +720,8 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
             let inn = ast.F2.[o].Idx
-            if inn >= 0 && (int ast.Kind.[inn]) = (int NodeKind.Int) then true
+            if inn >= 0 && inn < ast.Kind.Length && ast.Kind.[inn] = NodeKind.Int then
+                parseIntVal src tok ast.F1.[inn].Idx >= -PK_I64_MAX
             elif not (ccIsRuntimeArithSafe inn src tok ast fEnv relEnv fMeta (depth + 1)) then false
             else
                 let b : int array = Array.zeroCreate 8
@@ -887,8 +896,31 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
         elif k = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.CastInt) && ast.F5.[o] >= 0 then
             ccIsRuntimeArithSafe ast.F5.[o] src tok ast fEnv relEnv fMeta (depth + 1)
         elif k = (int NodeKind.Call) then
-            true
+            ast.F4.[o].Idx <> int CallKind.User && ast.F4.[o].Idx <> int CallKind.FnLambda
         else false
+
+/// A user call has no interval-only proof for its hidden intermediates.
+/// A successful distillation is required before exposing its definition.
+/// @spec-rule: rule.arithmetic.integer-exact@0044
+let ccRuntimeValueSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                       (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let risk = sdArithmeticRisk nid ast ex relEnv.Summaries
+    if risk = 0 || (risk = 1 && ccIsRuntimeArithSafe nid src tok ast fEnv relEnv fMeta 0) then true
+    else
+        let value = sdEvaluate nid src tok ast ex sym fEnv relEnv fMeta false
+        value <> 0 && relEnv.Summaries.Safety = SdSafety.Safe
+
+/// @spec-rule: rule.index.required@0062, rule.arithmetic.integer-exact@0044
+let ccRuntimeIndexSafe (nid: int) (bounds: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                       (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let id = sdDistillArith nid src tok ast ex sym fEnv relEnv fMeta bounds
+    if relEnv.Summaries.Safety = SdSafety.Safe then
+        if sdPart ast id 0 = SD_VALUE then sdProductBounds ast id fEnv relEnv fMeta
+        id <> 0
+    elif relEnv.Summaries.Safety = SdSafety.Unsafe then false
+    else sdArithmeticRisk nid ast ex relEnv.Summaries = 0
 
 /// Materialize matching active 1D/2D `qFacts` for any `NK_INDEX` subexpressions inside `exprN`
 /// into `(fEnv, relEnv, fMeta)` (call inside a pushed `ccPool` frame before RHS interval/overflow evaluation).
@@ -1669,7 +1701,7 @@ let ccTryFindCounterexampleEx (ownerNid: int) (predN: int) (retNid: int) (rTok: 
                                         ri <- ri + 1
                                     if allReqProved then
                                         let ev =
-                                            if canLateBind && ccIsRuntimeArithSafe retNid src tok ast fEnv relEnv fMeta 0 then
+                                            if canLateBind && ccRuntimeValueSafe retNid src tok ast ex sym fEnv relEnv fMeta then
                                                 ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool wSubP wSubA 1 0
                                             else
                                                 ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
@@ -1712,7 +1744,7 @@ let ccTryFindCounterexampleEx (ownerNid: int) (predN: int) (retNid: int) (rTok: 
                                         ri <- ri + 1
                                     if allReqProved then
                                         let ev =
-                                            if canLateBind && ccIsRuntimeArithSafe retNid src tok ast fEnv relEnv fMeta 0 then
+                                            if canLateBind && ccRuntimeValueSafe retNid src tok ast ex sym fEnv relEnv fMeta then
                                                 ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool wSubP wSubA 1 0
                                             else
                                                 ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
@@ -1736,21 +1768,13 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
     let _sRfn = sym.Ext.Rfn
     let fv = fEnv.Var
     let ownerIsProve = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
-    let mutable retArithSafe = true
-    if not ownerIsProve && retNid >= 0 && ccExprHasArithOp retNid ast 0 then
-        if ccIsRuntimeArithSafe retNid src tok ast fEnv relEnv fMeta 0 then
-            retArithSafe <- true
-        elif fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 then
-            let spQRet = ccPoolPush ccPool fEnv relEnv fMeta
-            ccMaterializeQFactsForExpr retNid src tok ast ex sym st fEnv relEnv fMeta
-            retArithSafe <- ccIsRuntimeArithSafe retNid src tok ast fEnv relEnv fMeta 0
-            ccPoolPop ccPool spQRet fEnv relEnv fMeta
-        else
-            retArithSafe <- false
-    // A2a. A runtime helper cannot supply an exact integer result through overflow.
-    if not ownerIsProve && retNid >= 0 && retNid < ast.Kind.Length && ast.Kind.[retNid] = NodeKind.Call && ast.Ty.[retNid].Idx = int PrimType.Int then
-        let _ = sdEvaluate retNid src tok ast ex sym fEnv relEnv fMeta false
-        if relEnv.Summaries.Unsafe then retArithSafe <- false
+    let mutable retArithSafe = ownerIsProve || retNid < 0 ||
+                              ccRuntimeValueSafe retNid src tok ast ex sym fEnv relEnv fMeta
+    if not retArithSafe && fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 then
+        let spQRet = ccPoolPush ccPool fEnv relEnv fMeta
+        ccMaterializeQFactsForExpr retNid src tok ast ex sym st fEnv relEnv fMeta
+        retArithSafe <- ccRuntimeValueSafe retNid src tok ast ex sym fEnv relEnv fMeta
+        ccPoolPop ccPool spQRet fEnv relEnv fMeta
     let effRetNid = if retArithSafe then retNid else -1
     if ensCnt < 0 || ensCnt > ensList.Length then sym.Journal.State.[7] <- 1
     let mutable ei = 0
@@ -1770,8 +1794,9 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
             else ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
         if outc = int ProofOutcome.Unsettled && effRetNid >= 0 then
             let same = sdReturnEquality effRetNid predN rTok src tok ast ex sym fEnv relEnv fMeta
-            if same > 0 && (not (liveCertIsEnabled ccPool.LiveCerts) ||
-               (ccPool.LiveCerts.BindPremOut.Length >= 3 && pkEmitBoundEquality ccPool.LiveCerts 0 0 ownerNid CGOAL_CONTRACT (certMix64 (en + 1) same) same same ccPool.LiveCerts.BindPremOut >= 0)) then
+            // A canonical row is local to the interner. It cannot by itself
+            // witness equality between these two source expressions.
+            if same > 0 && not (liveCertIsEnabled ccPool.LiveCerts) then
                 outc <- int ProofOutcome.Proved
         if outc = (int ProofOutcome.Unsettled) && en >= 0 && rTok >= 0 && effRetNid >= 0 && (int ast.Kind.[effRetNid]) = (int NodeKind.Record) then
             let rTyE = ast.Ty.[effRetNid].Idx
@@ -1838,7 +1863,7 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
             ccPoolPop ccPool spQEns fEnv relEnv fMeta
             if qOut <> (int ProofOutcome.Unsettled) then outc <- qOut
         // If return leaf is a `CK_FN_INDIRECT` call on a refined HOF parameter, use refined `ensure` to discharge caller `ensure`!
-        if outc = (int ProofOutcome.Unsettled) && rTok >= 0 && retNid >= 0 && (int ast.Kind.[retNid]) = (int NodeKind.Call) && ast.F4.[retNid].Idx = (int CallKind.FnIndirect) then
+        if outc = (int ProofOutcome.Unsettled) && rTok >= 0 && effRetNid >= 0 && (int ast.Kind.[retNid]) = (int NodeKind.Call) && ast.F4.[retNid].Idx = (int CallKind.FnIndirect) then
             let rCal = ast.F1.[retNid].Idx
             let rfnId =
                 if rCal >= 0 && (int ast.Kind.[rCal]) = (int NodeKind.Var) && ast.F1.[rCal].Idx >= 0 then
@@ -1879,7 +1904,7 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
                     ccPoolPop ccPool spR fEnv relEnv fMeta
                     if retryR <> (int ProofOutcome.Unsettled) then outc <- retryR
         // If return leaf is a `CK_USER` or `CK_FN_LAMBDA` call with `ensure` postconditions, use callee `ensure` to discharge caller `ensure`!
-        if outc = (int ProofOutcome.Unsettled) && rTok >= 0 && retNid >= 0 && (int ast.Kind.[retNid]) = (int NodeKind.Call) &&
+        if outc = (int ProofOutcome.Unsettled) && rTok >= 0 && effRetNid >= 0 && (int ast.Kind.[retNid]) = (int NodeKind.Call) &&
            (ast.F4.[retNid].Idx = (int CallKind.User) || ast.F4.[retNid].Idx = (int CallKind.FnLambda)) then
             let cfi = ast.F5.[retNid]
             let cBody = if (_sFn.Flags.[cfi] &&& (int FnFlag.LawSchema)) = 0 then ccFnBodyNode cfi ast sym else -1
@@ -1937,9 +1962,9 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
                 let selElse = ex.[selStart + 2]
                 let selSafe =
                     ownerIsProve ||
-                    (ccIsRuntimeArithSafe selCond src tok ast fEnv relEnv fMeta 0 &&
-                     ccIsRuntimeArithSafe selThen src tok ast fEnv relEnv fMeta 0 &&
-                     ccIsRuntimeArithSafe selElse src tok ast fEnv relEnv fMeta 0)
+                    (ccRuntimeValueSafe selCond src tok ast ex sym fEnv relEnv fMeta &&
+                     ccRuntimeValueSafe selThen src tok ast ex sym fEnv relEnv fMeta &&
+                     ccRuntimeValueSafe selElse src tok ast ex sym fEnv relEnv fMeta)
                 if selSafe then
                     let spSel = ccPoolPush ccPool fEnv relEnv fMeta
                     if spSel >= 0 then
@@ -1971,7 +1996,7 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
                             outc <- (int ProofOutcome.Refuted)
         if outc = (int ProofOutcome.Proved) then
             let accepted = phgAddContract ast phgHdr phgCts ownerNid (en + 1) (predN + 1) (-1) (int ContractKind.Ensure) (int ContractDischarge.Proved) 0 returnSite
-            ccBindLiveCertToCt ccPool.LiveCerts accepted (en + 1) ownerNid (int ContractKind.Ensure) (predN + 1)
+            ccBindPredicateProof ccPool phgHdr accepted (en + 1) ownerNid (int ContractKind.Ensure) predN src tok ast ex sym st fEnv relEnv fMeta subP subA sc
             let _ = ccPublished accepted st
             ()
         elif outc = (int ProofOutcome.Refuted) then
@@ -2369,9 +2394,9 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
     elif ((int ast.Kind.[nid]) = (int NodeKind.If) && ast.F3.[nid].Idx >= 0) ||
          ((int ast.Kind.[nid]) = (int NodeKind.Call) && ast.F4.[nid].Idx = (int CallKind.BitsSelect) && ast.F3.[nid].Idx = 3 &&
           ast.F2.[nid].Idx >= 0 && ast.F2.[nid].Idx + 2 < ex.Length &&
-          ccIsRuntimeArithSafe ex.[ast.F2.[nid].Idx] src tok ast fEnv relEnv fMeta 0 &&
-          ccIsRuntimeArithSafe ex.[ast.F2.[nid].Idx + 1] src tok ast fEnv relEnv fMeta 0 &&
-          ccIsRuntimeArithSafe ex.[ast.F2.[nid].Idx + 2] src tok ast fEnv relEnv fMeta 0) then
+          ccRuntimeValueSafe ex.[ast.F2.[nid].Idx] src tok ast ex sym fEnv relEnv fMeta &&
+          ccRuntimeValueSafe ex.[ast.F2.[nid].Idx + 1] src tok ast ex sym fEnv relEnv fMeta &&
+          ccRuntimeValueSafe ex.[ast.F2.[nid].Idx + 2] src tok ast ex sym fEnv relEnv fMeta) then
         let isBitsSel = (int ast.Kind.[nid]) = (int NodeKind.Call)
         let ifCond = if isBitsSel then ex.[ast.F2.[nid].Idx] else ast.F1.[nid].Idx
         let ifThen = if isBitsSel then ex.[ast.F2.[nid].Idx + 1] else ast.F2.[nid].Idx
@@ -3339,6 +3364,9 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
                 let offSum = rB.[abSlot ArithBoundSlot.BaseOff] + lB.[abSlot ArithBoundSlot.Hi]
                 if (rB.[abSlot ArithBoundSlot.BaseH] = lenH && offSum < 0) || feCheckRelLe relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] lenH (-1 - offSum) then
                     ok <- true
+        // Use the evaluated row before syntax-based unfolding. Products
+        // retain their exact identities and the proven monotonicity rows.
+        if not ok then ok <- ccIndexLinear ast iB.[SD_BOUND_VALUE] lenH fEnv relEnv fMeta
         // (4) Affine `linEnv` fallback (ONLY when `linEnv` has constraints, e.g., `nid * 8 + 7 < ast.Length`)
         if not ok && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 then
             let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt

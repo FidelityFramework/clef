@@ -358,11 +358,11 @@ let ccImmediateGuard (site: int) (pred: int) (params: int) (args: int) (count: i
 let ccCaptureArgument (arg: int) (value: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (phgHdr: int array) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let key = ccHashTokSynth src tok ast.F1.[value].Idx
-    if feFind fEnv fMeta key >= 0 || feFind fEnv fMeta (pkProjection ast.Values key ".Length") >= 0 then
-        feDropVar fEnv relEnv fMeta key
+    // A reused snapshot can have relation-only projections.
+    feDropVar fEnv relEnv fMeta key
     let ty = ast.Ty.[arg].Idx
     if ty = int PrimType.Int || ty = int PrimType.Bool then
-        if not (ccExprHasArithOp arg ast 0) || ccIsRuntimeArithSafe arg src tok ast fEnv relEnv fMeta 0 then
+        if ccRuntimeValueSafe arg src tok ast ex sym fEnv relEnv fMeta then
             let bounds : int array = Array.zeroCreate 8
             ccEvalArithJoined arg src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool bounds 0
             if bounds.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta key bounds.[abSlot ArithBoundSlot.Lo]
@@ -906,9 +906,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 // Only completed source-ordered definedness checks can seed closure.
                 // @spec-rule: rule.proof-view.vacuous-refused@0209, rule.premise.only-what-holds@0033
                 if ready then
-                    ccWatchRequirement predN ast fEnv ast.Kind.Length
-                    let _ = sdDistillPred predN true true src tok ast ex sym fEnv relEnv fMeta
-                    ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                    ccWatchRequirement predN ast fEnv relEnv ast.Kind.Length
+                    ccAssumePredMode true false predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                 let isVacuous =
                     ccHasOctagonNegCycleAudited relEnv fMeta sym st || preOut = (int ProofOutcome.Refuted)
                     || ccStateIsContradictory fEnv relEnv fMeta src tok ast ex
@@ -924,11 +923,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 else
                     let accepted = phgAddContract ast phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
                     if accepted >= 0 && liveCertIsEnabled ccPool.LiveCerts then
-                        if ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                            let pOut : int array = Array.zeroCreate 3
-                            let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4402 nid) (predN + 1) (predN + 1) pOut
-                            ()
-                        ccBindLiveCertToCt ccPool.LiveCerts accepted (nid + 1) ownerNid (int ContractKind.Require) (predN + 1)
+                        ccBindHeaderPremise ccPool.LiveCerts ast accepted (nid + 1) ownerNid (predN + 1)
                     if ccPublished accepted st then ccPoolCommitRewind ccPool previous relEnv
                     else ccPoolPop ccPool previous fEnv relEnv fMeta
         | NodeKind.Ensure ->
@@ -1087,7 +1082,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if outc = (int ProofOutcome.Proved) then
                     let accepted = phgAddContract ast phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (if path > 0 then path else -1)
                     if accepted >= 0 then
-                        ccBindLiveCertToCt ccPool.LiveCerts accepted (nid + 1) ownerNid (int ContractKind.Prove) (predN + 1)
+                        ccBindPredicateProof ccPool phgHdr accepted (nid + 1) ownerNid (int ContractKind.Prove) predN src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
                     if ccPublished accepted st then ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                 elif rcAux > 0 then
                     let _ = phgAddContract ast phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
@@ -1111,7 +1106,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             ccCheckDefinedness predN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0
             ccCheckExpr predN ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
             let predArithSafe =
-                not (ccExprHasArithOp predN ast 0) || ccIsRuntimeArithSafe predN src tok ast fEnv relEnv fMeta 0
+                ccRuntimeValueSafe predN src tok ast ex sym fEnv relEnv fMeta
             let outc =
                 if st.[stSlotIdx StateSlot.ContractErr] <> childErrors || not predArithSafe || phgMayWrite ast predN then (int ProofOutcome.Unsettled)
                 else ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
@@ -1243,7 +1238,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let ownerIsProvePL = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
                 let isFltPL = ccIsFloatExpr rhsN src tok ast emptyP emptyA 0 0
                 let arithOkPL =
-                    not isReqLet || ownerIsProvePL || isFltPL || not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0
+                    not isReqLet || ownerIsProvePL || isFltPL || ccRuntimeValueSafe rhsN src tok ast ex sym fEnv relEnv fMeta
                 let rB : int array = Array.zeroCreate 8
                 ccEvalArith rhsN src tok ast fEnv fMeta emptyP emptyA 0 rB 0
                 let alreadyExists = feFind fEnv fMeta vh >= 0
@@ -1283,7 +1278,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let elN = ex.[ast.F1.[rhsN].Idx + ti]
                         let isFltEl = ccIsFloatExpr elN src tok ast emptyP emptyA 0 0
                         let arithOkEl =
-                            not isReqTup || ownerIsProvePT || isFltEl || not (ccExprHasArithOp elN ast 0) || ccIsRuntimeArithSafe elN src tok ast fEnv relEnv fMeta 0
+                            not isReqTup || ownerIsProvePT || isFltEl || ccRuntimeValueSafe elN src tok ast ex sym fEnv relEnv fMeta
                         if arithOkEl then
                             let eB : int array = Array.zeroCreate 8
                             ccEvalArith elN src tok ast fEnv fMeta emptyP emptyA 0 eB 0
@@ -1364,7 +1359,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     else
                         ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB 0
                     rhsArithOk <-
-                        ownerIsProveL || isFltLet || not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0
+                        ownerIsProveL || isFltLet || ccRuntimeValueSafe rhsN src tok ast ex sym fEnv relEnv fMeta
                     ccPoolPop ccPool spQLet fEnv relEnv fMeta
                 else
                     if isFltLet then
@@ -1372,7 +1367,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     else
                         ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB 0
                     rhsArithOk <-
-                        ownerIsProveL || isFltLet || rhsIsSimpleLeaf || not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0
+                        ownerIsProveL || isFltLet || ccRuntimeValueSafe rhsN src tok ast ex sym fEnv relEnv fMeta
                 if rhsArithOk && not isFltLet && rhsN >= 0 && (ast.Kind.[rhsN] = NodeKind.Call || (ast.Kind.[rhsN] = NodeKind.Binop && ast.F1.[rhsN].Idx = int TokenKind.Mod)) then
                     ccRefineAtom rhsN src tok ast ex fEnv fMeta emptyP emptyA 0 rB
                 let alreadyExists = feFind fEnv fMeta vh >= 0
@@ -2137,7 +2132,12 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let preH = if not isFltAsg && fMeta.[fmSlot FMetaSlot.VarCnt] > 0 then feLoopSnapshot ast.Values ast.LoopOwner.[o] vh else 0
             let cell = if preH = 0 then -1 else feFind fEnv fMeta vh
             let hasPre = cell >= 0 && fv.EqBase.[cell] = preH && fv.EqOff.[cell] = 0
-            let needLinEq = not isFltAsg && hasPre && (rB.[abSlot ArithBoundSlot.BaseH] = 0 || (rB.[abSlot ArithBoundSlot.BaseH] = vh && not (pkMagnitudeWithin rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM)))
+            let rhsKA = if rhsN >= 0 then (int ast.Kind.[rhsN]) else -1
+            let rhsIsSimpleLeafA = rhsKA = (int NodeKind.Int) || rhsKA = (int NodeKind.Var) || rhsKA = (int NodeKind.Bool) || rhsKA = (int NodeKind.Str) || rhsKA = (int NodeKind.Float) || rhsKA = (int NodeKind.ArrLength)
+            let ownerIsProveA = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
+            let rhsArithOkA =
+                ownerIsProveA || isFltAsg || ccRuntimeValueSafe rhsN src tok ast ex sym fEnv relEnv fMeta
+            let needLinEq = rhsArithOkA && not isFltAsg && hasPre && (rB.[abSlot ArithBoundSlot.BaseH] = 0 || (rB.[abSlot ArithBoundSlot.BaseH] = vh && not (pkMagnitudeWithin rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM)))
             let linTerms = if needLinEq then pkNewLinear () else { Keys = emptyP; Coeffs = emptyP }
             let linMeta : int array = if needLinEq then Array.zeroCreate 4 else emptyP
             let mutable hasLinEq = false
@@ -2163,11 +2163,6 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         if linTerms.Keys.[ti] = vh then linTerms.Keys.[ti] <- preH
                         ti <- ti + 1
                     hasLinEq <- true
-            let rhsKA = if rhsN >= 0 then (int ast.Kind.[rhsN]) else -1
-            let rhsIsSimpleLeafA = rhsKA = (int NodeKind.Int) || rhsKA = (int NodeKind.Var) || rhsKA = (int NodeKind.Bool) || rhsKA = (int NodeKind.Str) || rhsKA = (int NodeKind.Float) || rhsKA = (int NodeKind.ArrLength)
-            let ownerIsProveA = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
-            let rhsArithOkA =
-                ownerIsProveA || isFltAsg || rhsIsSimpleLeafA || not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0
             // PK-03: Capture branch-joined relational upper bounds `rhsN <= u + d` BEFORE `feDropVar vh`!
             let needAsgIf = not isFltAsg && rhsArithOkA && rhsKA = (int NodeKind.If) && ast.F3.[rhsN].Idx >= 0
             let asgRelations =
@@ -2334,7 +2329,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 // Evaluate RHS overflow safety in the pre-write state BEFORE havocing aliased `.fTok` fields!
                 let ownerIsProveF = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
                 let rhsArithOkF =
-                    ownerIsProveF || not (ccExprHasArithOp rhsN ast 0) || ccIsRuntimeArithSafe rhsN src tok ast fEnv relEnv fMeta 0
+                    ownerIsProveF || ccRuntimeValueSafe rhsN src tok ast ex sym fEnv relEnv fMeta
                 // 4-wide SIMD alias-complete heap invalidation over parallel `(FE_FLD_KEY_BASE, FE_FLD_NAME_BASE)`!
                 ccHavocFieldName fTok src tok fEnv relEnv fMeta
                 feDropVar fEnv relEnv fMeta fh
@@ -2548,7 +2543,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let rejectedArm = paths.Rejected.[armRow]
                 let spPat = ccPoolPush ccPool fEnv relEnv fMeta
                 let key = if stable then scrutH else 0
-                let boolPat = stable && patN >= 0 && ast.Kind.[patN] = NodeKind.PatBool && ccTransparentGuard scrutN ast true
+                let boolPat = stable && patN >= 0 && ast.Kind.[patN] = NodeKind.PatBool && ccTransparentGuard scrutN ast true relEnv
                 let mutable mustMatch = ccIsIrrefutablePat patN ast ex 0
                 let mutable missed = false
                 if stable && patN >= 0 && ast.Kind.[patN] = NodeKind.PatInt then
@@ -2591,7 +2586,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         ccCheckExpr guardN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                         let value = ccMatchGuardValue guardN ast ex
                         outcome <- int ProofOutcome.Unsettled
-                        if value >= 0 && (not (ccExprHasArithOp value ast 0) || ccIsRuntimeArithSafe value src tok ast fEnv relEnv fMeta 0) then
+                        if value >= 0 && (ccRuntimeValueSafe value src tok ast ex sym fEnv relEnv fMeta) then
                             pred <- value
                             outcome <- ccEvalPred pred src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                     let guardCanFail = outcome <> int ProofOutcome.Proved
@@ -2765,7 +2760,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ii <- ii + 1
             // Check if loop condition is statically false at entry (0 iterations -> skip havoc & dead body!)
             let entryDead =
-                if phgMayWrite ast condN then false
+                if phgMayWrite ast condN || not (ccRuntimeValueSafe condN src tok ast ex sym fEnv relEnv fMeta) then false
                 elif fEnv.Raw.[(feSlot FeRegion.EgEnabled)] = 0 && invCnt = 0 then
                     ccIsCondFastRefuted condN src tok ast fEnv relEnv fMeta emptyP 0
                 else
@@ -2889,7 +2884,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     if not (ccIsPureLeafPred ast.F2.[decNode].Idx ast 0) then
                         ccCheckDefinedness ast.F2.[decNode].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0
                         ccCheckExpr ast.F2.[decNode].Idx ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
-                    if st.[stSlotIdx StateSlot.ContractErr] = childErrors && mN >= 0 && (mN = ast.F2.[decNode].Idx || ccIsRuntimeArithSafe mN src tok ast fEnv relEnv fMeta 0) &&
+                    if st.[stSlotIdx StateSlot.ContractErr] = childErrors && mN >= 0 && (mN = ast.F2.[decNode].Idx || ccRuntimeValueSafe mN src tok ast ex sym fEnv relEnv fMeta) &&
                        ccCheckGe0Joined mN false src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0 then
                         let effPreM = ccResolveCondDecBranch mN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                         feSnapshotMutVars o fEnv relEnv fMeta
@@ -2995,7 +2990,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if checkLoopDec && preDecTerms.Keys.Length >= PK_INITIAL_TERMS && preDecTerms.Coeffs.Length >= PK_INITIAL_TERMS && preDecMeta.Length >= 4 then
                     let mN = ast.F2.[decNode].Idx
                     let ordered = ccCheckWhileDecPostLtPre measure preDecTerms.Keys preDecTerms.Coeffs preDecMeta src tok ast ex sym st fEnv relEnv fMeta ccPool 0
-                    let descending = st.[stSlotIdx StateSlot.ContractErr] = childErrors && ordered && measure >= 0 && (measure = mN || ccIsRuntimeArithSafe measure src tok ast fEnv relEnv fMeta 0)
+                    let descending = st.[stSlotIdx StateSlot.ContractErr] = childErrors && ordered && measure >= 0 && (measure = mN || ccRuntimeValueSafe measure src tok ast ex sym fEnv relEnv fMeta)
                     phgRecord sym.Journal PhgInference.LoopDescent o decNode measure (if descending then 1 else 0)
                     if descending then
                         let accepted = phgAddContract ast phgHdr phgCts ownerNid (decNode + 1) (mN + 1) (-1) (int ContractKind.Decreases) (int ContractDischarge.Proved) 0 (-1)
@@ -3647,13 +3642,11 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             elif iB.Length >= 8 then
                 ccEvalArith idxN src tok ast fEnv fMeta emptyP emptyA 0 iB 0
             if iB.Length >= 8 then ccRefineAtom idxN src tok ast ex fEnv fMeta emptyP emptyA 0 iB
-            if not changedReceiver && idxN >= 0 && idxN < ast.Kind.Length && ast.Kind.[idxN] = NodeKind.Call then
-                let _ = sdDistillArith idxN src tok ast ex sym fEnv relEnv fMeta iB
-                ()
+            let indexSafe = not changedReceiver && ccRuntimeIndexSafe idxN iB src tok ast ex sym fEnv relEnv fMeta
             ccLinkSoaColLen arrN src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
             let lenH = if arrH <> 0 then pkProjection ast.Values arrH ".Length" else 0
-            let mutable ge0 = iB.Length >= 8 && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
-            if not ge0 && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && idxN >= 0 then
+            let mutable ge0 = indexSafe && iB.Length >= 8 && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
+            if indexSafe && not ge0 && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && idxN >= 0 then
                 let dcG = fmGetNonNeg fMeta FMetaSlot.DefCnt
                 let tTermsG = pkNewLinear ()
                 let tMetaG : int array = Array.zeroCreate 4
@@ -3678,17 +3671,17 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 dHG dNG dcG tTermsG tMetaG (Array.zeroCreate 0) 0
                 if tMetaG.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tTermsG.Keys tTermsG.Coeffs tMetaG (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                     ge0 <- true
-            if not ge0 && idxN >= 0 && ast.Kind.[idxN] = NodeKind.Binop && ast.F1.[idxN].Idx = int TokenKind.Minus && ast.StorageEffects.[idxN] = 0 then
+            if indexSafe && not ge0 && idxN >= 0 && ast.Kind.[idxN] = NodeKind.Binop && ast.F1.[idxN].Idx = int TokenKind.Minus && ast.StorageEffects.[idxN] = 0 then
                 ge0 <- ccCheckGe0Helper idxN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
             let ob = ccCondFindOblIdx (nid + 1) (int ObligationKind.ArrBounds) phgHdr phgObs
-            if ob >= 0 then
+            if ob >= 0 && indexSafe then
                 let hi =
                     if iB.Length >= 8 && iB.[abSlot ArithBoundSlot.HasHi] <> 0 then iB.[abSlot ArithBoundSlot.Hi]
                     else -1
                 phgJoinIndexRange phgObs ob (if ge0 then 1 else 2) hi
             let ltLen = if not changedReceiver && ge0 && iB.Length >= 8 then ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta else false
             if ge0 && ltLen then
-                ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid arrN lenH idxN idxN iB iB fEnv relEnv fMeta
+                ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid src tok ex sym emptyP emptyA 0 fEnv relEnv fMeta
             else
                 let negIdx = iB.Length >= 8 && iB.[abSlot ArithBoundSlot.HasHi] <> 0 && iB.[abSlot ArithBoundSlot.Hi] < 0
                 let geLen =
@@ -3697,12 +3690,12 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let lenIdxO = if lenH <> 0 then feFind fEnv fMeta lenH else -1
                         let geLenConst = lenIdxO >= 0 && (feHasHi fv (lenIdxO)) <> 0 && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= fv.Hi.[lenIdxO]
                         geLenConst || (lenH <> 0 && iB.[abSlot ArithBoundSlot.BaseH] <> 0 && ((iB.[abSlot ArithBoundSlot.BaseH] = lenH && iB.[abSlot ArithBoundSlot.BaseOff] >= 0) || feCheckRelLe relEnv fMeta lenH iB.[abSlot ArithBoundSlot.BaseH] iB.[abSlot ArithBoundSlot.BaseOff]))
-                if negIdx || geLen then
+                if indexSafe && (negIdx || geLen) then
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
                     ccReportDiag "CCS8350 [ArrayIndexBounds]: array index is statically out of bounds" st
                 else
                     let curCondFi = if ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCurFn)] >= 0 then ccBoundOwner ast nid else -1
-                    if not changedReceiver && curCondFi >= 0 && arrN >= 0 && (int ast.Kind.[arrN]) = (int NodeKind.Var) && iB.Length >= 8 then
+                    if indexSafe && curCondFi >= 0 && arrN >= 0 && (int ast.Kind.[arrN]) = (int NodeKind.Var) && iB.Length >= 8 then
                         ccCondSynthesizeLeaf curCondFi (nid + 1) arrH idxN iB src tok ast ex sym fEnv relEnv fMeta ccPool phgHdr phgObs
             if k = (int NodeKind.AssignIdx) then
                 let valN = ast.F3.[o].Idx
@@ -3722,7 +3715,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     else
                         ccEvalArithJoined valN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool wValB 0
                     rhsArithOkIdx <-
-                        ownerIsProveIdx || isFltVal || not (ccExprHasArithOp valN ast 0) || ccIsRuntimeArithSafe valN src tok ast fEnv relEnv fMeta 0
+                        ownerIsProveIdx || isFltVal || ccRuntimeValueSafe valN src tok ast ex sym fEnv relEnv fMeta
                     ccPoolPop ccPool spQIdx fEnv relEnv fMeta
                 else
                     if isFltVal then
@@ -3730,12 +3723,12 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     else
                         ccEvalArithJoined valN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool wValB 0
                     rhsArithOkIdx <-
-                        ownerIsProveIdx || isFltVal || valIsSimpleLeafIdx || not (ccExprHasArithOp valN ast 0) || ccIsRuntimeArithSafe valN src tok ast fEnv relEnv fMeta 0
+                        ownerIsProveIdx || isFltVal || ccRuntimeValueSafe valN src tok ast ex sym fEnv relEnv fMeta
                 // A write may change the expression that named the destination.
                 // Never record a post-store fact against its new denotation.
                 let reads = ast.StorageEffects.[arrN] ||| ast.StorageEffects.[idxN]
                 let writes = ast.StorageEffects.[valN] >>> STORAGE_WRITE_SHIFT
-                if changedReceiver || (reads &&& writes &&& STORAGE_ALL) <> 0 then
+                if not indexSafe || (reads &&& writes &&& STORAGE_ALL) <> 0 then
                     feInvalidateArrayWrite 0 idxN src tok ast fEnv relEnv fMeta
                 else
                     feInvalidateArrayWrite arrH idxN src tok ast fEnv relEnv fMeta
@@ -3781,19 +3774,20 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let arrN = ex.[aStart]
                 let idxN = ex.[aStart + 1]
                 let arrH = ccKeyHash arrN src tok ast emptyP emptyA 0 0
+                let iB : int array = Array.zeroCreate 8
+                ccEvalArith idxN src tok ast fEnv fMeta emptyP emptyA 0 iB 0
+                let indexSafe = ccRuntimeIndexSafe idxN iB src tok ast ex sym fEnv relEnv fMeta
                 if (ck = (int CallKind.AtomicStoreAt) || ck = (int CallKind.AtomicFetchAddAt) || ck = (int CallKind.AtomicExchangeAt) || ck = (int CallKind.AtomicCompareExchangeAt)) && arrH <> 0 then
-                    feInvalidateArrayWrite arrH idxN src tok ast fEnv relEnv fMeta
+                    feInvalidateArrayWrite (if indexSafe then arrH else 0) idxN src tok ast fEnv relEnv fMeta
                     if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
                         let wArrEgH = pkKeyHash arrN src tok ast emptyP emptyA 0 0
                         let skW = egFreshSkolem relEnv
                         if skW < 0 || wArrEgH = 0 || not (feSetArrEgId fEnv wArrEgH skW) then ccResetEg fEnv relEnv
-                let iB : int array = Array.zeroCreate 8
-                ccEvalArith idxN src tok ast fEnv fMeta emptyP emptyA 0 iB 0
                 let lenH = if arrH <> 0 then pkProjection ast.Values arrH ".Length" else 0
-                let ge0 = iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
+                let ge0 = indexSafe && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
                 let ltLen = if ge0 then ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta else false
                 if ge0 && ltLen then
-                    ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid arrN lenH idxN idxN iB iB fEnv relEnv fMeta
+                    ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid src tok ex sym emptyP emptyA 0 fEnv relEnv fMeta
                 else
                     let negIdx = iB.[abSlot ArithBoundSlot.HasHi] <> 0 && iB.[abSlot ArithBoundSlot.Hi] < 0
                     let geLen =
@@ -3802,7 +3796,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let lenIdxO = if lenH <> 0 then feFind fEnv fMeta lenH else -1
                             let geLenConst = lenIdxO >= 0 && (feHasHi fv (lenIdxO)) <> 0 && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= fv.Hi.[lenIdxO]
                             geLenConst || (lenH <> 0 && iB.[abSlot ArithBoundSlot.BaseH] <> 0 && ((iB.[abSlot ArithBoundSlot.BaseH] = lenH && iB.[abSlot ArithBoundSlot.BaseOff] >= 0) || feCheckRelLe relEnv fMeta lenH iB.[abSlot ArithBoundSlot.BaseH] iB.[abSlot ArithBoundSlot.BaseOff]))
-                    if negIdx || geLen then
+                    if indexSafe && (negIdx || geLen) then
                         ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
                         ccReportDiag "CCS8350 [ArrayIndexBounds]: atomic buffer index is statically out of bounds" st
             elif ck = (int CallKind.ViewItemRef) && aCnt >= 2 then
@@ -3813,9 +3807,10 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ccEvalArith idxN src tok ast fEnv fMeta emptyP emptyA 0 iB 0
                 ccRefineAtom idxN src tok ast ex fEnv fMeta emptyP emptyA 0 iB
                 ccLinkSoaColLen arrN src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
+                let indexSafe = ccRuntimeIndexSafe idxN iB src tok ast ex sym fEnv relEnv fMeta
                 let lenH = if arrH <> 0 then pkProjection ast.Values arrH ".Length" else 0
-                let mutable ge0 = iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
-                if not ge0 && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && idxN >= 0 then
+                let mutable ge0 = indexSafe && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
+                if indexSafe && not ge0 && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && idxN >= 0 then
                     let dcG = fmGetNonNeg fMeta FMetaSlot.DefCnt
                     let tTermsG = pkNewLinear ()
                     let tMetaG : int array = Array.zeroCreate 4
@@ -3834,7 +3829,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         ge0 <- true
                 let ltLen = if ge0 then ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta else false
                 if ge0 && ltLen then
-                    ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid arrN lenH idxN idxN iB iB fEnv relEnv fMeta
+                    ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid src tok ex sym emptyP emptyA 0 fEnv relEnv fMeta
                 else
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
                     ccReportDiag "CCS8350 [ArrayIndexBounds]: View.itemRef requires statically proved bounds (0 <= index && index < view.Length)" st
@@ -3972,6 +3967,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         pkAccumLinear loN (-1) src tok ast ex sym st emptyP emptyA 0 dHC dNC dcC tTermsC tMetaC (Array.zeroCreate 0) 0
                         if tMetaC.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tTermsC.Keys tTermsC.Coeffs tMetaC (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                             clampOk <- true
+                if clampOk && not (isFloatTy ast.Ty.[loN].Idx) then
+                    clampOk <- ccRuntimeValueSafe loN src tok ast ex sym fEnv relEnv fMeta &&
+                               ccRuntimeValueSafe hiN src tok ast ex sym fEnv relEnv fMeta
                 if clampOk then
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.RangeBounds) (int ObligationStatus.Static) phgHdr phgObs
                     if liveCertIsEnabled ccPool.LiveCerts then
@@ -4021,9 +4019,13 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     let lbC = unwrapLen bN
                     if laC >= 0 && laC = lbC then dotLenOk <- true
                 if dotLenOk then
-                    // Aggregate coverage has no replayable per-edge derivation yet.
-                    if liveCertIsEnabled ccPool.LiveCerts then liveCertResetLast ccPool.LiveCerts
-                    else ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Static) phgHdr phgObs
+                    // Equal lengths entail both oriented inequalities. Keep
+                    // the evaluated sources even for direct literal arrays.
+                    let left = if lenAH <> 0 then lenAH else aN + 1
+                    let right = if lenBH <> 0 then lenBH else bN + 1
+                    let _ = ccCoverFact ccPool.LiveCerts 0 (certMix64 left right) dotLenOk
+                    let _ = ccCoverFact ccPool.LiveCerts 1 (certMix64 right left) dotLenOk
+                    ccCommitCoverage ccPool.LiveCerts phgHdr phgObs ast ex nid COVER_DOT 2
                 else
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
                     ccReportDiagAt "CCS8350 [DotLength]: dot requires statically proved a.Length = b.Length" tok ast nid (int DiagKind.OblBounds) sym st
@@ -4044,15 +4046,15 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     let s1N = ex.[aStart + 7]
                     let s2N = ex.[aStart + 8]
                     allOk <-
-                        ccSimdProveGe0 uOffN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveGe0 vOffN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveGe0 blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveSliceLeLen bufN uOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveSliceLeLen bufN vOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveDisjoint uOffN vOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveRange pN 1 1073741824 src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveRange s1N 0 64 src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveRange s2N 0 64 src tok ast ex sym st fEnv relEnv fMeta
+                        ccCoverFact ccPool.LiveCerts 0 (certMix64 (int TokenKind.Ge) uOffN) (ccSimdProveGe0 uOffN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 1 (certMix64 (int TokenKind.Ge) vOffN) (ccSimdProveGe0 vOffN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 2 (certMix64 (int TokenKind.Ge) blkN) (ccSimdProveGe0 blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 3 (certMix64 (certMix64 (certMix64 (int TokenKind.Le) bufN) uOffN) blkN) (ccSimdProveSliceLeLen bufN uOffN blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 4 (certMix64 (certMix64 (certMix64 (int TokenKind.Le) bufN) vOffN) blkN) (ccSimdProveSliceLeLen bufN vOffN blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 5 (certMix64 (certMix64 (certMix64 (int TokenKind.Neq) uOffN) vOffN) blkN) (ccSimdProveDisjoint uOffN vOffN blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 6 (certMix64 (certMix64 (certMix64 (int TokenKind.Lt) pN) 1) 1073741824) (ccSimdProveRange pN 1 1073741824 src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 7 (certMix64 (certMix64 (certMix64 (int TokenKind.Lt) s1N) 0) 64) (ccSimdProveRange s1N 0 64 src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 8 (certMix64 (certMix64 (certMix64 (int TokenKind.Lt) s2N) 0) 64) (ccSimdProveRange s2N 0 64 src tok ast ex sym st fEnv relEnv fMeta)
                 elif (ck = (int CallKind.SimdBarrettScale4) || ck = (int CallKind.SimdBarrettMac4)) && aCnt = 10 then
                     let dstN = ex.[aStart]
                     let dstOffN = ex.[aStart + 1]
@@ -4063,14 +4065,14 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     let s1N = ex.[aStart + 8]
                     let s2N = ex.[aStart + 9]
                     allOk <-
-                        ccSimdProveGe0 dstOffN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveGe0 srcOffN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveGe0 blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveSliceLeLen dstN dstOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveSliceLeLen srcN srcOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveRange pN 1 1073741824 src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveRange s1N 0 64 src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveRange s2N 0 64 src tok ast ex sym st fEnv relEnv fMeta
+                        ccCoverFact ccPool.LiveCerts 0 (certMix64 (int TokenKind.Ge) dstOffN) (ccSimdProveGe0 dstOffN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 1 (certMix64 (int TokenKind.Ge) srcOffN) (ccSimdProveGe0 srcOffN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 2 (certMix64 (int TokenKind.Ge) blkN) (ccSimdProveGe0 blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 3 (certMix64 (certMix64 (certMix64 (int TokenKind.Le) dstN) dstOffN) blkN) (ccSimdProveSliceLeLen dstN dstOffN blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 4 (certMix64 (certMix64 (certMix64 (int TokenKind.Le) srcN) srcOffN) blkN) (ccSimdProveSliceLeLen srcN srcOffN blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 5 (certMix64 (certMix64 (certMix64 (int TokenKind.Lt) pN) 1) 1073741824) (ccSimdProveRange pN 1 1073741824 src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 6 (certMix64 (certMix64 (certMix64 (int TokenKind.Lt) s1N) 0) 64) (ccSimdProveRange s1N 0 64 src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 7 (certMix64 (certMix64 (certMix64 (int TokenKind.Lt) s2N) 0) 64) (ccSimdProveRange s2N 0 64 src tok ast ex sym st fEnv relEnv fMeta)
                 elif ck = (int CallKind.SimdBarrettMulVec4) && aCnt = 11 then
                     let dstN = ex.[aStart]
                     let dstOffN = ex.[aStart + 1]
@@ -4083,20 +4085,19 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     let s1N = ex.[aStart + 9]
                     let s2N = ex.[aStart + 10]
                     allOk <-
-                        ccSimdProveGe0 dstOffN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveGe0 aOffN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveGe0 bOffN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveGe0 blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveSliceLeLen dstN dstOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveSliceLeLen aN aOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveSliceLeLen bN bOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveRange pN 1 1073741824 src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveRange s1N 0 64 src tok ast ex sym st fEnv relEnv fMeta &&
-                        ccSimdProveRange s2N 0 64 src tok ast ex sym st fEnv relEnv fMeta
+                        ccCoverFact ccPool.LiveCerts 0 (certMix64 (int TokenKind.Ge) dstOffN) (ccSimdProveGe0 dstOffN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 1 (certMix64 (int TokenKind.Ge) aOffN) (ccSimdProveGe0 aOffN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 2 (certMix64 (int TokenKind.Ge) bOffN) (ccSimdProveGe0 bOffN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 3 (certMix64 (int TokenKind.Ge) blkN) (ccSimdProveGe0 blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 4 (certMix64 (certMix64 (certMix64 (int TokenKind.Le) dstN) dstOffN) blkN) (ccSimdProveSliceLeLen dstN dstOffN blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 5 (certMix64 (certMix64 (certMix64 (int TokenKind.Le) aN) aOffN) blkN) (ccSimdProveSliceLeLen aN aOffN blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 6 (certMix64 (certMix64 (certMix64 (int TokenKind.Le) bN) bOffN) blkN) (ccSimdProveSliceLeLen bN bOffN blkN src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 7 (certMix64 (certMix64 (certMix64 (int TokenKind.Lt) pN) 1) 1073741824) (ccSimdProveRange pN 1 1073741824 src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 8 (certMix64 (certMix64 (certMix64 (int TokenKind.Lt) s1N) 0) 64) (ccSimdProveRange s1N 0 64 src tok ast ex sym st fEnv relEnv fMeta) &&
+                        ccCoverFact ccPool.LiveCerts 9 (certMix64 (certMix64 (certMix64 (int TokenKind.Lt) s2N) 0) 64) (ccSimdProveRange s2N 0 64 src tok ast ex sym st fEnv relEnv fMeta)
                 if allOk then
-                    // Aggregate coverage has no replayable per-edge derivation yet.
-                    if liveCertIsEnabled ccPool.LiveCerts then liveCertResetLast ccPool.LiveCerts
-                    else ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Static) phgHdr phgObs
+                    let count = if aCnt = 9 then 9 elif aCnt = 10 then 8 else 10
+                    ccCommitCoverage ccPool.LiveCerts phgHdr phgObs ast ex nid COVER_SIMD count
                 else
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
                     ccReportDiag "CCS8350 [ArrayIndexBounds]: Simd.barrett*4 bounds, disjointness, or parameter precondition could not be proved statically" st
@@ -5253,14 +5254,17 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let hiB : int array = Array.zeroCreate 8
                 if loN >= 0 then ccEvalArith loN src tok ast fEnv fMeta emptyP emptyA 0 loB 0
                 if hiN >= 0 then ccEvalArith hiN src tok ast fEnv fMeta emptyP emptyA 0 hiB 0
+                let endpointsSafe =
+                    (loN < 0 || ccRuntimeIndexSafe loN loB src tok ast ex sym fEnv relEnv fMeta) &&
+                    (hiN < 0 || ccRuntimeIndexSafe hiN hiB src tok ast ex sym fEnv relEnv fMeta)
                 let loOk = loN < 0 || (loB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.Lo] >= 0) ||
                            ccCheckGe0Joined loN false src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                 let hiOk =
                     hiN < 0 ||
                     (hiB.[abSlot ArithBoundSlot.HasHi] <> 0 && lenIdx >= 0 && (feHasLo fv (lenIdx)) <> 0 && hiB.[abSlot ArithBoundSlot.Hi] < fv.Lo.[lenIdx]) ||
                     (hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && feCheckRelLe relEnv fMeta hiB.[abSlot ArithBoundSlot.BaseH] lenH (-1 - hiB.[abSlot ArithBoundSlot.BaseOff]))
-                if (loOk && (hiOk || ccArrIdxLtLen hiN lenH hiB src tok ast ex sym st fEnv relEnv fMeta)) || ccSliceEmpty loN hiN loB hiB then
-                    ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid arrN lenH loN hiN loB hiB fEnv relEnv fMeta
+                if endpointsSafe && ((loOk && (hiOk || ccArrIdxLtLen hiN lenH hiB src tok ast ex sym st fEnv relEnv fMeta)) || ccSliceEmpty loN hiN loB hiB) then
+                    ccCommitBoundProof ccPool.LiveCerts phgHdr phgObs ast nid src tok ex sym emptyP emptyA 0 fEnv relEnv fMeta
             if viewCall && ccSliceInputsLive ast ex nid then
                 ccRecordLetViewProv (1371784000000 ^^^ (nid + 1)) nid src tok ast ex sym st fEnv relEnv fMeta
         | NodeKind.ArrComp ->

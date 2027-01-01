@@ -150,7 +150,9 @@ let pkCommitAndVerifySinglePrem (ledger: LiveCertLedger) (fam: int) (flags: int)
                 premOut.[0] <- premH
                 premOut.[1] <- sPremOff
                 premOut.[2] <- 1
-                liveCertSetLast ledger cIdx fam site premH sPremOff 1
+                if fam = CFAM_EQUALITY_EGRAPH || (fam = CFAM_SEQ && flags >= CSEQ_SYMBOLIC_SIZED) then
+                    liveCertResetLast ledger
+                else liveCertSetLast ledger cIdx fam site premH sPremOff 1
                 cIdx
             else -1
 
@@ -534,9 +536,10 @@ let pkEmitBoundBits (ledger: LiveCertLedger) (needId: int) (site: int) (owner: i
 /// @spec-rule: rule.index.required@0062, rule.saturation.evidence@0239
 let pkEmitBoundIndex (ledger: LiveCertLedger) (row: int) (site: int) (owner: int) (revision: int)
                      (receiver: int) (extent: int) (first: int) (last: int) (lower: int) (baseKey: int)
-                     (upper: int) (offset: int) (floor: int) (mode: int) : int =
+                     (upper: int) (offset: int) (floor: int) (mode: int) (pos: int) : int =
     liveCertResetLast ledger
     if not (liveCertIsEnabled ledger) || row < 0 || site <= 0 || owner < 0 ||
+       pos < 0 || pos > ledger.SitePremPool.Length - CSEQ_INDEX_FACTS || pos + CSEQ_INDEX_FACTS <> ledger.SitePremTop.[0] ||
        ledger.BindPremOut.Length < 3 || not (liveCertEnsureBuf ledger 1 0 (CSEQ_BOUND_WORDS + 2) 0) then -1
     else
         let cb = ledger.Buf
@@ -553,38 +556,36 @@ let pkEmitBoundIndex (ledger: LiveCertLedger) (row: int) (site: int) (owner: int
         let _ = certPushI64 cb mode
         let _ = certPushI64 cb (receiver + 1)
         let goal = certIndexGoal row site owner revision receiver first last mode
-        let lowH = certSeqBoundPremise cb start owner goal true
-        let highH = certSeqBoundPremise cb start owner goal false
-        let leafPos = certPushI64 cb lowH
-        let highPos = certPushI64 cb highH
-        let pos = liveCertPushSitePrem ledger lowH
-        let next = liveCertPushSitePrem ledger highH
-        if leafPos < 0 || highPos <> leafPos + 1 || pos < 0 || next <> pos + 1 then -1
+        let leafPos = certPushI64 cb ledger.SitePremPool.[pos]
+        let highPos = certPushI64 cb ledger.SitePremPool.[pos + 1]
+        if leafPos < 0 || highPos <> leafPos + 1 then -1
         else
             let h = pkHashPremSlice site ledger.SitePremPool pos 2
             let handle = certCommitBound cb CFAM_SEQ CSEQ_SYMBOLIC_SIZED row site owner CGOAL_OBLIGATION h goal leafPos 2 (certTopI32 cb) 0 start CSEQ_BOUND_WORDS (certTopByte cb) 0
-            if handle < 0 || certVerifyBoundOne cb cb.Scratch handle row site h goal ledger.SitePremPool pos 2 <> CERT_VERDICT_ACCEPTED then -1
+            if handle < 0 || certVerifyBoundOne cb cb.Scratch handle row site h goal ledger.SitePremPool pos CSEQ_INDEX_FACTS <> CERT_VERDICT_ACCEPTED then -1
             else
                 ledger.BindPremOut.[0] <- h
                 ledger.BindPremOut.[1] <- pos
-                ledger.BindPremOut.[2] <- 2
+                ledger.BindPremOut.[2] <- CSEQ_INDEX_FACTS
                 handle
 
 /// A zero upper bound on a nonnegative length proves an empty domain.
 /// Keep the predicate and the actual domain even when the length is zero.
-let pkEmitEmptyDomain (ledger: LiveCertLedger) (domain: int) (pred: int) (key: int) (upper: int) : bool =
+let pkEmitEmptyDomain (ledger: LiveCertLedger) (row: int) (site: int) (owner: int) (kind: int) (revision: int)
+                      (domain: int) (pred: int) (key: int) (upper: int) : int =
     liveCertResetLast ledger
-    if domain < 0 || pred < 0 || key = 0 || upper <> 0 || ledger.BindPremOut.Length < 3 ||
-       not (liveCertIsEnabled ledger) || not (liveCertEnsureBuf ledger 1 2 3 0) then false
+    if row < 0 || site <= 0 || owner < 0 || domain < 0 || pred < 0 || key = 0 || upper <> 0 ||
+       ledger.BindPremOut.Length < 3 || not (liveCertIsEnabled ledger) || not (liveCertEnsureBuf ledger 1 2 4 0) then -1
     else
         let cb = ledger.Buf
         let i = certPushI32 cb (domain + 1)
         let _ = certPushI32 cb (pred + 1)
         let j = certPushI64 cb key
         let _ = certPushI64 cb upper
-        let leaf = certEmptyPremise (domain + 1) (pred + 1) key upper
-        pkCommitAndVerifySinglePrem ledger CFAM_SEQ CSEQ_SYMBOLIC_SIZED 0 0 0 CGOAL_CONTRACT
-            (certMix64 (pred + 1) leaf) i 2 j 2 (certTopByte cb) 0 leaf ledger.BindPremOut >= 0
+        let _ = certPushI64 cb revision
+        let goal = certComputeGoalHash CGOAL_CONTRACT row site kind (pred + 1)
+        let leaf = certEmptyPremise goal owner revision (domain + 1) (pred + 1) key upper
+        pkCommitAndVerifySinglePrem ledger CFAM_SEQ CSEQ_SYMBOLIC_SIZED row site owner CGOAL_CONTRACT goal i 2 j 3 (certTopByte cb) 0 leaf ledger.BindPremOut
 
 let pkEmitBoundSeq (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int) (goalTag: int) (goalHash: int) (subRule: int) (a0: int) (a1: int) (a2: int) (a3: int) (premOut: int array) : int =
     require (premOut.Length >= 3)
@@ -759,7 +760,7 @@ let pkEmitBoundFrameDecl (ledger: LiveCertLedger) (needId: int) (site: int) (own
 /// Emit a genuine bound `CFAM_ALGEBRA` certificate for a verified Clifford algebra signature `(p, q, r)` and blade closure.
 let pkEmitBoundAlgebraDecl (ledger: LiveCertLedger) (needId: int) (site: int) (owner: int) (goalTag: int) (goalHash: int) (p: int) (q: int) (r: int) (mA: int) (mB: int) (mOut: int) (premOut: int array) : int =
     require (premOut.Length >= 3)
-    if not (liveCertIsEnabled ledger) || p < 0 || q < 0 || r < 0 || p + q + r < 1 || p + q + r > 6 then -1
+    if not (liveCertIsEnabled ledger) || p < 0 || q < 0 || r < 0 || p > 8 || q > 8 || r > 8 || p + q + r < 1 || p + q + r > 8 then -1
     elif not (liveCertEnsureBuf ledger 1 4 6 0) then -1
     else
         let cb = ledger.Buf

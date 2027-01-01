@@ -116,6 +116,15 @@ let ccIncComputeEntryDigest256 (fnKey: int) (bodyDigest: int) (obCntFn: int) (in
         i <- i + 1
     phgFreezeFinalize outDig
 
+/// Local value IDs, evaluation snapshots and child references have no
+/// cross-revision meaning. Reject wrappers too until children are re-resolved.
+let ccRevisionLocalCert (cb: CertBufSoA) (ci: int) : bool =
+    if ci < 0 || ci >= cb.CertFamily.Length || ci >= cb.Hdr.[CH_CERT_CNT] then true
+    else
+        let fam = cb.CertFamily.[ci].Val
+        fam = CFAM_EQUALITY_EGRAPH || fam = CFAM_SEQUENT_DAG || fam = CFAM_STAR_HUB_BRIDGE ||
+        (fam = CFAM_SEQ && cb.CertFlags.[ci].Bits >= CSEQ_SYMBOLIC_SIZED)
+
 /// Verify every claimed `Static`/`Solver` obligation and `Proved`/`Kernel`/`Product` contract in cached slot `hitSlot`
 /// via trusted `certVerifyBoundOne` BEFORE admitting ANY cached verdict (fail-closed!).
 let ccIncVerifySlotCerts (cs: IncCacheCertStore) (obsWords: int array) (startOb: int) (obCntFn: int)
@@ -153,7 +162,7 @@ let ccIncVerifySlotCerts (cs: IncCacheCertStore) (obsWords: int array) (startOb:
                                 let obKind = (obsWords.[cell] >>> 8) &&& 255
                                 let expectGoalH = certComputeGoalHash CGOAL_OBLIGATION b.NeedId.[r].Idx b.Site.[r].Idx obKind 0
                                 // A2a. Reject revision-local identities before restoring any cached standing.
-                                let local = cIdx >= 0 && cIdx < cb.CertFamily.Length && cb.CertFamily.[cIdx].Val = CFAM_SEQ && cb.CertFlags.[cIdx].Bits = CSEQ_SYMBOLIC_SIZED
+                                let local = obKind = int ObligationKind.ArrBounds || ccRevisionLocalCert cb cIdx
                                 if not local && certVerifyBoundOne cb cb.Scratch cIdx b.NeedId.[r].Idx b.Site.[r].Idx b.PremHash.[r] expectGoalH sp pOff pLen = CERT_VERDICT_ACCEPTED then
                                     found <- true
                         bi <- bi + 1
@@ -180,7 +189,7 @@ let ccIncVerifySlotCerts (cs: IncCacheCertStore) (obsWords: int array) (startOb:
                             let pOff = b.PremOff.[r].Idx
                             let pLen = b.PremLen.[r].Idx
                             if pOff >= 0 && pLen >= 0 && pOff + pLen <= spTop && pOff + pLen <= sp.Length then
-                                if certVerifyBoundOne cb cb.Scratch cIdx b.NeedId.[r].Idx b.Site.[r].Idx b.PremHash.[r] b.GoalHash.[r] sp pOff pLen = CERT_VERDICT_ACCEPTED then
+                                if not (ccRevisionLocalCert cb cIdx) && certVerifyBoundOne cb cb.Scratch cIdx b.NeedId.[r].Idx b.Site.[r].Idx b.PremHash.[r] b.GoalHash.[r] sp pOff pLen = CERT_VERDICT_ACCEPTED then
                                     found <- true
                         bi <- bi + 1
                     if not found then ok <- false
@@ -198,7 +207,7 @@ let ccIncVerifySlotCerts (cs: IncCacheCertStore) (obsWords: int array) (startOb:
                     let pOff = b.PremOff.[r].Idx
                     let pLen = b.PremLen.[r].Idx
                     if pOff >= 0 && pLen >= 0 && pOff + pLen <= spTop && pOff + pLen <= sp.Length then
-                        if certVerifyBoundOne cb cb.Scratch cIdx b.NeedId.[r].Idx b.Site.[r].Idx b.PremHash.[r] b.GoalHash.[r] sp pOff pLen = CERT_VERDICT_ACCEPTED then
+                        if not (ccRevisionLocalCert cb cIdx) && certVerifyBoundOne cb cb.Scratch cIdx b.NeedId.[r].Idx b.Site.[r].Idx b.PremHash.[r] b.GoalHash.[r] sp pOff pLen = CERT_VERDICT_ACCEPTED then
                             found <- true
                 bi <- bi + 1
             if not found then ok <- false
@@ -234,17 +243,19 @@ let ccIncImportVerifiedSlotCerts
         else
             let mutable minC = srcCertLim
             let mutable maxC = -1
+            let mutable localEvidence = false
             let mutable bi = 0
             while bi < bCnt do
                 invariant (0 <= bi && bi <= bCnt)
                 decreases (bCnt - bi)
                 let r = bStart + bi
                 let cI = if r >= 0 && r < bCi.Length then bCi.[r].Idx else -1
+                if ccRevisionLocalCert srcCb cI then localEvidence <- true
                 if cI >= 0 && cI < srcCertLim then
                     if cI < minC then minC <- cI
                     if cI > maxC then maxC <- cI
                 bi <- bi + 1
-            if maxC < minC || minC < 0 || maxC >= srcCertLim then false
+            if localEvidence || maxC < minC || minC < 0 || maxC >= srcCertLim then false
             else
                 // Expand `minC` downward so any `CFAM_SEQUENT_DAG`/`CFAM_STAR_HUB_BRIDGE` child is inside `[minC .. maxC]`!
                 let mutable changed = true
@@ -2277,7 +2288,7 @@ let checkContractsIncrementalSharded
                             let outc = ccEvalPred predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool emptyP emptyA 0 0
                             if outc = (int ProofOutcome.Proved) then
                                 let accepted = phgAddContract ast phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
-                                ccBindLiveCertToCt ccPool.LiveCerts accepted (mdnP + 1) 0 (int ContractKind.Prove) (predN + 1)
+                                ccBindPredicateProof ccPool phgHdr accepted (mdnP + 1) 0 (int ContractKind.Prove) predN src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0
                                 if ccPublished accepted st then ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
                                 if accepted >= 0 && canCacheProv && phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] = ctsBeforeP + 1 && phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] = obsBeforeP && (st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]) = errBeforeP then
                                     let mutable pDst = if cFnClampedP > 0 then ccIncKeyHashFind fnKeyHash fcmP.FnKey cFnClampedP provKey else -1
@@ -2668,7 +2679,7 @@ let checkContractsIncrementalSharded
                         let pov = ccEvalPred bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                         if pov = (int ProofOutcome.Proved) then
                             let accepted = phgAddContract ast phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
-                            ccBindLiveCertToCt ccPool.LiveCerts accepted (dn + 1) (dn + 1) (int ContractKind.Prove) (bodyN + 1)
+                            ccBindPredicateProof ccPool phgHdr accepted (dn + 1) (dn + 1) (int ContractKind.Prove) bodyN src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
                             let _ = ccPublished accepted st
                             ()
                         elif pov = (int ProofOutcome.Refuted) then
@@ -2940,7 +2951,7 @@ let checkContractsIncrementalSharded
                 let outc = ccEvalPred predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool emptyP emptyA 0 0
                 if outc = (int ProofOutcome.Proved) then
                     let accepted = phgAddContract ast phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
-                    ccBindLiveCertToCt ccPool.LiveCerts accepted (mdnP + 1) 0 (int ContractKind.Prove) (predN + 1)
+                    ccBindPredicateProof ccPool phgHdr accepted (mdnP + 1) 0 (int ContractKind.Prove) predN src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0
                     if ccPublished accepted st then ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
                     if accepted >= 0 && canCacheProv && phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] = ctsBeforeP + 1 && phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] = obsBeforeP && (st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]) = errBeforeP then
                         let mutable pDst = if cFnClampedP > 0 then ccIncKeyHashFind fnKeyHash fcmB.FnKey cFnClampedP provKey else -1

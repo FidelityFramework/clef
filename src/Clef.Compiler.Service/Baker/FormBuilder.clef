@@ -2634,10 +2634,12 @@ let formUnitForByteOff (byteOff: int) (corePreludeLimit: int) (fileSpans: FileSp
 /// Traverse module declaration lists only. A generator inside an algebra
 /// belongs to its signature and must not become an independent declaration.
 let formIndexDecls (ast: AstSoA) (ex: int array) (dStart: int) (dCnt: int) (recDeclAst: int array) (order: int array) : int =
+    ensure fun r -> 0 <= r && r <= order.Length
     let seen : bool array = Array.zeroCreate order.Length
     let mutable cursor = -1
     let mutable tail = 0
     while cursor < tail && cursor < order.Length do
+        invariant (0 <= tail && tail <= order.Length)
         decreases (order.Length - cursor)
         let parent = if cursor < 0 then -1 else order.[cursor]
         if parent < 0 || (parent < ast.Kind.Length && ast.Kind.[parent] = NodeKind.DeclMod) then
@@ -2645,6 +2647,7 @@ let formIndexDecls (ast: AstSoA) (ex: int array) (dStart: int) (dCnt: int) (recD
             let count = if parent < 0 then dCnt else ast.F3.[parent].Idx
             let mutable i = 0
             while start >= 0 && i < count && count <= ex.Length - start do
+                invariant (0 <= tail && tail <= order.Length)
                 decreases (count - i)
                 let dn = ex.[start + i]
                 if dn >= 0 && dn < ast.Kind.Length && dn < seen.Length && not seen.[dn] && tail < order.Length then
@@ -2733,21 +2736,22 @@ let rec formMarkCoreUsedType (sym: SymStore) (tyId: int) (coreUsedRec: bool arra
             formMarkCoreUsedType sym sym.Core.FnSig.RetTy.[fi] coreUsedRec coreUsedDu (depth - 1)
 
 /// @spec-rule: rule.basis-frame.metric-required@0174
-let formDeclaredMetrics (ctx: FormBuildCtx) (dn: int) : int =
-    require (0 <= dn && dn < ctx.Ast.Kind.Length)
-    let start = ctx.Ast.F2.[dn].Idx
-    let count = ctx.Ast.F3.[dn].Idx
+let formDeclaredMetrics (ast: AstSoA) (ex: int array) (dn: int) : int =
+    ensure fun r -> r >= 0
+    let validDecl = dn >= 0 && dn < ast.Kind.Length && ast.Kind.[dn] = NodeKind.DeclAlgebra
+    let start = if validDecl then ast.F2.[dn].Idx else -1
+    let count = if validDecl then ast.F3.[dn].Idx else 0
     let mutable pos = 0
     let mutable neg = 0
     let mutable nulls = 0
-    let mutable valid = start >= 0 && count > 0 && count <= ctx.Ex.Length - start
+    let mutable valid = start >= 0 && count > 0 && count <= ex.Length - start
     let mutable j = 0
     while valid && j < count do
         decreases (count - j)
-        let basisNode = ctx.Ex.[start + j]
-        if basisNode < 0 || basisNode >= ctx.Ast.Kind.Length || ctx.Ast.Kind.[basisNode] <> NodeKind.DeclBasis then valid <- false
+        let basisNode = ex.[start + j]
+        if basisNode < 0 || basisNode >= ast.Kind.Length || ast.Kind.[basisNode] <> NodeKind.DeclBasis then valid <- false
         else
-            let metric = ctx.Ast.F4.[basisNode].Idx
+            let metric = ast.F4.[basisNode].Idx
             if metric = GF_METRIC_POS then pos <- pos + 1
             elif metric = GF_METRIC_NEG then neg <- neg + 1
             elif metric = GF_METRIC_ZERO then nulls <- nulls + 1
@@ -2977,7 +2981,7 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (order: int array) (dCnt
                     let nOff = if nt >= 0 && nt < ctx.Tok.Start.Length then tokStart ctx.Tok nt else 0
                     let nLen = if nt >= 0 && nt < ctx.Tok.Len.Length then tokLen ctx.Tok nt else 0
                     let tpCnt =
-                        if dk = NodeKind.DeclAlgebra then formDeclaredMetrics ctx dn
+                        if dk = NodeKind.DeclAlgebra then formDeclaredMetrics ctx.Ast ctx.Ex dn
                         elif dk = NodeKind.DeclAbbrev && ctx.Ast.F4.[dn].Idx > 0 then ctx.Ast.F4.[dn].Idx
                         elif dk = NodeKind.DeclBasis then ctx.Ast.F4.[dn].Idx
                         elif dk = NodeKind.DeclMeasure then ctx.Ast.Aux.[dn]
@@ -2987,15 +2991,19 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (order: int array) (dCnt
                     let namedSpan = dk = NodeKind.DeclFrame || dk = NodeKind.DeclMeasure || dk = NodeKind.DeclDimension || dk = NodeKind.DeclBasis || dk = NodeKind.DeclAxis
                     let spanStart = if namedSpan then ctx.Ast.F2.[dn].Idx else 0
                     let spanCount = if namedSpan then ctx.Ast.F3.[dn].Idx else 0
-                    let nmOrd = ctx.Form.Counts.[FC_DECL]
-                    let _ =
-                        formAppendDecl ctx.Form shape nOff nLen unitId
-                            FSTATED_FALSE FSTATED_FALSE FSTATED_FALSE
-                            FLAID_AS_CHOSEN FALIGN_NONE
-                            FEQORD_NOT_AT_ALL FEQORD_NOT_AT_ALL (-1) (-1) (-1)
-                            FSTATED_FALSE
-                            spanStart spanCount 0 0 0 0 tpCnt nmOrd
-                    ()
+                    if spanCount < 0 || tpCnt < 0 || shape <= 0 ||
+                       (dk = NodeKind.DeclAlgebra && (tpCnt = 0 || bOff < 0)) then
+                        ctx.Form.Counts.[FC_OVERFLOW] <- 1
+                    else
+                        let nmOrd = ctx.Form.Counts.[FC_DECL]
+                        let _ =
+                            formAppendDecl ctx.Form shape nOff nLen unitId
+                                FSTATED_FALSE FSTATED_FALSE FSTATED_FALSE
+                                FLAID_AS_CHOSEN FALIGN_NONE
+                                FEQORD_NOT_AT_ALL FEQORD_NOT_AT_ALL (-1) (-1) (-1)
+                                FSTATED_FALSE
+                                spanStart spanCount 0 0 0 0 tpCnt nmOrd
+                        ()
         i <- i + 1
 
 let formFindFnForDecl (sym: SymStore) (st: int array) (dn: int) : int =

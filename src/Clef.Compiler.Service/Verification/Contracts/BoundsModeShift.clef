@@ -932,7 +932,7 @@ let ccCondCheckCalleeAtCall (callerFi: int) (calleeFi: int) (callSiteNid: int) (
 /// Cycles with no independent proof never enter the discharged set.
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.delta@0239
 /// @spec-rule: rule.index.required@0062, rule.slice.required@0067, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.proved.guard-elided@0013, rule.guard.retained-not-reported-proved@0010
-let ccCloseConditionalBounds (ast: AstSoA) (sym: SymStore) (st: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) : unit =
+let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
     let cMeta = ccPool.Conditions.[0].Meta
     let cEdge = ccPool.Conditions.[0].Edges
@@ -949,6 +949,8 @@ let ccCloseConditionalBounds (ast: AstSoA) (sym: SymStore) (st: int array) (ccPo
     let sites : int array = Array.zeroCreate (max 1 (siteCount + 1))
     let n = if edgeCnt < 0 || edgeCnt > ccPool.Conditions.[0].Edges.CallerFi.Length || edgeOvf <> 0 then 0 else edgeCnt
     let next : int array = Array.create n (-1)
+    let incoming : int array = Array.create fLim (-1)
+    let previous : int array = Array.create n (-1)
     let mutable ei = 0
     while ei < n do
         invariant (0 <= ei && ei <= n)
@@ -963,6 +965,8 @@ let ccCloseConditionalBounds (ast: AstSoA) (sym: SymStore) (st: int array) (ccPo
                 cMeta.Flags.[fi] <- 0
             else
                 sites.[site] <- 1
+                previous.[ei] <- incoming.[fi]
+                incoming.[fi] <- ei
                 seen.[fi] <- seen.[fi] + 1
                 let status = cEdge.Status.[ei]
                 if (status = -2 || status > 0) && (cMeta.FirstFailSite.[fi] < 0 || site < cMeta.FirstFailSite.[fi]) then
@@ -1002,9 +1006,19 @@ let ccCloseConditionalBounds (ast: AstSoA) (sym: SymStore) (st: int array) (ccPo
            oi < phgObs.Status.Length && phgObs.Status.[oi] = ObligationStatus.Pending then
             let node = phgObs.Site.[oi].Idx
             if node > 0 && node <= ast.Kind.Length && ast.Owner.[node - 1] = fi then
-                // Aggregate coverage has no replayable per-edge derivation yet.
-                if liveCertIsEnabled ccPool.LiveCerts then liveCertResetLast ccPool.LiveCerts
-                else phgSetObligationStatus phgHdr phgObs oi node ObligationKind.ArrBounds ObligationStatus.Static
+                let mutable edge = incoming.[fi]
+                let mutable covered = 0
+                while edge >= 0 && edge < n do
+                    let status = cEdge.Status.[edge]
+                    let caller = cEdge.CallerFi.[edge]
+                    let call = cEdge.CallSiteNid.[edge]
+                    let proved = status = 0 || (status = -1 && caller >= 0 && caller < fLim &&
+                                               cMeta.ModeShift.[caller] = int ModeShiftState.ClosedDischarged)
+                    if ccCoverFact ccPool.LiveCerts covered (certMix64 (certMix64 call caller) status) proved then
+                        covered <- covered + 1
+                    edge <- previous.[edge]
+                if covered > 0 && covered = cMeta.ClosedCallCnt.[fi] then
+                    ccCommitCoverage ccPool.LiveCerts phgHdr phgObs ast ex (node - 1) COVER_CALLERS covered
             else sym.Journal.State.[7] <- 1
         oi <- oi + 1
     // Classify all remaining unpromoted functions with synthesized conditional premises (fail-closed: zero promotion!)
@@ -2144,7 +2158,7 @@ let ccExternalExtents (ast: AstSoA) (w: ExtentWork) : unit =
 /// The formal ordinal exists only when the PHG covers every invocation.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.closure@0239, rule.saturation.identity@0239
 /// @spec-rule: rule.index.required@0062, rule.field-assignment.mutable-only@0055
-let ccCallerFieldBounds (w: ExtentWork) (site: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
+let ccCallerFieldBounds (ledger: LiveCertLedger) (w: ExtentWork) (site: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
     let field = ccExtentOrigin w ast ast.F1.[site].Idx
     let idx = ccExtentOrigin w ast ast.F2.[site].Idx
     let n = w.Need.Length
@@ -2180,11 +2194,11 @@ let ccCallerFieldBounds (w: ExtentWork) (site: int) (src: int array) (tok: Token
                                 else -1
                             phgRecord sym.Journal PhgInference.CallerExtent site call memberN extent
                             phgRecord sym.Journal PhgInference.CallerIndex site call key value
-                            if value >= 0 && value < extent then proved <- proved + 1
+                            if ccCoverFact ledger proved (certMix64 (certMix64 call memberN) (certMix64 key (certMix64 value extent))) (value >= 0 && value < extent) then proved <- proved + 1
                             else unresolved <- true
                 call <- ast.NextCaller.[call]
             if unresolved then -1
-            elif proved > 0 && proved = ast.DirectCalls.[dn] then 1
+            elif proved > 0 && proved = ast.DirectCalls.[dn] then proved
             else 0
 
 /// A sparse affine balance in bytes, keyed by PHG definition. Slot n is
@@ -2791,7 +2805,7 @@ let ccCommitSliceExtent (w: ExtentWork) (floor: int array) (ast: AstSoA) (ex: in
            w.Unsettled.[arr] < 0 && w.Negative.[arr] < 0 then w.Size.[arr]
         elif arr >= 0 && arr < floor.Length then floor.[arr]
         else -1
-    if lower >= 0 && (hi < 0 || (upper >= 0 && (upper < lower || upper < extent))) &&
+    if arr >= 0 && arr < w.Size.Length && lower >= 0 && (hi < 0 || (upper >= 0 && (upper < lower || upper < extent))) &&
        ccSliceInputsLive ast ex site && phgSliceSite ast site &&
        row >= 0 && row < obs.Site.Length && obs.Aux.[row].Idx = lo && obs.Status.[row] = ObligationStatus.Pending &&
        phgUniqueObligation hdr obs (site + 1) ObligationKind.ArrBounds = row then
@@ -2800,7 +2814,55 @@ let ccCommitSliceExtent (w: ExtentWork) (floor: int array) (ast: AstSoA) (ex: in
             phgRecord w.Journal inference site arr hi extent
         phgRecord w.Journal PhgInference.SliceInputs site lo hi row
         phgRecord w.Journal PhgInference.SliceDischarge site arr lower upper
-        ccCommitSliceProof ledger hdr obs ast row site arr lo hi lower upper extent
+        let lengthKey = pkProjection ast.Values (pkSkolemKey arr) ".Length"
+        let rev = hdr.[phgHdrSlot PhgHdrSlot.RevId]
+        let owner = ast.Owner.[site] + 1
+        let goal = certIndexGoal row (site + 1) owner rev arr lo hi CSEQ_INCLUSIVE
+        let scope = certIndexFactScope goal owner rev rev (certIndexStorage ast arr) (certIndexStorage ast lo) (certIndexStorage ast hi)
+        let lowFact = certIndexLower scope (lo + 1) lower
+        let highFact =
+            if hi < 0 then certIndexUpper scope 0 (arr + 1) lengthKey lengthKey (-1) 0 0 CSEQ_INCLUSIVE
+            else certIndexUpper scope (hi + 1) (arr + 1) lengthKey 0 0 upper extent CSEQ_INCLUSIVE
+        if (hi < 0 || upper < extent) &&
+           ccPublishIndex ledger hdr ast row site arr lengthKey lo hi lower (if hi < 0 then lengthKey else 0)
+                (if hi < 0 then 0 else upper) (if hi < 0 then -1 else 0) (if hi < 0 then 0 else extent) CSEQ_INCLUSIVE rev lowFact highFact then
+            phgSetObligationStatus hdr obs row (site + 1) ObligationKind.ArrBounds ObligationStatus.Static
+
+/// The extent solver has settled the current receiver. Read the selected
+/// index fact from its authoritative column, never from certificate data.
+let ccCommitExtentIndex (w: ExtentWork) (floor: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA)
+                        (hdr: int array) (obs: PhgObsSoA) (ledger: LiveCertLedger) (row: int) (site: int)
+                        (rule: PhgInference) (observed: bool) : unit =
+    let arr = ast.F1.[site].Idx
+    let idx = ast.F2.[site].Idx
+    let extent =
+        if w.Need.[arr] > 0 then floor.[arr]
+        elif w.Need.[arr] = 0 && w.Stable.[arr] <> 0 then w.Size.[arr]
+        else -1
+    let distance = rule = PhgInference.FromEndDischarge
+    let bound =
+        if distance then ccFromEndDistance ast src tok arr idx
+        elif rule = PhgInference.ExtentDischarge then
+            if w.Need.[idx] = 0 && w.Stable.[idx] <> 0 && w.Change.[idx] = -2 && not w.Minimum.[idx] then w.Size.[idx] else -1
+        elif rule = PhgInference.MaskDischarge then w.Mask.[idx]
+        elif observed then (if obs.IndexSign.[row] = 1 then obs.IndexUpper.[row] else -1)
+        else ccIndexUpper w ast idx 0
+    let valid = if distance then bound > 0 && bound <= extent else bound >= 0 && bound < extent
+    if arr >= 0 && arr < w.Size.Length && valid && obs.Aux.[row].Idx = idx && phgUniqueObligation hdr obs (site + 1) ObligationKind.ArrBounds = row &&
+       (site >= ast.Work.[0].BoundsConflict.Length || not ast.Work.[0].BoundsConflict.[site]) then
+        let key = pkProjection ast.Values (pkSkolemKey arr) ".Length"
+        let lower = if distance then extent - bound elif rule = PhgInference.ExtentDischarge then bound else 0
+        let rev = hdr.[phgHdrSlot PhgHdrSlot.RevId]
+        let owner = ast.Owner.[site] + 1
+        let goal = certIndexGoal row (site + 1) owner rev arr idx idx CSEQ_INDEX
+        let scope = certIndexFactScope goal owner rev rev (certIndexStorage ast arr) (certIndexStorage ast idx) (certIndexStorage ast idx)
+        let lowFact = certIndexLower scope (idx + 1) lower
+        let highFact =
+            if distance then certIndexUpper scope (idx + 1) (arr + 1) key key (0 - bound) 0 0 CSEQ_INDEX
+            else certIndexUpper scope (idx + 1) (arr + 1) key 0 0 bound extent CSEQ_INDEX
+        if ccPublishIndex ledger hdr ast row site arr key idx idx lower (if distance then key else 0)
+               (if distance then 0 else bound) (if distance then 0 - bound else 0) (if distance then 0 else extent) CSEQ_INDEX rev lowFact highFact then
+            phgCommitIndexBound ast hdr obs w.Journal rule row site idx extent bound
 
 /// @spec-rule: rule.saturation.authority@0239, rule.saturation.delta@0239, rule.index.required@0062
 let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (ledger: LiveCertLedger) : unit =
@@ -2983,12 +3045,15 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
         i <- i + 1
     let floor = ccExtentFloors w ast ex sym demand
     ccUnresolvedProjections w ast ex sym demand floor
+    // Verification precedes publication even when the caller discards evidence.
+    let indexLedger = if liveCertIsEnabled ledger || cnt <= 0 then ledger else liveCertLedgerCreate cnt 0
+    if cnt > 0 then indexLedger.Enabled.[0] <- 1
     oi <- 0
     while oi < cnt do
         let site = phgObs.Site.[oi].Idx - 1
         if site >= 0 && site < n && phgSliceSite ast site &&
            phgObs.Kind.[oi] = ObligationKind.ArrBounds && phgObs.Status.[oi] = ObligationStatus.Pending then
-            ccCommitSliceExtent w floor ast ex phgHdr phgObs oi site ledger
+            ccCommitSliceExtent w floor ast ex phgHdr phgObs oi site indexLedger
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.AxisShape then
             let owner = ast.Owner.[site]
             if owner >= 0 && owner < st.[stSlotIdx StateSlot.FnCnt] && symFnIsUnreachable sym owner then
@@ -3020,47 +3085,21 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                         if site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- true
                         phgRecord sym.Journal PhgInference.BoundsConflict site idx extent w.Signed.[negative]
                     elif value >= 0 && value < extent && w.Stable.[idx] <> 0 && changed = -2 then
-                        phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.ExtentDischarge oi site idx extent value
-                        if liveCertIsEnabled ledger && extent <= CERT_SAFE_ACC then
-                            let pOut : int array = Array.zeroCreate 3
-                            let gH = certComputeGoalHash CGOAL_OBLIGATION oi (site + 1) (int ObligationKind.ArrBounds) 0
-                            let cIdx = pkEmitBoundSeq ledger oi (site + 1) 0 CGOAL_OBLIGATION gH CSEQ_SLICE_LEN extent value (value + 1) 1 pOut
-                            if cIdx >= 0 then liveCertRecordObs ledger oi cIdx pOut.[0] gH pOut.[1] pOut.[2]
+                        ccCommitExtentIndex w floor src tok ast phgHdr phgObs indexLedger oi site PhgInference.ExtentDischarge false
                     elif value >= extent || changed >= extent || extent = 0 then
                         if site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- true
                         phgRecord sym.Journal PhgInference.BoundsConflict site idx extent (if changed >= extent then changed else value)
                     elif w.Mask.[idx] >= 0 && w.Mask.[idx] < extent then
-                        phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.MaskDischarge oi site idx extent w.Mask.[idx]
-                        if liveCertIsEnabled ledger then
-                            let pOut : int array = Array.zeroCreate 3
-                            let gH = certComputeGoalHash CGOAL_OBLIGATION oi (site + 1) (int ObligationKind.ArrBounds) 0
-                            let cIdx = pkEmitBoundBits ledger oi (site + 1) 0 CGOAL_OBLIGATION gH CBITS_MASK_AND 0 w.Mask.[idx] 0 (extent - 1) 0 pOut
-                            if cIdx >= 0 then liveCertRecordObs ledger oi cIdx pOut.[0] gH pOut.[1] pOut.[2]
+                        ccCommitExtentIndex w floor src tok ast phgHdr phgObs indexLedger oi site PhgInference.MaskDischarge false
                     elif phgObs.IndexSign.[oi] = 1 && phgObs.IndexUpper.[oi] >= 0 && phgObs.IndexUpper.[oi] < extent then
-                        phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.RangeDischarge oi site idx extent phgObs.IndexUpper.[oi]
-                        if liveCertIsEnabled ledger && extent <= CERT_SAFE_ACC then
-                            let pOut : int array = Array.zeroCreate 3
-                            let upV = phgObs.IndexUpper.[oi]
-                            let gH = certComputeGoalHash CGOAL_OBLIGATION oi (site + 1) (int ObligationKind.ArrBounds) 0
-                            let cIdx = pkEmitBoundSeq ledger oi (site + 1) 0 CGOAL_OBLIGATION gH CSEQ_SLICE_LEN extent 0 (upV + 1) (upV + 1) pOut
-                            if cIdx >= 0 then liveCertRecordObs ledger oi cIdx pOut.[0] gH pOut.[1] pOut.[2]
+                        ccCommitExtentIndex w floor src tok ast phgHdr phgObs indexLedger oi site PhgInference.RangeDischarge true
                     else
                         let upper = ccIndexUpper w ast idx 0
                         let fromEnd = ccFromEndDistance ast src tok a idx
                         if upper >= 0 && upper < extent then
-                            phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.RangeDischarge oi site idx extent upper
-                            if liveCertIsEnabled ledger && extent <= CERT_SAFE_ACC then
-                                let pOut : int array = Array.zeroCreate 3
-                                let gH = certComputeGoalHash CGOAL_OBLIGATION oi (site + 1) (int ObligationKind.ArrBounds) 0
-                                let cIdx = pkEmitBoundSeq ledger oi (site + 1) 0 CGOAL_OBLIGATION gH CSEQ_SLICE_LEN extent 0 (upper + 1) (upper + 1) pOut
-                                if cIdx >= 0 then liveCertRecordObs ledger oi cIdx pOut.[0] gH pOut.[1] pOut.[2]
+                            ccCommitExtentIndex w floor src tok ast phgHdr phgObs indexLedger oi site PhgInference.RangeDischarge false
                         elif fromEnd > 0 && fromEnd <= extent then
-                            phgCommitIndexBound ast phgHdr phgObs sym.Journal PhgInference.FromEndDischarge oi site idx extent fromEnd
-                            if liveCertIsEnabled ledger && extent <= CERT_SAFE_ACC then
-                                let pOut : int array = Array.zeroCreate 3
-                                let gH = certComputeGoalHash CGOAL_OBLIGATION oi (site + 1) (int ObligationKind.ArrBounds) 0
-                                let cIdx = pkEmitBoundSeq ledger oi (site + 1) 0 CGOAL_OBLIGATION gH CSEQ_SLICE_LEN extent (extent - fromEnd) extent fromEnd pOut
-                                if cIdx >= 0 then liveCertRecordObs ledger oi cIdx pOut.[0] gH pOut.[1] pOut.[2]
+                            ccCommitExtentIndex w floor src tok ast phgHdr phgObs indexLedger oi site PhgInference.FromEndDischarge false
                         else
                             if site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- true
                             phgRecord sym.Journal PhgInference.ExtentUnsettled site idx extent (if w.Unsettled.[idx] >= 0 then w.Unsettled.[idx] else idx)
@@ -3071,11 +3110,9 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                 let origin = if floor.[a] <= -3 then -3 - floor.[a] elif w.External.[a] > 0 then w.External.[a] - 1 else a
                 phgRecord sym.Journal PhgInference.ExtentUnsettled site idx (-1) origin
             else
-                let coverage = ccCallerFieldBounds w site src tok ast ex sym
+                let coverage = ccCallerFieldBounds ledger w site src tok ast ex sym
                 if coverage > 0 then
-                    // Aggregate coverage has no replayable per-edge derivation yet.
-                    if liveCertIsEnabled ledger then liveCertResetLast ledger
-                    else phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.ArrBounds ObligationStatus.Static
+                    ccCommitCoverage ledger phgHdr phgObs ast ex site COVER_CALLERS coverage
                 elif coverage < 0 && site < wkB.BoundsConflict.Length then wkB.BoundsConflict.[site] <- true
         elif site >= 0 && site < n && (phgObs.Kind.[oi] = ObligationKind.DivNonZero || phgObs.Kind.[oi] = ObligationKind.BitwiseBounds) &&
              phgObs.Status.[oi] = ObligationStatus.Pending && ast.Kind.[site] = NodeKind.Binop then
@@ -3150,7 +3187,7 @@ let ccCondCommitModeShifts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: i
     require (ccPool.Raw.Length >= CC_POOL_LEN)
     if ccPool.Raw.[ccPoolSlot CcPoolRegion.SatCnt] <> 0 || phgHdr.[phgHdrSlot PhgHdrSlot.SatCnt] <> 0 || phgObs.Head.[phgObs.Site.Length].Idx <> 0 || ccPool.Raw.[ccPoolSlot CcPoolRegion.CondEdgeOvf] <> 0 then
         ccReportDiagAtAux "CCS8483 [ProofUnsettled]: PHG obligation storage exhausted" tok ast 0 (int DiagKind.ProofUnsettled) PROOF_CAPACITY_UNSETTLED sym st
-    ccCloseConditionalBounds ast sym st ccPool phgHdr phgObs
+    ccCloseConditionalBounds ast ex sym st ccPool phgHdr phgObs
     if st.[stSlotIdx StateSlot.ErrCnt] = 0 && (phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] > 0 || ast.Arithmetic.[0] > 0) then
         ccCloseExtents src tok ast ex sym st phgHdr phgObs ccPool.LiveCerts
 
@@ -3304,7 +3341,7 @@ let ccAssumeMatchCallEnsure (scrutN: int) (patN: int) (src: int array) (tok: Tok
                         let mutable stable = callerVarNode >= 0 && pCnt = aCnt
                         let mutable ai = 0
                         while stable && ai < aCnt do
-                            stable <- ccTransparentGuard ex.[aStart + ai] ast true
+                            stable <- ccTransparentGuard ex.[aStart + ai] ast true relEnv
                             ai <- ai + 1
                         let mutable ei = 0
                         while stable && ei < ec do
@@ -3327,7 +3364,7 @@ let ccAssumeMatchCallEnsure (scrutN: int) (patN: int) (src: int array) (tok: Tok
                                         selected <- not (ccDisjointCtor mPat pKind pTag ast)
                                         if selected && mGuard < 0 && mPat >= 0 && ast.Kind.[mPat] = NodeKind.PatCtor &&
                                            ast.F4.[mPat].Idx = pKind && ast.F5.[mPat] = pTag && ast.F3.[mPat].Idx = 1 &&
-                                           ccTransparentGuard mBody ast false then
+                                           ccTransparentGuard mBody ast false relEnv then
                                             let mSubP = ex.[ast.F2.[mPat].Idx]
                                             if mSubP >= 0 && (int ast.Kind.[mSubP]) = (int NodeKind.PatVar) && ast.F4.[mSubP].Idx = int PatVarKind.Bind && ast.F1.[mSubP].Idx >= 0 then
                                                 let maxSub = (if pCnt < aCnt then pCnt else aCnt) + 1

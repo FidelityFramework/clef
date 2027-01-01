@@ -878,7 +878,9 @@ let ccBindLiveCertToObs (ledger: LiveCertLedger) (obIdx: int) (site: int) (kind:
             let premLen = ledger.LastState.[LCL_LAST_PREM_LEN]
             let goalH = certComputeGoalHash CGOAL_OBLIGATION obIdx site kind 0
             let fam = cb.CertFamily.[cIdx].Val
-            if cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
+            if fam = CFAM_EQUALITY_EGRAPH || (fam = CFAM_SEQ && cb.CertFlags.[cIdx].Bits >= CSEQ_SYMBOLIC_SIZED) then
+                liveCertResetLast ledger
+            elif cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
                 let cPremOff = cb.CertPremiseOff.[cIdx].Idx
                 let cPremLen = cb.CertPremiseLen.[cIdx].Idx
                 let boundPremH = if premOff >= 0 && premLen > 0 then pkHashPremSlice site ledger.SitePremPool premOff premLen else premH
@@ -905,7 +907,9 @@ let ccBindLiveCertToCt (ledger: LiveCertLedger) (ctIdx: int) (site: int) (owner:
             let premLen = ledger.LastState.[LCL_LAST_PREM_LEN]
             let goalH = certComputeGoalHash CGOAL_CONTRACT ctIdx site clauseKind predN
             let fam = cb.CertFamily.[cIdx].Val
-            if cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
+            if fam = CFAM_EQUALITY_EGRAPH || (fam = CFAM_SEQ && cb.CertFlags.[cIdx].Bits >= CSEQ_SYMBOLIC_SIZED) then
+                liveCertResetLast ledger
+            elif cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
                 let cPremOff = cb.CertPremiseOff.[cIdx].Idx
                 let cPremLen = cb.CertPremiseLen.[cIdx].Idx
                 let boundPremH = if premOff >= 0 && premLen > 0 then pkHashPremSlice site ledger.SitePremPool premOff premLen else premH
@@ -3523,10 +3527,11 @@ let feDropVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int
         feDropVarCore fEnv relEnv fMeta h
         feClearFreshArr fEnv h
         feClearVProvKey relEnv h
+        // A difference or linear row can mention a length without any unary row.
         let lh = pkProjection fEnv.Values h ".Length"
-        if feFind fEnv fMeta lh >= 0 then
-            feDropVarCore fEnv relEnv fMeta lh
-            feAddLo fEnv fMeta lh 0
+        let hadLength = feFind fEnv fMeta lh >= 0
+        feDropVarCore fEnv relEnv fMeta lh
+        if hadLength then feAddLo fEnv fMeta lh 0
         // Field paths registered under root `h` (`feAddFld path h`, for a `let mutable` record literal) describe the value
         // `h` held before this drop: drop each path and its `.Length`. A `(h, h)` row marks `h` as a writable reference
         // local whose target is not tracked (`feIsAnyTargetRef`): a write through it may change any storage, so every
@@ -3554,9 +3559,9 @@ let feDropVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int
                     feClearFreshArr fEnv pk
                     feClearVProvKey relEnv pk
                     let plh = pkProjection fEnv.Values pk ".Length"
-                    if feFind fEnv fMeta plh >= 0 then
-                        feDropVarCore fEnv relEnv fMeta plh
-                        feAddLo fEnv fMeta plh 0
+                    let hadLength = feFind fEnv fMeta plh >= 0
+                    feDropVarCore fEnv relEnv fMeta plh
+                    if hadLength then feAddLo fEnv fMeta plh 0
                 fi <- fi + 1
             if anyTarget then feDropAllEntries fEnv relEnv fMeta
 
