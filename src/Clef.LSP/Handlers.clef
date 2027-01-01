@@ -19,6 +19,7 @@ open PHG.PhgCsrGraph
 open PHG.PhgScopeDelta
 open Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
 open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
 open Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
@@ -2660,7 +2661,7 @@ let lspEmitCondPremiseOne (fi: int) (pIdx: int) (ccPool: CcPoolStore) (workBuf: 
                 bufEmitStr dst pos " - "
                 bufEmitInt dst pos (0 - cOff)
             bufEmitStr dst pos " <= "
-            lspEmitParamName fi (arrP >>> 16) workBuf tok ast ex sym dst pos
+            lspEmitParamName fi (sdSumReceiver ast arrP) workBuf tok ast ex sym dst pos
             bufEmitStr dst pos ".fld.Length"
 
 let lspEmitCondPremiseList (fi: int) (ccPool: CcPoolStore) (workBuf: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (dst: int array) (pos: int array) : unit =

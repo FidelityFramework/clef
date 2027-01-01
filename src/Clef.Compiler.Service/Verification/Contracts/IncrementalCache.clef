@@ -20,7 +20,8 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
-open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
@@ -968,6 +969,11 @@ let ccIncWalk (rows: PhgProofInput array) (fi: int) (root: int) (useCalleeDigest
                 let aStart = ast.F2.[o].Idx
                 let aCnt = ast.F3.[o].Idx
                 acc.[0] <- (acc.[0] ^^^ (ck * 53 + aCnt * 7)) * 1099511628211
+                // FNC stores scalar ranges, not the canonical terms and local
+                // sign evidence consumed later by the arena cursor proof.
+                // @spec-rule: rule.saturation.revision@0239, rule.arena.alloc-capacity-required@0223
+                if allocationCountOperand ck = 1 || ck = int CallKind.ArenaCreateWithFloor then
+                    acc.[1] <- 1
                 if ck = (int CallKind.User) then
                     let cfi = ast.F5.[o]
                     if cfi >= 0 && cfi < fnCnt then
@@ -1575,7 +1581,7 @@ let ccIncInvalidate (inputs: PhgProofInput array) (ast: AstSoA) (sym: SymStore) 
     dirty
 
 /// Fold function `fi`'s synthesized conditional premises into `fnIface.[fi]` so callers depend directly on callees without poisoning unrelated modules via `rwChainDigest`.
-let ccIncFoldCondPremsIntoIface (fi: int) (fnIface: int array) (ccPool: CcPoolStore) : unit =
+let ccIncFoldCondPremsIntoIface (fi: int) (fnIface: int array) (ccPool: CcPoolStore) (ast: AstSoA) (sym: SymStore) (tyDig: CcIncTyDig) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
     if fi >= 0 && fi < ccPool.Conditions.[0].Meta.PremCnt.Length && fi < fnIface.Length then
         let pcD = ccPool.Conditions.[0].Meta.PremCnt.[fi]
@@ -1587,13 +1593,41 @@ let ccIncFoldCondPremsIntoIface (fi: int) (fnIface: int array) (ccPool: CcPoolSt
                 while piD < pcD do
                     invariant (0 <= piD && piD <= pcD)
                     decreases (pcD - piD)
-                    h <- (h ^^^ row.Kind.[piD]) * 1099511628211
-                    h <- (h ^^^ row.ArrParam.[piD]) * 1099511628211
+                    let kind = row.Kind.[piD]
+                    let sum = kind = int CondPremKind.RecFldSumLeLen
+                    let receiver = if sum then sdSumReceiver ast row.ArrParam.[piD] else row.ArrParam.[piD]
+                    h <- (h ^^^ kind) * 1099511628211
+                    h <- (h ^^^ receiver) * 1099511628211
                     h <- (h ^^^ row.ParamA.[piD]) * 1099511628211
-                    h <- (h ^^^ row.ParamB.[piD]) * 1099511628211
+                    if kind <> int CondPremKind.RecFldLtLen then h <- (h ^^^ row.ParamB.[piD]) * 1099511628211
+                    if sum || kind = int CondPremKind.RecFldLtLen then
+                        let mutable path = if sum then sdSumProjection ast row.ArrParam.[piD] else row.ParamB.[piD]
+                        let mutable left = ast.Values.[0].Used
+                        while path <> 0 && left > 0 do
+                            decreases left
+                            h <- (h ^^^ sdPart ast path 0) * 1099511628211
+                            h <- (h ^^^ ccIncTypeDigest (sdPart ast path 1) tyDig sym 0) * 1099511628211
+                            h <- (h ^^^ sdPart ast path 2) * 1099511628211
+                            path <- sdPart ast path 3
+                            left <- left - 1
+                        h <- h * 1099511628211
                     h <- (h ^^^ row.ConstOff.[piD]) * 1099511628211
                     piD <- piD + 1
             fnIface.[fi] <- if h = 0 then 1 else h
+
+/// FNC6 has no projection dictionary. Rebuild summaries with record paths,
+/// including old entries that carried packed ordinals in these slots.
+/// @spec-rule: rule.saturation.revision@0239, rule.saturation.identity@0239
+let ccIncPortablePremises (kinds: View<int>) (start: int) (stride: int) (count: int) : bool =
+    let mutable ok = count >= 0 && count <= COND_PREM_PER_FN
+    let mutable i = 0
+    while ok && i < count do
+        decreases (count - i)
+        let at = start + i * stride
+        ok <- at >= 0 && at < kinds.Length && kinds.[at] <> int CondPremKind.RecFldLtLen &&
+              kinds.[at] <> int CondPremKind.RecFldSumLeLen
+        i <- i + 1
+    ok
 
 /// Return `true` iff a `DeclFn` body can be unfolded by `ccEvalArith` even when an `ensure` clause is present (pure `If`/single-expr without `let`/`match`/`loop`).
 let ccCanArithUnfoldDeclBody (bN: int) (ast: AstSoA) (ex: int array) : bool =
@@ -1680,7 +1714,7 @@ let ccPartitionRoot (parents: int array) (item: int) : int =
         root <- parents.[root]
     root
 
-let ccProofPartitions (ast: AstSoA) (ex: int array) (sym: SymStore) (fnCnt: int) (workers: int) : int array =
+let ccProofPartitions (ast: AstSoA) (ex: int array) (sym: SymStore) (fnCnt: int) (workers: int) (obs: PhgObsSoA) (obCnt: int) : int array =
     let fns = sym.Core.Fn
     let groups : int array = Array.zeroCreate (max 0 (fnCnt + 1))
     if workers > 1 then
@@ -1690,6 +1724,19 @@ let ccProofPartitions (ast: AstSoA) (ex: int array) (sym: SymStore) (fnCnt: int)
             if d >= 0 && d < ast.Kind.Length && (ast.Kind.[d] = NodeKind.DeclFn || ast.Kind.[d] = NodeKind.Lambda) then
                 groups.[fi + 1] <- fi + 1
             fi <- fi + 1
+        // The arena cursor proof runs at coordinator closure. Its canonical
+        // terms and sign witnesses belong to the producing worker's revision.
+        // Pin only owners of capacity obligations before joining dependencies.
+        // @spec-rule: rule.saturation.dependencies@0239, rule.arena.alloc-capacity-required@0223
+        let mutable oi = 0
+        while oi < obCnt && oi < obs.Site.Length do
+            decreases (obCnt - oi)
+            if obs.Kind.[oi] = ObligationKind.ArenaCapacity then
+                let site = obs.Site.[oi].Idx - 1
+                if site >= 0 && site < ast.Owner.Length then
+                    let owner = ast.Owner.[site]
+                    if owner >= 0 && owner < fnCnt then groups.[owner + 1] <- 0
+            oi <- oi + 1
         fi <- 0
         while fi < fnCnt do
             let d = fns.DeclNode.[fi]
@@ -3007,7 +3054,7 @@ let checkContractsIncrementalSharded
         let obTot = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
         ccCondReset ccPool fnCnt phgObs.Site.Length st.[stSlotIdx StateSlot.AstCnt] (st.[(stSlotIdx StateSlot.EntryFn)] >= 0)
         let cMeta = ccPool.Conditions.[0].Meta
-        let partitions = ccProofPartitions ast ex sym fnCnt shardCnt
+        let partitions = ccProofPartitions ast ex sym fnCnt shardCnt phgObs obTot
         ccCondScanEscapes ast sym st ccPool
         let cwParams = ccComputeClosedWorldBoundedParams src tok ast ex sym st ccPool fnCnt
         // Package-modular `rwChainDigest` (`digBox.[0]`): seeded at FNV offset basis; bare `prove (P)` declarations interleave in
@@ -3260,6 +3307,8 @@ let checkContractsIncrementalSharded
                                     edgesValid <- false
                                 evi <- evi + 1
                             if evi <> ceCnt then edgesValid <- false
+                        if edgesValid then
+                            edgesValid <- ccIncPortablePremises (View.ofArray fcmHit.CondCache) (cBaseHit + 2) COND_PREM_STRIDE fcmHit.CondCache.[cBaseHit]
                         // Check every reference before applying even the first cached standing.
                         let startCt = fcmHit.CtsStart.[hitSlot].Idx
                         let lenCt = fcmHit.CtsCnt.[hitSlot].Idx
@@ -3431,7 +3480,7 @@ let checkContractsIncrementalSharded
                                 let dkHit = (int ast.Kind.[dn])
                                 if (fcmHit.ExpFlags.[hitSlot].N &&& 6) <> 0 || dkHit = (int NodeKind.DeclRequire) || dkHit = (int NodeKind.DeclRequireLet) || dkHit = (int NodeKind.DeclProveLet) then
                                     digBox.[0] <- (digBox.[0] ^^^ fnIface.[fi]) * 1099511628211
-                                ccIncFoldCondPremsIntoIface fi fnIface ccPool
+                                ccIncFoldCondPremsIntoIface fi fnIface ccPool ast sym tyDig
                                 ccHarvestCachedFnWholeFits fi dn bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA wfResB
                                 incHits <- incHits + 1
                             didReplay <- true
@@ -3582,12 +3631,12 @@ let checkContractsIncrementalSharded
                     if (expFlags &&& 6) <> 0 || dkMiss = (int NodeKind.DeclRequire) || dkMiss = (int NodeKind.DeclRequireLet) || dkMiss = (int NodeKind.DeclProveLet) then
                         changedPremises <- true
                         digBox.[0] <- (digBox.[0] ^^^ fnIface.[fi]) * 1099511628211
-                    ccIncFoldCondPremsIntoIface fi fnIface ccPool
+                    ccIncFoldCondPremsIntoIface fi fnIface ccPool ast sym tyDig
                     ccFlushSat ccPool fEnv relEnv
                     // Cache verified (zero-error) function summary for O(1) cross-edit reuse (unbounded demand-grown slabs; ZERO fixed caps!)
                     let errAfterFn = st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]
                     // A wide summary stays live in full. Never persist a truncated row.
-                    if canCache && cMeta.PremCnt.[fi] >= 0 && cMeta.PremCnt.[fi] <= COND_PREM_PER_FN && errAfterFn = errBeforeFn then
+                    if canCache && errAfterFn = errBeforeFn && ccIncPortablePremises ccPool.Conditions.[0].Rows.[fi].Kind 0 1 cMeta.PremCnt.[fi] then
                         let fcmS = fnCacheMeta.R
                         let ctsCntFn = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)] - ctsBefore
                         let cFn0 = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]

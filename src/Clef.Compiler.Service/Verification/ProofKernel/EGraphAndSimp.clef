@@ -19,7 +19,6 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
-open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.CutSat
 
@@ -692,12 +691,16 @@ type SdFnSummaryTable =
       mutable Safety: SdSafety
       Visits: PkVisitTable
       LengthVisits: PkVisitTable
+      AffineTerms: PkLinear
+      AffineMeta: int array
+      Difference: PkLinear
       mutable LengthWork: int array
       DivisorBounds: int array
       DivisorVisits: PkVisitTable
       mutable DivisorWork: int array
       RuntimeVisits: PkVisitTable
       mutable RuntimeWork: int array
+      mutable GuardWork: int array
       mutable JoinedWork: int array
       RuntimeLeft: int array
       RuntimeRight: int array
@@ -893,10 +896,11 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       Summaries = { Measure = Array.zeroCreate 0; Loops = Array.zeroCreate 0; SeenLoops = egEmptyColumn; Risk = Array.zeroCreate 0; Pattern = Array.zeroCreate 0; Decl = Array.zeroCreate 0; Body = Array.zeroCreate 0
                     Work = Array.zeroCreate 0; Args = Array.zeroCreate 0; Bind = Array.zeroCreate 0
                     Keys = Array.zeroCreate 0; Coeff = Array.zeroCreate 0; Safety = SdSafety.Unsupported
+                    AffineTerms = pkNewLinear (); AffineMeta = Array.zeroCreate 4; Difference = pkNewLinear ()
                     LengthVisits = pkNewVisits (); LengthWork = Array.zeroCreate 1
                     DivisorBounds = Array.zeroCreate 8
                     DivisorVisits = pkNewVisits (); DivisorWork = Array.zeroCreate 1
-                    RuntimeVisits = pkNewVisits (); RuntimeWork = Array.zeroCreate 12; JoinedWork = Array.zeroCreate 12
+                    RuntimeVisits = pkNewVisits (); RuntimeWork = Array.zeroCreate 12; GuardWork = Array.zeroCreate 1; JoinedWork = Array.zeroCreate 12
                     RuntimeLeft = Array.zeroCreate 8; RuntimeRight = Array.zeroCreate 8
                     DefinednessWork = Array.zeroCreate 0; AssumptionWork = Array.zeroCreate 0
                     Visits = pkNewVisits (); Results = Array.zeroCreate 0 }
@@ -4148,45 +4152,3 @@ let egAssertMatchPat (scrutN: int) (patN: int) (eg: RelEnvStore) (src: int array
     if sId >= 0 && pId >= 0 then
         egUnion eg sId pId
         egPropagateBoolHyps eg src tok ast ex sym st
-
-/// Verify triangle inequality `abs(A) <= abs(B) + abs(C)` over Z:
-/// holds iff `A == s1 * B + s2 * C` for some `(s1, s2) in {+1, -1}^2`!
-/// @spec-rule: rule.abs.value@0089, rule.standing.unknown-not-reported-otherwise@0009
-let pkVerifyTriangleInequality (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
-    require (defCnt >= 0)
-    if lhsN >= 0 && rhsN >= 0 &&
-       (int ast.Kind.[lhsN]) = (int NodeKind.Call) && ast.F4.[lhsN].Idx = (int CallKind.Abs) && ast.F3.[lhsN].Idx >= 1 &&
-       (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && ast.F1.[rhsN].Idx = (int TokenKind.Plus) then
-        let r1 = ast.F2.[rhsN].Idx
-        let r2 = ast.F3.[rhsN].Idx
-        if r1 >= 0 && r2 >= 0 &&
-           (int ast.Kind.[r1]) = (int NodeKind.Call) && ast.F4.[r1].Idx = (int CallKind.Abs) && ast.F3.[r1].Idx >= 1 &&
-           (int ast.Kind.[r2]) = (int NodeKind.Call) && ast.F4.[r2].Idx = (int CallKind.Abs) && ast.F3.[r2].Idx >= 1 then
-            let aN = ex.[ast.F2.[lhsN].Idx]
-            let bN = ex.[ast.F2.[r1].Idx]
-            let cN = ex.[ast.F2.[r2].Idx]
-            let emptyP : int array = Array.zeroCreate 1
-            let terms = pkNewLinear ()
-            let meta : int array = Array.zeroCreate 4
-            let mutable proved = false
-            let mutable mask = 0
-            while mask < 4 && not proved do
-                let s1 = if (mask &&& 1) = 0 then -1 else 1
-                let s2 = if (mask &&& 2) = 0 then -1 else 1
-                meta.[0] <- 1
-                meta.[1] <- 0
-                meta.[2] <- 0
-                pkAccumLinear aN 1 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
-                pkAccumLinear bN s1 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
-                pkAccumLinear cN s2 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
-                if meta.[0] <> 0 && meta.[1] = 0 then
-                    let mutable allZ = true
-                    let mutable vi = 0
-                    while vi < meta.[2] && allZ do
-                        if vi >= terms.Coeffs.Length || terms.Coeffs.[vi] <> 0 then allZ <- false
-                        vi <- vi + 1
-                    if allZ then proved <- true
-                mask <- mask + 1
-            if proved then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
-        else (int ProofOutcome.Unsettled)
-    else (int ProofOutcome.Unsettled)

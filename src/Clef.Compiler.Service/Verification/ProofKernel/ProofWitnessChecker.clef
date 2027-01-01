@@ -10,7 +10,6 @@ open PHG.PhgCsrGraph
 open PHG.PhgForm
 open PHG.PhgCertEmitted
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
-open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.CutSat
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
@@ -1205,8 +1204,8 @@ let pkAuditLiaUnsatToLedger (needId: int) (site: int) (owner: int) (targetGoal: 
 let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: int array) (lens: int array) (origCnt: int) (steps: int array) (stepCnt: int) : bool =
     ensure fun r -> r = false || (origCnt >= 1 && stepCnt >= 1)
     if origCnt < 1 || stepCnt < 1 then false
-    elif origCnt > 10000000 || stepCnt > 10000000 then false
-    elif offsets.Length < origCnt || lens.Length < origCnt || steps.Length < stepCnt * 3 then false
+    elif origCnt > PK_I64_MAX - stepCnt then false
+    elif offsets.Length < origCnt || lens.Length < origCnt || stepCnt > steps.Length / 3 then false
     else
         let initOk = pkAuditScratchEnsureRes sc 0 (origCnt + stepCnt) 0 1024
         let clOff = sc.ClOff
@@ -1504,7 +1503,7 @@ let pkBridgeCdclRupToCertBuf (sc: PkAuditScratch) (cb: CertBufSoA) (site: int) (
     let nVars = cdcl.Hdr.[CDCL_NVARS]
     let nCl = cdcl.Hdr.[CDCL_NCL]
     let arenaTop = cdcl.Hdr.[CDCL_ARENA_TOP]
-    if nVars < 1 || nVars > 1048576 || nCl < 1 || isOrig.Length < nCl || cdcl.Hdr.[CDCL_REDUCTIONS] <> 0 || cdcl.Hdr.[CDCL_HIT_CAP] <> 0 then -1
+    if nVars < 1 || nVars > CDCL_ADDRESSABLE_VARS || nCl < 1 || isOrig.Length < nCl || cdcl.Hdr.[CDCL_REDUCTIONS] <> 0 || cdcl.Hdr.[CDCL_HIT_CAP] <> 0 then -1
     elif nCl > cdcl.ClStart.Length || nCl > cdcl.ClLen.Length || arenaTop < 0 || arenaTop > cdcl.Lits.Length then -1
     else
         let mutable origCnt = 0
@@ -1600,7 +1599,9 @@ let pkBridgeCutSatDagToBoundCert (sc: PkAuditScratch) (ledger: LiveCertLedger) (
         let nVars = cs.Hdr.[PK_CS_HDR_NVARS]
         let stride = cs.Hdr.[PK_CS_HDR_STRIDE]
         if unsatStep < 0 || unsatStep >= dagCnt || dagCnt <= 0 || origCnt <= 0 || nVars < 0 || stride < 1 || stride < nVars then -1
-        elif dagCnt > cs.DagOp.Length || origCnt > cs.OrigRhs.Length || unsatStep > 1048576 || origCnt > 1048576 then -1
+        elif dagCnt > cs.DagOp.Length || origCnt > cs.OrigRhs.Length ||
+             dagCnt > cs.DagA.Length || dagCnt > cs.DagB.Length || dagCnt > cs.DagM1.Length ||
+             dagCnt > cs.DagM2.Length || origCnt > cs.OrigRowOff.Length then -1
         else
             let emitVars = if nVars >= 1 then nVars else 1
             // 1. Single backward pass from `unsatStep` marks the exact reachable core steps!
@@ -1677,9 +1678,16 @@ let pkBridgeCutSatDagToBoundCert (sc: PkAuditScratch) (ledger: LiveCertLedger) (
                                 compactToOrig.[coreInCnt] <- oIdx
                                 coreInCnt <- coreInCnt + 1
                     fi <- fi + 1
-                let i32Need = 3 + coreStepCnt * 3
-                let i64Need = coreInCnt * emitVars + coreInCnt + coreStepCnt * 2 + coreInCnt + 2
-                if coreInCnt < 1 || coreStepCnt < 1 || not (liveCertEnsureBuf ledger 1 i32Need i64Need 0) then -1
+                // Size the reachable proof, including the existing ledger prefix.
+                // @spec-rule: rule.saturation.unbounded@0239
+                let room32 = PK_I64_MAX - certTopI32 ledger.Buf
+                let room64 = PK_I64_MAX - certTopI64 ledger.Buf
+                let fits = coreStepCnt > 0 && coreInCnt > 0 && coreStepCnt <= (room32 - 3) / 3 &&
+                           coreStepCnt <= (room64 - 2) / 2 && emitVars <= PK_I64_MAX - 2 &&
+                           coreInCnt <= (room64 - 2 - coreStepCnt * 2) / (emitVars + 2)
+                let i32Need = if fits then 3 + coreStepCnt * 3 else 0
+                let i64Need = if fits then coreInCnt * (emitVars + 2) + coreStepCnt * 2 + 2 else 0
+                if not fits || not (liveCertEnsureBuf ledger 1 i32Need i64Need 0) then -1
                 else
                     let cb = ledger.Buf
                     let i32Off = certTopI32 cb
@@ -1799,7 +1807,7 @@ let pkBridgeCdclLratToBoundCert (ledger: LiveCertLedger) (needId: int) (site: in
         let hintTop = cdcl.Hdr.[CDCL_LRAT_HINT_TOP]
         let emptySt = cdcl.Hdr.[CDCL_LRAT_EMPTY_START]
         let emptyLn = cdcl.Hdr.[CDCL_LRAT_EMPTY_LEN]
-        if nVars < 1 || nVars > 1048576 || total < 1 || litTop < 1 || emptyLn < 1 || emptySt < 0 || emptySt + emptyLn > hintTop then -1
+        if nVars < 1 || nVars > CDCL_ADDRESSABLE_VARS || total < 1 || litTop < 1 || emptyLn < 1 || emptySt < 0 || emptySt + emptyLn > hintTop then -1
         elif total > cdcl.LratClStart.Length || litTop > cdcl.LratLits.Length || hintTop > cdcl.LratHints.Length then -1
         else
             // Count original vs learned clauses and total hint elements

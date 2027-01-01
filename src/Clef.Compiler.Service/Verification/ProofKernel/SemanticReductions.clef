@@ -1,0 +1,136 @@
+module Clef.Compiler.Service.Verification.ProofKernel.SemanticReductions
+
+open Clef.Arena.SyntaxKinds
+open PHG.PhgTypes
+open PHG.PhgSoaLayout
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
+
+let literal SD_MATCH_EQ4 = -161
+let literal SD_POPCOUNT = -162
+
+let sdReductionFormal (key: int) (start: int) (count: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while key > 0 && start >= 0 && count <= ex.Length - start && i < count && found < 0 do
+        decreases (count - i)
+        let n = ex.[start + i]
+        let nt = if n >= 0 && n < ast.Kind.Length then ast.F1.[n].Idx else -1
+        if nt >= 0 && nt < tok.Binder.Length && tok.Binder.[nt] = key then found <- i
+        i <- i + 1
+    found
+
+/// Preserve ordered choices and resolved mask operations as atoms inside
+/// the exact reduction row. Their arguments must identify checked reads.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239, rule.bits.popcount.type@0140
+let rec sdReductionValue (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                         (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (remaining: int) : int =
+    if node < 0 || node >= ast.Kind.Length || remaining <= 0 || env.Raw.Length < CC_POOL_FENV_LEN ||
+       phgMayWrite ast node || ast.Ty.[node].Idx <> int PrimType.Int then 0
+    else
+        let parts = sdOperands ast node
+        let plan = sdScalarPlan ast node
+        let intrinsic = if parts.Kind = NodeKind.Call then ast.F4.[node].Idx else -1
+        if not parts.Ordered then 0
+        elif intrinsic = int CallKind.SimdMatchEq4 || intrinsic = int CallKind.BitsPopcount then
+            let start = phgValueArgs ast node
+            let mask = intrinsic = int CallKind.SimdMatchEq4
+            let count = if mask then 3 else 1
+            if start < 0 || parts.Second <> count || count > ex.Length - start then 0
+            elif mask then
+                let receiver = sdAtomKey ast (sdEvaluate ex.[start] src tok ast ex sym env rel meta false)
+                let index = sdAtomKey ast (sdEvaluate ex.[start + 1] src tok ast ex sym env rel meta false)
+                let needle = sdAtomKey ast (sdEvaluate ex.[start + 2] src tok ast ex sym env rel meta false)
+                if receiver <= 0 || index <= 0 || needle <= 0 then 0
+                else sdAtom ast (phgInternValue ast.Values SD_MATCH_EQ4 receiver index needle)
+            else
+                let value = sdReductionValue ex.[start] src tok ast ex sym env rel meta (remaining - 1)
+                let key = sdAtomKey ast value
+                if key = 0 then 0 else sdAtom ast (phgInternValue ast.Values SD_POPCOUNT 0 key 0)
+        elif plan.Arity = 2 && (plan.Arithmetic = int TokenKind.Plus || plan.Arithmetic = int TokenKind.Minus) then
+            let a = sdReductionValue plan.First src tok ast ex sym env rel meta (remaining - 1)
+            let b = sdReductionValue plan.Second src tok ast ex sym env rel meta (remaining - 1)
+            sdLinear rel.Summaries ast SD_VALUE a 1 b (if plan.Arithmetic = int TokenKind.Plus then 1 else -1) 0
+        else
+            let row = sdEvaluate node src tok ast ex sym env rel meta true
+            if sdPart ast row 0 = SD_IF then sdAtom ast row else row
+
+/// The sole addend after subtracting the accumulator must have coefficient
+/// one and zero constant. A missing or scaled accumulator cannot qualify.
+/// @spec-rule: rule.arithmetic.integer-exact@0044
+let sdReductionAddend (t: SdFnSummaryTable) (ast: AstSoA) (row: int) (acc: int) : int =
+    if acc <= 0 then 0
+    else sdAtomKey ast (sdLinear t ast SD_VALUE row 1 (sdAtom ast acc) (-1) 0)
+
+type SdCount : struct =
+    { Receiver: int; Needle: int; Width: int }
+
+/// Canonical integer equality normalizes operand order. Require precisely
+/// two opposite unit terms and the unshifted read at this induction index.
+/// @spec-rule: rule.index.required@0062, rule.saturation.equivalence@0239
+let sdCount (ast: AstSoA) (key: int) (iv: int) (temporary: int) (definition: int) (binding: bool) : SdCount =
+    let absent : SdCount = { Receiver = 0; Needle = 0; Width = 0 }
+    let value = if key > 0 && key = temporary then definition else key
+    let pop = sdPart ast value 0 = SD_POPCOUNT
+    let arg = if pop then sdPart ast value 2 else value
+    let mask = if arg > 0 && arg = temporary then definition else arg
+    if iv <= 0 then absent
+    elif pop <> binding && sdPart ast mask 0 = SD_MATCH_EQ4 && sdPart ast mask 2 = iv then
+        { Receiver = sdPart ast mask 1; Needle = sdPart ast mask 3; Width = 4 }
+    elif not pop && sdPart ast value 0 = SD_IF then
+        let pred = sdPart ast value 1
+        let yes = sdPart ast value 2
+        let no = sdPart ast value 3
+        let eq = sdPart ast pred 0 = SD_EQ
+        let a = sdPart ast pred 3
+        let b = sdPart ast a 3
+        let x = sdPart ast a 2
+        let y = sdPart ast b 2
+        let cell = if x > 0 then y else x
+        let needle = if x > 0 then x else y
+        if (eq || sdPart ast pred 0 = SD_NE) && sdPart ast pred 2 = 0 &&
+           yes <> 0 && no <> 0 && yes = sdConstant ast (if eq then 1 else 0) && no = sdConstant ast (if eq then 0 else 1) &&
+           sdPart ast a 0 = SD_TERM && sdPart ast b 0 = SD_TERM && sdPart ast b 3 = 0 &&
+           ((sdPart ast a 1 = 1 && sdPart ast b 1 = -1) || (sdPart ast a 1 = -1 && sdPart ast b 1 = 1)) &&
+           sdPart ast cell 0 = -24 && sdPart ast cell 3 = iv && needle > 0 then
+            { Receiver = sdPart ast cell 2; Needle = needle; Width = 1 }
+        else absent
+    else absent
+
+/// Compare the complete symbolic address against row * columns + column.
+/// @spec-rule: rule.index.required@0062, rule.saturation.identity@0239
+let sdMatrixReceiver (t: SdFnSummaryTable) (ast: AstSoA) (row: int) (acc: int) (outer: int) (cols: int) (inner: int) : int =
+    let cell = sdReductionAddend t ast row acc
+    if outer <= 0 || cols <= 0 || inner <= 0 || sdPart ast cell 0 <> -24 then 0
+    else
+        let a = sdAtom ast outer
+        let b = sdAtom ast cols
+        let product = if a = 0 || b = 0 then 0 else phgInternValue ast.Values SD_PRODUCT 0 (min a b) (max a b)
+        let address = sdLinear t ast SD_VALUE (sdAtom ast product) 1 (sdAtom ast inner) 1 0
+        if address <> 0 && address = sdPart ast cell 3 then sdPart ast cell 2 else 0
+
+let sdInitialState (ast: AstSoA) (row: int) : int =
+    if sdPart ast row 0 <> SD_VALUE || sdPart ast row 3 <> 0 then 0
+    elif sdPart ast row 2 = 0 then 1
+    else -1
+
+type SdTraceStrides : struct =
+    { Valid: bool; Left: int; Right: int }
+
+/// Resolve both stride values in the same closed integer domain, retaining
+/// unknown separately from a known nonpositive stride.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.saturation.equivalence@0239
+let sdTraceStrides (tuple: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : SdTraceStrides =
+    if tuple < 0 || tuple >= ast.Kind.Length || ast.Kind.[tuple] <> NodeKind.Tuple ||
+       ast.F2.[tuple].Idx <> 2 || ast.F1.[tuple].Idx < 0 || ast.F1.[tuple].Idx > ex.Length - 2 then
+        { Valid = false; Left = 0; Right = 0 }
+    else
+        let start = ast.F1.[tuple].Idx
+        let outV : int array = Array.zeroCreate 1
+        let leftOk = sdClosedInteger ex.[start] src tok ast false outV outV 0 outV
+        let a = outV.[0]
+        let rightOk = sdClosedInteger ex.[start + 1] src tok ast false outV outV 0 outV
+        { Valid = leftOk && rightOk; Left = a; Right = outV.[0] }

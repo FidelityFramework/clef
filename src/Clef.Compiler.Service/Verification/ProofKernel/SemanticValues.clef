@@ -1,0 +1,329 @@
+module Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+
+open PHG.PhgTypes
+open PHG.PhgSoaLayout
+open Clef.Arena.SyntaxKinds
+open PHG.PhgByteHelpers
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+
+// Interned tuples are compared structurally by phgInternValue. Zero is
+// unknown. An affine row is (tag, 0, constant, sorted term list).
+let literal SD_VALUE = -101
+let literal SD_TERM = -102
+let literal SD_LE = -103
+let literal SD_EQ = -104
+let literal SD_NE = -105
+let literal SD_AND = -106
+let literal SD_OR = -107
+let literal SD_NOT = -108
+let literal SD_BOOL = -109
+let literal SD_IF = -110
+let literal SD_PRODUCT = -111
+let literal SD_OP = -118
+let literal SD_PAIR = -119
+let literal SD_TUPLE = -120
+let literal SD_RECORD = -121
+let literal SD_LENGTH = -122
+let literal SD_CLOSURE = -123
+let literal SD_MEMBER = -124
+let literal SD_CONSTRUCTOR = -125
+let literal SD_MIN_EQ = -126
+let literal SD_MIN_NE = -127
+// Reserved eighth slot, initialized for every distilled index.
+let literal SD_BOUND_VALUE = 7
+let literal SD_ARG = 3
+let literal SD_UNIT = -117
+let literal SD_ACTUAL = -112
+let literal SD_CALL = -113
+let literal SD_FRAME = 10
+let literal SD_BIND = 5
+
+/// @spec-rule: rule.ensure.obligation@0038, rule.index.required@0062
+let sdGrow (a: int array) (need: int) : int array =
+    ensure fun r -> r.Length >= need && r.Length >= a.Length
+    if need <= a.Length then a
+    else
+        let cap = if a.Length <= 9223372036854775807 / 2 then max need (a.Length * 2) else need
+        let next : int array = Array.zeroCreate cap
+        Array.blit a 0 next 0 a.Length
+        next
+
+let sdPart (ast: AstSoA) (id: int) (slot: int) : int =
+    if id >= 0 then 0
+    else
+        let tab = ast.Values.[0]
+        let row = phgValueRow tab id
+        if row >= 0 && row <= tab.Rows.Length - 4 && slot >= 0 && slot < 4 then tab.Rows.[row + slot] else 0
+
+let sdLengthRoot (ast: AstSoA) (id: int) : int =
+    if sdPart ast id 0 = -20 && sdPart ast id 1 = 1 then sdPart ast id 2 else 0
+
+let sdCanAdd (a: int) (b: int) : bool =
+    if b < 0 then a >= (-9223372036854775807 - 1) - b else a <= 9223372036854775807 - b
+
+let sdAtom (ast: AstSoA) (key: int) : int =
+    let term = phgInternValue ast.Values SD_TERM 1 key 0
+    if key = 0 || term = 0 then 0 else phgInternValue ast.Values SD_VALUE 0 0 term
+
+let sdAtomKey (ast: AstSoA) (id: int) : int =
+    let node = sdPart ast id 3
+    if sdPart ast id 0 = SD_VALUE && sdPart ast id 2 = 0 && sdPart ast node 1 = 1 && sdPart ast node 3 = 0 then sdPart ast node 2 else 0
+
+let sdConstant (ast: AstSoA) (v: int) : int =
+    phgInternValue ast.Values SD_VALUE 0 v 0
+
+/// Compare one complete short field component in pkFieldKey's encoding.
+let sdFieldSpelling (word: int) (name: string) : bool =
+    let mutable i = 0
+    let mutable encoded = 1
+    while i < name.Length && encoded < (1 <<< 56) do
+        decreases (name.Length - i)
+        encoded <- (encoded <<< 8) ||| int name.[i]
+        i <- i + 1
+    i = name.Length && word = encoded
+
+type SdOperands : struct =
+    { Kind: NodeKind; Operation: int; First: int; Second: int; Ordered: bool }
+
+/// Source order matters even when the arithmetic is commutative.
+/// @spec-rule: rule.read.evaluated-where-passed@0063, rule.saturation.dependencies@0239
+let sdOperands (ast: AstSoA) (node: int) : SdOperands =
+    let kind = ast.Kind.[node]
+    let first = ast.F2.[node].Idx
+    let second = ast.F3.[node].Idx
+    let ordered = kind <> NodeKind.Binop || (ast.StorageEffects.[node] >>> STORAGE_WRITE_SHIFT) = 0 ||
+                  (first >= 0 && first < ast.StorageEffects.Length && second >= 0 && second < ast.StorageEffects.Length &&
+                   (((ast.StorageEffects.[second] >>> STORAGE_WRITE_SHIFT) &&& ast.StorageEffects.[first] &&& STORAGE_ALL) = 0))
+    { Kind = kind; Operation = ast.F1.[node].Idx; First = first; Second = second; Ordered = ordered }
+
+/// A two-input transfer keeps both dependencies even when an intervening
+/// write prevents their values from being compared. Unary transfers use
+/// the same input in both slots so consumers can share readiness checks.
+type SdScalarPlan : struct =
+    { Arity: int; First: int; Second: int; Arithmetic: int
+      Signs: int; Literal: int; Mask: bool; RoundedProduct: bool }
+
+/// @spec-rule: rule.saturation.dependencies@0239, rule.read.evaluated-where-passed@0063
+let sdScalarPlan (ast: AstSoA) (node: int) : SdScalarPlan =
+    let args = sdOperands ast node
+    let op = args.Operation
+    let binary = args.Kind = NodeKind.Binop
+    let unary = args.Kind = NodeKind.Unary
+    let ready = binary && args.Ordered
+    let scalar = ast.Ty.[node].Idx = int PrimType.Int
+    let integer = (unary && op = int TokenKind.Minus) ||
+                  (ready && (op = int TokenKind.Plus || op = int TokenKind.Minus ||
+                             op = int TokenKind.Star || op = int TokenKind.Slash || op = int TokenKind.Mod))
+    { Arity = if binary then 2 elif unary then 1 else 0
+      First = args.First
+      Second = if unary then args.First else args.Second
+      Arithmetic = if scalar && integer then op else -1
+      Signs = if ready then phgSigns op else 0
+      Literal = if args.Kind = NodeKind.Bool then op else -1
+      RoundedProduct = ready && isFloatTy ast.Ty.[node].Idx && (op = int TokenKind.Star || op = int TokenKind.Slash)
+      Mask = ready && op = int TokenKind.Band }
+
+type SdIntegerPoint : struct =
+    { Exact: bool; Overflow: bool; Value: int }
+
+/// A nonpositive divisor cannot supply an exact extent. Keep a carrier
+/// overflow distinct from an unsupported transfer, including MinValue / -1.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234, rule.division.required@0044
+let sdIntegerPoint (plan: SdScalarPlan) (x: int) (y: int) : SdIntegerPoint =
+    let op = plan.Arithmetic
+    let unary = plan.Arity = 1
+    let overflow = op >= 0 && ccIntegerOverflows op unary x y
+    if op < 0 || overflow then
+        { Exact = false; Overflow = overflow; Value = 0 }
+    elif unary && op = int TokenKind.Minus then { Exact = true; Overflow = false; Value = -x }
+    elif op = int TokenKind.Plus then { Exact = true; Overflow = false; Value = x + y }
+    elif op = int TokenKind.Minus then { Exact = true; Overflow = false; Value = x - y }
+    elif op = int TokenKind.Star then { Exact = true; Overflow = false; Value = x * y }
+    elif op = int TokenKind.Slash && y > 0 then { Exact = true; Overflow = false; Value = x / y }
+    elif op = int TokenKind.Mod && y > 0 then { Exact = true; Overflow = false; Value = x % y }
+    else { Exact = false; Overflow = false; Value = 0 }
+
+/// Compare directly so opposite signed extremes do not require subtraction.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.saturation.equivalence@0239
+let sdPointTruth (plan: SdScalarPlan) (x: int) (y: int) : int =
+    let sign = if x < y then 1 elif x = y then 2 else 4
+    if plan.Signs = 0 then plan.Literal
+    elif (plan.Signs &&& sign) <> 0 then 1
+    else 0
+
+/// A settled nonnegative AND operand excludes the sign bit. With both
+/// inputs known their intersection is the tightest unsigned upper bound.
+/// @spec-rule: rule.saturation.evidence@0239, rule.index.required@0062
+let sdMaskLimit (plan: SdScalarPlan) (left: int) (right: int) : int =
+    if not plan.Mask then -1
+    elif left < 0 then right
+    elif right < 0 then left
+    else left &&& right
+
+let sdReadIdentity (ast: AstSoA) (node: int) : int =
+    if node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Var &&
+       ast.Ty.[node].Idx = int PrimType.Int then ast.Definition.[node].Idx
+    else 0
+
+/// A machine-value observation requires a directional comparison with the
+/// same read. Only addition may displace the operand on either side.
+/// @spec-rule: rule.check.backstopped@0034, rule.width-inference.no-silent-overflow@0234, rule.saturation.identity@0239
+let sdObservedDisplacement (ast: AstSoA) (comparison: int) (site: int) : bool =
+    let test = sdScalarPlan ast comparison
+    let step = sdScalarPlan ast site
+    let direction = test.Signs &&& 5
+    let other = if test.First = site then test.Second elif test.Second = site then test.First else -1
+    let original = sdReadIdentity ast other
+    if (direction <> 1 && direction <> 4) || step.Arity <> 2 || original <= 0 then false
+    elif step.Arithmetic = int TokenKind.Plus then
+        sdReadIdentity ast step.First = original || sdReadIdentity ast step.Second = original
+    else step.Arithmetic = int TokenKind.Minus && sdReadIdentity ast step.First = original
+
+
+/// Closed folds accept resolved literals only. An indexed read may
+/// instantiate a formal once, in the caller's binding frame.
+/// @spec-rule: rule.constant-expression.names-literal-definition@0088, rule.read.evaluated-where-passed@0063
+let sdLiteralInteger (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (index: bool) (outV: int array) : bool =
+    require (outV.Length > 0)
+    if n < 0 || n >= ast.Kind.Length then false
+    else
+        let op = sdOperands ast n
+        if op.Kind = NodeKind.Int then
+            outV.[0] <- parseIntVal src tok op.Operation
+            true
+        elif op.Kind = NodeKind.Field && ast.F4.[n].Idx = int FieldKind.EnumMember then
+            outV.[0] <- ast.F5.[n]
+            true
+        elif op.Kind = NodeKind.Var &&
+             ((ast.F4.[n].Idx = int VarKind.ConstLit && (ast.Ty.[n].Idx = int PrimType.Int || ast.Ty.[n].Idx = int PrimType.Char)) ||
+              (index && ast.F4.[n].Idx = int VarKind.NullaryDu)) then
+            outV.[0] <- ast.Aux.[n]
+            true
+        elif op.Kind = NodeKind.Unary && op.Operation = int TokenKind.Minus && op.First >= 0 && op.First < n && ast.Kind.[op.First] = NodeKind.Int then
+            outV.[0] <- phgNegatedLiteral (parseIntVal src tok ast.F1.[op.First].Idx)
+            true
+        else false
+
+/// The memo table belongs to this fold. Never reuse a result across
+/// a substitution boundary, even for a shared PHG occurrence.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.arithmetic.integer-exact@0044
+let sdClosedInteger (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (index: bool)
+                    (params: int array) (args: int array) (count: int) (outV: int array) : bool =
+    require (outV.Length > 0 && count >= 0)
+    outV.[0] <- 0
+    if root < 0 || root >= ast.Kind.Length || count > params.Length || count > args.Length then false
+    elif sdLiteralInteger root src tok ast index outV then true
+    else
+        let initial = sdOperands ast root
+        let mutable ok = initial.Kind = NodeKind.Unary || initial.Kind = NodeKind.Binop ||
+                         initial.Kind = NodeKind.EnumCast || initial.Kind = NodeKind.TyAnnot ||
+                         (index && (initial.Kind = NodeKind.Call || (initial.Kind = NodeKind.Var && count > 0)))
+        if not ok then false
+        else
+            let mutable stack : int array = Array.zeroCreate 32
+            let mutable results : int array = Array.zeroCreate 8
+            let doneRows = symIntMapCreate 16
+            let mutable used = 0
+            let mutable top = 1
+            stack.[0] <- root
+            stack.[1] <- count
+            while top > 0 && ok do
+                let at = (top - 1) * 4
+                let n = stack.[at]
+                let sc = stack.[at + 1]
+                let phase = stack.[at + 2]
+                let key = if sc = 0 then n else n + ast.Kind.Length
+                let saved = symIntMapGet doneRows key
+                let mutable child = -1
+                let mutable bindings = sc
+                if n < 0 || n >= ast.Kind.Length then ok <- false
+                elif saved > 0 then outV.[0] <- results.[saved - 1]
+                elif phase = 0 && sdLiteralInteger n src tok ast index outV then ()
+                else
+                    let op = sdOperands ast n
+                    let plan = sdScalarPlan ast n
+                    if phase = 0 then
+                        if op.Kind = NodeKind.Var && sc > 0 && op.Operation >= 0 && op.Operation < tok.Binder.Length then
+                            let binder = tok.Binder.[op.Operation]
+                            let mutable i = 0
+                            while i < sc && i < params.Length && i < args.Length && binder > 0 && child < 0 do
+                                decreases (sc - i)
+                                if params.[i] = binder then child <- args.[i]
+                                i <- i + 1
+                            bindings <- 0
+                        elif op.Kind = NodeKind.EnumCast then child <- op.Second
+                        elif op.Kind = NodeKind.TyAnnot then child <- op.Operation
+                        elif index && op.Kind = NodeKind.Call && ast.F4.[n].Idx = int CallKind.CastInt then child <- ast.F5.[n]
+                        elif plan.Arithmetic >= 0 || (op.Kind = NodeKind.Unary && op.Operation = int TokenKind.Bnot) then child <- op.First
+                        ok <- child >= 0
+                    elif plan.Arity = 2 && phase = 1 then
+                        stack.[at + 3] <- outV.[0]
+                        child <- plan.Second
+                        ok <- child >= 0
+                    elif plan.Arity = 2 then
+                        let x = stack.[at + 3]
+                        let y = outV.[0]
+                        let point = sdIntegerPoint plan x y
+                        if point.Exact then outV.[0] <- point.Value
+                        elif not point.Overflow && y < 0 && plan.Arithmetic = int TokenKind.Slash then outV.[0] <- x / y
+                        elif not point.Overflow && y < 0 && plan.Arithmetic = int TokenKind.Mod then outV.[0] <- x % y
+                        else ok <- false
+                    elif plan.Arity = 1 then
+                        if op.Operation = int TokenKind.Bnot then outV.[0] <- ~~~outV.[0]
+                        elif outV.[0] >= -9223372036854775807 then outV.[0] <- 0 - outV.[0]
+                        else ok <- false
+                if ok && child >= 0 then
+                    if child >= ast.Kind.Length || (bindings = sc && child >= n) || top >= 2305843009213693951 then ok <- false
+                    else
+                        stack <- sdGrow stack (at + 8)
+                        stack.[at + 2] <- phase + 1
+                        stack.[at + 4] <- child
+                        stack.[at + 5] <- bindings
+                        stack.[at + 6] <- 0
+                        top <- top + 1
+                elif ok then
+                    if saved = 0 then
+                        results <- sdGrow results (used + 1)
+                        results.[used] <- outV.[0]
+                        used <- used + 1
+                        symIntMapSet doneRows key used
+                    top <- top - 1
+            ok && top = 0
+
+type SdBranchPlan : struct =
+    { Guarded: bool; Guard: int; First: int; Second: int; Start: int; Order: int; Leaf: bool }
+
+/// The sign identifies the comparison that selects the first argument.
+/// Branch consumers keep evaluation order and the original guard occurrence.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.read.evaluated-where-passed@0063
+let sdBranchPlan (ast: AstSoA) (node: int) : SdBranchPlan =
+    if node < 0 || node >= ast.Kind.Length then
+        { Guarded = false; Guard = -1; First = -1; Second = -1; Start = -1; Order = 0; Leaf = false }
+    else
+        let op = sdOperands ast node
+        let conditional = op.Kind = NodeKind.If
+        let fn = if op.Kind = NodeKind.Call && ast.Ty.[node].Idx = int PrimType.Int && op.Second = 2 then ast.F4.[node].Idx else -1
+        let order = if fn = int CallKind.Min then 1 elif fn = int CallKind.Max then -1 else 0
+        { Guarded = conditional && op.Second >= 0; Guard = op.Operation; First = op.First; Second = op.Second
+          Start = op.First; Order = order; Leaf = not conditional && order = 0 }
+
+let sdShortCircuit (ast: AstSoA) (node: int) : int =
+    let parts = sdOperands ast node
+    if parts.Kind <> NodeKind.Binop then -1
+    elif parts.Operation = int TokenKind.And then 0
+    elif parts.Operation = int TokenKind.Or then 1
+    else -1
+
+let sdNumericPlan (ast: AstSoA) (node: int) : SdScalarPlan =
+    if node >= 0 && node < ast.Kind.Length then sdScalarPlan ast node
+    else
+        { Arity = 0; First = -1; Second = -1; Arithmetic = -1
+          Signs = 0; Literal = -1; Mask = false; RoundedProduct = false }
+
+let sdAbsoluteArgument (ast: AstSoA) (ex: int array) (node: int) : int =
+    if node < 0 || node >= ast.Kind.Length then -1
+    else
+        let parts = sdOperands ast node
+        if parts.Kind = NodeKind.Call && ast.F4.[node].Idx = int CallKind.Abs &&
+           parts.Second >= 1 && parts.First >= 0 && parts.First < ex.Length then ex.[parts.First]
+        else -1

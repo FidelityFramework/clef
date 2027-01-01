@@ -142,10 +142,10 @@ let rec ccSubtreeMinAt (n: int) (rem: int) (ast: AstSoA) (ex: int array) : int =
 let ccAddrRootVar (n: int) (ast: AstSoA) : int =
     let mutable cur = acPeel n ast
     let mutable steps = 0
-    while cur >= 0 && cur < ast.Kind.Length && steps < 32
+    while cur >= 0 && cur < ast.Kind.Length && steps < ast.Kind.Length
         && ((int ast.Kind.[cur]) = (int NodeKind.Field) || (int ast.Kind.[cur]) = (int NodeKind.Index)) do
-        invariant (0 <= steps && steps <= 32)
-        decreases (32 - steps)
+        invariant (0 <= steps && steps <= ast.Kind.Length)
+        decreases (ast.Kind.Length - steps)
         cur <- acPeel ast.F1.[cur].Idx ast
         steps <- steps + 1
     if cur >= 0 && cur < ast.Kind.Length && (int ast.Kind.[cur]) = (int NodeKind.Var) then cur else -1
@@ -172,9 +172,11 @@ let rec ccAssignsInAt (n: int) (rem: int) (nOff: int) (nLen: int) (src: int arra
 /// returns the number of `name <- ...` reassignments in the range.
 let ccNameAssignsAndByRef (lo: int) (hi: int) (nOff: int) (nLen: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
     require (ok.Length >= 1)
-    let l = if lo < 0 then 0 else lo
-    let hRaw = if hi >= ast.Kind.Length then ast.Kind.Length - 1 else hi
-    let lim = if hRaw + 1 > l then hRaw + 1 else l
+    let l = max lo 0
+    let count = ast.Kind.Length
+    let upper = if hi >= count then count else hi + 1
+    let lim = max l upper
+    prove (l <= lim)
     let mutable assigns = 0
     let mutable hasByRef = 0
     let mutable i = l

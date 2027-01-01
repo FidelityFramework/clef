@@ -17,7 +17,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
-open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.RelationalStorage
 
 // =========================================================================
 // Stage 2 Pure Mathematical Engines:
@@ -669,7 +669,6 @@ type FEnvStore : struct =
       SeenRelation: View<int>
       SeenNeq: View<int>
       StableClause: View<int>
-      LinearWork: PkLinearWork
       ArithStk: int array
       DefH: int array
       DefN: int array
@@ -728,7 +727,6 @@ let fEnvStoreCreate (values: PhgValueTable array) (cap: int) : FEnvStore =
           SeenRelation = if clauses then View.slice (2 * FE_OR_VSPACE) (3 * FE_OR_VSPACE - 1) orTbl.Backing else View.ofArray emptyMut
           SeenNeq = if clauses then View.slice (3 * FE_OR_VSPACE) (4 * FE_OR_VSPACE - 1) orTbl.Backing else View.ofArray emptyMut
           StableClause = if clauses then View.slice (4 * FE_OR_VSPACE) (FE_CLAUSE_STRIDE * FE_OR_VSPACE - 1) orTbl.Backing else View.ofArray emptyMut
-          LinearWork = pkNewLinearWork ()
           ArithStk = Array.zeroCreate 320
           DefH = Array.zeroCreate FE_DEF_SCRATCH
           DefN = Array.zeroCreate FE_DEF_SCRATCH

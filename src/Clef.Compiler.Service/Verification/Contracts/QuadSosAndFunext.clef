@@ -16,7 +16,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
-open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
@@ -450,7 +450,7 @@ let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: TokenSoA) 
                 dH.[di] <- fDef.KeyH.[di]
                 dN.[di] <- fDef.AstN.[di]
                 di <- di + 1
-            let mutable res = pkCompareLinearSubst2 fBody fSubP sharedA pCnt gBody gSubP sharedA pCnt src tok ast ex sym st dH dN di
+            let mutable res = sdCompareInstances fEnv relEnv fMeta fBody fSubP sharedA pCnt gBody gSubP sharedA pCnt src tok ast ex sym st dH dN di
             if res = (int ProofOutcome.Unsettled) && ccPolyEqualSubst2 fBody fSubP sharedA pCnt gBody gSubP sharedA pCnt src tok ast ex fEnv fMeta then
                 res <- (int ProofOutcome.Proved)
             if res = (int ProofOutcome.Unsettled) then

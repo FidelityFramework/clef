@@ -1,0 +1,86 @@
+module Clef.Compiler.Service.Verification.ProofKernel.SemanticQueries
+
+open Clef.Arena.SyntaxKinds
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
+open PHG.PhgCsrGraph
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
+
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+
+let ccLinearCompareDifference (relEnv: RelEnvStore) (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (difference: int array) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (subCnt >= 0)
+    let fDef = fEnv.Def
+    let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
+    if dc = 0 then
+        sdCompareDifference fEnv relEnv fMeta lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 difference
+    elif feFillDefScratch fEnv dc then
+        sdCompareDifference fEnv relEnv fMeta lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc difference
+    else
+        let dH : int array = Array.zeroCreate dc
+        let dN : int array = Array.zeroCreate dc
+        let mutable i = 0
+        while i < dc do
+            dH.[i] <- fDef.KeyH.[i]
+            dN.[i] <- fDef.AstN.[i]
+            i <- i + 1
+        sdCompareDifference fEnv relEnv fMeta lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt dH dN dc difference
+
+let ccLinearCompare (relEnv: RelEnvStore) (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (subCnt >= 0)
+    ccLinearCompareDifference relEnv lhsN rhsN op src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt (Array.zeroCreate 0)
+
+let ccAbsBoundCheck (relEnv: RelEnvStore) (innerN: int) (boundN: int) (isStrict: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (subCnt >= 0)
+    let fDef = fEnv.Def
+    let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
+    if dc = 0 then
+        pkVerifyAbsBound fEnv relEnv fMeta innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0
+    elif feFillDefScratch fEnv dc then
+        pkVerifyAbsBound fEnv relEnv fMeta innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc
+    else
+        let dH : int array = Array.zeroCreate dc
+        let dN : int array = Array.zeroCreate dc
+        let mutable i = 0
+        while i < dc do
+            dH.[i] <- fDef.KeyH.[i]
+            dN.[i] <- fDef.AstN.[i]
+            i <- i + 1
+        pkVerifyAbsBound fEnv relEnv fMeta innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt dH dN dc
+
+let ccTraceCheck (relEnv: RelEnvStore) (phgHdr: int array) (phgCts: PhgCtsSoA) (ownerNid: int) (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    let fDef = fEnv.Def
+    let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
+    let fv = fEnv.Var
+    if dc = 0 then
+        pkVerifyTraceObs fEnv relEnv phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta fMeta fMeta 0
+    elif feFillDefScratch fEnv dc then
+        pkVerifyTraceObs fEnv relEnv phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta fEnv.DefH fEnv.DefN dc
+    else
+        let dH : int array = Array.zeroCreate dc
+        let dN : int array = Array.zeroCreate dc
+        let mutable i = 0
+        while i < dc do
+            dH.[i] <- fDef.KeyH.[i]
+            dN.[i] <- fDef.AstN.[i]
+            i <- i + 1
+        pkVerifyTraceObs fEnv relEnv phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta dH dN dc

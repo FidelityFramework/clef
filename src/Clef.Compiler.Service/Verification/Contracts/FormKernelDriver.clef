@@ -558,6 +558,166 @@ let fkRealChild (f: FormSoA) (row: int) (index: int) : int =
             let child = f.Kid.Node.[at].Idx
             if child > 0 && child < row then child else 0
 
+/// Replay a local allocation in the frozen Form. A linear count a*x+b
+/// has nonnegative coefficients and a checked maximum at the upper endpoint.
+/// No AST key, flow fact or live certificate supplies a coefficient.
+/// @spec-rule: rule.arena.alloc-capacity-required@0223, rule.arithmetic.integer-exact@0044
+type FkArenaCount : struct =
+    { Scale: int; Offset: int; Maximum: int }
+
+let fkArenaUnknown () : FkArenaCount =
+    { Scale = 0; Offset = 0; Maximum = -1 }
+
+let fkArenaLiteral (f: FormSoA) (r: int) (con: int) (kind: int) : int =
+    let c = f.Core
+    if r <= 0 || r >= c.Con.Length || c.Con.[r].Val <> con || c.Count.[r].Idx <> 0 then -1
+    else
+        let ci = c.Num.[r].Idx - 1
+        if ci >= 0 && ci < f.Counts.[FC_CONST] && ci < f.ConstTbl.Kind.Length &&
+           f.ConstTbl.Kind.[ci].Val = kind then f.ConstTbl.Val0.[ci]
+        else -1
+
+let fkArenaName (f: FormSoA) (r: int) (binder: int) : bool =
+    r > 0 && r < f.Core.Con.Length && binder > 0 && binder < r &&
+    f.Core.Con.[r].Val = FCON_TNAME && f.Core.Num.[r].Idx = binder && f.Core.Count.[r].Idx = 0
+
+/// Both conjuncts must hold on entry. A match with a non-false default
+/// or a guarded arm cannot establish both inequalities.
+let fkArenaDomain (f: FormSoA) (fn: int) : int =
+    let c = f.Core
+    let param = fkRealChild f fn 0
+    let body = fkRealChild f fn 1
+    let clause = fkRealChild f body 1
+    let pred = fkRealChild f clause 0
+    let lhs = fkRealChild f pred 0
+    let yes = fkRealChild f pred 1
+    let no = fkRealChild f pred 2
+    let rhs = fkRealChild f yes 2
+    let pl = fkRealChild f no 0
+    if fn <= 0 || fn >= c.Con.Length || c.Con.[fn].Val <> FCON_TFN || c.Count.[fn].Idx <> 2 ||
+       param <= 0 || c.Con.[param].Val <> FCON_QVAR || body <= 0 || c.Con.[body].Val <> FCON_TLET_IN_AS ||
+       fkClauseKindOfNode f clause <> FCLAUSE_REQUIRE || pred <= 0 || c.Con.[pred].Val <> FCON_TMATCH ||
+       c.Count.[pred].Idx <> 3 || yes <= 0 || no <= 0 || c.Con.[yes].Val <> FCON_ARM || c.Con.[no].Val <> FCON_ARM ||
+       fkRealChild f yes 1 <> 0 || fkRealChild f no 1 <> 0 || pl <= 0 || c.Con.[pl].Val <> FCON_QWILD ||
+       fkArenaLiteral f (fkRealChild f yes 0) FCON_QCONST FCONST_BOOL <> 1 ||
+       fkArenaLiteral f (fkRealChild f no 2) FCON_TCONST FCONST_BOOL <> 0 ||
+       lhs <= 0 || rhs <= 0 || c.Con.[lhs].Val <> FCON_TPRIM_AS || c.Con.[rhs].Val <> FCON_TPRIM_AS ||
+       c.Num.[lhs].Idx <> 132 || c.Num.[rhs].Idx <> 132 || c.Count.[lhs].Idx <> 2 || c.Count.[rhs].Idx <> 2 ||
+       not (fkArenaName f (fkRealChild f lhs 1) param && fkArenaName f (fkRealChild f rhs 0) param) then -1
+    else
+        let low = fkArenaLiteral f (fkRealChild f lhs 0) FCON_TCONST FCONST_INT
+        let high = fkArenaLiteral f (fkRealChild f rhs 1) FCON_TCONST FCONST_INT
+        if low = 0 && high >= 0 && high <= 1152921504606846975 then high else -1
+
+/// A call substitutes the actual into a preceding, closed unary definition.
+/// Erased clauses cannot supply the result. The callee body must replay.
+let rec fkArenaCount (f: FormSoA) (pm: FormPreMonoSoA) (r: int) (param: int) (actual: FkArenaCount) : FkArenaCount =
+    require (r >= 0)
+    decreases r
+    let c = f.Core
+    let limit = 1152921504606846975
+    if r <= 0 || r >= c.Con.Length || actual.Maximum < 0 then fkArenaUnknown ()
+    elif fkArenaName f r param then actual
+    elif c.Con.[r].Val = FCON_TCONST then
+        let v = fkArenaLiteral f r FCON_TCONST FCONST_INT
+        if v < 0 || v > limit then fkArenaUnknown ()
+        else { Scale = 0; Offset = v; Maximum = v }
+    elif c.Con.[r].Val = FCON_TPRIM_AS && c.Count.[r].Idx = 2 then
+        let aRow = fkRealChild f r 0
+        let a = if aRow <= 0 || aRow >= r then fkArenaUnknown () else fkArenaCount f pm aRow param actual
+        let bRow = fkRealChild f r 1
+        let b = if bRow <= 0 || bRow >= r then fkArenaUnknown () else fkArenaCount f pm bRow param actual
+        let op = c.Num.[r].Idx - 1
+        if a.Maximum < 0 || b.Maximum < 0 then fkArenaUnknown ()
+        elif op = 0 && a.Maximum <= limit - b.Maximum && a.Scale <= limit - b.Scale then
+            { Scale = a.Scale + b.Scale; Offset = a.Offset + b.Offset; Maximum = a.Maximum + b.Maximum }
+        elif op = 106 && (a.Scale = 0 || b.Scale = 0) then
+            let k = if a.Scale = 0 then a.Offset else b.Offset
+            let v = if a.Scale = 0 then b else a
+            if k = 0 then { Scale = 0; Offset = 0; Maximum = 0 }
+            elif k > 0 && v.Maximum <= limit / k && v.Scale <= limit / k then
+                { Scale = v.Scale * k; Offset = v.Offset * k; Maximum = v.Maximum * k }
+            else fkArenaUnknown ()
+        else fkArenaUnknown ()
+    elif c.Con.[r].Val = FCON_TAPP_AS && c.Count.[r].Idx = 2 then
+        let callee = fkRealChild f r 0
+        let binder = if callee > 0 then c.Num.[callee].Idx else 0
+        let decl = if binder > 0 && binder < pm.DomParent.Length then pm.DomParent.[binder].Idx else 0
+        let fn = fkRealChild f decl 1
+        let formal = fkRealChild f fn 0
+        let domain = fkArenaDomain f fn
+        let argumentRow = fkRealChild f r 1
+        let argument = if argumentRow <= 0 || argumentRow >= r then fkArenaUnknown () else fkArenaCount f pm argumentRow param actual
+        if not (fkArenaName f callee binder) || decl <= 0 || decl >= r || fn <= 0 || formal <= 0 ||
+           c.Con.[decl].Val <> FCON_TLET_IN_AS || formFlagsBound c.Flags.[decl].Val <> FBOUND_IN_MODULE ||
+           fkRealChild f decl 0 <> binder || argument.Maximum < 0 || domain < argument.Maximum then fkArenaUnknown ()
+        else
+            let rest = fkRealChild f (fkRealChild f fn 1) 2
+            let result =
+                if rest > 0 && c.Con.[rest].Val = FCON_TLET_IN_AS && fkClauseKindOfNode f (fkRealChild f rest 1) = FCLAUSE_ENSURE then
+                    fkRealChild f rest 2
+                else rest
+            if result <= 0 || result >= r then fkArenaUnknown () else fkArenaCount f pm result formal argument
+    else fkArenaUnknown ()
+
+/// Only a fresh, zero-floor arena with one immediate allocation is covered.
+/// The continuation consumes just the length, so no view or arena escapes.
+/// The initial cursor and padding are zero. One integer element occupies
+/// at most one eight-byte arena slot and admits an all-zero representation.
+/// @spec-rule: rule.arena.alloc-capacity-required@0223, rule.saturation.dependencies@0239
+let fkArenaOperation (f: FormSoA) (row: int) (operation: int) (arity: int) (data: int) : bool =
+    let c = f.Core
+    if row <= 0 || row >= c.Con.Length || c.Con.[row].Val <> FCON_TLATER || c.Count.[row].Idx <> arity then false
+    else
+        let id = c.Num.[row].Idx - 1
+        let ty = c.Ty.[row].Idx
+        let types = f.TypeTbl
+        let later = f.LaterForm
+        if id < 0 || id >= f.Counts.[FC_LATER_FORM] || id >= later.Kind.Length || later.Kind.[id].Val <> FLATER_ARENA ||
+           later.SubKind.[id].Idx <> operation || later.Aux0.[id] <> 0 || later.Aux1.[id] <> 0 ||
+           ty < 0 || ty >= f.Counts.[FC_TYPE] || ty >= types.Kind.Length ||
+           types.Kind.[ty].Val <> FTY_DATA || types.DataId.[ty].Idx <> data then false
+        elif data = 76 then types.ArgCnt.[ty].Idx = 0
+        else
+            let start = types.ArgStart.[ty].Idx
+            if types.ArgCnt.[ty].Idx <> 1 || start < 0 || start >= f.Counts.[FC_TY_ARG] || start >= f.TyArgs.Length then false
+            else
+                let elem = f.TyArgs.[start].Idx
+                elem >= 0 && elem < f.Counts.[FC_TYPE] && elem < types.Kind.Length && types.Kind.[elem].Val = FTY_NUM_INT
+
+let fkArenaReplay (f: FormSoA) (pm: FormPreMonoSoA) (site: int) : bool =
+    let c = f.Core
+    if site <= 0 || site >= pm.OwnerFn.Length || f.TargetInfo.Length <= FT_WORD_SIZE || f.TargetInfo.[FT_WORD_SIZE] <> 64 then false
+    else
+        let fn = pm.OwnerFn.[site].Idx
+        let high = fkArenaDomain f fn
+        if high < 0 then false
+        else
+            let param = fkRealChild f fn 0
+            let outer = fkRealChild f (fkRealChild f fn 1) 2
+            let arena = fkRealChild f outer 0
+            let create = fkRealChild f outer 1
+            let inner = fkRealChild f outer 2
+            let view = fkRealChild f inner 0
+            let alloc = fkRealChild f inner 1
+            let result = fkRealChild f inner 2
+            if (site <> create && site <> alloc) || outer <= 0 || inner <= 0 || arena <= 0 || view <= 0 || result <= 0 ||
+               c.Con.[outer].Val <> FCON_TLET_IN_AS || c.Con.[inner].Val <> FCON_TLET_IN_AS ||
+               c.Count.[outer].Idx <> 3 || c.Count.[inner].Idx <> 3 ||
+               formFlagsBound c.Flags.[outer].Val <> FBOUND_HERE || formFlagsBound c.Flags.[inner].Val <> FBOUND_HERE ||
+               c.Con.[arena].Val <> FCON_QVAR || c.Con.[view].Val <> FCON_QVAR ||
+               not (fkArenaOperation f create 113 1 76 && fkArenaOperation f alloc 116 2 12) ||
+               not (fkArenaName f (fkRealChild f alloc 0) arena) ||
+               c.Con.[result].Val <> FCON_TPRIM_AS || c.Num.[result].Idx <> 13 || c.Count.[result].Idx <> 1 ||
+               not (fkArenaName f (fkRealChild f result 0) view) then false
+            else
+                let input : FkArenaCount = { Scale = 1; Offset = 0; Maximum = high }
+                let capacityRow = fkRealChild f create 0
+                let capacity = if capacityRow <= 0 || capacityRow >= create then fkArenaUnknown () else fkArenaCount f pm capacityRow param input
+                let demandRow = fkRealChild f alloc 1
+                let demand = if demandRow <= 0 || demandRow >= alloc then fkArenaUnknown () else fkArenaCount f pm demandRow param input
+                capacity.Maximum >= 0 && demand.Maximum >= 0 && demand.Offset <= capacity.Offset && demand.Maximum <= capacity.Maximum
+
 /// @spec-rule: rule.real-constant.value@0107
 let fkGridLiteral (f: FormSoA) (facts: FormFactsSoA) (r: int) : bool =
     let cr = f.Core
@@ -1845,9 +2005,11 @@ let fkRunWholeKernelWithSiteFilterPreMonoForEntry (entry: EntryMode)
         invariant (0 <= gi && gi <= gLim)
         decreases (gLim - gi)
         let gf = pm.GuardFlags.[gi].Bits
-        // Preserve the pre-mono inventory. Only this site's verified real
-        // envelope settles its guard, never another flag or another site.
-        if gf <> 0 && not (gf = NGUARD_REAL_ARITH && gi < facts.Known.Length && facts.Known.[gi].Val = FK_REAL_VERIFIED) then
+        // Only a proof for this exact site may settle its single guard.
+        let realVerified = gf = NGUARD_REAL_ARITH && gi < facts.Known.Length && facts.Known.[gi].Val = FK_REAL_VERIFIED
+        let arenaVerified = gf = NGUARD_LATER_FORM && st01Code = FVER_OK && emVerifyCode = EMIT_VER_OK &&
+                            formDiffs = 0 && formPending = 0 && formRefusals = 0 && fkArenaReplay f pm gi
+        if gf <> 0 && not realVerified && not arenaVerified then
             nbangCnt <- nbangCnt + 1
             if firstNBangReason = FK_REASON_OTHER_OPS then
                 if (gf &&& NGUARD_USED) <> 0 then firstNBangReason <- FK_REASON_DISPOSAL

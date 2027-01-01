@@ -17,7 +17,9 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
-open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticQueries
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
@@ -861,19 +863,19 @@ let ccEvalViewDisjoint (arg0: int) (arg1: int) (src: int array) (tok: TokenSoA) 
         if disjOut = int ProofOutcome.Unsettled then
             let emptyP = fMeta
             let hi0LtLo1 =
-                ccLinearCompare p0.[5] p1.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved ||
+                ccLinearCompare relEnv p0.[5] p1.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved ||
                 ccCheckLiaEntails p0.[5] p1.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv relEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved
             let hi1LtLo0 =
                 not hi0LtLo1 &&
-                (ccLinearCompare p1.[5] p0.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved ||
+                (ccLinearCompare relEnv p1.[5] p0.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved ||
                  ccCheckLiaEntails p1.[5] p0.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv relEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved)
             let s0EmptySym =
                 not hi0LtLo1 && not hi1LtLo0 &&
-                (ccLinearCompare p0.[5] p0.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved ||
+                (ccLinearCompare relEnv p0.[5] p0.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved ||
                  ccCheckLiaEntails p0.[5] p0.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv relEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved)
             let s1EmptySym =
                 not hi0LtLo1 && not hi1LtLo0 && not s0EmptySym &&
-                (ccLinearCompare p1.[5] p1.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved ||
+                (ccLinearCompare relEnv p1.[5] p1.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved ||
                  ccCheckLiaEntails p1.[5] p1.[4] (int TokenKind.Lt) src tok ast ex sym st fEnv relEnv fMeta emptyP emptyP 0 = int ProofOutcome.Proved)
             if hi0LtLo1 || hi1LtLo0 || s0EmptySym || s1EmptySym then
                 disjOut <- int ProofOutcome.Proved
@@ -1207,6 +1209,12 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                      ccGuardedEquality lN rN src tok ast ex sym fEnv relEnv fMeta then res <- int ProofOutcome.Proved
                 elif not (named || logical || literalCmp || negate || k = NodeKind.If || k = NodeKind.Block || sub >= 0) then
                     res <- ccEvalPredLeaf local nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+                    if res = int ProofOutcome.Unsettled && subCnt = 0 && k = NodeKind.Binop && op = int TokenKind.Eq &&
+                       lN >= 0 && rN >= 0 && ast.Ty.[lN].Idx = int PrimType.Int && ast.Ty.[rN].Idx = int PrimType.Int then
+                        let left = sdEvaluate lN src tok ast ex sym fEnv relEnv fMeta false
+                        if sdPart ast left 0 = SD_OP then
+                            let right = sdEvaluate rN src tok ast ex sym fEnv relEnv fMeta false
+                            if sdInverseOperands left right src tok ast ex sym fEnv relEnv fMeta then res <- int ProofOutcome.Proved
                     if res = int ProofOutcome.Unsettled && (k = NodeKind.Match ||
                        (k = NodeKind.Binop && lN >= 0 && rN >= 0 && (ast.Kind.[lN] = NodeKind.Call || ast.Kind.[rN] = NodeKind.Call ||
                         ast.Kind.[lN] = NodeKind.Index || ast.Kind.[rN] = NodeKind.Index)) ||
@@ -2189,12 +2197,12 @@ and ccEvalPredLeaf (local: CcPredScratch) (nid: int) (src: int array) (tok: Toke
                 // Stage 2a: Exact linear identity / T4 abs bound
                 if res = (int ProofOutcome.Unsettled) && not bothSimpleLeaves then
                     if (op = (int TokenKind.Le) || op = (int TokenKind.Lt)) && lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Call) && ast.F4.[lN].Idx = (int CallKind.Abs) && ast.F3.[lN].Idx >= 1 then
-                        res <- ccAbsBoundCheck ex.[ast.F2.[lN].Idx] rN (op = (int TokenKind.Lt)) src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt
+                        res <- ccAbsBoundCheck relEnv ex.[ast.F2.[lN].Idx] rN (op = (int TokenKind.Lt)) src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt
                         if res = (int ProofOutcome.Proved) then
                             st.[(stSlotIdx StateSlot.T4Flags)] <- st.[(stSlotIdx StateSlot.T4Flags)] ||| (int PhgT4Flag.NoFastMath)
                     else
                         let diff : int array = Array.zeroCreate 1
-                        res <- ccLinearCompareDifference lN rN op src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt diff
+                        res <- ccLinearCompareDifference relEnv lN rN op src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt diff
                         if res = int ProofOutcome.Proved && liveCertIsEnabled ccPool.LiveCerts then
                             ccEmitLinearOrder ccPool.LiveCerts op (certMix64 4311 nid) true diff.[0] true diff.[0] ccPool.LiveCerts.BindPremOut
                 // Stage 2b: Multi-variable GCD-tightened QF_LIA Fourier-Motzkin entailment
@@ -5017,9 +5025,9 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
             tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
             let emptyP = fMeta
             if dc = 0 then
-                pkAccumLinearPooled fEnv.LinearWork idxN 1 src tok ast ex sym st emptyP emptyP 0 emptyP emptyP 0 tTerms tMeta empty0D 0
+                sdExportAffine fEnv relEnv fMeta idxN 1 src tok ast ex sym emptyP emptyP 0 emptyP emptyP 0 tTerms tMeta
             elif feFillDefScratch fEnv dc then
-                pkAccumLinearPooled fEnv.LinearWork idxN 1 src tok ast ex sym st emptyP emptyP 0 fEnv.DefH fEnv.DefN dc tTerms tMeta empty0D 0
+                sdExportAffine fEnv relEnv fMeta idxN 1 src tok ast ex sym emptyP emptyP 0 fEnv.DefH fEnv.DefN dc tTerms tMeta
             else
                 let dH : int array = Array.zeroCreate dc
                 let dN : int array = Array.zeroCreate dc
@@ -5028,7 +5036,7 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
                     dH.[di] <- fDef.KeyH.[di]
                     dN.[di] <- fDef.AstN.[di]
                     di <- di + 1
-                pkAccumLinearPooled fEnv.LinearWork idxN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tTerms tMeta empty0D 0
+                sdExportAffine fEnv relEnv fMeta idxN 1 src tok ast ex sym emptyP emptyP 0 dH dN dc tTerms tMeta
             pkAddTerm tTerms tMeta lenH (-1)
             if tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Lt) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                 ok <- true
@@ -5077,8 +5085,8 @@ let ccScaledSlice (first: int) (last: int) (extent: int) (src: int array) (tok: 
                     one >= 0 && one < ast.Kind.Length && ast.Kind.[one] = NodeKind.Int &&
                     parseIntVal src tok ast.F1.[one].Idx = 1 && i <> 0 && k <> 0 && vi >= 0 && vk >= 0 &&
                     ((i = a && k = b) || (i = b && k = a)) &&
-                    ccExprIsStableMulOperand index i ast env meta && ccExprIsStableMulOperand stride k ast env meta &&
-                    ccExprIsStableMulOperand lowA a ast env meta && ccExprIsStableMulOperand lowB b ast env meta &&
+                    sdStableOperand index i ast env meta && sdStableOperand stride k ast env meta &&
+                    sdStableOperand lowA a ast env meta && sdStableOperand lowB b ast env meta &&
                     feHasLo env.Var vi <> 0 && env.Var.Lo.[vi] >= 0 &&
                     feHasLo env.Var vk <> 0 && env.Var.Lo.[vk] > 0
                 let edge = rel.Edge
@@ -5098,7 +5106,7 @@ let ccScaledSlice (first: int) (last: int) (extent: int) (src: int array) (tok: 
 
 /// Re-read each endpoint with its actuals before publishing the bound.
 /// @spec-rule: rule.index.required@0062, rule.arithmetic.integer-exact@0044
-let ccReadIndexFact (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+let ccProjectIndexFact (allowInterval: bool) (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
                     (env: FEnvStore) (rel: RelEnvStore) (meta: int array)
                     (sp: int array) (sa: int array) (sc: int) (outB: int array) : bool =
     require (env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && sc >= 0)
@@ -5118,26 +5126,30 @@ let ccReadIndexFact (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
                           ast.Kind.[actual] = NodeKind.Invariant || ast.Erased.[actual] ||
                           ccRuntimeActualSafe actual src tok ast ex sym env rel meta)
             i <- i + 1
-        let risk = sdArithmeticRisk n ast ex rel.Summaries
-        if not valid || (sc <> 0 && risk = 2) then false
+        if not valid then false
         else
-            let safe =
-                if sc <> 0 && risk = 1 then ccEvalArithSafePure n src tok ast ex env rel meta sp sa sc outB
-                else
-                    ccEvalArith n src tok ast env meta sp sa sc outB 0
-                    true
+            let risk = sdArithmeticRisk n ast ex rel.Summaries
+            let mutable slot = 0
+            while slot < 8 do
+                decreases (8 - slot)
+                outB.[slot] <- 0
+                slot <- slot + 1
+            let value = if sc = 0 then sdDistillArith n src tok ast ex sym env rel meta outB else 0
+            let checked =
+                if value <> 0 then true
+                elif risk = 1 then ccEvalArithSafePure n src tok ast ex env rel meta sp sa sc outB
+                elif risk = 0 || sc = 0 then
+                    sdProjectIntervals n src tok ast env meta sp sa sc outB 0 0
+                    risk = 0
+                else false
             ccRefineAtom n src tok ast ex env meta sp sa sc outB
-            outB.[SD_BOUND_VALUE] <- 0
-            if not safe then false
-            elif sc <> 0 then true
-            elif risk = 0 then true
-            else
-                let value = sdDistillArith n src tok ast ex sym env rel meta outB
-                if value <> 0 && rel.Summaries.Safety = SdSafety.Safe then true
-                elif risk = 1 && ccEvalArithSafePure n src tok ast ex env rel meta sp sa sc outB then
-                    outB.[SD_BOUND_VALUE] <- 0
-                    true
-                else ccProvedCallInterval n outB src tok ast ex sym
+            checked || (allowInterval && sc = 0 && risk <> 0 && ccProvedCallInterval n outB src tok ast ex sym)
+
+let ccReadIndexFact (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                    (env: FEnvStore) (rel: RelEnvStore) (meta: int array)
+                    (sp: int array) (sa: int array) (sc: int) (outB: int array) : bool =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && sc >= 0)
+    ccProjectIndexFact true n src tok ast ex sym env rel meta sp sa sc outB
 
 /// Replay both sides before publishing. A path without a transportable
 /// interval or difference proof remains pending under certificate audit.
@@ -5176,7 +5188,7 @@ let ccCommitBoundProof (ledger: LiveCertLedger) (hdr: int array) (obs: PhgObsSoA
                 let hi = if first = last then lo else ledger.IndexHi
                 let replayed =
                     sc = 0 && (if slice then ast.StorageEffects.[receiver] = 0 && ccScaledSlice first last extent src tok ast fEnv relEnv fMeta
-                               else direct && ccObservedIndex first extent tok ast fEnv relEnv fMeta)
+                               else direct && sdObservedIndex first extent tok ast fEnv relEnv fMeta)
                 if extent <> 0 && lo.Length >= 8 && hi.Length >= 8 &&
                    (replayed || (ccReadIndexFact first src tok ast ex sym fEnv relEnv fMeta sp sa sc lo &&
                                (first = last || ccReadIndexFact last src tok ast ex sym fEnv relEnv fMeta sp sa sc hi))) then

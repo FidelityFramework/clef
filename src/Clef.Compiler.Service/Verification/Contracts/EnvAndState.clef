@@ -21,7 +21,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Baker.FormBuilder
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
-open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.RelationalStorage
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
@@ -1007,6 +1007,7 @@ type CcPoolStore : struct =
       HitFlags: int array
       FlatC: int array
       StkC: int array
+      ArenaRows: PkVisitTable
       LiveCerts: LiveCertLedger
       WholeFits: WholeFitsSoA
       EmptyCts: PhgCtsSoA }
@@ -1043,6 +1044,7 @@ let ccPoolStoreCreateSized (obsCap: int) (ctCap: int) (certCap: int) : CcPoolSto
           HitFlags = Array.zeroCreate 1
           FlatC = Array.zeroCreate 64
           StkC = Array.zeroCreate 64
+          ArenaRows = pkNewVisits ()
           LiveCerts = liveCertLedgerCreateSized obsCap ctCap certCap
           WholeFits = wholeFitsCreate 256
           EmptyCts = phgCtsSoaCreate 1 }
@@ -3529,68 +3531,6 @@ let feFillDefScratch (fEnv: FEnvStore) (dc: int) : bool =
         true
     else false
 
-let ccLinearCompareDifference (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (difference: int array) : int =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    require (subCnt >= 0)
-    let fDef = fEnv.Def
-    let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-    if dc = 0 then
-        pkCompareLinearExactDifference fEnv.LinearWork lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 difference
-    elif feFillDefScratch fEnv dc then
-        pkCompareLinearExactDifference fEnv.LinearWork lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc difference
-    else
-        let dH : int array = Array.zeroCreate dc
-        let dN : int array = Array.zeroCreate dc
-        let mutable i = 0
-        while i < dc do
-            dH.[i] <- fDef.KeyH.[i]
-            dN.[i] <- fDef.AstN.[i]
-            i <- i + 1
-        pkCompareLinearExactDifference fEnv.LinearWork lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt dH dN dc difference
-
-let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    require (subCnt >= 0)
-    ccLinearCompareDifference lhsN rhsN op src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt (Array.zeroCreate 0)
-
-let ccAbsBoundCheck (innerN: int) (boundN: int) (isStrict: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    require (subCnt >= 0)
-    let fDef = fEnv.Def
-    let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-    if dc = 0 then
-        pkVerifyAbsBound innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0
-    elif feFillDefScratch fEnv dc then
-        pkVerifyAbsBound innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc
-    else
-        let dH : int array = Array.zeroCreate dc
-        let dN : int array = Array.zeroCreate dc
-        let mutable i = 0
-        while i < dc do
-            dH.[i] <- fDef.KeyH.[i]
-            dN.[i] <- fDef.AstN.[i]
-            i <- i + 1
-        pkVerifyAbsBound innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt dH dN dc
-
-let ccTraceCheck (phgHdr: int array) (phgCts: PhgCtsSoA) (ownerNid: int) (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) : int =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    let fDef = fEnv.Def
-    let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
-    let fv = fEnv.Var
-    if dc = 0 then
-        pkVerifyTraceObs phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta fMeta fMeta 0
-    elif feFillDefScratch fEnv dc then
-        pkVerifyTraceObs phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta fEnv.DefH fEnv.DefN dc
-    else
-        let dH : int array = Array.zeroCreate dc
-        let dN : int array = Array.zeroCreate dc
-        let mutable i = 0
-        while i < dc do
-            dH.[i] <- fDef.KeyH.[i]
-            dN.[i] <- fDef.AstN.[i]
-            i <- i + 1
-        pkVerifyTraceObs phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta dH dN dc
-
 /// A divisibility row represents d | (sum c_i*x_i - rhs). Only inequalities
 /// admit GCD flooring. An existential quotient never enters the source key space.
 /// @spec-rule: rule.saturation.identity@0239, rule.remainder.integer-value@0044
@@ -4722,22 +4662,18 @@ let ccCalleeMayAssignRef (fi: int) (sym: SymStore) : bool =
         let eff = sym.Writes.Summary.Bits.[fi]
         (eff &&& 512) = 0 || (eff &&& 4) <> 0
 
-/// Depth to which `ccDropRefTargetFields` walks nested record fields before it fails closed.
-let literal CC_REF_FIELD_DEPTH = 8
-
-/// Drops the facts on every field path `targetH.F` (with `targetH.F.Length`) of record type `recTy`, and on the fields
-/// of record-typed fields, nested to `CC_REF_FIELD_DEPTH`. A write that replaces the record replaces every field
-/// projection of the target, including facts assumed from `require` clauses that field tracking does not register.
-/// A field that cannot be keyed, or a record-typed field at the depth limit, drops every fact (fail closed).
-/// @spec-rule: rule.mutable-storage.reads-same-value@0040
-let rec ccDropRefTargetFields (targetH: int) (recTy: int) (src: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (depth: int) : unit =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && 0 <= depth && depth <= CC_REF_FIELD_DEPTH)
-    decreases (CC_REF_FIELD_DEPTH - depth)
+/// A simple path visits each record type at most once. Beyond that
+/// structural bound a repeated type makes the projection recursive.
+/// Invalidate all facts if any member cannot be identified.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.unbounded@0239
+let rec ccDropRefTargetFields (targetH: int) (recTy: int) (src: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (remaining: int) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && remaining >= 0)
+    decreases remaining
     let ri = recTy - (int TypeRange.RecBase)
     let recs = sym.Core.Rec
     let flds = sym.Core.RecFld
     if targetH = 0 then ()
-    elif depth >= CC_REF_FIELD_DEPTH || ri < 0 || ri >= recs.FldStart.Length || ri >= recs.FldCnt.Length then
+    elif remaining = 0 || ri < 0 || ri >= recs.FldStart.Length || ri >= recs.FldCnt.Length then
         feDropAllEntries fEnv relEnv fMeta
     else
         let fStart = recs.FldStart.[ri]
@@ -4757,7 +4693,7 @@ let rec ccDropRefTargetFields (targetH: int) (recTy: int) (src: int array) (sym:
                     feDropVar fEnv relEnv fMeta fh
                     let fty = flds.Ty.[fo]
                     if fty >= (int TypeRange.RecBase) && fty < (int TypeRange.DuBase) then
-                        ccDropRefTargetFields fh fty src sym fEnv relEnv fMeta (depth + 1)
+                        ccDropRefTargetFields fh fty src sym fEnv relEnv fMeta (remaining - 1)
             else feDropAllEntries fEnv relEnv fMeta
             i <- i + 1
 
@@ -4773,7 +4709,7 @@ let ccDropByrefArgTarget (argN: int) (aty: int) (cfi: int) (src: int array) (tok
     if th <> 0 && (ccCalleeMayAssignRef cfi sym || feIsAnyTargetRef fEnv th) then
         feDropVar fEnv relEnv fMeta th
         let rt = ccRefTargetRecTy aty sym
-        if rt >= 0 then ccDropRefTargetFields th rt src sym fEnv relEnv fMeta 0
+        if rt >= 0 then ccDropRefTargetFields th rt src sym fEnv relEnv fMeta sym.Core.Rec.FldCnt.Length
 
 /// Storage analysis records reads of mutable cells, fields and indices. A
 /// projection of an immutable record path does not depend on any heap write.
@@ -5807,7 +5743,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                     feDropAllFlds fEnv relEnv fMeta
                     // As in the checker's `AssignVar`: a record assignment replaces every field projection of the target,
                     // including facts assumed from `require` clauses over a `byref`/`outref` parameter.
-                    if vh <> 0 && ast.Ty.[rhs].Idx < (int TypeRange.DuBase) then ccDropRefTargetFields vh ast.Ty.[rhs].Idx src sym fEnv relEnv fMeta 0
+                    if vh <> 0 && ast.Ty.[rhs].Idx < (int TypeRange.DuBase) then ccDropRefTargetFields vh ast.Ty.[rhs].Idx src sym fEnv relEnv fMeta sym.Core.Rec.FldCnt.Length
                 ccHavocAssigned ast.F2.[o].Idx src tok ast ex sym fEnv relEnv fMeta ccPool (depth + 1)
             | NodeKind.AssignField ->
                 let bh = ccKeyHash ast.F1.[o].Idx src tok ast fMeta fMeta 0 0

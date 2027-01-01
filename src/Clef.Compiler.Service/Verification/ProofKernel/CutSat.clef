@@ -9,7 +9,6 @@ open PHG.PhgByteHelpers
 open PHG.PhgPhysicalStores
 open PHG.PhgCsrGraph
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
-open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 
 let literal PK_CS_HDR_NVARS = 0
@@ -869,10 +868,11 @@ let pkCutSatTightenNeqBoundaries (cs: CutSatStore) (nVars: int) (outCoreMask: in
         pkCutSatRowLinks cs nVars links
         let mutable unsat = 0
         let mutable changed = true
-        let mutable rounds = 0
-        while changed && unsat = 0 && rounds < 256 do
+        // Each successful tightening crosses a distinct excluded endpoint
+        // of this row. A decreasing RHS cannot revisit that endpoint.
+        // @spec-rule: rule.saturation.unbounded@0239
+        while changed && unsat = 0 do
             changed <- false
-            rounds <- rounds + 1
             let nLe = cs.Hdr.[PK_CS_HDR_NLE]
             let mutable ri = 0
             while ri < nLe && unsat = 0 do

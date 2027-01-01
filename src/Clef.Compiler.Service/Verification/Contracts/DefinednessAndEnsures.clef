@@ -8,6 +8,7 @@ open PHG.PhgByteHelpers
 open PHG.PhgPhysicalStores
 open PHG.PhgCsrGraph
 open PHG.PhgCertEmitted
+open Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -17,6 +18,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
 open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
@@ -799,9 +801,10 @@ let ccRuntimeOperatorSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
     if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || depth >= 9223372036854775807 then false
     else
         let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
-            let inn = ast.F2.[o].Idx
+        let operands = sdOperands ast o
+        let k = int operands.Kind
+        if k = (int NodeKind.Unary) && operands.Operation = (int TokenKind.Minus) then
+            let inn = operands.First
             if inn >= 0 && inn < ast.Kind.Length && ast.Kind.[inn] = NodeKind.Int then
                 parseIntVal src tok ast.F1.[inn].Idx >= -PK_I64_MAX
             else
@@ -809,9 +812,9 @@ let ccRuntimeOperatorSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 ccEvalArith inn src tok ast fEnv fMeta fMeta fMeta 0 b 0
                 (b.[0] <> 0 && b.[1] >= -9223372036854775807) || ccLiaVarSafeBound b.[5] b.[6] PK_SAFE_LIM false fEnv relEnv fMeta
         elif k = (int NodeKind.Binop) then
-            let op = ast.F1.[o].Idx
-            let lN = ast.F2.[o].Idx
-            let rN = ast.F3.[o].Idx
+            let op = operands.Operation
+            let lN = operands.First
+            let rN = operands.Second
             if op = (int TokenKind.Plus) then
                 let lB = egGrowWork relEnv.Summaries.RuntimeLeft 8
                 let rB = egGrowWork relEnv.Summaries.RuntimeRight 8
@@ -995,10 +998,11 @@ let ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
         else
             let row = pkVisit seen n
             let marks = seen.Values
-            let k = ast.Kind.[n]
-            let a = ast.F1.[n].Idx
-            let b = ast.F2.[n].Idx
-            let c = ast.F3.[n].Idx
+            let operands = sdOperands ast n
+            let k = operands.Kind
+            let a = operands.Operation
+            let b = operands.First
+            let c = operands.Second
             if row < 0 || row >= marks.Length then valid <- false
             elif action = CC_DEF_FINISH then
                 if k = NodeKind.Binop || (k = NodeKind.Unary && a = int TokenKind.Minus) then
@@ -1140,18 +1144,12 @@ let ccRuntimeIndexSafe (nid: int) (bounds: int array) (src: int array) (tok: Tok
                        (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     ccSelectSavedBranch nid src tok ast ex sym fEnv relEnv fMeta
-    let id = sdDistillArith nid src tok ast ex sym fEnv relEnv fMeta bounds
-    if relEnv.Summaries.Safety = SdSafety.Safe then
-        if sdPart ast id 0 = SD_VALUE then sdProductBounds ast id fEnv relEnv fMeta
-        id <> 0
-    elif relEnv.Summaries.Safety = SdSafety.Unsafe then
-        sdArithmeticRisk nid ast ex relEnv.Summaries = 1 && ccRuntimeActualSafe nid src tok ast ex sym fEnv relEnv fMeta
+    if bounds.Length < 8 then false
     else
-        // The same frame evaluation has already failed at this site.
-        // Only independent interval evidence can improve the answer.
-        let risk = sdArithmeticRisk nid ast ex relEnv.Summaries
-        risk = 0 || (risk = 1 && (ccRuntimeActualSafe nid src tok ast ex sym fEnv relEnv fMeta ||
-                                  ccIsRuntimeArithSafe nid src tok ast fEnv relEnv fMeta 0))
+        let safe = nid >= 0 && ccProjectIndexFact false nid src tok ast ex sym fEnv relEnv fMeta fMeta fMeta 0 bounds
+        let value = bounds.[SD_BOUND_VALUE]
+        if safe && sdPart ast value 0 = SD_VALUE then sdProductBounds ast value fEnv relEnv fMeta
+        safe
 
 /// Materialize matching active 1D/2D `qFacts` for any `NK_INDEX` subexpressions inside `exprN`
 /// into `(fEnv, relEnv, fMeta)` (call inside a pushed `ccPool` frame before RHS interval/overflow evaluation).
@@ -2522,7 +2520,7 @@ let ccVerifySingleDistPair (rawPairN: int) (epsN: int) (src: int array) (tok: To
                                 let qCnt : int array = Array.zeroCreate 1
                                 let aH = ccKeyHash xN src tok ast emptyP emptyA 0 0
                                 let bH = ccKeyHash yN src tok ast emptyP emptyA 0 0
-                                if aH <> 0 && bH <> 0 && pkExtractArrayQueryTerms ast.F5.[cA] src tok ast ex sym st qIdx qCoeff qCnt then
+                                if aH <> 0 && bH <> 0 && pkExtractArrayQueryTerms fEnv relEnv fMeta ast.F5.[cA] src tok ast ex sym st qIdx qCoeff qCnt then
                                     let budget = epsV * scale
                                     let mutable totSens = 0
                                     let mutable allOk = true
@@ -2550,7 +2548,7 @@ let ccVerifySingleDistPair (rawPairN: int) (epsN: int) (src: int array) (tok: To
                                 else (int ProofOutcome.Unsettled)
                             else
                             let sensOut : int array = Array.zeroCreate 2
-                            pkExtractLinearSensitivity ast.F5.[cA] src tok ast ex sym st sensOut
+                            pkExtractLinearSensitivity fEnv relEnv fMeta ast.F5.[cA] src tok ast ex sym st sensOut
                             if sensOut.[0] = 0 then (int ProofOutcome.Unsettled)
                             elif sensOut.[1] = 0 then (int ProofOutcome.Proved)
                             elif sensOut.[1] > PK_SAFE_LIM then (int ProofOutcome.Unsettled)
@@ -2703,7 +2701,7 @@ let ccVerifyRenyiGaussianPair (alphaN: int) (epsN: int) (rawPairN: int) (src: in
                 else
                     let gInfo : int array = Array.zeroCreate 3
                     gInfo.[0] <- -1
-                    let gOk = pkExtractGaussianBody ast.F5.[cA] src tok ast ex sym st gInfo
+                    let gOk = pkExtractGaussianBody fEnv relEnv fMeta ast.F5.[cA] src tok ast ex sym st gInfo
                     if not gOk then (int ProofOutcome.Unsettled)
                     else
                         let sens = gInfo.[0]
@@ -3616,110 +3614,20 @@ let rec ccIsCondFastRefuted (nid: int) (src: int array) (tok: TokenSoA) (ast: As
 
 /// Classify a `v <- rhsN` loop assignment for sound monotone counter inference.
 /// Returns 1 for addition, 2 for subtraction, or 3 for an unsupported update.
-let ccClassifyWhileStep (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (outStep: int array) : int =
+let ccClassifyWhileStep (vh: int) (value: int) (ast: AstSoA) (outStep: int array) : int =
     require (outStep.Length >= 1)
     ensure fun r -> r >= 1 && r <= 3
-    outStep.[0] <- 0
-    if vh = 0 || rhsN < 0 || ast.Ty.[rhsN].Idx <> int PrimType.Int then 3
+    let delta = sdPart ast value 2
+    if not (sdUnitOffset ast value vh) || delta < -PK_I64_MAX then
+        outStep.[0] <- 0
+        3
     else
-        let ro = rhsN
-        if (int ast.Kind.[ro]) = (int NodeKind.Binop) then
-            let op = ast.F1.[ro].Idx
-            let lN = ast.F2.[ro].Idx
-            let rN = ast.F3.[ro].Idx
-            if op = (int TokenKind.Plus) && lN >= 0 && rN >= 0 then
-                if (int ast.Kind.[lN]) = (int NodeKind.Var) && ast.F1.[lN].Idx >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Int) then
-                    let lh = pkTokenKey src tok ast.F1.[lN].Idx
-                    let c = parseIntVal src tok ast.F1.[rN].Idx
-                    if lh = vh && c >= 0 then
-                        outStep.[0] <- c
-                        1
-                    else 3
-                elif (int ast.Kind.[rN]) = (int NodeKind.Var) && ast.F1.[rN].Idx >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Int) then
-                    let rh = pkTokenKey src tok ast.F1.[rN].Idx
-                    let c = parseIntVal src tok ast.F1.[lN].Idx
-                    if rh = vh && c >= 0 then
-                        outStep.[0] <- c
-                        1
-                    else 3
-                else 3
-            elif op = (int TokenKind.Minus) && lN >= 0 && rN >= 0 then
-                if (int ast.Kind.[lN]) = (int NodeKind.Var) && ast.F1.[lN].Idx >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Int) then
-                    let lh = pkTokenKey src tok ast.F1.[lN].Idx
-                    let c = parseIntVal src tok ast.F1.[rN].Idx
-                    if lh = vh && c >= 0 then
-                        outStep.[0] <- c
-                        2
-                    else 3
-                else 3
-            else 3
-        else 3
-
-/// Check if `condN` (possibly a conjunction `A && B`) guarantees `vh + maxStep <= Int64.MaxValue` on loop entry,
-/// making monotone `vh <- vh + k` (`0 <= k <= maxStep`) provably free of signed 64-bit wraparound!
-let rec ccWhileCondUpperBoundsStep (condN: int) (vh: int) (maxStep: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) : bool =
-    require (maxStep >= 0 && depth >= 0)
-    if maxStep = 0 then true
-    elif condN < 0 || condN >= ast.Kind.Length || depth > ast.Kind.Length || depth >= 9223372036854775807 then false
-    else
-        let o = condN
-        if (int ast.Kind.[o]) = (int NodeKind.Binop) then
-            let op = ast.F1.[o].Idx
-            let lN = ast.F2.[o].Idx
-            let rN = ast.F3.[o].Idx
-            if op = (int TokenKind.And) then
-                ccWhileCondUpperBoundsStep lN vh maxStep src tok ast (depth + 1) ||
-                ccWhileCondUpperBoundsStep rN vh maxStep src tok ast (depth + 1)
-            elif op = (int TokenKind.Lt) || op = (int TokenKind.Le) || op = (int TokenKind.Gt) || op = (int TokenKind.Ge) then
-                let loSide = if op = (int TokenKind.Lt) || op = (int TokenKind.Le) then lN else rN
-                let hiSide = if op = (int TokenKind.Lt) || op = (int TokenKind.Le) then rN else lN
-                let isStrict = (op = (int TokenKind.Lt) || op = (int TokenKind.Gt))
-                if loSide >= 0 && hiSide >= 0 && ast.Ty.[loSide].Idx = int PrimType.Int && ast.Ty.[hiSide].Idx = int PrimType.Int then
-                    let loK = (int ast.Kind.[loSide])
-                    let limit = 9223372036854775807 - maxStep + (if isStrict then 1 else 0)
-                    let fits = ast.Kind.[hiSide] = NodeKind.Int && parseIntVal src tok ast.F1.[hiSide].Idx <= limit
-                    if loK = (int NodeKind.Var) && ast.F1.[loSide].Idx >= 0 then
-                        let lh = pkTokenKey src tok ast.F1.[loSide].Idx
-                        if lh = vh then
-                            (isStrict && maxStep <= 1) || fits
-                        else false
-                    // A wrapped addition in the guard cannot establish headroom.
-                    else false
-                else false
-            else false
-        else false
-
-/// Check if `condN` (possibly `A && B`) guarantees `vh - maxStep >= Int64.MinValue` (no underflow on `vh <- vh - k`).
-let rec ccWhileCondLowerBoundsStep (condN: int) (vh: int) (maxStep: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) : bool =
-    require (maxStep >= 0 && depth >= 0)
-    if maxStep = 0 then true
-    elif condN < 0 || condN >= ast.Kind.Length || depth > ast.Kind.Length || depth >= 9223372036854775807 then false
-    else
-        let o = condN
-        if (int ast.Kind.[o]) = (int NodeKind.Binop) then
-            let op = ast.F1.[o].Idx
-            let lN = ast.F2.[o].Idx
-            let rN = ast.F3.[o].Idx
-            if op = (int TokenKind.And) then
-                ccWhileCondLowerBoundsStep lN vh maxStep src tok ast (depth + 1) ||
-                ccWhileCondLowerBoundsStep rN vh maxStep src tok ast (depth + 1)
-            elif op = (int TokenKind.Gt) || op = (int TokenKind.Ge) || op = (int TokenKind.Lt) || op = (int TokenKind.Le) then
-                let hiSide = if op = (int TokenKind.Gt) || op = (int TokenKind.Ge) then lN else rN
-                let loSide = if op = (int TokenKind.Gt) || op = (int TokenKind.Ge) then rN else lN
-                if hiSide >= 0 && loSide >= 0 && ast.Ty.[loSide].Idx = int PrimType.Int && ast.Ty.[hiSide].Idx = int PrimType.Int && (int ast.Kind.[hiSide]) = (int NodeKind.Var) && ast.F1.[hiSide].Idx >= 0 then
-                    let hh = pkTokenKey src tok ast.F1.[hiSide].Idx
-                    if hh = vh then
-                        let isStrict = (op = (int TokenKind.Gt) || op = (int TokenKind.Lt))
-                        (isStrict && maxStep <= 1) ||
-                        ((int ast.Kind.[loSide]) = (int NodeKind.Int) && parseIntVal src tok ast.F1.[loSide].Idx >= (-9223372036854775807 - 1) + maxStep - (if isStrict then 1 else 0))
-                    else false
-                else false
-            else false
-        else false
+        outStep.[0] <- pkAbs delta
+        if delta >= 0 then 1 else 2
 
 /// A guard is usable up to the first competing write. A nested loop
 /// must supply its own guard because the outer test may be stale.
-let ccWhileStepGuarded (d: int) (site: int) (vh: int) (dir: int) (step: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+let ccWhileStepGuarded (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (d: int) (site: int) (vh: int) (dir: int) (step: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
     let mutable child = site
     let mutable parent = ast.Control.[site]
     let mutable found = false
@@ -3737,9 +3645,9 @@ let ccWhileStepGuarded (d: int) (site: int) (vh: int) (dir: int) (step: int) (sr
         elif k = NodeKind.While || k = NodeKind.If then
             let cond = ast.F1.[parent].Idx
             if cond >= 0 && ast.WriteCount.[cond] = 0 then
-                if ast.F2.[parent].Idx = child && step >= 0 then
-                    if dir = 1 then found <- ccWhileCondUpperBoundsStep cond vh step src tok ast 0
-                    elif dir = 2 then found <- ccWhileCondLowerBoundsStep cond vh step src tok ast 0
+                let positive = ast.F2.[parent].Idx = child
+                if step >= 0 && (positive || (k = NodeKind.If && ast.F3.[parent].Idx = child)) then
+                    found <- sdGuardAllowsStep cond positive vh dir step src tok ast ex sym fEnv relEnv fMeta
                 stop <- k = NodeKind.While
         child <- parent
         parent <- if stop then -1 else ast.Control.[child]
@@ -3754,54 +3662,72 @@ let ccWhileUnchangedBetween (d: int) (start: int) (finish: int) (ast: AstSoA) : 
         write <- ast.NextWrite.[write]
     stable
 
-/// A progress step after a nested loop can reuse the entry guard when
-/// the branch establishes i <= snapshot. Both operands of i - snapshot
-/// are nonnegative by induction on the verified increasing writes. The
-/// snapshot must dominate the difference in the same loop body, before
-/// any write. No write may intervene between the difference and the step.
+/// A saved counter must be a dominating immutable binding in this body.
+/// Resolve the binder supplied by the semantic row in the current specialization.
+/// @spec-rule: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
+let ccWhileBinding (site: int) (key: int) (body: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    if key <= 0 then -1
+    else
+        let decl = phgScopedDefinition site (-1) key tok ast ex - 1
+        if decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Let &&
+           ast.F2.[decl].Idx = 0 && not ast.Escapes.[decl] && ast.Control.[decl] = body &&
+           ast.WriteCount.[decl] = 0 then decl
+        else -1
+
+/// A progress arm can use the entry guard only if it establishes i <= snapshot.
+/// Use the mathematical row to identify the snapshot, then verify the actual
+/// computations under just the two inductive nonnegativity facts.
 /// @spec-rule: rule.saturation.closure@0239, rule.premise.only-what-holds@0033
-let ccWhileProgressStep (loop: int) (d: int) (site: int) (vh: int) (step: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+let ccWhileProgressStep (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (loop: int) (d: int) (site: int) (vh: int) (step: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ccPool: CcPoolStore) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let mutable child = site
     let mutable branch = ast.Control.[child]
     while branch >= 0 && ast.Kind.[branch] = NodeKind.Block do
         child <- branch
         branch <- ast.Control.[child]
     let body = ast.F2.[loop].Idx
-    if branch < 0 || body < 0 || ast.Kind.[branch] <> NodeKind.If || ast.F3.[branch].Idx <> child ||
-       ast.Control.[branch] <> body || ast.Kind.[body] <> NodeKind.Block then false
+    if branch < 0 || body < 0 || ast.Kind.[branch] <> NodeKind.If || ast.Control.[branch] <> body ||
+       ast.Kind.[body] <> NodeKind.Block || (ast.F2.[branch].Idx <> child && ast.F3.[branch].Idx <> child) then false
     else
         let cond = ast.F1.[branch].Idx
-        if cond < 0 || ast.Kind.[cond] <> NodeKind.Binop || ast.F1.[cond].Idx <> int TokenKind.Gt then false
+        let frame = if cond >= 0 && ast.WriteCount.[cond] = 0 then ccPoolPush ccPool fEnv relEnv fMeta else -1
+        if frame < 0 then false
         else
-            let lhs = ast.F2.[cond].Idx
-            let rhs = ast.F3.[cond].Idx
-            if lhs < 0 || rhs < 0 || ast.Kind.[lhs] <> NodeKind.Var || ast.Kind.[rhs] <> NodeKind.Int ||
-               ast.Ty.[lhs].Idx <> int PrimType.Int || parseIntVal src tok ast.F1.[rhs].Idx <> 0 then false
-            else
-                let delta = ast.Definition.[lhs].Idx - 1
-                if delta < 0 || ast.Kind.[delta] <> NodeKind.Let || ast.F2.[delta].Idx <> 0 || ast.Escapes.[delta] ||
-                   ast.Control.[delta] <> body || not (ccWhileUnchangedBetween d ast.WriteStart.[delta] ast.WriteStart.[site] ast) then false
-                else
-                    let diff = ast.F4.[delta].Idx
-                    if diff < 0 || ast.Kind.[diff] <> NodeKind.Binop || ast.F1.[diff].Idx <> int TokenKind.Minus then false
-                    else
-                        let a = ast.F2.[diff].Idx
-                        let b = ast.F3.[diff].Idx
-                        if a < 0 || b < 0 || ast.Kind.[a] <> NodeKind.Var || ast.Kind.[b] <> NodeKind.Var ||
-                           ast.Definition.[a].Idx <> d + 1 || ast.Ty.[a].Idx <> int PrimType.Int || ast.Ty.[b].Idx <> int PrimType.Int then false
-                        else
-                            let snap = ast.Definition.[b].Idx - 1
-                            if snap < 0 || ast.Kind.[snap] <> NodeKind.Let || ast.F2.[snap].Idx <> 0 || ast.Escapes.[snap] ||
-                               ast.Control.[snap] <> body || not (ccWhileUnchangedBetween d ast.WriteStart.[body] ast.WriteStart.[snap] ast) then false
-                            else
-                                let init = ast.F4.[snap].Idx
-                                init >= 0 && ast.Kind.[init] = NodeKind.Var && ast.Definition.[init].Idx = d + 1 &&
-                                ccWhileStepGuarded d snap vh 1 step src tok ast
+            feDropAllEntries fEnv relEnv fMeta
+            feAddLo fEnv fMeta vh 0
+            let t = relEnv.Summaries
+            let proposal = sdEvaluate cond src tok ast ex sym fEnv relEnv fMeta true
+            let active = if ast.F2.[branch].Idx = child then proposal else sdNegate t ast proposal
+            let guard = sdOrder ast active
+            let mutable verified = false
+            if guard.Valid && guard.Offset >= 0 then
+                let delta =
+                    if guard.Negative = 0 then ccWhileBinding branch guard.Positive body tok ast ex
+                    else -1
+                let diff = if delta >= 0 then ast.F4.[delta].Idx else -1
+                let value = if diff >= 0 then sdEvaluate diff src tok ast ex sym fEnv relEnv fMeta true else 0
+                let claim =
+                    if delta >= 0 then sdLinear t ast SD_LE value 1 (sdConstant ast 0) 0 0
+                    else active
+                let order = sdOrder ast claim
+                let at = if delta >= 0 then delta else branch
+                if order.Valid && order.Positive = vh && order.Offset >= 0 &&
+                   ccWhileUnchangedBetween d ast.WriteStart.[at] ast.WriteStart.[site] ast then
+                    let snap = ccWhileBinding at order.Negative body tok ast ex
+                    if snap >= 0 && ccWhileUnchangedBetween d ast.WriteStart.[body] ast.WriteStart.[snap] ast then
+                        let init = sdEvaluate ast.F4.[snap].Idx src tok ast ex sym fEnv relEnv fMeta false
+                        if sdAtomKey ast init = vh && ccWhileStepGuarded ex sym fEnv relEnv fMeta d snap vh 1 step src tok ast then
+                            feAddLo fEnv fMeta order.Negative 0
+                            verified <- (delta < 0 || (value <> 0 && sdEvaluate diff src tok ast ex sym fEnv relEnv fMeta false = value)) &&
+                                        proposal <> 0 && sdEvaluate cond src tok ast ex sym fEnv relEnv fMeta false = proposal
+            ccPoolPop ccPool frame fEnv relEnv fMeta
+            verified
 
 /// Verify the common direction and overflow safety of every write to
 /// this binder inside the loop, including writes in nested iterations.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.premise.only-what-holds@0033
-let ccWhileMonotoneDir (nonnegative: bool) (loop: int) (site: int) (vh: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (step: int array) : int =
+let ccWhileMonotoneDir (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (nonnegative: bool) (loop: int) (site: int) (vh: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (step: int array) (ccPool: CcPoolStore) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     require (step.Length >= 1)
     let d = ast.Definition.[site].Idx - 1
     if d < 0 || ast.Kind.[d] <> NodeKind.Let || ast.Escapes.[d] || ast.Owner.[d] <> ast.Owner.[site] then 3
@@ -3813,10 +3739,11 @@ let ccWhileMonotoneDir (nonnegative: bool) (loop: int) (site: int) (vh: int) (sr
             while enclosing >= 0 && enclosing <> loop do
                 enclosing <- ast.LoopOwner.[enclosing]
             if enclosing = loop then
-                let update = ccClassifyWhileStep vh ast.F2.[write].Idx src tok ast step
+                let value = sdEvaluate ast.F2.[write].Idx src tok ast ex sym fEnv relEnv fMeta true
+                let update = ccClassifyWhileStep vh value ast step
                 if update = 3 || (dir <> 0 && dir <> update) then dir <- 3
-                elif ccWhileStepGuarded d write vh update step.[0] src tok ast then dir <- update
-                elif nonnegative && update = 1 && ccWhileProgressStep loop d write vh step.[0] src tok ast then dir <- update
+                elif ccWhileStepGuarded ex sym fEnv relEnv fMeta d write vh update step.[0] src tok ast then dir <- update
+                elif nonnegative && update = 1 && ccWhileProgressStep ex sym fEnv relEnv fMeta loop d write vh step.[0] src tok ast ccPool then dir <- update
                 else dir <- 3
             write <- ast.NextWrite.[write]
         dir

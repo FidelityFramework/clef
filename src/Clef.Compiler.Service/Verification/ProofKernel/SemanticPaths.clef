@@ -1,0 +1,714 @@
+module Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
+
+open Clef.Arena.SyntaxKinds
+open PHG.PhgTypes
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+
+// A path keeps its leaf separate so sibling lengths can share the exact
+// receiver chain. Each step names a resolved record type and local ordinal.
+let literal SD_PATH_STEP = -151
+let literal SD_PATH_LEAF = -152
+let literal SD_PATH_SUM = -153
+
+/// @spec-rule: rule.saturation.equivalence@0239, rule.saturation.unbounded@0239
+let sdImmutableAlias (start: int) (fi: int) (ast: AstSoA) : int =
+    let mutable node = start
+    let mutable more = true
+    let mutable left = ast.Kind.Length
+    while more && left > 0 && node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Var && ast.F4.[node].Idx = int VarKind.Local do
+        decreases left
+        let decl = ast.Definition.[node].Idx - 1
+        if decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0 &&
+           ast.Owner.[decl] = fi && ast.FirstWrite.[decl] < 0 then
+            let rhs = ast.F4.[decl].Idx
+            if rhs >= 0 && rhs < ast.Kind.Length && ast.StorageEffects.[rhs] = 0 &&
+               (ast.Kind.[rhs] = NodeKind.Var || ast.Kind.[rhs] = NodeKind.Field) then node <- rhs
+            else more <- false
+        else more <- false
+        left <- left - 1
+    if more && left = 0 then -1 else node
+
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.unbounded@0239
+let sdViewSource (start: int) (ast: AstSoA) (ex: int array) : int =
+    let mutable node = start
+    let mutable left = ast.Kind.Length
+    while left > 0 && node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Call &&
+          (ast.F4.[node].Idx = int CallKind.ViewOfArray || ast.F4.[node].Idx = int CallKind.ViewAsRo) do
+        decreases left
+        let slot = ast.F2.[node].Idx
+        node <- if ast.F3.[node].Idx = 1 && slot >= 0 && slot < ex.Length then ex.[slot] else -1
+        left <- left - 1
+    if left = 0 then -1 else node
+
+/// @spec-rule: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+let sdProjectMember (sym: SymStore) (owner: int) (field: int) : int =
+    let ri = owner - int TypeRange.RecBase
+    if classifyType owner <> TypeKind.Record || ri < 0 || ri >= sym.Core.Rec.FldCnt.Length ||
+       field < 0 || field >= sym.Core.Rec.FldCnt.[ri] then -1
+    else
+        let slot = sym.Core.Rec.FldStart.[ri] + field
+        if slot >= 0 && slot < sym.Core.RecFld.Ty.Length && not (isRecFldMutable sym slot) then slot else -1
+
+let sdLeafPath (ast: AstSoA) (sym: SymStore) (prefix: int) (owner: int) (field: int) : int =
+    let slot = sdProjectMember sym owner field
+    if slot < 0 || slot >= sym.Core.RecFld.Ty.Length || not (isContiguousTy sym.Core.RecFld.Ty.[slot]) then 0
+    else phgInternValue ast.Values SD_PATH_LEAF owner field prefix
+
+type SdProjection : struct =
+    { Root: int
+      Path: int }
+
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239, rule.index.required@0062
+let sdProjectionPath (ast: AstSoA) (sym: SymStore) (fi: int) (node: int) : SdProjection =
+    if node < 0 || node >= ast.Kind.Length || not (isContiguousTy ast.Ty.[node].Idx) ||
+       not (ccStableField node ast sym) then { Root = -1; Path = 0 }
+    else
+        let receiver = ast.F1.[node].Idx
+        let leafTy = if receiver >= 0 && receiver < ast.Kind.Length then ast.Ty.[receiver].Idx else -1
+        let mutable cur = sdImmutableAlias receiver fi ast
+        let mutable prefix = 0
+        let mutable left = ast.Kind.Length
+        while left > 0 && cur >= 0 && cur < ast.Kind.Length && ast.Kind.[cur] = NodeKind.Field do
+            decreases left
+            let parent = ast.F1.[cur].Idx
+            if parent >= 0 && parent < ast.Kind.Length && ccStableField cur ast sym then
+                prefix <- phgInternValue ast.Values SD_PATH_STEP ast.Ty.[parent].Idx ast.F5.[cur] prefix
+                cur <- if prefix = 0 then -1 else sdImmutableAlias parent fi ast
+            else cur <- -1
+            left <- left - 1
+        if cur < 0 || cur >= ast.Kind.Length || ast.Kind.[cur] <> NodeKind.Var ||
+           isByRefTy ast.Ty.[cur].Idx || isOutRefTy ast.Ty.[cur].Idx then { Root = -1; Path = 0 }
+        else { Root = cur; Path = sdLeafPath ast sym prefix leafTy ast.F5.[node] }
+
+/// Resolve the stored prefix against this caller's actual receiver.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+let sdPathReceiver (ast: AstSoA) (sym: SymStore) (src: int array) (baseKey: int) (recTy: int) (path: int) : int =
+    let mutable key = baseKey
+    let mutable ty = recTy
+    let mutable step = sdPart ast path 3
+    let mutable left = ast.Values.[0].Used
+    while key <> 0 && step <> 0 && left > 0 do
+        decreases left
+        let slot = sdProjectMember sym ty (sdPart ast step 2)
+        if sdPart ast step 0 <> SD_PATH_STEP || sdPart ast step 1 <> ty || slot < 0 || slot >= sym.Core.RecFld.Ty.Length then key <- 0
+        else
+            key <- pkFieldKey ast.Values key src sym.Core.RecFld.NameOff.[slot] sym.Core.RecFld.NameLen.[slot]
+            ty <- sym.Core.RecFld.Ty.[slot]
+            step <- sdPart ast step 3
+        left <- left - 1
+    if step = 0 && sdPart ast path 0 = SD_PATH_LEAF && sdPart ast path 1 = ty then key else 0
+
+let sdPathLeafSlot (ast: AstSoA) (sym: SymStore) (recTy: int) (path: int) : int =
+    let prefix = sdPart ast path 3
+    let rootTy = sdPart ast (if prefix = 0 then path else prefix) 1
+    if sdPart ast path 0 <> SD_PATH_LEAF || rootTy <> recTy then -1
+    else sdProjectMember sym (sdPart ast path 1) (sdPart ast path 2)
+
+let sdPathSiblings (ast: AstSoA) (a: int) (b: int) : bool =
+    sdPart ast a 0 = SD_PATH_LEAF && sdPart ast b 0 = SD_PATH_LEAF &&
+    sdPart ast a 1 = sdPart ast b 1 && sdPart ast a 3 = sdPart ast b 3
+
+/// @spec-rule: rule.saturation.identity@0239
+let sdSumPath (ast: AstSoA) (receiver: int) (path: int) : int =
+    if receiver < 0 || sdPart ast path 0 <> SD_PATH_LEAF then 0
+    else phgInternValue ast.Values SD_PATH_SUM 0 receiver path
+
+let sdSumReceiver (ast: AstSoA) (id: int) : int =
+    if sdPart ast id 0 = SD_PATH_SUM then sdPart ast id 2 else -1
+
+let sdSumProjection (ast: AstSoA) (id: int) : int =
+    if sdPart ast id 0 = SD_PATH_SUM then sdPart ast id 3 else 0
+
+/// Follow only the field keys below this length. Traversing the type's
+/// full tree would fail to terminate on a recursive record.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.unbounded@0239
+let sdMatchLengthPath (t: SdFnSummaryTable) (ast: AstSoA) (sym: SymStore) (src: int array) (baseKey: int) (recTy: int) (lenKey: int) : int =
+    let mutable key = sdLengthRoot ast lenKey
+    let mutable used = 0
+    let mutable left = ast.Values.[0].Used
+    while key <> 0 && key <> baseKey && left > 0 do
+        decreases left
+        let tag = sdPart ast key 0
+        if tag = -22 && used <= PK_I64_MAX - 2 then
+            t.LengthWork <- sdGrow t.LengthWork (used + 2)
+            if used >= 0 && used + 1 < t.LengthWork.Length then
+                t.LengthWork.[used] <- key
+                used <- used + 2
+                key <- sdPart ast key 2
+            else key <- 0
+        elif tag = -21 then key <- sdPart ast key 2
+        else key <- 0
+        left <- left - 1
+    let mutable ok = used > 0 && key <> 0 && key = baseKey
+    let mutable ty = recTy
+    let mutable pos = used
+    while ok && pos >= 2 && pos <= t.LengthWork.Length do
+        decreases pos
+        pos <- pos - 2
+        let target = t.LengthWork.[pos]
+        let ri = ty - int TypeRange.RecBase
+        let count = if classifyType ty = TypeKind.Record && ri >= 0 && ri < sym.Core.Rec.FldCnt.Length then sym.Core.Rec.FldCnt.[ri] else 0
+        let mutable field = 0
+        let mutable hit = -1
+        while field < count && hit < 0 do
+            decreases (count - field)
+            let slot = sdProjectMember sym ty field
+            if slot >= 0 && slot < sym.Core.RecFld.Ty.Length &&
+               pkFieldKey ast.Values key src sym.Core.RecFld.NameOff.[slot] sym.Core.RecFld.NameLen.[slot] = target then
+                hit <- slot
+                t.LengthWork.[pos] <- ty
+                t.LengthWork.[pos + 1] <- field
+                ty <- sym.Core.RecFld.Ty.[slot]
+                key <- target
+            field <- field + 1
+        ok <- hit >= 0
+    let mutable prefix = 0
+    let mutable i = 2
+    while ok && i < used && i >= 0 && i + 1 < t.LengthWork.Length do
+        decreases (used - i)
+        prefix <- phgInternValue ast.Values SD_PATH_STEP t.LengthWork.[i] t.LengthWork.[i + 1] prefix
+        ok <- prefix <> 0
+        i <- i + 2
+    if ok && i = used && pos = 0 && t.LengthWork.Length >= 2 then sdLeafPath ast sym prefix t.LengthWork.[0] t.LengthWork.[1]
+    else 0
+
+/// Extent closure runs once the per-function flow frames have been discarded.
+/// Each request starts with only its explicit hypothesis about one binder.
+/// @spec-rule: rule.saturation.revision@0239, rule.saturation.dependencies@0239
+type SdExtentContext : struct =
+    { Source: int array; Tokens: TokenSoA; Extra: int array; Symbols: SymStore
+      Env: FEnvStore; Relations: RelEnvStore; Meta: int array }
+
+let sdExtentValue (q: SdExtentContext) (ast: AstSoA) (node: int) (binder: int) (upper: int) : int =
+    if node < 0 || node >= ast.Kind.Length || phgMayWrite ast node ||
+       q.Env.Raw.Length < CC_POOL_FENV_LEN || q.Meta.Length < FMETA_LEN then 0
+    else
+        q.Meta.[fmSlot FMetaSlot.VarCnt] <- 0
+        q.Env.Raw.[feSlot FeRegion.FldCnt] <- 0
+        q.Env.Raw.[feSlot FeRegion.IdxCnt] <- 0
+        if binder > 0 && upper >= 0 then
+            feAddLo q.Env q.Meta binder 0
+            feAddHi q.Env q.Meta binder upper
+        let result = sdEvaluateChecked node q.Source q.Tokens ast q.Extra q.Symbols q.Env q.Relations q.Meta false
+        q.Meta.[fmSlot FMetaSlot.VarCnt] <- 0
+        if result.Safety = SdSafety.Safe then result.Value else 0
+
+let sdExtentConstant (q: SdExtentContext) (ast: AstSoA) (node: int) : int =
+    if node < 0 || node >= ast.Kind.Length || ast.Ty.[node].Idx <> int PrimType.Int then -1
+    else
+        let value = sdExtentValue q ast node 0 0
+        if sdPart ast value 0 = SD_VALUE && sdPart ast value 3 = 0 then sdPart ast value 2 else -1
+
+/// A singleton interval can propose an induction step. The same canonical
+/// row must survive checked evaluation across the entire reachable interval.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234
+let sdExtentStride (q: SdExtentContext) (ast: AstSoA) (node: int) (key: int) (upper: int) : int =
+    if node < 0 || node >= ast.Kind.Length || ast.Ty.[node].Idx <> int PrimType.Int then -1
+    else
+        let value = sdExtentValue q ast node key upper
+        if sdUnitOffset ast value key then sdPart ast value 2 else -1
+
+/// The canonical row identifies the required binder. Follow ordered
+/// dependencies only to locate its producer on this revision. A length
+/// projection also requires the same declaration, tuple slot, type and owner.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+let rec sdExtentProducer (q: SdExtentContext) (ast: AstSoA) (node: int) (key: int) (receiver: int) (remaining: int) : int =
+    if key = 0 || remaining <= 0 || node < 0 || node >= ast.Kind.Length then -1
+    else
+        let parts = sdOperands ast node
+        if receiver >= 0 && receiver < ast.Kind.Length && parts.Kind = NodeKind.Var &&
+           ast.Ty.[node].Idx = ast.Ty.[receiver].Idx && ast.Owner.[node] = ast.Owner.[receiver] &&
+           phgSameBinding ast q.Tokens node receiver && sdAtomKey ast (sdExtentValue q ast node 0 0) = key then node
+        elif receiver < 0 && ast.Ty.[node].Idx = int PrimType.Int && sdAtomKey ast (sdExtentValue q ast node 0 0) = key then node
+        elif not parts.Ordered then -1
+        else
+            let call = parts.Kind = NodeKind.Call
+            let start = if call then phgValueArgs ast node else -1
+            let count =
+                if call && start >= 0 && parts.Second <= q.Extra.Length - start then parts.Second
+                elif parts.Kind = NodeKind.Binop then 2
+                else phgValueOperandCount ast node
+            let mutable i = 0
+            let mutable found = -1
+            while i < count && found < 0 do
+                decreases (count - i)
+                let n =
+                    if call then q.Extra.[start + i]
+                    elif parts.Kind = NodeKind.Binop then (if i = 0 then parts.First else parts.Second)
+                    else phgValueOperand ast q.Extra node i
+                found <- sdExtentProducer q ast n key receiver (remaining - 1)
+                i <- i + 1
+            found
+
+let sdExtentEndpoint (q: SdExtentContext) (ast: AstSoA) (guard: int) (key: int) : int =
+    sdExtentProducer q ast guard key (-1) ast.Kind.Length
+
+type SdIndexRule =
+    | Unknown = 0
+    | Join = 1
+    | Transfer = 2
+    | Binding = 3
+
+let sdExtentIndexRule (parts: SdOperands) : SdIndexRule =
+    if parts.Kind = NodeKind.Var then SdIndexRule.Binding
+    elif parts.Kind = NodeKind.If then SdIndexRule.Join
+    elif parts.Kind = NodeKind.Binop && parts.Ordered &&
+         (parts.Operation = int TokenKind.Plus || parts.Operation = int TokenKind.Minus ||
+          parts.Operation = int TokenKind.Star) then SdIndexRule.Transfer
+    else SdIndexRule.Unknown
+
+/// A choice joins two independently established nonnegative intervals.
+/// For arithmetic, pass both intervals and their distinct occurrence keys
+/// through the normal machine transfer, retaining every intermediate check.
+/// @spec-rule: rule.index.required@0062, rule.width-inference.no-silent-overflow@0234
+let sdExtentIndexUpper (q: SdExtentContext) (ast: AstSoA) (parts: SdOperands)
+                       (left: int) (leftExact: bool) (right: int) (rightExact: bool) : int =
+    if left < 0 || right < 0 || not parts.Ordered || parts.First < 0 || parts.Second < 0 then -1
+    elif sdExtentIndexRule parts = SdIndexRule.Join then max left right
+    elif sdExtentIndexRule parts <> SdIndexRule.Transfer then -1
+    else
+        let t = q.Relations.Summaries
+        let a = if leftExact then sdConstant ast left else sdAtom ast (pkSkolemKey parts.First)
+        let b = if rightExact then sdConstant ast right else sdAtom ast (pkSkolemKey parts.Second)
+        t.Safety <- SdSafety.Safe
+        sdWrite t 0 a (if leftExact then left else 0) left
+        sdWrite t SD_ARG b (if rightExact then right else 0) right
+        sdArithmetic t ast 0 parts.Operation false
+        if t.Safety = SdSafety.Safe && t.Args.Length >= SD_ARG && t.Args.[0] <> 0 && t.Args.[1] >= 0 then t.Args.[2]
+        else -1
+
+/// The projected length must name exactly the receiver at the index site.
+/// A minimum length alone cannot establish an absolute upper bound.
+/// @spec-rule: rule.saturation.identity@0239, rule.index.required@0062
+let sdExtentDistance (q: SdExtentContext) (ast: AstSoA) (receiver: int) (index: int) : int =
+    if receiver < 0 || receiver >= ast.Kind.Length || index < 0 || index >= ast.Kind.Length ||
+       ast.Kind.[receiver] <> NodeKind.Var || ast.Definition.[receiver].Idx <= 0 ||
+       ast.Owner.[index] <> ast.Owner.[receiver] || ast.Ty.[index].Idx <> int PrimType.Int then -1
+    else
+        let root = sdAtomKey ast (sdExtentValue q ast receiver 0 0)
+        let value = sdExtentValue q ast index 0 0
+        let delta = sdPart ast value 2
+        if root > 0 && sdUnitOffset ast value (pkProjection ast.Values root ".Length") &&
+           delta < 0 && delta >= -PK_I64_MAX && sdExtentProducer q ast index root receiver ast.Kind.Length >= 0 then 0 - delta
+        else -1
+
+/// Use the resolved declaration, including for a read reached through an
+/// annotation. A saved expression is its producer, never a new evaluation.
+/// @spec-rule: rule.saturation.identity@0239, rule.scope.fixed-where-written@0046
+let sdStorageDecl (ast: AstSoA) (node: int) : int =
+    if node < 0 || node >= ast.Kind.Length || ast.Kind.[node] <> NodeKind.Var ||
+       ast.F4.[node].Idx <> int VarKind.Local then -1
+    else
+        let decl = ast.Definition.[node].Idx - 1
+        if decl >= 0 && decl < ast.Kind.Length then decl else -1
+
+let sdStoredSource (ast: AstSoA) (node: int) : int =
+    if ast.Kind.[node] = NodeKind.TyAnnot then ast.F1.[node].Idx
+    else
+        let decl = sdStorageDecl ast node
+        if decl >= 0 && ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0 &&
+           ast.FirstWrite.[decl] < 0 then ast.F4.[decl].Idx
+        else -1
+
+/// Compress the producer chain in this revision's origin column. A back
+/// edge encounters a temporary negative link and invalidates the chain.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.delta@0239
+let sdStoredOrigin (origins: int array) (ast: AstSoA) (node: int) : int =
+    let mutable cur = node
+    let mutable chain = -1
+    while cur >= 0 && cur < origins.Length && cur < ast.Kind.Length && origins.[cur] = -2 do
+        let next = sdStoredSource ast cur
+        if next < 0 then origins.[cur] <- cur
+        else
+            origins.[cur] <- -4 - chain
+            chain <- cur
+            cur <- next
+    let result = if cur >= 0 && cur < origins.Length && origins.[cur] >= 0 then origins.[cur] else -1
+    while chain >= 0 && chain < origins.Length do
+        let next = -4 - origins.[chain]
+        origins.[chain] <- result
+        chain <- next
+    result
+
+type SdReturnProjection : struct =
+    { Formal: int; Choice: int }
+
+/// An integer result may be forwarded through a lossless cast. A collection
+/// result selected by a Boolean parameter retains both exits until the call.
+/// @spec-rule: rule.saturation.equivalence@0239, rule.saturation.dependencies@0239
+let sdReturnProjection (origins: int array) (ast: AstSoA) (ex: int array) (body: int) : SdReturnProjection =
+    let mutable n = sdStoredOrigin origins ast body
+    let mutable remaining = origins.Length
+    let mutable formal = -1
+    let mutable choice = -1
+    while remaining > 0 && n >= 0 && n < ast.Kind.Length do
+        decreases remaining
+        remaining <- remaining - 1
+        let parts = sdOperands ast n
+        if parts.Kind = NodeKind.Block then
+            let start = parts.Operation
+            let count = parts.First
+            n <- if count > 0 && start >= 0 && count <= ex.Length - start then sdStoredOrigin origins ast ex.[start + count - 1] else -1
+        elif parts.Kind = NodeKind.Call && ast.F4.[n].Idx = int CallKind.CastInt then
+            n <- sdStoredOrigin origins ast ast.F5.[n]
+        else
+            let branch = parts.Kind = NodeKind.If && isContiguousTy ast.Ty.[n].Idx
+            let read = if branch then sdStoredOrigin origins ast parts.Operation else n
+            let decl = sdStorageDecl ast read
+            if decl >= 0 && ast.Kind.[decl] = NodeKind.Param then
+                if branch && ast.Ty.[read].Idx = int PrimType.Bool && ast.FirstWrite.[decl] < 0 then
+                    formal <- decl
+                    choice <- n
+                elif not branch && (ast.Ty.[read].Idx = int PrimType.Int || isEnumTy ast.Ty.[read].Idx) then formal <- decl
+            n <- -1
+    { Formal = formal; Choice = choice }
+
+/// Resolve a typed projection by declaration or record ordinal. Copy
+/// initializers may list slots in any order and override the saved base.
+/// @spec-rule: rule.record-copy.type@0056, rule.saturation.identity@0239
+let sdMemberProducer (origins: int array) (ast: AstSoA) (ex: int array) (src: int array) (tok: TokenSoA)
+                     (sym: SymStore) (dest: int) (producer: int) : int =
+    let mutable found = -1
+    if producer >= 0 && producer < ast.Kind.Length && dest >= 0 && dest < ast.Kind.Length then
+        let shape = sdOperands ast producer
+        let useSite = sdOperands ast dest
+        if shape.Kind = NodeKind.Tuple && useSite.Kind = NodeKind.Var then
+            let decl = sdStorageDecl ast dest
+            let ti = useSite.Operation
+            if decl >= 0 && ast.Kind.[decl] = NodeKind.LetTup && ti >= 0 && ti < tok.Binder.Length && tok.Binder.[ti] > 0 then
+                let start = ast.F1.[decl].Idx
+                let count = min ast.F2.[decl].Idx shape.First
+                let mutable i = 0
+                while i < count && found < 0 && start >= 0 && count <= ex.Length - start && shape.Operation >= 0 && count <= ex.Length - shape.Operation do
+                    decreases (count - i)
+                    let binder = ex.[start + i]
+                    if binder >= 0 && binder < tok.Binder.Length && tok.Binder.[binder] = tok.Binder.[ti] then found <- ex.[shape.Operation + i]
+                    i <- i + 1
+        elif useSite.Kind = NodeKind.Field && ast.F4.[dest].Idx = int FieldKind.RecordField then
+            let receiver = useSite.Operation
+            let ty = if receiver >= 0 && receiver < ast.Ty.Length then ast.Ty.[receiver].Idx else -1
+            let ordinal = ast.F5.[dest]
+            let ri = ty - int TypeRange.RecBase
+            if shape.Kind = NodeKind.Tuple && classifyType ty = TypeKind.Record && ast.Ty.[producer].Idx = ty &&
+               ordinal >= 0 && ordinal < shape.First && shape.Operation >= 0 && ordinal < ex.Length - shape.Operation then
+                found <- ex.[shape.Operation + ordinal]
+            elif shape.Kind = NodeKind.Record && classifyType ty = TypeKind.Record && ri >= 0 && ri < sym.Core.Rec.FldCnt.Length &&
+                 ordinal >= 0 && ordinal < sym.Core.Rec.FldCnt.[ri] then
+                let slot = sym.Core.Rec.FldStart.[ri] + ordinal
+                let mutable current = producer
+                let mutable remaining = origins.Length
+                while found < 0 && current >= 0 && current < ast.Kind.Length && remaining > 0 && ast.Kind.[current] = NodeKind.Record &&
+                      ast.Ty.[current].Idx = ty && slot >= 0 && slot < sym.Core.RecFld.NameOff.Length do
+                    decreases remaining
+                    let start = ast.F2.[current].Idx
+                    let count = ast.F3.[current].Idx
+                    let mutable i = 0
+                    while i < count && found < 0 && start >= 0 && count <= (ex.Length - start) / 2 do
+                        decreases (count - i)
+                        let field = ex.[start + 2 * i]
+                        if field >= 0 && field < tok.Kind.Length &&
+                           bytesEq src (tokStart tok field) (tokLen tok field) src sym.Core.RecFld.NameOff.[slot] sym.Core.RecFld.NameLen.[slot] then
+                            found <- ex.[start + 2 * i + 1]
+                        i <- i + 1
+                    if found < 0 then current <- sdStoredOrigin origins ast ast.F1.[current].Idx
+                    remaining <- remaining - 1
+        elif useSite.Kind = NodeKind.PatVar && shape.Kind = NodeKind.Call && shape.Second = 1 &&
+             shape.First >= 0 && shape.First < ex.Length then found <- ex.[shape.First]
+    found
+
+type SdExtentSource =
+    | Plain = 0
+    | Pending = 1
+    | Choice = 2
+    | Projection = 3
+
+/// Keep a joined producer separate from its concrete arms. A dependent
+/// computation awaits fresh range evidence even if one arm has settled.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.closure@0239
+let sdExtentSource (ast: AstSoA) (node: int) : SdExtentSource =
+    if node < 0 || node >= ast.Kind.Length then SdExtentSource.Plain
+    else
+        let k = ast.Kind.[node]
+        if k = NodeKind.Index || k = NodeKind.Binop || (k = NodeKind.Call && ast.Ty.[node].Idx = int PrimType.Int) then SdExtentSource.Pending
+        elif k = NodeKind.If || k = NodeKind.Match then SdExtentSource.Choice
+        elif k = NodeKind.Field || k = NodeKind.PatVar then SdExtentSource.Projection
+        else SdExtentSource.Plain
+
+
+/// A storage key denotes the read's definition on this revision. Aliases
+/// and type ascriptions preserve that key, projections select new storage.
+/// @spec-rule: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
+let sdStoredDecl (origins: int array) (ast: AstSoA) (node: int) : int =
+    sdStorageDecl ast (sdStoredOrigin origins ast node)
+
+let sdFieldReceiver (origins: int array) (ast: AstSoA) (sym: SymStore) (field: int) : int =
+    if field < 0 || field >= ast.Kind.Length || ast.Kind.[field] <> NodeKind.Field ||
+       ast.F4.[field].Idx <> int FieldKind.RecordField then -1
+    else
+        let baseN = ast.F1.[field].Idx
+        let ty = if baseN >= 0 && baseN < ast.Ty.Length then ast.Ty.[baseN].Idx else -1
+        let slot = sdProjectMember sym ty ast.F5.[field]
+        if slot < 0 || slot >= sym.Core.RecFld.Ty.Length || not (isContiguousTy sym.Core.RecFld.Ty.[slot]) then -1
+        else sdStoredDecl origins ast baseN
+
+/// The canonical request must be exactly one copy of a known definition
+/// before competing arms can share a charge. A rejected row stays rejected.
+/// @spec-rule: rule.arena.alloc-capacity-required@0223, rule.saturation.evidence@0239
+let sdRequestDecl (ast: AstSoA) (rows: PkVisitTable) (binders: PkVisitTable) (node: int) : int =
+    let at = pkVisit rows node
+    let row = if at >= 0 && at < rows.Values.Length then rows.Values.[at] else 1
+    if row = 0 then sdReadIdentity ast node - 1
+    else
+        let atom = sdAtomKey ast row
+        let slot = if atom > 0 then pkVisit binders atom else -1
+        if slot >= 0 && slot < binders.Values.Length then binders.Values.[slot] - 1 else -1
+
+/// Only a short-circuit head or the condition of a branch controls which
+/// of its inputs are evaluated. Value operations demand their own result.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.conditional.is-match@0030
+let sdControlGuard (ast: AstSoA) (site: int) : int =
+    let parts = sdOperands ast site
+    if parts.Kind = NodeKind.If || parts.Kind = NodeKind.While then parts.Operation
+    elif parts.Kind = NodeKind.Binop && (parts.Operation = int TokenKind.And || parts.Operation = int TokenKind.Or) then parts.First
+    else -1
+
+type SdExtentAction =
+    | Forward = 0
+    | ReadLength = 1
+    | Absolute = 2
+    | FloatConversion = 3
+    | Envelope = 4
+    | Compute = 5
+    | Minimum = 6
+    | Maximum = 7
+    | Member = 8
+
+/// Only the receiver dependency selects a field. An edge from a promised
+/// member already carries the selected value and is forwarded unchanged.
+/// @spec-rule: rule.saturation.projection@0239, rule.saturation.dependencies@0239
+let sdExtentAction (ast: AstSoA) (dest: int) (source: int) : SdExtentAction =
+    let parts = sdOperands ast dest
+    let kind = parts.Kind
+    if kind = NodeKind.Call then
+        let ck = ast.F4.[dest].Idx
+        if ck = int CallKind.ArrLen || ck = int CallKind.ViewLength then SdExtentAction.ReadLength
+        elif ck = int CallKind.Abs then SdExtentAction.Absolute
+        elif ck = int CallKind.FloatConv then SdExtentAction.FloatConversion
+        elif ck = int CallKind.Min then SdExtentAction.Minimum
+        elif ck = int CallKind.Max then SdExtentAction.Maximum
+        else SdExtentAction.Forward
+    elif kind = NodeKind.ArrLength then SdExtentAction.ReadLength
+    elif kind = NodeKind.Binop && isFloatTy ast.Ty.[dest].Idx then SdExtentAction.Envelope
+    elif kind = NodeKind.Binop || kind = NodeKind.Unary then SdExtentAction.Compute
+    elif (kind = NodeKind.Field && source = parts.Operation) || kind = NodeKind.PatVar then SdExtentAction.Member
+    else
+        let decl = sdStorageDecl ast dest
+        if decl >= 0 && ast.Kind.[decl] = NodeKind.LetTup then SdExtentAction.Member else SdExtentAction.Forward
+
+let sdAbsoluteExtent (value: int) : int =
+    if value < -PK_I64_MAX then -1 elif value < 0 then -value else value
+
+let sdTighterExtent (action: SdExtentAction) (old: int) (value: int) : int =
+    if old = -1 || value < 0 then -1
+    elif old = -2 then value
+    elif action = SdExtentAction.Minimum then min old value
+    elif action = SdExtentAction.Maximum then max old value
+    else -1
+
+
+/// A pattern can import only the first compatible, unguarded exit. Both
+/// the caller and the exit must bind the sole payload of the same case.
+/// @spec-rule: rule.premise.only-what-holds@0033, rule.ensure.premise@0038, rule.saturation.projection@0239
+type SdPayload : struct =
+    { Binder: int; Body: int }
+
+let sdPayloadBinder (ast: AstSoA) (ex: int array) (pat: int) : int =
+    if pat < 0 || pat >= ast.Kind.Length || ast.Kind.[pat] <> NodeKind.PatCtor ||
+       ast.F4.[pat].Idx = int PatCtorKind.Unresolved || ast.F3.[pat].Idx <> 1 then -1
+    else
+        let start = ast.F2.[pat].Idx
+        let arg = if start >= 0 && start < ex.Length then ex.[start] else -1
+        if arg >= 0 && arg < ast.Kind.Length && ast.Kind.[arg] = NodeKind.PatVar &&
+           ast.F4.[arg].Idx = int PatVarKind.Bind && ast.F1.[arg].Idx >= 0 then arg else -1
+
+let sdSavedCall (ast: AstSoA) (scrut: int) : int =
+    let mutable n = scrut
+    let mutable remaining = ast.Kind.Length
+    while n >= 0 && n < ast.Kind.Length && remaining > 0 && ast.Kind.[n] <> NodeKind.Call do
+        decreases remaining
+        remaining <- remaining - 1
+        n <- sdStoredSource ast n
+    if remaining > 0 && n >= 0 && n < ast.Kind.Length && ast.F4.[n].Idx = int CallKind.User then n else -1
+
+let sdProvedPayload (ast: AstSoA) (ex: int array) (tok: TokenSoA) (dn: int) (en: int) (call: int) (pat: int) : SdPayload =
+    let mutable answer : SdPayload = { Binder = -1; Body = -1 }
+    let pred = ast.F2.[en].Idx
+    let ret = ast.F3.[en].Idx
+    if pred >= 0 && pred < ast.Kind.Length && ast.Kind.[pred] = NodeKind.Match &&
+       ret >= 0 && ret < tok.Binder.Length && sdProvedExit ast dn en call then
+        let scrut = ast.F1.[pred].Idx
+        let name = if scrut >= 0 && scrut < ast.Kind.Length && ast.Kind.[scrut] = NodeKind.Var then ast.F1.[scrut].Idx else -1
+        let kind = ast.F4.[pat].Idx
+        let tag = ast.F5.[pat]
+        let start = ast.F2.[pred].Idx
+        let count = ast.F3.[pred].Idx
+        let mutable searching = name >= 0 && name < tok.Binder.Length && tok.Binder.[name] = tokStart tok ret + 1
+        let mutable i = 0
+        while searching && i < count && start >= 0 && count <= ex.Length - start do
+            decreases (count - i)
+            let arm = ex.[start + i]
+            let p = if arm >= 0 && arm < ast.Kind.Length then ast.F1.[arm].Idx else -1
+            searching <- false
+            if p >= 0 && p < ast.Kind.Length then
+                let shape = ast.F4.[p].Idx
+                if ast.Kind.[p] = NodeKind.PatCtor && shape = kind then
+                    searching <- ast.F5.[p] <> tag
+                    if not searching && ast.F2.[arm].Idx < 0 then
+                        let binder = sdPayloadBinder ast ex p
+                        if binder >= 0 then answer <- { Binder = binder; Body = ast.F3.[arm].Idx }
+                elif ast.Kind.[p] = NodeKind.PatVar then
+                    searching <- (kind = int PatCtorKind.OptionSome && shape = int PatVarKind.OptionNone) ||
+                                 (kind = int PatCtorKind.DuCase && shape = int PatVarKind.NullaryDuOrEmpty)
+            i <- i + 1
+    answer
+
+/// A complete affine difference can identify either a point or one unit
+/// displacement. Never export a surviving scaled term as a scalar alias.
+/// @spec-rule: rule.slice.required@0067, rule.saturation.identity@0239
+type SdSliceProjection : struct =
+    { Valid: bool; Key: int; Offset: int }
+
+let sdSliceProjection (terms: PkLinear) (meta: int array) : SdSliceProjection =
+    let mutable ok = meta.Length >= 3 && meta.[0] <> 0 && meta.[2] >= 0 &&
+                     meta.[2] <= terms.Keys.Length && meta.[2] <= terms.Coeffs.Length
+    let mutable key = 0
+    let mutable i = 0
+    let count = if ok then meta.[2] else 0
+    while ok && i < count do
+        decreases (count - i)
+        if terms.Coeffs.[i] <> 0 then
+            ok <- key = 0 && terms.Coeffs.[i] = 1 && terms.Keys.[i] <> 0
+            key <- terms.Keys.[i]
+        i <- i + 1
+    { Valid = ok; Key = key; Offset = if ok then meta.[1] else 0 }
+
+type SdSliceBounds : struct =
+    { Upper: int; Point: int; Ordered: bool }
+
+let sdSliceBounds (lo: int array) (hi: int array) : SdSliceBounds =
+    require (lo.Length >= 4 && hi.Length >= 4)
+    let bounded = lo.[0] <> 0 && lo.[1] >= 0 && hi.[2] <> 0
+    let ordered = lo.[2] <> 0 && hi.[0] <> 0 && lo.[3] <= hi.[1]
+    let upper =
+        if not bounded then -1
+        elif hi.[3] < lo.[1] then 0
+        elif lo.[1] = 0 && hi.[3] = PK_I64_MAX then PK_I64_MAX
+        else hi.[3] - lo.[1] + 1
+    let point = bounded && ordered && lo.[1] = lo.[3] && hi.[1] = hi.[3] && hi.[3] < PK_I64_MAX
+    { Upper = upper; Point = (if point then upper else -1); Ordered = ordered }
+
+let sdFreshSelection (query: SdExtentContext) (ast: AstSoA) (ex: int array) (node: int) : int =
+    let a = ast.F1.[node].Idx
+    let sub = ast.F2.[node].Idx
+    if a < 0 || a >= ast.Kind.Length || sub < 0 || sub >= ast.Kind.Length ||
+       not (isContiguousTy ast.Ty.[node].Idx) then -1
+    else
+        let index = sdExtentConstant query ast sub
+        let value =
+            if index < 0 then -1
+            elif ast.Kind.[a] = NodeKind.ArrLit && index < ast.F2.[a].Idx &&
+                 ast.F1.[a].Idx >= 0 && ast.F1.[a].Idx < ex.Length - index then ex.[ast.F1.[a].Idx + index]
+            elif ast.Kind.[a] = NodeKind.Call && ast.F4.[a].Idx = int CallKind.ArrCreate &&
+                 ast.F3.[a].Idx = 2 && ast.F2.[a].Idx >= 0 && ast.F2.[a].Idx <= ex.Length - 2 then ex.[ast.F2.[a].Idx + 1]
+            else -1
+        if value >= 0 && value < ast.Kind.Length && ast.Ty.[value].Idx = ast.Ty.[node].Idx then value else -1
+
+
+let sdPossibleFill (ast: AstSoA) (ex: int array) (node: int) : int =
+    let mutable arr = ast.F1.[node].Idx
+    let mutable remaining = ast.Kind.Length
+    while remaining > 0 && arr >= 0 && arr < ast.Kind.Length && ast.Kind.[arr] = NodeKind.Var do
+        decreases (remaining)
+        let d = sdStorageDecl ast arr
+        remaining <- remaining - 1
+        arr <- if d >= 0 && d < ast.Kind.Length && ast.Kind.[d] = NodeKind.Let then ast.F4.[d].Idx else -1
+    if arr >= 0 && arr < ast.Kind.Length && ast.Kind.[arr] = NodeKind.Call &&
+       ast.F4.[arr].Idx = int CallKind.ArrCreate && ast.F3.[arr].Idx = 2 &&
+       ast.F2.[arr].Idx >= 0 && ast.F2.[arr].Idx <= ex.Length - 2 then ex.[ast.F2.[arr].Idx + 1]
+    else -1
+
+/// An immutable binding can still carry the canonical identity of a mutable
+/// projection. Follow its definition and every receiver to the storage root.
+/// @spec-rule: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
+let sdStableOperand (nid: int) (h: int) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    let mutable cur = nid
+    let mutable stable = h <> 0 && not (feIsMutHash fEnv fMeta h) &&
+                         (fEnv.Raw.[feSlot FeRegion.Ovf] &&& (int FeOvfBit.Mut ||| int FeOvfBit.Fld ||| int FeOvfBit.Idx)) = 0
+    // EqBase can also come from substitution. Reject canonical keys registered
+    // against storage even when the syntax at this use is a plain parameter.
+    let fields = fEnv.Raw.[feSlot FeRegion.FldCnt]
+    let indices = fEnv.Raw.[feSlot FeRegion.IdxCnt]
+    if fields > 0 && (fields > fEnv.FldTrk.Keys.Length || Simd.findEq4 fEnv.FldTrk.Keys 0 fields h >= 0) then stable <- false
+    if indices > 0 && (indices > fEnv.Idx.ElemKeyH.Length || Simd.findEq4 fEnv.Idx.ElemKeyH 0 indices h >= 0) then stable <- false
+    let mutable doneRoot = false
+    while stable && not doneRoot do
+        if cur < 0 || cur >= ast.Kind.Length || ast.StorageEffects.[cur] <> 0 then stable <- false
+        else
+            let node = cur
+            match ast.Kind.[node] with
+            | NodeKind.Var ->
+                let decl = ast.Definition.[node].Idx - 1
+                if decl < 0 || decl >= ast.Kind.Length then stable <- false
+                elif ast.Kind.[decl] = NodeKind.Param then
+                    stable <- not (isByRefTy ast.Ty.[decl].Idx || isOutRefTy ast.Ty.[decl].Idx)
+                    doneRoot <- true
+                elif ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0 then cur <- ast.F4.[decl].Idx
+                else stable <- false
+            | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot -> cur <- ast.F1.[node].Idx
+            | _ -> stable <- false
+            if not doneRoot && cur >= node then stable <- false
+    stable && doneRoot
+
+let sdFieldLength (n: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    if n < 0 || n >= ast.Kind.Length then false
+    else
+        let recv =
+            if (int ast.Kind.[n]) = (int NodeKind.ArrLength) then ast.F1.[n].Idx
+            elif (int ast.Kind.[n]) = (int NodeKind.Call) && (ast.F4.[n].Idx = (int CallKind.ArrLen) || ast.F4.[n].Idx = (int CallKind.ViewLength)) && ast.F3.[n].Idx >= 1 then
+                let s = ast.F2.[n].Idx
+                if s >= 0 && s < ex.Length then ex.[s] else -1
+            else -1
+        if recv < 0 || recv >= ast.Kind.Length then false
+        else
+            let obj = if (int ast.Kind.[recv]) = (int NodeKind.Field) then ast.F1.[recv].Idx else -1
+            ccStableField recv ast sym && isContiguousTy ast.Ty.[recv].Idx && obj >= 0 && obj < ast.Kind.Length && (int ast.Kind.[obj]) = (int NodeKind.Var)
+
+let sdInvariantConstant (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+    if n < 0 || n >= ast.Kind.Length then false
+    elif (int ast.Kind.[n]) = (int NodeKind.Int) then
+        ast.F1.[n].Idx >= 0 && parseIntVal src tok ast.F1.[n].Idx >= 0
+    elif (int ast.Kind.[n]) = (int NodeKind.Var) && ast.F4.[n].Idx = (int VarKind.ConstLit) && ast.Ty.[n].Idx = (int PrimType.Int) then
+        ast.Aux.[n] >= 0
+    else false
+
+let sdUnitLiteral (ast: AstSoA) (src: int array) (tok: TokenSoA) (node: int) : bool =
+    node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Int && parseIntVal src tok ast.F1.[node].Idx = 1
+
+let sdAdjacentLength (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    if n < 0 || n >= ast.Kind.Length then false
+    else
+        let plan = sdScalarPlan ast n
+        let a = plan.First
+        let b = plan.Second
+        let op = plan.Arithmetic
+        plan.Arity = 2 && (((op = int TokenKind.Plus || op = int TokenKind.Minus) &&
+         sdFieldLength a ast ex sym && sdUnitLiteral ast src tok b) || (op = int TokenKind.Plus && sdUnitLiteral ast src tok a && sdFieldLength b ast ex sym))

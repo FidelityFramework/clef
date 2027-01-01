@@ -8,6 +8,7 @@ open PHG.PhgPhysicalStores
 open PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
 open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
 open Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
@@ -302,7 +303,7 @@ let dossierEmitCondPremise (dst: int array) (pos: int array) (fi: int) (pIdx: in
             fdEmitStr dst pos " - "
             fdEmitInt dst pos (0 - cOff)
         fdEmitStr dst pos " <= "
-        dossierEmitParamName dst pos fi (arrP >>> 16) src tok ast ex sym
+        dossierEmitParamName dst pos fi (sdSumReceiver ast arrP) src tok ast ex sym
         fdEmitStr dst pos ".fld.Length"
     else
         fdEmitStr dst pos "bounds_premise"
