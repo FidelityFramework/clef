@@ -975,10 +975,46 @@ let ccBranchLeaf (prior: BranchRelations) (vh: int) (b: int array) (fEnv: FEnvSt
         i <- i + 1
     { rows with Count = count }
 
-/// Iterative O(1)-stack pairwise inequality assumption over nested `min`/`max` expressions.
+/// Iterative O(1)-stack pairwise inequality assumption over nested `min`/`max` expressions (zero-alloc leaf fast-path).
 let ccAssumePairLe (loN0: int) (hiN0: int) (allowArith: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (_depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if loN0 >= 0 && hiN0 >= 0 && loN0 < ast.Kind.Length && hiN0 < ast.Kind.Length then
+        let hiIsMin = ast.Kind.[hiN0] = NodeKind.Call && ast.Ty.[hiN0].Idx = int PrimType.Int && ast.F3.[hiN0].Idx = 2 && ast.F4.[hiN0].Idx = int CallKind.Min
+        let loIsMax = ast.Kind.[loN0] = NodeKind.Call && ast.Ty.[loN0].Idx = int PrimType.Int && ast.F3.[loN0].Idx = 2 && ast.F4.[loN0].Idx = int CallKind.Max
+        let loB : int array = Array.zeroCreate 8
+        let hiB : int array = Array.zeroCreate 8
+        if not hiIsMin && not loIsMax then
+            let loOk =
+                if allowArith then
+                    ccEvalArith loN0 src tok ast fEnv fMeta fMeta fMeta 0 loB 0
+                    true
+                else ccEvalArithSafePure loN0 src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 loB
+            let hiOk =
+                if not loOk then false
+                elif allowArith then
+                    ccEvalArith hiN0 src tok ast fEnv fMeta fMeta fMeta 0 hiB 0
+                    true
+                else ccEvalArithSafePure hiN0 src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 hiB
+            if loOk && hiOk then
+                let loH = loB.[abSlot ArithBoundSlot.BaseH]
+                let hiH = hiB.[abSlot ArithBoundSlot.BaseH]
+                let loOff = loB.[abSlot ArithBoundSlot.BaseOff]
+                let hiOff = hiB.[abSlot ArithBoundSlot.BaseOff]
+                if loH <> 0 && hiH <> 0 && rgWeightInRange loOff PK_SAFE_SUM && rgWeightInRange hiOff PK_SAFE_SUM then
+                    let diff = hiOff - loOff
+                    if rgWeightInRange diff PK_SAFE_SUM then
+                        feAddRelLe relEnv fMeta loH hiH diff
+                let loK = ccKeyHash loN0 src tok ast fMeta fMeta 0 0
+                let hiK = ccKeyHash hiN0 src tok ast fMeta fMeta 0 0
+                if loK <> 0 && hiK <> 0 && (loK <> loH || hiK <> hiH || loOff <> 0 || hiOff <> 0) then
+                    feAddRelLe relEnv fMeta loK hiK 0
+                if hiB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                    if loH <> 0 && loOff = 0 then feAddHi fEnv fMeta loH hiB.[abSlot ArithBoundSlot.Hi]
+                    if loK <> 0 && loK <> loH then feAddHi fEnv fMeta loK hiB.[abSlot ArithBoundSlot.Hi]
+                if loB.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                    if hiH <> 0 && hiOff = 0 then feAddLo fEnv fMeta hiH loB.[abSlot ArithBoundSlot.Lo]
+                    if hiK <> 0 && hiK <> hiH then feAddLo fEnv fMeta hiK loB.[abSlot ArithBoundSlot.Lo]
+        else
         let mutable stkLo : int array = Array.zeroCreate 16
         let mutable stkHi : int array = Array.zeroCreate 16
         stkLo.[0] <- loN0
@@ -986,8 +1022,6 @@ let ccAssumePairLe (loN0: int) (hiN0: int) (allowArith: bool) (src: int array) (
         let mutable top = 1
         let mutable steps = 0
         let stepLim = ast.Kind.Length * 4 + 16
-        let loB : int array = Array.zeroCreate 8
-        let hiB : int array = Array.zeroCreate 8
         while top > 0 && steps < stepLim do
             top <- top - 1
             steps <- steps + 1

@@ -738,13 +738,19 @@ type RelEnvStore =
       mutable BranchUpStamp: int array
       mutable BranchDownStamp: int array
       mutable BranchStampSeq: int
-      mutable EnsureCacheCtCnt: int
+      mutable EnsureCacheAstLen: int
       mutable EnsureCacheState: int array
+      mutable EnsureCacheClause: int array
       mutable EnsureCacheHi: int array
-      mutable LinSnapKeys: int array
-      mutable LinSnapPosC: int array
-      mutable LinSnapNegC: int array
-      mutable LinSnapTop: int
+      mutable CloseNodeToVar: int array
+      mutable AsStkN: int array
+      mutable AsStkStage: int array
+      mutable AsStkSlot: int array
+      mutable AsStkC0: int array
+      mutable AsStkC1: int array
+      mutable AsStkC2: int array
+      mutable AsValBuf: int array
+      mutable EgSafeStk: int array
       EdgeHint: int array }
     invariant (Raw.Length >= REL_LIA_ALLOC_LEN && EgEpochs.Length = 4 && ExplainBox.Length = 4 && EdgeHint.Length = 2048)
 
@@ -856,13 +862,19 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       BranchUpStamp = Array.zeroCreate 0
       BranchDownStamp = Array.zeroCreate 0
       BranchStampSeq = 0
-      EnsureCacheCtCnt = -1
+      EnsureCacheAstLen = -1
       EnsureCacheState = Array.zeroCreate 0
+      EnsureCacheClause = Array.zeroCreate 0
       EnsureCacheHi = Array.zeroCreate 0
-      LinSnapKeys = Array.zeroCreate 64
-      LinSnapPosC = Array.zeroCreate 64
-      LinSnapNegC = Array.zeroCreate 64
-      LinSnapTop = 0
+      CloseNodeToVar = Array.zeroCreate 0
+      AsStkN = Array.zeroCreate 16
+      AsStkStage = Array.zeroCreate 16
+      AsStkSlot = Array.zeroCreate 16
+      AsStkC0 = Array.zeroCreate 16
+      AsStkC1 = Array.zeroCreate 16
+      AsStkC2 = Array.zeroCreate 16
+      AsValBuf = Array.zeroCreate 144
+      EgSafeStk = Array.zeroCreate 16
       EdgeHint = Array.create 2048 (-1) }
 
 /// Independent proof witnesses have no enclosing compiler revision.

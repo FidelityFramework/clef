@@ -2851,46 +2851,80 @@ and ccWakeDeferredBoolClauses (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                         let lhs = ast.F2.[orN].Idx
                         let rhs = ast.F3.[orN].Idx
                         if lhs >= 0 && rhs >= 0 && lhs < ast.Kind.Length && rhs < ast.Kind.Length then
+                            let clauseRt = (fEnv.StableClause.[oi] &&& FE_CLAUSE_RUNTIME_BIT) <> 0
                             if (op = int TokenKind.Eq || op = int TokenKind.Neq) &&
                                ast.Ty.[lhs].Idx = int PrimType.Bool && ast.Ty.[rhs].Idx = int PrimType.Bool then
-                                let mutable side = ccEvalPredCore lhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                let mutable side =
+                                    if not clauseRt || ccPredRuntimeEgSafe lhs src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 then
+                                        ccEvalPredCore lhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                    else int ProofOutcome.Unsettled
                                 let knownL = side = int ProofOutcome.Proved || side = int ProofOutcome.Refuted
                                 if not knownL then
-                                    side <- ccEvalPredCore rhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                    side <-
+                                        if not clauseRt || ccPredRuntimeEgSafe rhs src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 then
+                                            ccEvalPredCore rhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                        else int ProofOutcome.Unsettled
                                 if side = int ProofOutcome.Proved || side = int ProofOutcome.Refuted then
                                     let selected = if knownL then rhs else lhs
                                     let expected = (side = int ProofOutcome.Proved) = (op = int TokenKind.Eq)
                                     let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
                                     if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                                    let savedRt = fEnv.Raw.[feSlot FeRegion.RuntimeAssume]
+                                    if clauseRt then fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- 1
                                     ccAssumePred selected expected src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                                    fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- savedRt
                                     changed <- true
                             elif op = int TokenKind.And then
-                                let lv = ccEvalPredCore lhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                let lv =
+                                    if not clauseRt || ccPredRuntimeEgSafe lhs src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 then
+                                        ccEvalPredCore lhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                    else int ProofOutcome.Unsettled
                                 if lv = int ProofOutcome.Proved then
                                     let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
                                     if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                                    let savedRt = fEnv.Raw.[feSlot FeRegion.RuntimeAssume]
+                                    if clauseRt then fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- 1
                                     ccAssumePred rhs false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                                    fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- savedRt
                                     changed <- true
                                 else
-                                    let rv = ccEvalPredCore rhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                    let rv =
+                                        if not clauseRt || ccPredRuntimeEgSafe rhs src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 then
+                                            ccEvalPredCore rhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                        else int ProofOutcome.Unsettled
                                     if rv = int ProofOutcome.Proved then
                                         let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
                                         if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                                        let savedRt = fEnv.Raw.[feSlot FeRegion.RuntimeAssume]
+                                        if clauseRt then fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- 1
                                         ccAssumePred lhs false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                                        fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- savedRt
                                         changed <- true
                             elif op = int TokenKind.Or then
-                                let lv = ccEvalPredCore lhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                let lv =
+                                    if not clauseRt || ccPredRuntimeEgSafe lhs src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 then
+                                        ccEvalPredCore lhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                    else int ProofOutcome.Unsettled
                                 if lv = int ProofOutcome.Refuted then
                                     let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
                                     if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                                    let savedRt = fEnv.Raw.[feSlot FeRegion.RuntimeAssume]
+                                    if clauseRt then fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- 1
                                     ccAssumePred rhs true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                                    fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- savedRt
                                     changed <- true
                                 else
-                                    let rv = ccEvalPredCore rhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                    let rv =
+                                        if not clauseRt || ccPredRuntimeEgSafe rhs src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 then
+                                            ccEvalPredCore rhs src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 evalDepth
+                                        else int ProofOutcome.Unsettled
                                     if rv = int ProofOutcome.Refuted then
                                         let lastIdx = fEnv.Raw.[feSlot FeRegion.OrCnt] - 1
                                         if lastIdx >= oi then feRemoveClause fEnv oi lastIdx
+                                        let savedRt = fEnv.Raw.[feSlot FeRegion.RuntimeAssume]
+                                        if clauseRt then fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- 1
                                         ccAssumePred lhs true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 1
+                                        fEnv.Raw.[feSlot FeRegion.RuntimeAssume] <- savedRt
                                         changed <- true
                 oi <- oi - 1
 

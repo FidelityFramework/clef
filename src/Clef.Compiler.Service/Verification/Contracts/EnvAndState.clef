@@ -2965,9 +2965,40 @@ let ccAppendItem (nodes: CcIndexNodes array) (count: int array) (value: int) : u
                 cur.[n] <- value
                 count.[0] <- n + 1
 
-/// Constant patterns supply a complete list of leaves or no evidence (iterative, O(1) native stack).
+/// Constant patterns supply a complete list of leaves or no evidence (iterative, O(1) native stack, zero-alloc leaf fast-path).
 let ccFlattenConstPat (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (outVals: CcIndexNodes array) (outCnt: int array) (_depth: int) : bool =
     if patN < 0 || patN >= ast.Kind.Length || outVals.Length < 1 || outCnt.Length < 1 then false
+    elif ast.Kind.[patN] <> NodeKind.PatOr then
+        match toNodeKind ((int ast.Kind.[patN])) with
+        | NodeKind.PatInt ->
+            let cnt = outCnt.[0]
+            if cnt >= 0 then
+                let rawV = parseIntVal src tok ast.F1.[patN].Idx
+                ccAppendItem outVals outCnt (if ast.F2.[patN].Idx <> 0 then phgNegatedLiteral rawV else rawV)
+                outCnt.[0] = cnt + 1
+            else false
+        | NodeKind.PatVar ->
+            let pvk = toPatVarKind ast.F4.[patN].Idx
+            if pvk = PatVarKind.ConstLit || pvk = PatVarKind.NullaryDuOrEmpty || pvk = PatVarKind.OptionNone then
+                let cnt = outCnt.[0]
+                if cnt >= 0 then
+                    ccAppendItem outVals outCnt (ast.F5.[patN])
+                    outCnt.[0] = cnt + 1
+                else false
+            else false
+        | NodeKind.PatQual ->
+            let cnt = outCnt.[0]
+            if cnt >= 0 then
+                ccAppendItem outVals outCnt (ast.F5.[patN])
+                outCnt.[0] = cnt + 1
+            else false
+        | NodeKind.PatBool ->
+            let cnt = outCnt.[0]
+            if cnt >= 0 then
+                ccAppendItem outVals outCnt (if ast.F1.[patN].Idx <> 0 then 1 else 0)
+                outCnt.[0] = cnt + 1
+            else false
+        | _ -> false
     else
         let mutable stk : int array = Array.zeroCreate 16
         stk.[0] <- patN
@@ -3024,10 +3055,39 @@ let ccFlattenConstPat (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 | _ -> ok <- false
         ok && top = 0
 
-/// Iterative constant pattern leaf bounds (`outB.[0]=has, [1]=lo, [2]=hi, [3]=hasZero`, O(1) native stack).
+/// Iterative constant pattern leaf bounds (`outB.[0]=has, [1]=lo, [2]=hi, [3]=hasZero`, O(1) native stack, zero-alloc leaf fast-path).
 let ccConstPatBounds (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (outB: int array) (_depth: int) : bool =
     require (outB.Length >= 4)
     if patN < 0 || patN >= ast.Kind.Length then false
+    elif ast.Kind.[patN] <> NodeKind.PatOr then
+        let mutable hasVal = false
+        let mutable v = 0
+        match toNodeKind ((int ast.Kind.[patN])) with
+        | NodeKind.PatInt ->
+            let rawV = parseIntVal src tok ast.F1.[patN].Idx
+            v <- if ast.F2.[patN].Idx <> 0 then phgNegatedLiteral rawV else rawV
+            hasVal <- true
+        | NodeKind.PatVar ->
+            let pvk = toPatVarKind ast.F4.[patN].Idx
+            if pvk = PatVarKind.ConstLit || pvk = PatVarKind.NullaryDuOrEmpty || pvk = PatVarKind.OptionNone then
+                v <- ast.F5.[patN]
+                hasVal <- true
+        | NodeKind.PatQual ->
+            v <- ast.F5.[patN]
+            hasVal <- true
+        | NodeKind.PatBool ->
+            v <- if ast.F1.[patN].Idx <> 0 then 1 else 0
+            hasVal <- true
+        | _ -> ()
+        if hasVal then
+            if outB.[0] = 0 then
+                outB.[0] <- 1; outB.[1] <- v; outB.[2] <- v; outB.[3] <- (if v = 0 then 1 else 0)
+            else
+                if v < outB.[1] then outB.[1] <- v
+                if v > outB.[2] then outB.[2] <- v
+                if v = 0 then outB.[3] <- 1
+            true
+        else false
     else
         let mutable stk : int array = Array.zeroCreate 16
         stk.[0] <- patN
@@ -3082,10 +3142,31 @@ let ccConstPatBounds (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
         ok && top = 0
 
 /// Iterative constant pattern check: returns true iff `patN` is a complete constant pattern;
-/// sets `outHit.[0] <- 1` if any leaf equals `targetVal` (O(1) native stack).
+/// sets `outHit.[0] <- 1` if any leaf equals `targetVal` (O(1) native stack, zero-alloc leaf fast-path).
 let ccConstPatHasVal (patN: int) (targetVal: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (outHit: int array) (_depth: int) : bool =
     require (outHit.Length >= 1)
     if patN < 0 || patN >= ast.Kind.Length then false
+    elif ast.Kind.[patN] <> NodeKind.PatOr then
+        match toNodeKind ((int ast.Kind.[patN])) with
+        | NodeKind.PatInt ->
+            let rawV = parseIntVal src tok ast.F1.[patN].Idx
+            let v = if ast.F2.[patN].Idx <> 0 then phgNegatedLiteral rawV else rawV
+            if v = targetVal then outHit.[0] <- 1
+            true
+        | NodeKind.PatVar ->
+            let pvk = toPatVarKind ast.F4.[patN].Idx
+            if pvk = PatVarKind.ConstLit || pvk = PatVarKind.NullaryDuOrEmpty || pvk = PatVarKind.OptionNone then
+                if ast.F5.[patN] = targetVal then outHit.[0] <- 1
+                true
+            else false
+        | NodeKind.PatQual ->
+            if ast.F5.[patN] = targetVal then outHit.[0] <- 1
+            true
+        | NodeKind.PatBool ->
+            let v = if ast.F1.[patN].Idx <> 0 then 1 else 0
+            if v = targetVal then outHit.[0] <- 1
+            true
+        | _ -> false
     else
         let mutable stk : int array = Array.zeroCreate 16
         stk.[0] <- patN
@@ -3128,9 +3209,16 @@ let ccConstPatHasVal (patN: int) (targetVal: int) (src: int array) (tok: TokenSo
                 | _ -> ok <- false
         ok && top = 0
 
-/// Iterative check that `patN` is a complete constant pattern (O(1) native stack).
+/// Iterative check that `patN` is a complete constant pattern (O(1) native stack, zero-alloc leaf fast-path).
 let ccIsPureConstPat (patN: int) (ast: AstSoA) (_depth: int) : bool =
     if patN < 0 || patN >= ast.Kind.Length then false
+    elif ast.Kind.[patN] <> NodeKind.PatOr then
+        match toNodeKind ((int ast.Kind.[patN])) with
+        | NodeKind.PatInt | NodeKind.PatQual | NodeKind.PatBool -> true
+        | NodeKind.PatVar ->
+            let pvk = toPatVarKind ast.F4.[patN].Idx
+            pvk = PatVarKind.ConstLit || pvk = PatVarKind.NullaryDuOrEmpty || pvk = PatVarKind.OptionNone
+        | _ -> false
     else
         let mutable stk : int array = Array.zeroCreate 16
         stk.[0] <- patN
@@ -3163,10 +3251,33 @@ let ccIsPureConstPat (patN: int) (ast: AstSoA) (_depth: int) : bool =
                 | _ -> ok <- false
         ok && top = 0
 
-/// Iterative negation of every leaf of a verified pure constant pattern into `relEnv`/`fEnv` (O(1) native stack).
+/// Iterative negation of every leaf of a verified pure constant pattern into `relEnv`/`fEnv` (O(1) native stack, zero-alloc leaf fast-path).
 let ccNegateConstPatLeaves (patN: int) (scrutH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (_depth: int) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     if patN >= 0 && patN < ast.Kind.Length then
+        if ast.Kind.[patN] <> NodeKind.PatOr then
+            match toNodeKind ((int ast.Kind.[patN])) with
+            | NodeKind.PatInt ->
+                let rawV = parseIntVal src tok ast.F1.[patN].Idx
+                let v = if ast.F2.[patN].Idx <> 0 then phgNegatedLiteral rawV else rawV
+                feAddNeq relEnv scrutH 0 v
+                if v = 0 then feAddNeq0 fEnv fMeta scrutH
+            | NodeKind.PatVar ->
+                let pvk = toPatVarKind ast.F4.[patN].Idx
+                if pvk = PatVarKind.ConstLit || pvk = PatVarKind.NullaryDuOrEmpty || pvk = PatVarKind.OptionNone then
+                    let v = ast.F5.[patN]
+                    feAddNeq relEnv scrutH 0 v
+                    if v = 0 then feAddNeq0 fEnv fMeta scrutH
+            | NodeKind.PatQual ->
+                let v = ast.F5.[patN]
+                feAddNeq relEnv scrutH 0 v
+                if v = 0 then feAddNeq0 fEnv fMeta scrutH
+            | NodeKind.PatBool ->
+                let v = if ast.F1.[patN].Idx <> 0 then 1 else 0
+                feAddNeq relEnv scrutH 0 v
+                if v = 0 then feAddNeq0 fEnv fMeta scrutH
+            | _ -> ()
+        else
         let mutable stk : int array = Array.zeroCreate 16
         stk.[0] <- patN
         let mutable top = 1
@@ -4005,7 +4116,7 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
             relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
         let fCnt = fMeta.[fmSlot FMetaSlot.VarCnt]
         if fCnt > 0 then
-            let hIdx = Simd.findEq4 fv.Hash 0 fCnt h
+            let hIdx = feFind fEnv fMeta h
             if hIdx >= 0 then
                 feSetHasLo fv (hIdx) (0)
                 feSetHasHi fv (hIdx) (0)
