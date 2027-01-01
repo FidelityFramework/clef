@@ -242,6 +242,7 @@ type QFactKind =
     | ArrayInit = 3
     | MapBounds = 4
     | CallTrig = 5
+    | Member = 6
 
 type QFactSlot =
     | Active = 0
@@ -6001,7 +6002,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                         ccHavocCallback ex.[aStart + ci] src tok ast ex sym fEnv relEnv fMeta ccPool
                 | CallKind.User ->
                     let cfi = ast.F5.[o]
-                    if not (isObservationallyPureFn cfi sym && ccCallHofArgsObsPureSym o ast ex sym) then
+                    if phgForwardsCallback ast ex o || not (isObservationallyPureFn cfi sym && ccCallHofArgsObsPureSym o ast ex sym) then
                         ccHavocReachableCells sym cfi fEnv relEnv fMeta ccPool
                         let cfo = cfi
                         let cflags = _sFn.Flags.[cfo]
@@ -6103,7 +6104,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                                     if aliasedUnknown then ccResetEg fEnv relEnv
                 | CallKind.FnLambda ->
                     let cfi = ast.F5.[o]
-                    if not (isObservationallyPureFn cfi sym && ccCallHofArgsObsPureSym o ast ex sym) then
+                    if phgForwardsCallback ast ex o || not (isObservationallyPureFn cfi sym && ccCallHofArgsObsPureSym o ast ex sym) then
                         ccHavocReachableCells sym cfi fEnv relEnv fMeta ccPool
                         let cfo = cfi
                         let lamId = _sFn.Aux.[cfo]

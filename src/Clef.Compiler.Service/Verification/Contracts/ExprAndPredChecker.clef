@@ -943,6 +943,71 @@ let ccJoinedIntervalOnly (n: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
             side <- side + 1
         ok
 
+/// A primitive operator on already evaluated scalar operands can be handed
+/// to the existing float and bit-vector evaluators without replaying a call.
+/// @spec-rule: rule.read.evaluated-where-passed@0063, rule.arithmetic.integer-exact@0044
+let ccBetaOperator (call: int) (ast: AstSoA) (ex: int array) (tok: TokenSoA) (sym: SymStore)
+                   (st: int array) (env: FEnvStore) (meta: int array) (t: SdFnSummaryTable) : int =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    let fi = ast.F5.[call]
+    let fn = sym.Core.Fn
+    let dn = if fi >= 0 && fi < fn.DeclNode.Length then fn.DeclNode.[fi] else -1
+    let n = sdLookupSummary t ast fi dn
+    if n < 0 || n >= ast.Kind.Length || ast.Target.[call] <> fi || phgMayWrite ast call ||
+       ast.Kind.[dn] <> NodeKind.DeclFn || (ast.Kind.[n] <> NodeKind.Unary && ast.Kind.[n] <> NodeKind.Binop) then call
+    else
+        let binary = ast.Kind.[n] = NodeKind.Binop
+        let count = ast.F3.[call].Idx
+        let start = phgValueArgs ast call
+        let ps = fn.ParamStart.[fi]
+        let op = ast.F1.[n].Idx
+        let mutable ok = count = fn.ParamCnt.[fi] && count >= 0 && start >= 0 && ps >= 0 && count <= ex.Length - start && count <= ex.Length - ps &&
+                         (isFloatTy ast.Ty.[n].Idx || (binary && op = int TokenKind.Bxor) || (not binary && op = int TokenKind.Bnot))
+        let mutable i = 0
+        while ok && i < count do
+            decreases (count - i)
+            let arg = ex.[start + i]
+            ok <- arg >= 0 && arg < ast.Kind.Length &&
+                  (ast.Kind.[arg] = NodeKind.Int || ast.Kind.[arg] = NodeKind.Float ||
+                   (ast.Kind.[arg] = NodeKind.Var && ast.F4.[arg].Idx = int VarKind.Local &&
+                    ast.F1.[arg].Idx >= 0 && ast.F1.[arg].Idx < tok.Binder.Length &&
+                    not (feIsMutHash env meta tok.Binder.[ast.F1.[arg].Idx])))
+            i <- i + 1
+        let mutable left = ast.F2.[n].Idx
+        let mutable right = ast.F3.[n].Idx
+        let mutable side = if binary then 2 else 1
+        while ok && side > 0 do
+            decreases side
+            let node = if side = 1 then left else right
+            if node < 0 || node >= ast.Kind.Length then ok <- false
+            elif ast.Kind.[node] = NodeKind.Var then
+                let nt = ast.F1.[node].Idx
+                let key = if nt >= 0 && nt < tok.Binder.Length then tok.Binder.[nt] else 0
+                let mutable pos = 0
+                let mutable hit = -1
+                while pos < count && hit < 0 && key > 0 do
+                    decreases (count - pos)
+                    let pn = ex.[ps + pos]
+                    let pt = if pn >= 0 && pn < ast.Kind.Length then ast.F1.[pn].Idx else -1
+                    if pt >= 0 && pt < tok.Binder.Length && tok.Binder.[pt] = key then hit <- ex.[start + pos]
+                    pos <- pos + 1
+                if hit < 0 then ok <- false
+                elif side = 1 then left <- hit
+                else right <- hit
+            elif ast.Kind.[node] <> NodeKind.Int && ast.Kind.[node] <> NodeKind.Float then ok <- false
+            side <- side - 1
+        if not ok then call
+        else
+            let row = astAllocWorkRow ast st (int ast.Kind.[n]) op left right ast.F4.[n].Idx ast.F5.[n]
+            if row < 0 then call
+            else
+                ast.Ty.[row] <- ast.Ty.[n]
+                ast.Aux.[row] <- ast.Aux.[n]
+                ast.Owner.[row] <- ast.Owner.[call]
+                ast.Pure.[row] <- true
+                ast.StorageEffects.[row] <- 0
+                row
+
 /// Check each arithmetic site in demand order. Only the root is in
 /// return position. Intermediate division, effects and guard obligations
 /// still go through the ordinary checker at their original sites.
@@ -1587,6 +1652,18 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             ccCheckExpr rhsN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
             if vTok >= 0 || vTok <= -2 then
                 let vh = if vTok <= -2 then 1509949440 ^^^ vTok else pkTokenKey src tok vTok
+                // The block has run. Use its last scalar read in the
+                // resulting environment without evaluating the prefix again.
+                let rhsN =
+                    if rhsN >= 0 && ast.Kind.[rhsN] = NodeKind.Block && ast.F1.[rhsN].Idx >= 0 &&
+                       ast.F2.[rhsN].Idx > 0 && ast.F2.[rhsN].Idx <= ex.Length - ast.F1.[rhsN].Idx then
+                        let tail = ex.[ast.F1.[rhsN].Idx + ast.F2.[rhsN].Idx - 1]
+                        if tail >= 0 && tail < ast.Kind.Length && ast.Kind.[tail] = NodeKind.Var &&
+                           ast.F4.[tail].Idx = int VarKind.Local && ast.Ty.[tail].Idx = int PrimType.Int then tail else rhsN
+                    elif rhsN >= 0 && ast.Kind.[rhsN] = NodeKind.Call && ast.F4.[rhsN].Idx = int CallKind.User &&
+                       (ast.Ty.[rhsN].Idx = int PrimType.Int || isFloatTy ast.Ty.[rhsN].Idx) then
+                        ccBetaOperator rhsN ast ex tok sym st fEnv fMeta relEnv.Summaries
+                    else rhsN
                 let isFltLet = ccIsFloatExpr rhsN src tok ast emptyP emptyA 0 0
                 let rhsK0 = if rhsN >= 0 then (int ast.Kind.[rhsN]) else -1
                 let rhsIsSimpleLeaf = rhsK0 = (int NodeKind.Int) || rhsK0 = (int NodeKind.Var) || rhsK0 = (int NodeKind.Bool) || rhsK0 = (int NodeKind.Str) || rhsK0 = (int NodeKind.Float) || rhsK0 = (int NodeKind.ArrLength)
@@ -1596,6 +1673,18 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let mutable rhsArithOk = false
                 if rhsK0 = (int NodeKind.ArrLength) && rhsN >= 0 then
                     ccLinkSoaColLen ast.F1.[rhsN].Idx src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
+                let distillBinding = not isFltLet && rhsN >= 0 &&
+                                     ((rhsK0 = int NodeKind.Call && (ast.F4.[rhsN].Idx = int CallKind.User || ast.F4.[rhsN].Idx = int CallKind.Abs ||
+                                       ast.F4.[rhsN].Idx = int CallKind.Fst || ast.F4.[rhsN].Idx = int CallKind.Snd ||
+                                       ast.F4.[rhsN].Idx = int CallKind.FnLambda || ast.F4.[rhsN].Idx = int CallKind.FnIndirect)) ||
+                                      (rhsK0 = int NodeKind.Call && ast.F4.[rhsN].Idx = int CallKind.CastInt) ||
+                                      (rhsK0 = int NodeKind.Binop && ast.F1.[rhsN].Idx = int TokenKind.Minus &&
+                                       ast.Kind.[ast.F2.[rhsN].Idx] = NodeKind.Var && ast.Kind.[ast.F3.[rhsN].Idx] = NodeKind.Var) ||
+                                      rhsK0 = int NodeKind.Str || rhsK0 = int NodeKind.Match || rhsK0 = int NodeKind.Block ||
+                                      (rhsK0 = int NodeKind.If && ast.Ty.[rhsN].Idx = int PrimType.Int) ||
+                                      (rhsK0 = int NodeKind.ArrLength && ast.F1.[rhsN].Idx >= 0 && ast.Kind.[ast.F1.[rhsN].Idx] = NodeKind.Slice) ||
+                                      (rhsK0 = int NodeKind.Unary && ast.F1.[rhsN].Idx = int TokenKind.Minus))
+                let mutable distilled = 0
                 if rhsReadsIdx && fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 then
                     let spQLet = ccPoolPush ccPool fEnv relEnv fMeta
                     ccMaterializeQFactsForExpr rhsN src tok ast ex sym st fEnv relEnv fMeta
@@ -1603,18 +1692,46 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         ccEvalFloatJoined rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool rB 0
                     else
                         ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB 0
+                    if distillBinding then distilled <- sdDistillArith rhsN src tok ast ex sym fEnv relEnv fMeta rB
                     rhsArithOk <-
-                        ownerIsProveL || isFltLet || ccRuntimeJoinedSafe rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool
+                        ownerIsProveL || isFltLet || distilled <> 0 ||
+                        (if distillBinding && rhsK0 = int NodeKind.Call && ast.F4.[rhsN].Idx = int CallKind.User then
+                             ccQuantifiedValueSafe rhsN ast ex tok sym relEnv.Summaries
+                         else ccRuntimeJoinedSafe rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool)
                     ccPoolPop ccPool spQLet fEnv relEnv fMeta
                 else
                     if isFltLet then
                         ccEvalFloatJoined rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool rB 0
                     else
                         ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB 0
+                    if distillBinding then distilled <- sdDistillArith rhsN src tok ast ex sym fEnv relEnv fMeta rB
                     rhsArithOk <-
-                        ownerIsProveL || isFltLet || ccRuntimeJoinedSafe rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool
+                        ownerIsProveL || isFltLet || distilled <> 0 ||
+                        (if distillBinding && rhsK0 = int NodeKind.Call && ast.F4.[rhsN].Idx = int CallKind.User then
+                             ccQuantifiedValueSafe rhsN ast ex tok sym relEnv.Summaries
+                         else ccRuntimeJoinedSafe rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool)
                 if rhsArithOk && not isFltLet && rhsN >= 0 && (ast.Kind.[rhsN] = NodeKind.Call || (ast.Kind.[rhsN] = NodeKind.Binop && ast.F1.[rhsN].Idx = int TokenKind.Mod)) then
                     ccRefineAtom rhsN src tok ast ex fEnv fMeta emptyP emptyA 0 rB
+                let mutable selecting = true
+                while selecting && sdPart ast distilled 0 = SD_IF do
+                    let guard = ccDistilledGoal (sdPart ast distilled 1) ast fEnv relEnv fMeta
+                    if guard = int ProofOutcome.Proved then distilled <- sdPart ast distilled 2
+                    elif guard = int ProofOutcome.Refuted then distilled <- sdPart ast distilled 3
+                    else selecting <- false
+                if sdPart ast distilled 0 = SD_VALUE && sdPart ast distilled 3 = 0 && ast.Ty.[rhsN].Idx = int PrimType.Int then
+                    let v = sdPart ast distilled 2
+                    rB.[abSlot ArithBoundSlot.HasLo] <- 1
+                    rB.[abSlot ArithBoundSlot.HasHi] <- 1
+                    rB.[abSlot ArithBoundSlot.Lo] <- v
+                    rB.[abSlot ArithBoundSlot.Hi] <- v
+                if distilled <> 0 && ast.Ty.[rhsN].Idx = int PrimType.Bool then
+                    let truth = ccDistilledGoal distilled ast fEnv relEnv fMeta
+                    if truth = int ProofOutcome.Proved || truth = int ProofOutcome.Refuted then
+                        let bit = if truth = int ProofOutcome.Proved then 1 else 0
+                        rB.[abSlot ArithBoundSlot.HasLo] <- 1
+                        rB.[abSlot ArithBoundSlot.HasHi] <- 1
+                        rB.[abSlot ArithBoundSlot.Lo] <- bit
+                        rB.[abSlot ArithBoundSlot.Hi] <- bit
                 let alreadyExists = feFind fEnv fMeta vh >= 0
                 if alreadyExists then
                     feDropVarWithClauses true fEnv relEnv fMeta vh
@@ -1631,6 +1748,22 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 // (`ccCalleeMayAssignRef`), and any call while it is captured (`fEnv.Captured`). Field projections such as
                 // `x.F.Length` therefore unfold only while the literal is the current value.
                 let mutRecordLit = isMut <> 0 && rhsK0 = (int NodeKind.Record)
+                if sdPart ast distilled 0 = SD_LENGTH then
+                    let length = pkProjection ast.Values vh ".Length"
+                    sdProjectRow ast (sdCompare relEnv.Summaries ast (int TokenKind.Eq) (sdAtom ast length) (sdPart ast distilled 2)) fEnv relEnv fMeta
+                if sdPart ast distilled 0 = SD_VALUE && ast.Ty.[rhsN].Idx = int PrimType.Int && isMut = 0 &&
+                   (sdPart ast (sdPart ast distilled 3) 1 = -1 || sdPart ast (sdPart ast distilled 3) 3 <> 0) then
+                    sdProjectRow ast (sdCompare relEnv.Summaries ast (int TokenKind.Eq) (sdAtom ast vh) distilled) fEnv relEnv fMeta
+                if sdPart ast distilled 0 = SD_OP && ast.Ty.[rhsN].Idx = int PrimType.Int then
+                    let op = sdPart ast distilled 1
+                    if op = -(int CallKind.Min) || op = -(int CallKind.Max) then
+                        let mutable side = 2
+                        while side <= 3 do
+                            decreases (4 - side)
+                            let operand = sdPart ast distilled side
+                            let cmp = if op = -(int CallKind.Min) then int TokenKind.Le else int TokenKind.Ge
+                            sdProjectRow ast (sdCompare relEnv.Summaries ast cmp (sdAtom ast vh) operand) fEnv relEnv fMeta
+                            side <- side + 1
                 if rhsK0 = int NodeKind.Call || rhsK0 = int NodeKind.If then ccBindCallInterval rhsN vh src tok ast ex sym fEnv fMeta
                 if not rhsArithOk && not isFltLet && (rhsK0 = int NodeKind.Call || rhsK0 = int NodeKind.Binop) then
                     ccOpaqueArgumentBounds rhsN vh src tok ast ex fEnv fMeta
@@ -3441,6 +3574,10 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             // RFC 0005 Contiguous match exhaustiveness gate (`CCS8521`, Rocq `contiguous_exhaustiveness_sound`)
             if scrutIsContig && not (ccIsContiguousMatchExhaustive aStart aCnt ast ex) then
                 ccReportDiagAt "CCS8521 [NonExhaustiveContiguousMatch]: contiguous array/view match is not provably exhaustive" tok ast nid (int DiagKind.NonExhaustiveMatch) sym st
+            elif scrutIsContig && certLengthCover ast ex nid &&
+                 ccCoverFact ccPool.LiveCerts 0 (scrutN + 1) true &&
+                 ccCoverFact ccPool.LiveCerts 1 aCnt (aCnt > 0) then
+                ccCommitCoverage ccPool.LiveCerts phgHdr phgObs ast ex nid COVER_LENGTHS 2
             // Fail-closed: enum scrutinee can hold any value in its underlying carrier envelope; without an
             // unguarded wildcard/variable tail, an uncovered default path remains in return position!
             if isRetPos && ensCnt > 0 && scrutN >= 0 && isEnumTy ast.Ty.[scrutN].Idx then
@@ -5853,7 +5990,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             rai <- rai + 1
                         let effU = if fi >= 0 && fi < sym.Writes.Summary.Bits.Length then sym.Writes.Summary.Bits.[fi] else 0
                         let nonParamOrTop = (effU &&& 512) = 0 || (effU &&& 14) <> 0
-                        if (hasMutArg || nonParamOrTop) && not (isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st) then
+                        if (hasMutArg || nonParamOrTop) && (phgForwardsCallback ast ex o || not (isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st)) then
                             ccHavocCalleeAtCall fi sourceArgs aCnt hasMutArg allMutArrOnly src tok ast ex sym fEnv relEnv fMeta ccPool
             elif ck = (int CallKind.FnLambda) then
                 // Direct call to a nested local function or known local closure: ZERO proof-kernel bypass!
@@ -5968,7 +6105,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             rai <- rai + 1
                         let effL = if fi >= 0 && fi < sym.Writes.Summary.Bits.Length then sym.Writes.Summary.Bits.[fi] else 0
                         let nonParamOrTopL = (effL &&& 512) = 0 || (effL &&& 14) <> 0
-                        if (hasMutArg || nonParamOrTopL) && not (isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st) then
+                        if (hasMutArg || nonParamOrTopL) && (phgForwardsCallback ast ex o || not (isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st)) then
                             ccHavocCalleeAtCall fi sourceArgs aCnt hasMutArg allMutArrOnly src tok ast ex sym fEnv relEnv fMeta ccPool
                 if not (isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st) then
                     ccHavocReachableCells sym fi fEnv relEnv fMeta ccPool

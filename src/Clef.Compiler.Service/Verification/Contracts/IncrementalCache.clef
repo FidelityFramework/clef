@@ -1731,6 +1731,58 @@ let ccProofPartitions (ast: AstSoA) (ex: int array) (sym: SymStore) (fnCnt: int)
             fi <- fi - 1
     groups
 
+/// Specialization may append a callee after its first caller. Schedule
+/// these forward dependencies before first use within a premise region.
+/// A cycle never supplies evidence. Each use still checks the live judgment.
+/// @spec-rule: rule.ensure.premise@0038, rule.saturation.dependencies@0239
+let ccSummaryOrder (ast: AstSoA) (sym: SymStore) (fnCount: int) (bare: int array) (total: int) : int array =
+    let count = max 0 fnCount
+    let fns = sym.Core.Fn
+    let region : int array = Array.zeroCreate count
+    let before = Array.create count (-1)
+    let next = Array.create count (-1)
+    let order : int array = Array.zeroCreate count
+    let mutable i = 0
+    let mutable b = 0
+    while i < count do
+        let dn = fns.DeclNode.[i]
+        while b < total && b < bare.Length && bare.[b] < dn do
+            b <- b + 1
+        region.[i] <- b
+        i <- i + 1
+    while i > 0 do
+        decreases i
+        i <- i - 1
+        let dn = fns.DeclNode.[i]
+        if dn >= 0 && dn < ast.Kind.Length && sdEligibleFn ast sym i dn then
+            let mutable target = i
+            let mutable site = ast.FirstCaller.[dn]
+            while site >= 0 && site < ast.Owner.Length do
+                let caller = ast.Owner.[site]
+                if caller >= 0 && caller < target && region.[caller] = region.[i] then target <- caller
+                site <- ast.NextCaller.[site]
+            if target < i then
+                next.[i] <- before.[target]
+                before.[target] <- i
+    let mutable used = 0
+    while i < count do
+        if used < count && next.[i] = -1 then
+            let mutable node = i
+            while node >= 0 && node < count && used < count do
+                let child = before.[node]
+                if child >= 0 then
+                    before.[node] <- next.[child]
+                    next.[child] <- node
+                    node <- child
+                else
+                    order.[used] <- node
+                    used <- used + 1
+                    let parent = next.[node]
+                    next.[node] <- -2
+                    node <- parent
+        i <- i + 1
+    order
+
 /// Dynamic per-parameter closed-world interval bounds computed over the authoritative PHG caller graph
 /// (`FirstCaller`/`NextCaller` + `DirectCalls` parity). Zero arbitrary param/depth/round/constant caps!
 type CwBoundedParams : struct =
@@ -2963,8 +3015,10 @@ let checkContractsIncrementalSharded
         let entryDig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
         let bindRange : int array = Array.zeroCreate 2
         let mutable bpIdx = 0
-        let mutable fi = 0
-        while fi < fnCnt do
+        let order = ccSummaryOrder ast sym fnCnt bareProves bpCnt
+        let mutable cursor = 0
+        while cursor < fnCnt do
+            let fi = order.[cursor]
             let fo = fi
             let flags = _sFn.Flags.[fo]
             let dn = _sFn.DeclNode.[fo]
@@ -3698,7 +3752,7 @@ let checkContractsIncrementalSharded
                 ccPoolStoreTrim ccPool
                 fEnvStoreTrim fEnv
                 relEnvStoreTrim relEnv
-            fi <- fi + 1
+            cursor <- cursor + 1
         while bpIdx < bpCnt && (shardCnt <= 1 || shardIdx = 0) do
             let mdnP = bareProves.[bpIdx]
             let predN = ast.F2.[mdnP].Idx

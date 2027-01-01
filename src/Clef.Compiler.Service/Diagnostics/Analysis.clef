@@ -1874,8 +1874,14 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             accCnt.[0] <- savedAcc
         | NodeKind.Binop ->
             let op = ast.F1.[o].Idx
-            if op = int TokenKind.And || op = int TokenKind.Or || tcArithmeticSite op then
-                let sites = tcLogicalSites o (if tcArithmeticSite op then -1 else op) ast
+            let lhs = ast.F2.[o].Idx
+            let arithmetic = tcArithmeticSite op
+            let chain =
+                lhs >= 0 && lhs < ast.Kind.Length && ast.Kind.[lhs] = NodeKind.Binop &&
+                (if arithmetic then tcArithmeticSite ast.F1.[lhs].Idx
+                 else (op = int TokenKind.And || op = int TokenKind.Or) && ast.F1.[lhs].Idx = op)
+            if chain then
+                let sites = tcLogicalSites o (if arithmetic then -1 else op) ast
                 let mutable j = sites.Length - 1
                 let first = if j >= 0 && j < sites.Length then ast.F2.[sites.[j]].Idx else ast.F2.[o].Idx
                 checkAccessAndLinearExpr first inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)

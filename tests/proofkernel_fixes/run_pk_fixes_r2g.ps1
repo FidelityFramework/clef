@@ -118,6 +118,25 @@ prove rec down (n: int) =
     else ()
 '@
 
+# @spec-test: rule.decreases.smaller@0038, rule.premise.only-what-holds@0033
+Expect-Reject "PK01_f_ClampedMeasurePlateau" @'
+module PK01f
+prove rec down (n: int) =
+    require (0 <= n && n <= 1000)
+    decreases (if n > 1 then n else 1)
+    if n > 0 then down (n - 1)
+    else ()
+'@ '"code"\s*:\s*"CCS8487"'
+
+Expect-Reject "PK01_g_GuardWithoutDescent" @'
+module PK01g
+prove rec down (n: int) =
+    require (0 <= n && n <= 1000)
+    decreases (if n > 0 then n else 0)
+    if n > 0 then down n
+    else ()
+'@ '"code"\s*:\s*"CCS8487"'
+
 # --- PK-02: ccSnapMutVarsStateAt interval-to-relational bridge ---
 Expect-Pass "PK02_a_SnapConstResetRelUpper" @'
 module PK02a
@@ -387,6 +406,93 @@ prove long_and_40_bad (x: int) =
             x * 2 = 14 && x * 3 = 21 && x < 8 && x < 9 && x < 10 && x < 11 && x < 12 &&
             x > 6 && x > 5 && x > 4 && x > 3 && x > 2 && x > 1 && x > 0 && x >= 7 && x <= 7 && x + 0 = 7)
 '@ '"code"\s*:\s*"CCS848[23]"'
+
+function Expect-CheckGuard([string]$Name, [string]$Code, [int]$Pending) {
+    $r = Invoke-ClefCheck $Name $Code
+    $report = $r.Stdout | ConvertFrom-Json
+    $telemetry = $report.saturation.kernelTelemetry
+    if ($r.ExitCode -eq 0 -and $report.ok -and $telemetry.obligationsByKind.ContractCheck -eq 1 -and
+        $telemetry.pendingByKind.ContractCheck -eq $Pending -and $report.summary.obligations.pending -eq $Pending) {
+        $script:passed++
+        $results.Add("[PASS] $Name")
+    } else {
+        $script:failed++
+        $results.Add("[FAIL] $Name (rc=$($r.ExitCode), pending checks=$($telemetry.pendingByKind.ContractCheck), expected=$Pending)")
+    }
+}
+
+Expect-CheckGuard "PK11_a_NamedCheck" @'
+/// @spec-test: rule.check.obligation@0034, rule.check.backstopped@0034
+module NamedCheck
+
+type Track : struct = { Keys: View<int> }
+type State : struct = { Fields: Track; Raw: int array }
+
+require let valid (ft: Track) (i: int) : bool =
+    0 <= i && i < ft.Keys.Length
+
+let read (s: State) : unit =
+    require (s.Raw.Length > 0)
+    let count = s.Raw.[0]
+    if count > 0 then
+        let ft = s.Fields
+        let lim = if count <= ft.Keys.Length then count else ft.Keys.Length
+        let mutable i = 0
+        while i < lim do
+            invariant (0 <= i && i <= lim)
+            decreases (lim - i)
+            check (valid ft i) then
+                s.Raw.[0] <- ft.Keys.[i]
+            else ()
+            i <- i + 1
+
+let main () : int = 0
+'@ 0
+
+Expect-Reject "PK11_b_RefutedCheck" @'
+/// @spec-test: rule.check.obligation@0034
+module RefutedCheck
+require let positive (x: int) : bool = x > 0
+let f (x: int) : int =
+    require (x <= 0)
+    check (positive x) then 1 else 0
+let main () : int = 0
+'@ '"code"\s*:\s*"CCS8482"'
+
+Expect-CheckGuard "PK11_c_RetainedCheck" @'
+/// @spec-test: rule.arithmetic.integer-exact@0044, rule.check.backstopped@0034
+module RetainedCheck
+require let grows (x: int) : bool = x + 1 > x
+let f (x: int) : int = check (grows x) then 1 else 0
+let main () : int = 0
+'@ 1
+
+$scan = @'
+/// @spec-test: rule.while.premise-after@0041, rule.shortcut.and@0030, rule.ensure.obligation@0038
+module QuantifiedExit
+
+let allNonnegative (a: int array) : bool =
+    ensure fun r -> r = (for x in a -> x >= 0)
+    let mutable i = 0
+    while i < a.Length && a.[i] >= 0 do
+        invariant (0 <= i && i <= a.Length)
+        invariant (for k in 0 .. i - 1 -> a.[k] >= 0)
+        decreases (a.Length - i)
+        i <- i + 1
+    i = a.Length
+
+let main () : int = 0
+'@
+Expect-Pass "PK12_a_QuantifiedExit" $scan
+$reversed = $scan.Replace('r = (for x in a -> x >= 0)', '(for x in a -> 0 <= x) = r').
+                  Replace('i < a.Length && a.[i] >= 0', 'a.Length > i && 0 <= a.[i]').
+                  Replace('    i = a.Length', '    a.Length = i')
+Expect-Pass "PK12_b_ReversedExit" $reversed
+$unsettled = '"code"\s*:\s*"CCS8483"[^}]*"category"\s*:\s*"PostconditionUnsettled"'
+Expect-Reject "PK12_c_WrongStoppingElement" ($scan.Replace('a.[i] >= 0', 'a.[i] > 0')) $unsettled
+Expect-Reject "PK12_d_WrongPrefix" ($scan.Replace('x >= 0', 'x > 0')) $unsettled
+$write = '    if a.Length > 0 then a.[0] <- -1' + [Environment]::NewLine
+Expect-Reject "PK12_e_StalePrefix" ($scan.Replace('    i = a.Length', $write + '    i = a.Length')) $unsettled
 
 Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 foreach ($line in $results) { Write-Output $line }

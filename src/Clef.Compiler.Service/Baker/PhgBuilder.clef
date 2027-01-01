@@ -3510,6 +3510,22 @@ let phgObsHofArgOk (cb: int) (fi: int) (ast: AstSoA) (sym: SymStore) (fnCnt: int
             def >= 0 && def < ast.Kind.Length && ast.Kind.[def] = NodeKind.Param && ast.Owner.[def] = fi
         else false
 
+/// A local bound to a direct lambda factory has one callable target.
+/// Resolve it after lexical definitions are fixed, before purity and SCC
+/// closure. Runtime dispatch and conservative storage effects are unchanged.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.scope.fixed-where-written@0046
+let phgReturnedClosure (ast: AstSoA) (sym: SymStore) (call: int) (count: int) (fnCount: int) : int =
+    let callee = ast.F1.[call].Idx
+    let def = if callee >= 0 && callee < count && ast.Kind.[callee] = NodeKind.Var then ast.Definition.[callee].Idx - 1 else -1
+    let rhs = if def >= 0 && def < count && ast.Kind.[def] = NodeKind.Let && ast.F2.[def].Idx = 0 &&
+                 ast.Owner.[def] = ast.Owner.[call] then ast.F4.[def].Idx else -1
+    let factory = if rhs >= 0 && rhs < count && ast.Kind.[rhs] = NodeKind.Call && ast.F4.[rhs].Idx = int CallKind.User then ast.Target.[rhs] else -1
+    let dn = if factory >= 0 && factory < fnCount && not (hasAnyForeignFnFlag sym.Core.Fn.Flags.[factory]) then sym.Core.Fn.DeclNode.[factory] else -1
+    let lam = if dn >= 0 && dn < count && ast.Kind.[dn] = NodeKind.DeclFn then ast.F5.[dn] else -1
+    let target = if lam >= 0 && lam < count && ast.Kind.[lam] = NodeKind.Lambda then ast.F5.[lam] else -1
+    if target >= 0 && target < fnCount && sym.Core.Fn.DeclNode.[target] = lam &&
+       ast.F2.[lam].Idx = ast.F3.[call].Idx && not (tcLamCapturesMutable target sym) then target else -1
+
 /// Local observational-purity check for one non-erased AST node `o` owned by function `fi`.
 /// Permits stack-local non-escaping `let mutable`, local fresh buffer writes, finite `for`,
 /// `while` with `decreases`, and calls to `fi`'s own HOF parameters; fails closed on external
@@ -3586,7 +3602,20 @@ let phgObsNodePure (o: int) (fi: int) (ast: AstSoA) (ex: int array) (sym: SymSto
                 let cal = ast.F1.[o].Idx
                 if cal >= 0 && cal < astCnt && ast.Kind.[cal] = NodeKind.Var then
                     let def = ast.Definition.[cal].Idx - 1
-                    def >= 0 && def < astCnt && ast.Kind.[def] = NodeKind.Param && ast.Owner.[def] = fi
+                    if def >= 0 && def < astCnt && ast.Kind.[def] = NodeKind.Param && ast.Owner.[def] = fi then true
+                    else
+                        let target = ast.Target.[o]
+                        let start = phgValueArgs ast o
+                        let count = ast.F3.[o].Idx
+                        let mutable ok = target >= 0 && target = phgReturnedClosure ast sym o astCnt fnCnt &&
+                                         start >= 0 && count >= 0 && count <= ex.Length - start
+                        let mutable i = 0
+                        while ok && i < count do
+                            decreases (count - i)
+                            let a = ex.[start + i]
+                            ok <- a >= 0 && a < astCnt && (ast.Ty.[a].Idx < int TypeRange.FnBase || ast.Ty.[a].Idx >= int TypeRange.TvarBase)
+                            i <- i + 1
+                        ok
                 else false
             | CallKind.User | CallKind.FnLambda ->
                 let callee = ast.Target.[o]
@@ -4863,6 +4892,17 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     if headsVmOk then
         let _ = clef_vm_release_i64 headsVm
         ()
+    site <- startAst
+    while site < astCnt do
+        decreases (astCnt - site)
+        if ast.Kind.[site] = NodeKind.Call && ast.F4.[site].Idx = int CallKind.FnIndirect && ast.Target.[site] < 0 then
+            let target = phgReturnedClosure ast sym site astCnt fnCnt
+            if target >= 0 then
+                let lam = sym.Core.Fn.DeclNode.[target]
+                ast.Target.[site] <- target
+                ast.NextCaller.[site] <- ast.FirstCaller.[lam]
+                ast.FirstCaller.[lam] <- site
+        site <- site + 1
     phgCloseObsPurity ast ex sym st
     phgSettlePurityRequests ast ex sym st
     phgCloseWrites effects writeWork

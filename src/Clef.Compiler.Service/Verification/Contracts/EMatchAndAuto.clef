@@ -1006,6 +1006,79 @@ let ccSummaryTruth (id: int) (ast: AstSoA) (env: FEnvStore) (meta: int array) : 
             int ProofOutcome.Refuted
         else int ProofOutcome.Unsettled
 
+/// Query the same difference edges and linear rows as an inline comparison.
+/// @spec-rule: rule.saturation.equivalence@0239, rule.premise.only-what-holds@0033
+let ccDistilledAtom (id: int) (ast: AstSoA) (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : int =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && meta.Length >= FMETA_LEN)
+    let tag = sdPart ast id 0
+    let mutable result = ccSummaryTruth id ast env meta
+    if tag = SD_VALUE then
+        let key = sdAtomKey ast id
+        let i = if key = 0 then -1 else feFind env meta key
+        if i >= 0 && feHasLo env.Var i <> 0 && feHasHi env.Var i <> 0 && env.Var.Lo.[i] = env.Var.Hi.[i] then
+            if env.Var.Lo.[i] = 1 then result <- int ProofOutcome.Proved
+            elif env.Var.Lo.[i] = 0 then result <- int ProofOutcome.Refuted
+    if result = int ProofOutcome.Unsettled && (tag = SD_LE || tag = SD_EQ || tag = SD_NE) && pkMagnitudeWithin (sdPart ast id 2) PK_SAFE_SUM then
+        let t = rel.Summaries
+        let count = sdLoadTerms t ast (sdPart ast id 3) 1 0
+        let c = sdPart ast id 2
+        if count = 2 && t.Coeff.[0] + t.Coeff.[1] = 0 && (t.Coeff.[0] = 1 || t.Coeff.[0] = -1) then
+            let left = if t.Coeff.[0] = 1 then t.Keys.[0] else t.Keys.[1]
+            let right = if t.Coeff.[0] = 1 then t.Keys.[1] else t.Keys.[0]
+            if tag = SD_NE then
+                if feHasNeq rel left right (-c) || feCheckRelLe rel meta left right (-c - 1) || feCheckRelLe rel meta right left (c - 1) then
+                    result <- int ProofOutcome.Proved
+            elif feCheckRelLe rel meta left right (-c) && (tag = SD_LE || feCheckRelLe rel meta right left c) then
+                result <- int ProofOutcome.Proved
+            elif tag = SD_LE && feCheckRelLe rel meta right left (c - 1) then result <- int ProofOutcome.Refuted
+        if result = int ProofOutcome.Unsettled && count > 0 && meta.[fmSlot FMetaSlot.LinCnt] > 0 then
+            let mutable i = 0
+            while i < count && pkMagnitudeWithin t.Coeff.[i] PK_SAFE_LIM do
+                decreases (count - i)
+                i <- i + 1
+            if i = count then
+                let op = if tag = SD_LE then int TokenKind.Le elif tag = SD_NE then int TokenKind.Neq else int TokenKind.Eq
+                let info = rel.AuditScratch.LinMeta4
+                info.[ltmSlot LinTermMetaSlot.Valid] <- 1
+                info.[ltmSlot LinTermMetaSlot.ConstTerm] <- c
+                info.[ltmSlot LinTermMetaSlot.TermCnt] <- count
+                result <- ccCheckLiaTermsProveOnly t.Keys t.Coeff info op env rel meta
+    result
+
+let ccDistilledGoal (id: int) (ast: AstSoA) (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : int =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && meta.Length >= FMETA_LEN)
+    let mutable term = id
+    let mutable invert = false
+    let mutable more = true
+    while more do
+        let tag = sdPart ast term 0
+        if tag = SD_NOT then
+            invert <- not invert
+            term <- sdPart ast term 2
+        elif tag = SD_IF then
+            let guard = ccDistilledAtom (sdPart ast term 1) ast env rel meta
+            if guard = int ProofOutcome.Proved then term <- sdPart ast term 2
+            elif guard = int ProofOutcome.Refuted then term <- sdPart ast term 3
+            else more <- false
+        else more <- false
+    let tag = sdPart ast term 0
+    let mutable result = int ProofOutcome.Unsettled
+    if tag = SD_AND || tag = SD_OR then
+        let decisive = if tag = SD_AND then int ProofOutcome.Refuted else int ProofOutcome.Proved
+        result <- if tag = SD_AND then int ProofOutcome.Proved else int ProofOutcome.Refuted
+        while term <> 0 && result <> decisive do
+            let item = sdPart ast term 2
+            let neg = sdPart ast item 0 = SD_NOT
+            let atom = if neg then sdPart ast item 2 else item
+            let value = ccDistilledAtom atom ast env rel meta
+            if value = int ProofOutcome.Unsettled then result <- value
+            elif (value = decisive) <> neg then result <- decisive
+            term <- sdPart ast term 3
+    else result <- ccDistilledAtom term ast env rel meta
+    if not invert || result = int ProofOutcome.Unsettled then result
+    elif result = int ProofOutcome.Proved then int ProofOutcome.Refuted
+    else int ProofOutcome.Proved
+
 /// Derive only the product inequalities licensed by the current factor
 /// bounds. The goal row itself is never installed as an assumption.
 /// @spec-rule: rule.arithmetic.integer-exact@0044, rule.premise.only-what-holds@0033
@@ -1064,6 +1137,34 @@ let ccPredFrame (node: int) (sp: int array) (sa: int array) (sc: int) (depth: in
     { Node = node; Params = sp; Args = sa; Count = sc; Depth = depth
       Step = CcPredStep.Enter; Prior = int ProofOutcome.Unsettled; Mark = -1; AstMark = -1 }
 
+/// A guarded equality may select a branch of an evaluated immutable
+/// binding. Its stored definition is invalidated by dependency writes.
+/// @spec-rule: rule.shortcut.or@0030, rule.read.evaluated-where-passed@0063
+let ccGuardedEquality (guard: int) (eq: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                      (sym: SymStore) (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : bool =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && meta.Length >= FMETA_LEN)
+    if eq < 0 || eq >= ast.Kind.Length || ast.Kind.[eq] <> NodeKind.Binop || ast.F1.[eq].Idx <> int TokenKind.Eq then false
+    else
+        let lhs = ast.F2.[eq].Idx
+        let rhs = ast.F3.[eq].Idx
+        let nt = if lhs >= 0 && lhs < ast.Kind.Length && ast.Kind.[lhs] = NodeKind.Var then ast.F1.[lhs].Idx else -1
+        let key = if nt >= 0 && nt < tok.Binder.Length then tok.Binder.[nt] else 0
+        let origin = if key > 0 && not (feIsMutHash env meta key) then feFindDef env meta key else -1
+        if origin < 0 || origin >= ast.Kind.Length || ast.Ty.[origin].Idx <> int PrimType.Int ||
+           (ast.Kind.[origin] <> NodeKind.If && ast.Kind.[origin] <> NodeKind.Call) then false
+        else
+            let choice = sdEvaluate origin src tok ast ex sym env rel meta false
+            if sdPart ast choice 0 <> SD_IF then false
+            else
+                let condition = sdPart ast choice 1
+                let premise = sdEvaluate guard src tok ast ex sym env rel meta true
+                let branch =
+                    if premise = condition then sdPart ast choice 3
+                    elif premise <> 0 && sdNegate rel.Summaries ast premise = condition then sdPart ast choice 2
+                    else 0
+                branch <> 0 && sdPart ast branch 0 = SD_VALUE &&
+                sdEvaluate rhs src tok ast ex sym env rel meta true = branch
+
 /// Boolean subgoals carry their own substitutions and saved branch state.
 /// @spec-rule: rule.not.value@0080, rule.shortcut.and@0030, rule.shortcut.or@0030, rule.comparison.integer-value@0044, rule.sqrt.partial@0083, rule.elementary.partial@0104
 /// @spec-rule: rule.index.required@0062
@@ -1098,8 +1199,14 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 res <- int ProofOutcome.Unsettled
                 let fi = if k = NodeKind.Call && ast.F4.[o].Idx = int CallKind.User then ast.F5.[o] else -1
                 let dn = if fi >= 0 && fi < _sFn.DeclNode.Length then _sFn.DeclNode.[fi] else -1
-                let named = dn >= 0 && dn < ast.Kind.Length &&
-                            (ast.Kind.[dn] = NodeKind.DeclRequire || ast.Kind.[dn] = NodeKind.DeclRequireLet || ast.Kind.[dn] = NodeKind.DeclProveLet)
+                let declaration = dn >= 0 && dn < ast.Kind.Length &&
+                                  (ast.Kind.[dn] = NodeKind.DeclRequire || ast.Kind.[dn] = NodeKind.DeclRequireLet || ast.Kind.[dn] = NodeKind.DeclProveLet)
+                let body = if dn >= 0 && not declaration then sdLookupSummary relEnv.Summaries ast fi dn else -1
+                let expand = body >= 0 && body < ast.Kind.Length && ast.Ty.[o].Idx = int PrimType.Bool &&
+                             (ast.Kind.[body] = NodeKind.If || phgIsShortcut ast body ||
+                              (ast.Kind.[body] = NodeKind.Binop && ast.Ty.[ast.F2.[body].Idx].Idx = int PrimType.Bool)) &&
+                             sdEvaluateSub subParamH subArgNode subCnt (-1) 0 false o src tok ast ex sym fEnv relEnv fMeta ast.Erased.[o] <> 0
+                let named = declaration || expand
                 let literalCmp = k = NodeKind.Binop && (op = int TokenKind.Eq || op = int TokenKind.Neq) &&
                                  lN >= 0 && rN >= 0 && lN < ast.Kind.Length && rN < ast.Kind.Length &&
                                  (ast.Kind.[lN] = NodeKind.Bool || ast.Kind.[rN] = NodeKind.Bool)
@@ -1108,8 +1215,16 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 let sub = if k = NodeKind.Var && subCnt > 0 then ccResolveSubVar o src tok ast subParamH subArgNode subCnt else -1
                 if ccConflictHolds fEnv relEnv fMeta src tok ast ex || ccHasOctagonNegCycleAudited relEnv fMeta sym st then
                     res <- int ProofOutcome.Proved
+                elif logical && op = int TokenKind.Or && subCnt = 0 && ast.Erased.[o] &&
+                     ccGuardedEquality lN rN src tok ast ex sym fEnv relEnv fMeta then res <- int ProofOutcome.Proved
                 elif not (named || logical || literalCmp || negate || k = NodeKind.If || k = NodeKind.Block || sub >= 0) then
                     res <- ccEvalPredLeaf nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+                    if res = int ProofOutcome.Unsettled && (k = NodeKind.Match ||
+                       (k = NodeKind.Binop && lN >= 0 && rN >= 0 && (ast.Kind.[lN] = NodeKind.Call || ast.Kind.[rN] = NodeKind.Call ||
+                        ast.Kind.[lN] = NodeKind.Index || ast.Kind.[rN] = NodeKind.Index)) ||
+                       (k = NodeKind.Call && (ast.F4.[o].Idx = int CallKind.FnLambda || ast.F4.[o].Idx = int CallKind.FnIndirect))) then
+                        let id = sdEvaluateSub subParamH subArgNode subCnt (-1) 0 false o src tok ast ex sym fEnv relEnv fMeta ast.Erased.[o]
+                        if id <> 0 then res <- ccDistilledGoal id ast fEnv relEnv fMeta
                 elif named then
                     let fo = fi
                     let pStart = _sFn.ParamStart.[fo]
@@ -1512,6 +1627,49 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                             pending.[top + 3] <- mid
                                             top <- top + 4
                         exRes
+                elif inN >= 0 && inN < ast.Kind.Length && ast.Kind.[inN] = NodeKind.Forall && ast.F3.[inN].Idx < 0 then
+                    // A collection witness must come from this live domain.
+                    // Indexed facts also require an independent length bound.
+                    // @spec-rule: rule.saturation.dependencies@0239, rule.index.required@0062
+                    let token = ast.F1.[inN].Idx
+                    let vh = if token >= 0 then pkTokenKey src tok token else 0
+                    let arr = ccKeyHash ast.F2.[inN].Idx src tok ast subParamH subArgNode subCnt 0
+                    let li = if arr <> 0 then feFind fEnv fMeta (pkProjection ast.Values arr ".Length") else -1
+                    let qCount = fMeta.[fmSlot FMetaSlot.QFactCnt]
+                    let count = fEnv.Raw.[feSlot FeRegion.IdxCnt]
+                    let limit = qCount + count
+                    let mutable i = 0
+                    let mutable result = int ProofOutcome.Unsettled
+                    while arr <> 0 && vh <> 0 && i < limit && result = int ProofOutcome.Unsettled do
+                        decreases (limit - i)
+                        let mutable elem = 0
+                        if i < qCount then
+                            let qo = i * QF_STRIDE
+                            if relEnv.QFact.[qo] <> 0 && relEnv.QFact.[qo + qfSlot QFactSlot.Kind] = int QFactKind.Member &&
+                               relEnv.QFact.[qo + qfSlot QFactSlot.ArrH] = arr then
+                                elem <- relEnv.QFact.[qo + qfSlot QFactSlot.VarH]
+                        else
+                            let j = i - qCount
+                            let idx = fEnv.Idx
+                            if idx.Active.[j] <> 0 && idx.ArrH.[j] = arr && idx.IdxKind.[j] = int IdxKeyKind.Const &&
+                               idx.IdxVal.[j] >= 0 && li >= 0 && feHasLo fv li <> 0 && idx.IdxVal.[j] < fv.Lo.[li] then
+                                elem <- idx.ElemKeyH.[j]
+                        let wi = if elem <> 0 then feFind fEnv fMeta elem else -1
+                        if wi >= 0 && elem <> vh then
+                            let hasLo = feHasLo fv wi <> 0
+                            let hasHi = feHasHi fv wi <> 0
+                            let lo = fv.Lo.[wi]
+                            let hi = fv.Hi.[wi]
+                            let mark = ccPoolPush ccPool fEnv relEnv fMeta
+                            if mark >= 0 then
+                                feDropVar fEnv relEnv fMeta vh
+                                if hasLo then feAddLo fEnv fMeta vh lo
+                                if hasHi then feAddHi fEnv fMeta vh hi
+                                let ev = ccEvalPredCore ast.F4.[inN].Idx src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                                ccPoolPop ccPool mark fEnv relEnv fMeta
+                                if ev = int ProofOutcome.Refuted then result <- int ProofOutcome.Proved
+                        i <- i + 1
+                    result
                 else (int ProofOutcome.Unsettled)
             else (int ProofOutcome.Unsettled)
         | NodeKind.Call ->
@@ -1605,10 +1763,10 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                     outU <- finalEv
                                     astSetWorkAstCnt ast st savedWorkAst
                                     astSetWorkExCnt ast st savedWorkEx
-                        if outU = int ProofOutcome.Unsettled && subCnt = 0 then
-                            let value = sdEvaluate o src tok ast ex sym fEnv relEnv fMeta false
+                        if outU = int ProofOutcome.Unsettled then
+                            let value = sdEvaluateSub subParamH subArgNode subCnt (-1) 0 false o src tok ast ex sym fEnv relEnv fMeta ast.Erased.[o]
                             if value <> 0 && relEnv.Summaries.Safety = SdSafety.Safe then
-                                outU <- ccSummaryTruth value ast fEnv fMeta
+                                outU <- ccDistilledGoal value ast fEnv relEnv fMeta
                     outU
             elif ast.F4.[o].Idx = int CallKind.FnLambda && ast.Ty.[o].Idx = int PrimType.Bool then
                 let fi = ast.F5.[o]
@@ -3137,6 +3295,40 @@ and ccTryProveBoolImp (hypN: int) (hypTruth: bool) (goalN: int) (wantTrue: bool)
                 let goalDepth = depth
                 let ev = ccEvalPredCore goalN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt goalDepth
                 ok <- if wantTrue then ev = int ProofOutcome.Proved else ev = int ProofOutcome.Refuted
+            // A live negative conjunction excludes the path where its guard
+            // holds and the quantified premise proves its right operand.
+            // Remove the clause while testing that path to avoid self-support.
+            // @spec-rule: rule.while.premise-after@0041, rule.shortcut.and@0030, rule.ensure.obligation@0038
+            if not ok && hypTruth && hypN >= 0 && hypN < ast.Kind.Length && ast.Kind.[hypN] = NodeKind.Forall &&
+               fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 && fEnv.Raw.[feSlot FeRegion.OrCnt] > 0 then
+                let count = fEnv.Raw.[feSlot FeRegion.OrCnt]
+                let mark = ccPoolPush ccPool fEnv relEnv fMeta
+                if mark >= 0 then
+                    let mutable i = count
+                    while i > 0 && i <= fEnv.Or.Length && count <= feTblCap fEnv.OrTbl && not ok do
+                        decreases i
+                        i <- i - 1
+                        let clause = fEnv.Or.[i]
+                        if clause >= 0 && clause < ast.Kind.Length && ast.Kind.[clause] = NodeKind.Binop &&
+                           ast.F1.[clause].Idx = int TokenKind.And && not (phgMayWrite ast clause) then
+                            let guard = ast.F2.[clause].Idx
+                            let body = ast.F3.[clause].Idx
+                            if guard >= 0 && guard < ast.Kind.Length && body >= 0 && body < ast.Kind.Length &&
+                               ccRuntimeActualSafe guard src tok ast ex sym fEnv relEnv fMeta then
+                                feRemoveClause fEnv i (count - 1)
+                                ccAssumePredRuntime guard true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                                let mutable excluded = false
+                                if ccRuntimeActualSafe body src tok ast ex sym fEnv relEnv fMeta then
+                                    ccMaterializeQFactsForExpr body src tok ast ex sym st fEnv relEnv fMeta
+                                    excluded <- ccEvalPredCore body src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 depth = int ProofOutcome.Proved
+                                ccPoolRestore ccPool mark fEnv relEnv fMeta
+                                if excluded then
+                                    feRemoveClause fEnv i (count - 1)
+                                    ccAssumePredRuntime guard false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+                                    let ev = ccEvalPredCore goalN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+                                    ok <- if wantTrue then ev = int ProofOutcome.Proved else ev = int ProofOutcome.Refuted
+                                    ccPoolRestore ccPool mark fEnv relEnv fMeta
+                    ccPoolPop ccPool mark fEnv relEnv fMeta
             ccPoolPop ccPool spI fEnv relEnv fMeta
             ok
 
@@ -4394,7 +4586,7 @@ let ccVerifyCover (ledger: LiveCertLedger) (hdr: int array) (ast: AstSoA) (ex: i
          not (liveCertEnsureBuf ledger 1 3 (2 + 2 * count) 0) then false
     else
         liveCertResetLast ledger
-        if role = COVER_FORALL then certSetSyntax ledger.Buf ast ex
+        if role = COVER_FORALL || role = COVER_LENGTHS then certSetSyntax ledger.Buf ast ex
         let tag = certCoverTag role
         let goal = certComputeGoalHash tag row site kind (if tag = CGOAL_CONTRACT then n + 1 else 0)
         let rev = hdr.[phgHdrSlot PhgHdrSlot.RevId]

@@ -5168,11 +5168,51 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
 
 /// User calls require evidence for the body as well as the evaluated operands.
 /// @spec-rule: rule.require.obligation@0038, rule.arithmetic.integer-exact@0044, rule.division.required@0044, rule.shift.required@0050
+let ccQuantifiedValueSafe (nid: int) (ast: AstSoA) (ex: int array) (tok: TokenSoA)
+                          (sym: SymStore) (table: SdFnSummaryTable) : bool =
+    if nid < 0 || nid >= ast.Kind.Length || ast.Kind.[nid] <> NodeKind.Call || ast.Ty.[nid].Idx <> int PrimType.Bool then false
+    else
+        let op = ast.F4.[nid].Idx
+        let fi = ast.F5.[nid]
+        let builtin = op = int CallKind.ArrExists || op = int CallKind.ListExists
+        let dn = if op = int CallKind.User && fi >= 0 && fi < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[fi] else -1
+        let body = if dn >= 0 then sdLookupSummary table ast fi dn else -1
+        let start = phgValueArgs ast nid
+        let count = ast.F3.[nid].Idx
+        // A core intrinsic executes outside the ordinary declaration walk.
+        // This establishes call arithmetic safety only. The caller still
+        // has to derive its result from the instantiated contract.
+        let intrinsic = body >= 0 && hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.CoreIntrinsic &&
+                        isObservationallyPureFn fi sym && count = 2 && start >= 0 && start <= ex.Length - 2 &&
+                        ex.[start] >= 0 && ex.[start] < ast.Kind.Length &&
+                        ast.Ty.[ex.[start]].Idx >= int TypeRange.FnBase && ast.Ty.[ex.[start]].Idx < int TypeRange.TvarBase
+        let post = if body >= 0 then sdFindDefinition intrinsic ast ex tok dn body nid else -1
+        let mutable safe = (builtin || (post >= 0 && post < ast.Kind.Length && ast.Kind.[post] = NodeKind.Forall)) &&
+                           start >= 0 && count >= 0 && count <= ex.Length - start &&
+                           ccCallHofArgsObsPureSym nid ast ex sym && not (phgForwardsCallback ast ex nid)
+        let mutable i = 0
+        while safe && i < count do
+            decreases (count - i)
+            let arg = ex.[start + i]
+            if arg < 0 || arg >= ast.Kind.Length || phgMayWrite ast arg then safe <- false
+            elif ast.Ty.[arg].Idx >= int TypeRange.FnBase && ast.Ty.[arg].Idx < int TypeRange.TvarBase then
+                let callback = ast.F5.[arg]
+                let decl = if callback >= 0 && callback < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[callback] else -1
+                let predicate =
+                    if ast.Kind.[arg] = NodeKind.Lambda && sdTerminationCurrent ast arg then ast.F3.[arg].Idx
+                    elif (ast.Kind.[arg] = NodeKind.Var && ast.F4.[arg].Idx = int VarKind.FnRef) ||
+                         (ast.Kind.[arg] = NodeKind.Field && ast.F4.[arg].Idx = int FieldKind.ModFnRef) then sdLookupSummary table ast callback decl
+                    else -1
+                safe <- predicate >= 0 && predicate < ast.Kind.Length && sdArithmeticRisk predicate ast ex table = 0
+            else safe <- sdArithmeticRisk arg ast ex table = 0
+            i <- i + 1
+        safe
+
 let ccRuntimeActualSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
                         (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let risk = sdArithmeticRisk nid ast ex relEnv.Summaries
-    if risk = 0 then true
+    if risk = 0 || (risk = 2 && ccQuantifiedValueSafe nid ast ex tok sym relEnv.Summaries) then true
     elif risk = 1 then
         let bounds = relEnv.AuditScratch.Vars8
         bounds.Length >= 8 && ccEvalArithSafePure nid src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 bounds
@@ -7915,8 +7955,8 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
     if plain && truth && not erased && subCnt = 0 && ast.Kind.[nid] = NodeKind.Binop then
         ccObserveSumGuard nid src tok ast fEnv relEnv fMeta
     let distilled =
-        if plain && not inherited && subCnt = 0 && ast.Ty.[nid].Idx = int PrimType.Bool then
-            sdDistillPred nid truth erased src tok ast ex sym fEnv relEnv fMeta
+        if plain && not inherited && ast.Ty.[nid].Idx = int PrimType.Bool then
+            sdDistillPred subParamH subArgNode subCnt nid truth erased src tok ast ex sym fEnv relEnv fMeta
         else 0
     let covered = inherited || (distilled <> 0 && relEnv.Summaries.Safety = SdSafety.Safe)
     let mutable safe = true
@@ -7932,10 +7972,13 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
             else -1
         let proofCall = decl >= 0 && decl < ast.Kind.Length &&
                         (ast.Kind.[decl] = NodeKind.DeclRequire || ast.Kind.[decl] = NodeKind.DeclRequireLet || ast.Kind.[decl] = NodeKind.DeclProveLet)
-        let quantifier = ast.Kind.[nid] = NodeKind.Forall
+        let quantifier = ast.Kind.[nid] = NodeKind.Forall ||
+                         (ast.Kind.[nid] = NodeKind.Unary && ast.F1.[nid].Idx = int TokenKind.Not &&
+                          ast.F2.[nid].Idx >= 0 && ast.F2.[nid].Idx < ast.Kind.Length && ast.Kind.[ast.F2.[nid].Idx] = NodeKind.Forall)
         let connective = ast.Kind.[nid] = NodeKind.Binop &&
                          ((truth && ast.F1.[nid].Idx = int TokenKind.And) || (not truth && ast.F1.[nid].Idx = int TokenKind.Or))
         safe <- connective || quantifier || proofCall || risk = 0 ||
+                (risk = 2 && ccQuantifiedValueSafe nid ast ex tok sym relEnv.Summaries) ||
                 (risk = 1 && ccRuntimeActualSafe nid src tok ast ex sym fEnv relEnv fMeta)
         if not safe && subCnt = 0 && ast.Kind.[nid] = NodeKind.Binop then
             let raw = ast.F1.[nid].Idx
@@ -8267,6 +8310,8 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
                         if arrH <> 0 then
                             let lenH = pkProjection ast.Values arrH ".Length"
                             feAddLo fEnv fMeta lenH 1
+                            if subCnt = 0 && nid < st.[stSlotIdx StateSlot.AstCnt] then
+                                feAddQFact fEnv relEnv fMeta QFactKind.Member skH arrH domN (-1) predN subParamH subArgNode 0
                             let _ = ccRecordDomainConflict fEnv relEnv fMeta nid
                         ccAssumePush work CC_AS_DOMAIN false false nid false fMeta fMeta 0 depth
                         ccAssumePush work CC_AS_PRED erased covered predN false nSubP nSubA nSc (depth + 1)
@@ -8379,6 +8424,22 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
                     // `require (Array.forall ...)`, `require (List.forall ...)`, `require (Seq.forall ...)`):
                     // ZERO hardcoded function names!
                     let mutable instantiatedEns = false
+                    // Existential introduction provides non-emptiness of the
+                    // exact collection supplied to the predicate.
+                    let body = if truth && dn >= 0 then sdLookupSummary relEnv.Summaries ast fi dn else -1
+                    if body >= 0 && body < ast.Kind.Length && ast.Kind.[body] = NodeKind.Call &&
+                       ast.F4.[body].Idx = int CallKind.ArrExists && ast.F3.[body].Idx = 2 &&
+                       ccQuantifiedValueSafe body ast ex tok sym relEnv.Summaries &&
+                       ast.F3.[o].Idx = 1 && _sFn.ParamCnt.[fo] = 1 && ccCallHofArgsObsPureSym o ast ex sym then
+                        let collection = ex.[phgValueArgs ast body + 1]
+                        let def = if collection >= 0 && collection < ast.Kind.Length && ast.Kind.[collection] = NodeKind.Var then ast.Definition.[collection].Idx - 1 else -1
+                        let start = phgValueArgs ast o
+                        let param = _sFn.ParamStart.[fo]
+                        if def >= 0 && param >= 0 && param < ex.Length && ex.[param] = def && start >= 0 && start < ex.Length then
+                            let actual = ex.[start]
+                            let key = ccKeyHash actual src tok ast subParamH subArgNode subCnt 0
+                            if key <> 0 && actual >= 0 && actual < ast.Kind.Length && ast.Kind.[actual] = NodeKind.Var then
+                                feAddLo fEnv fMeta (pkProjection ast.Values key ".Length") 1
                     if fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] && ccFnHasEnsureSummary fi sym && isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st then
                         let ensQ : int array = Array.create 1 (-1)
                         let ensNeg : int array = Array.zeroCreate 1

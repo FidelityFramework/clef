@@ -674,7 +674,11 @@ type SdSafety =
     | Unsafe = 2
 
 type SdFnSummaryTable =
-    { mutable Decl: int array
+    { mutable Measure: int array
+      mutable Loops: int array
+      mutable Risk: int array
+      mutable Pattern: int array
+      mutable Decl: int array
       mutable Body: int array
       mutable Work: int array
       mutable Args: int array
@@ -876,7 +880,7 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       WakingClauses = false
       Unfolding = pkNewVisits ()
       Assuming = pkNewVisits ()
-      Summaries = { Decl = Array.zeroCreate 0; Body = Array.zeroCreate 0
+      Summaries = { Measure = Array.zeroCreate 0; Loops = Array.zeroCreate 0; Risk = Array.zeroCreate 0; Pattern = Array.zeroCreate 0; Decl = Array.zeroCreate 0; Body = Array.zeroCreate 0
                     Work = Array.zeroCreate 0; Args = Array.zeroCreate 0; Bind = Array.zeroCreate 0
                     Keys = Array.zeroCreate 0; Coeff = Array.zeroCreate 0; Safety = SdSafety.Unsupported
                     DefinednessWork = Array.zeroCreate 0; AssumptionWork = Array.zeroCreate 0
