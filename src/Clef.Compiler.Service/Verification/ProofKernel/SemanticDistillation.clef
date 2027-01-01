@@ -630,6 +630,9 @@ let sdDistillFnSummaries (t: SdFnSummaryTable) (ast: AstSoA) (sym: SymStore) (mi
 
 let sdInitTable (t: SdFnSummaryTable) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let count = st.[stSlotIdx StateSlot.FnCnt]
+    pkClearVisits t.Dependencies
+    t.DependencyTop <- 0
+    t.DependencyRevision <- ast.Checks.[0].Contracts.Revision
     t.Risk <- Array.zeroCreate (max 0 (min ast.Kind.Length st.[stSlotIdx StateSlot.AstCnt]))
     sdDistillFnSummaries t ast sym (phgContractRecursion ast ex sym count)
     let limit = t.Risk.Length
@@ -708,10 +711,10 @@ let sdProvedExit (ast: AstSoA) (dn: int) (en: int) (call: int) : bool =
         edge <- cts.Support.[edge - 1]
     found && phgReturnUnrefuted ast checkView.Header cts (dn + 1) en call
 
-let literal SD_FORALL = -201
-let literal SD_EXISTS = -202
-let literal SD_RANGE = -203
-let literal SD_COLLECTION = -204
+
+
+
+
 let literal SD_BOUND_VAR = -205
 let literal SD_APPLICATION = -206
 let literal SD_TRIGGER = -207
@@ -771,7 +774,24 @@ let sdDeferClause (ast: AstSoA) (env: FEnvStore) (site: int) (params: int array)
             let handle = 0 - id
             if handle >= 0 && handle >= ast.Kind.Length then feAddClause env handle 0
 
-let sdOpenClause (ast: AstSoA) (handle: int) (empty: int array) : SdClause =
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.unbounded@0239
+let sdBorrow (pool: SdQueryPool) (size: int) : int array =
+    ensure fun a -> a.Length >= size
+    let depth = pool.Depth
+    if depth >= pool.Slots.Length then
+        let slots = Array.create (max (depth + 1) (pool.Slots.Length * 2)) { QueryBuffer = egEmptyColumn }
+        Array.blit pool.Slots 0 slots 0 pool.Slots.Length
+        pool.Slots <- slots
+    let old = pool.Slots.[depth].QueryBuffer
+    let buffer = sdGrow old size
+    pool.Slots.[depth] <- { QueryBuffer = buffer }
+    pool.Depth <- depth + 1
+    buffer
+
+let sdCloseClause (t: SdFnSummaryTable) (cl: SdClause) : unit =
+    if cl.Count > 0 then t.Clauses.Depth <- t.Clauses.Depth - 2
+
+let sdOpenClause (ast: AstSoA) (handle: int) (empty: int array) (t: SdFnSummaryTable) : SdClause =
     ensure fun d -> d.Count >= 0
     if handle >= 0 && handle < ast.Kind.Length then
         { Result = -1; Site = handle; Params = empty; Args = empty; Count = 0 }
@@ -784,8 +804,8 @@ let sdOpenClause (ast: AstSoA) (handle: int) (empty: int array) : SdClause =
         let site = sdPart ast (-handle) 2
         let mutable link = sdPart ast (-handle) 3
         let size = max 0 count
-        let params : int array = Array.zeroCreate size
-        let args : int array = Array.zeroCreate size
+        let params = if size > 0 then sdBorrow t.Clauses size else empty
+        let args = if size > 0 then sdBorrow t.Clauses size else empty
         let mutable i = 0
         while i < size && sdPart ast link 0 = SD_ARGUMENT do
             decreases (size - i)
@@ -796,28 +816,28 @@ let sdOpenClause (ast: AstSoA) (handle: int) (empty: int array) : SdClause =
         { Result = -1; Site = if count > 0 && i = count && link = 0 then site else -1
           Params = params; Args = args; Count = size }
 
-type SdQuantifier : struct =
-    { Tag: int; Domain: int; Binder: int; First: int; Last: int; Step: int; Body: int; Source: int }
 
-/// Retain the signed progression and source binder. The two endpoints are
-/// never exchanged in the identity, even when the interval is descending.
-/// @spec-rule: rule.range.step-required@0183, rule.saturation.identity@0239
-let sdQuantifier (ast: AstSoA) (n: int) : SdQuantifier =
-    let count = ast.Kind.Length
-    let neg = n >= 0 && n < count && ast.Kind.[n] = NodeKind.Unary && ast.F1.[n].Idx = int TokenKind.Not
-    let q = if neg then ast.F2.[n].Idx else n
-    if q < 0 || q >= count || ast.Kind.[q] <> NodeKind.Forall then
-        { Tag = 0; Domain = 0; Binder = -1; First = -1; Last = -1; Step = -1; Body = -1; Source = n }
-    else
-        let first = ast.F2.[q].Idx
-        let last = ast.F3.[q].Idx
-        let body = ast.F4.[q].Idx
-        let stride = ast.F5.[q]
-        let valid = first >= 0 && first < count && last >= -1 && last < count && body >= 0 && body < count &&
-                    stride >= 0 && stride <= count && (last >= 0 || stride = 0) && ast.F1.[q].Idx >= 0
-        { Tag = if not valid then 0 elif neg then SD_EXISTS else SD_FORALL
-          Domain = if last < 0 then SD_COLLECTION else SD_RANGE
-          Binder = ast.F1.[q].Idx; First = first; Last = last; Step = stride - 1; Body = body; Source = n }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 /// Quantified ranges evaluate the signed step before the endpoint. The
 /// binder belongs only to the body, never to a domain operand.
@@ -837,57 +857,113 @@ let sdOrderedChild (ast: AstSoA) (ex: int array) (n: int) (i: int) : int =
         elif q.Last >= 0 && i = (if q.Step < 0 then 1 else 2) then q.Last
         else q.Body
 
-/// The same binding walk answers substitution, template and wake-up
-/// queries. Unsupported scalar dependencies conservatively wake the clause.
-/// @spec-rule: rule.saturation.delta@0239, rule.saturation.dependencies@0239
+type SdDomainDemand : struct =
+    { Dependencies: int; Offset: int; Divisor: int; Division: int }
+
+/// A callee is a declaration dependency. Only the evaluated arguments
+/// participate in this call's divisor check. Reject invalid operand spans.
+/// @spec-rule: rule.division.required@0044, rule.partial.obligation@0032
+let sdDomainDemand (ast: AstSoA) (ex: int array) (n: int) : SdDomainDemand =
+    let args = sdOperands ast n
+    let call = args.Kind = NodeKind.Call
+    let block = args.Kind = NodeKind.Block
+    let start = if call then args.First else args.Operation
+    let size = if call then args.Second else args.First
+    let guarded = args.Kind = NodeKind.Binop && (args.Operation = int TokenKind.Slash || args.Operation = int TokenKind.Mod)
+    let count =
+        if (call || block) && (size < 0 || (size > 0 && (start < 0 || start > ex.Length - size))) then -1
+        elif guarded && (not args.Ordered || args.Second < 0 || args.Second >= ast.Kind.Length) then -1
+        elif call || block then size
+        elif args.Kind = NodeKind.If || args.Kind = NodeKind.Binop || args.Kind = NodeKind.Index ||
+             args.Kind = NodeKind.Unary || args.Kind = NodeKind.Field then sdOrderedChildren ast n
+        else 0
+    { Dependencies = count; Offset = (if call then 1 else 0)
+      Divisor = if guarded then args.Second else -1
+      Division = if guarded then args.Operation else -1 }
+
+/// Cache only lexical dependencies of immutable source trees. A transient
+/// proof row may be recycled after a frame restore. The current equality
+/// basis and version of each scalar are always read in the caller's frame.
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.dependencies@0239, rule.saturation.revision@0239
 let sdFreeBindings (root: int) (key: int) (seen: int) (templates: bool) (scalar: bool)
                    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
                    (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : bool =
     require (env.Raw.Length >= CC_POOL_FENV_LEN && meta.Length >= FMETA_LEN)
     let t = rel.Summaries
-    pkClearVisits t.Visits
-    t.Work <- sdGrow t.Work 1
-    t.Work.[0] <- root
-    let mutable top = 1
-    let mutable found = false
-    while top > 0 && not found do
-        top <- top - 1
-        let n = t.Work.[top]
-        if n < 0 || n >= ast.Kind.Length then found <- true
-        else
-            let row = pkVisit t.Visits n
-            if row < 0 then found <- true
-            elif t.Visits.Values.[row] = 0 then
-                t.Visits.Values.[row] <- 1
-                let k = ast.Kind.[n]
-                if templates && (k = NodeKind.Forall || (k = NodeKind.Call && ast.F4.[n].Idx = int CallKind.FnIndirect)) then
-                    found <- true
-                elif scalar && (k = NodeKind.Var || k = NodeKind.ArrLength) then
-                    let h = pkKeyHash n src tok ast meta meta 0 0
-                    let slot = feFind env meta h
-                    let basis = if slot >= 0 then env.Var.EqBase.[slot] else 0
-                    let baseSlot = if basis <> 0 then feFind env meta basis else -1
-                    found <- h = 0 || (if key <> 0 then h = key || basis = key
-                                       else (slot >= 0 && env.Var.Version.[slot] > seen) ||
-                                            (baseSlot >= 0 && env.Var.Version.[baseSlot] > seen))
-                elif scalar && k <> NodeKind.Int && k <> NodeKind.Bool && k <> NodeKind.Unary &&
-                     k <> NodeKind.Binop && k <> NodeKind.If then found <- true
-                elif k = NodeKind.Var then
-                    found <- not templates && ccHashTokSynth src tok ast.F1.[n].Idx = key
-                else
-                    let count = sdOrderedChildren ast n
-                    if count < 0 then found <- true
+    let mode = (if templates then 1 else 0) + (if scalar then 2 else 0)
+    let stable = root >= 0 && root < t.Risk.Length && t.DependencyRevision = ast.Checks.[0].Contracts.Revision
+    let index = if stable then pkVisit t.Dependencies (4 * root + mode) else -1
+    let entry = if index >= 0 && index < t.Dependencies.Values.Length then t.Dependencies.Values.[index] else 0
+    let start = if entry > 0 then entry - 1 else t.DependencyTop
+    let mutable found = entry < 0
+    let mutable stop = if entry > 0 then t.DependencyKeys.[start] else start + 1
+    if entry = 0 then
+        let mutable reusable = stable && index >= 0
+        pkClearVisits t.Visits
+        t.Work <- sdGrow t.Work 1
+        t.Work.[0] <- root
+        let mutable top = 1
+        while top > 0 && not found do
+            top <- top - 1
+            let n = t.Work.[top]
+            if n < 0 || n >= ast.Kind.Length then found <- true
+            else
+                if n >= t.Risk.Length then reusable <- false
+                let row = pkVisit t.Visits n
+                if row < 0 then found <- true
+                elif t.Visits.Values.[row] = 0 then
+                    t.Visits.Values.[row] <- 1
+                    let k = ast.Kind.[n]
+                    if templates && (k = NodeKind.Forall || (k = NodeKind.Call && ast.F4.[n].Idx = int CallKind.FnIndirect)) then
+                        found <- true
+                    elif k = NodeKind.Var || (scalar && k = NodeKind.ArrLength) then
+                        if scalar || not templates then
+                            let h = if scalar then pkKeyHash n src tok ast meta meta 0 0 else ccHashTokSynth src tok ast.F1.[n].Idx
+                            if scalar && h = 0 then found <- true
+                            else
+                                t.DependencyKeys <- sdGrow t.DependencyKeys (stop + 1)
+                                t.DependencyKeys.[stop] <- h
+                                stop <- stop + 1
+                    elif scalar && k <> NodeKind.Int && k <> NodeKind.Bool && k <> NodeKind.Unary &&
+                         k <> NodeKind.Binop && k <> NodeKind.If then found <- true
                     else
-                        t.Work <- sdGrow t.Work (top + count)
-                        let mutable i = 0
-                        while i < count do
-                            decreases (count - i)
-                            let child = sdOrderedChild ast ex n i
-                            if child >= 0 then
-                                t.Work.[top] <- child
-                                top <- top + 1
-                            i <- i + 1
-    found
+                        let count = sdOrderedChildren ast n
+                        if count < 0 then found <- true
+                        else
+                            t.Work <- sdGrow t.Work (top + count)
+                            let mutable i = 0
+                            while i < count do
+                                decreases (count - i)
+                                let child = sdOrderedChild ast ex n i
+                                if child >= 0 then
+                                    t.Work.[top] <- child
+                                    top <- top + 1
+                                i <- i + 1
+        if reusable && index >= 0 && index < t.Dependencies.Values.Length then
+            if found then t.Dependencies.Values.[index] <- -1
+            else
+                t.DependencyKeys <- sdGrow t.DependencyKeys stop
+                t.DependencyKeys.[start] <- stop
+                t.DependencyTop <- stop
+                t.Dependencies.Values.[index] <- start + 1
+    if found then true
+    elif stop <= start + 1 then false
+    elif start < 0 || stop > t.DependencyKeys.Length then true
+    elif not scalar then Simd.findEq4 t.DependencyKeys (start + 1) (stop - start - 1) key >= 0
+    else
+        let mutable pos = start + 1
+        while pos < stop && not found do
+            decreases (stop - pos)
+            let h = t.DependencyKeys.[pos]
+            let slot = feFind env meta h
+            let basis = if slot >= 0 then env.Var.EqBase.[slot] else 0
+            if key <> 0 then found <- h = key || basis = key
+            else
+                let baseSlot = if basis <> 0 then feFind env meta basis else -1
+                found <- (slot >= 0 && env.Var.Version.[slot] > seen) ||
+                         (baseSlot >= 0 && env.Var.Version.[baseSlot] > seen)
+            pos <- pos + 1
+        found
 
 let sdFloatEndpoint (ast: AstSoA) (n: int) : bool =
     if n < 0 || n >= ast.Kind.Length then false

@@ -16,6 +16,8 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
@@ -43,20 +45,6 @@ prove cc_quad_coeff_envelope (a: int) (b: int) (c: int) =
 prove cc_quad_skolem_nonempty_bounds (lo: int) (hi: int) (sk: int) =
     require (lo <= sk && sk <= hi)
     ensure (lo <= hi)
-
-let rec ccExprHasMul (nid: int) (ast: AstSoA) (depth: int) : bool =
-    require (0 <= depth && depth <= ast.Kind.Length)
-    decreases (ast.Kind.Length - depth)
-    if nid < 0 || depth >= ast.Kind.Length then false
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Binop) then
-            if ast.F1.[o].Idx = (int TokenKind.Star) then true
-            else ccExprHasMul ast.F2.[o].Idx ast (depth + 1) || ccExprHasMul ast.F3.[o].Idx ast (depth + 1)
-        elif k = (int NodeKind.Unary) then
-            ccExprHasMul ast.F2.[o].Idx ast (depth + 1)
-        else false
 
 /// Check the exact polynomial variable in the active fact snapshot.
 let ccPolyVarIsNeq0 (polyH: int) (fEnv: FEnvStore) (fMeta: int array) : bool =
@@ -111,12 +99,12 @@ let ccFillSosCertOut (sosOut: int array) (a: int) (b: int) (c0: int) : unit =
 /// Closed-form quadratic & sum-of-squares NIA checker for `lN <op> rN` (`>=`, `>`, `<=`, `<`),
 /// outputting the exact verified SOS witness coefficients into `sosOut.[0..9]`.
 /// Handles all 4 comparison orientations identically (Cardinal Sin #9) and fails closed on degree >= 3 or coeff overflow.
-let ccCheckQuadSosWithCert (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (sosOut: int array) : int =
+let ccCheckQuadSosWithCert (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (relEnv: RelEnvStore) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (sosOut: int array) : int =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN && sosOut.Length >= 10)
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved)
     sosOut.[9] <- 0
     if (op <> (int TokenKind.Ge) && op <> (int TokenKind.Gt) && op <> (int TokenKind.Le) && op <> (int TokenKind.Lt)) ||
-       (not (ccExprHasMul lN ast 0) && not (ccExprHasMul rN ast 0)) then
+       (not (sdContainsProduct lN ast 0) && not (sdContainsProduct rN ast 0)) then
         (int ProofOutcome.Unsettled)
     else
         let isStrict = op = (int TokenKind.Gt) || op = (int TokenKind.Lt)
@@ -126,8 +114,8 @@ let ccCheckQuadSosWithCert (lN: int) (rN: int) (op: int) (src: int array) (tok: 
         let pC : int array = Array.zeroCreate 1
         let nT = ccPolyCreate ()
         let nC : int array = Array.zeroCreate 1
-        if not (ccPolyBuild posN src tok ast ex fEnv fMeta subParamH subArgNode subCnt pT pC 0) then (int ProofOutcome.Unsettled)
-        elif not (ccPolyBuild negN src tok ast ex fEnv fMeta subParamH subArgNode subCnt nT nC 0) then (int ProofOutcome.Unsettled)
+        if not (sdPolynomial posN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt pT pC) then (int ProofOutcome.Unsettled)
+        elif not (sdPolynomial negN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt nT nC) then (int ProofOutcome.Unsettled)
         else
             let mutable ok = true
             let mutable j = 0
@@ -272,11 +260,11 @@ let ccCheckQuadSosWithCert (lN: int) (rN: int) (op: int) (src: int array) (tok: 
                     else (int ProofOutcome.Unsettled)
                 else (int ProofOutcome.Unsettled)
 
-let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (relEnv: RelEnvStore) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved)
     let sosOut : int array = Array.zeroCreate 10
-    ccCheckQuadSosWithCert lN rN op src tok ast ex fEnv fMeta subParamH subArgNode subCnt sosOut
+    ccCheckQuadSosWithCert lN rN op src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt sosOut
 
 // =========================================================================
 // Wave 2 (T1-B): Pure Functional Extensionality (`funext`)
@@ -292,44 +280,18 @@ let ccIsFnTy (t: int) : bool =
 /// Fails closed (returns `false`) for externs, impure bodies, or closures capturing active mutable locals.
 let ccResolvePureCallable (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (fMeta: int array) (outInfo: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN && outInfo.Length >= 4)
-    let _sFn = sym.Core.Fn
     outInfo.[0] <- -1
     outInfo.[1] <- 0
     outInfo.[2] <- 0
     outInfo.[3] <- -1
     if nid < 0 then false
     else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        let mutable bodyN = -1
-        let mutable pStart = 0
-        let mutable pCnt = 0
-        let mutable fnIdx = -1
-        let mutable checkMutCapture = false
-        if k = (int NodeKind.Lambda) then
-            pStart <- ast.F1.[o].Idx
-            pCnt <- ast.F2.[o].Idx
-            bodyN <- pkBodyExprNode ast.F3.[o].Idx ast ex
-            checkMutCapture <- true
-        elif k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.FnRef then
-            let fi = ast.F5.[o]
-            let fo = fi
-            if not (hasFnFlag _sFn.Flags.[fo] FnFlag.Extern) then
-                let dn = _sFn.DeclNode.[fo]
-                if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
-                    pStart <- _sFn.ParamStart.[fo]
-                    pCnt <- _sFn.ParamCnt.[fo]
-                    bodyN <- pkBodyExprNode ast.F5.[dn] ast ex
-                    fnIdx <- fi
-        elif k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.Local && ast.Aux.[o] > 0 then
-            let lfi = ast.Aux.[o] - 1
-            let fo = lfi
-            if not (hasFnFlag _sFn.Flags.[fo] FnFlag.Extern) then
-                pStart <- _sFn.ParamStart.[fo]
-                pCnt <- _sFn.ParamCnt.[fo]
-                bodyN <- pkBodyExprNode (ccFnBodyNode lfi ast sym) ast ex
-                fnIdx <- lfi
-                checkMutCapture <- true
+        let fn = sdPureCallable ast ex sym nid
+        let bodyN = fn.Expression
+        let pStart = fn.FormalStart
+        let pCnt = fn.FormalCount
+        let fnIdx = fn.FunctionId
+        let checkMutCapture = fn.Captures
         if bodyN < 0 || pCnt < 1 || pStart < 0 || pCnt > ex.Length - pStart || not (pkIsPureExpr bodyN ast) then
             false
         else
@@ -372,15 +334,15 @@ let ccResolvePureCallable (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 true
 
 /// Degree-<=3 polynomial equality between `lN` (under `lSubP`/`lSubA`) and `rN` (under `rSubP`/`rSubA`).
-let ccPolyEqualSubst2 (lN: int) (lSubP: int array) (lSubA: int array) (lSubCnt: int) (rN: int) (rSubP: int array) (rSubA: int array) (rSubCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) : bool =
+let ccPolyEqualSubst2 (lN: int) (lSubP: int array) (lSubA: int array) (lSubCnt: int) (rN: int) (rSubP: int array) (rSubA: int array) (rSubCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (relEnv: RelEnvStore) (fEnv: FEnvStore) (fMeta: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (lSubCnt >= 0 && rSubCnt >= 0)
     let lT = ccPolyCreate ()
     let lC : int array = Array.zeroCreate 1
     let rT = ccPolyCreate ()
     let rC : int array = Array.zeroCreate 1
-    if not (ccPolyBuild lN src tok ast ex fEnv fMeta lSubP lSubA lSubCnt lT lC 0) then false
-    elif not (ccPolyBuild rN src tok ast ex fEnv fMeta rSubP rSubA rSubCnt rT rC 0) then false
+    if not (sdPolynomial lN src tok ast ex sym relEnv fEnv fMeta lSubP lSubA lSubCnt lT lC) then false
+    elif not (sdPolynomial rN src tok ast ex sym relEnv fEnv fMeta rSubP rSubA rSubCnt rT rC) then false
     else
         let mutable ok = true
         let mutable j = 0
@@ -451,7 +413,7 @@ let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: TokenSoA) 
                 dN.[di] <- fDef.AstN.[di]
                 di <- di + 1
             let mutable res = sdCompareInstances fEnv relEnv fMeta fBody fSubP sharedA pCnt gBody gSubP sharedA pCnt src tok ast ex sym st dH dN di
-            if res = (int ProofOutcome.Unsettled) && ccPolyEqualSubst2 fBody fSubP sharedA pCnt gBody gSubP sharedA pCnt src tok ast ex fEnv fMeta then
+            if res = (int ProofOutcome.Unsettled) && ccPolyEqualSubst2 fBody fSubP sharedA pCnt gBody gSubP sharedA pCnt src tok ast ex sym relEnv fEnv fMeta then
                 res <- (int ProofOutcome.Proved)
             if res = (int ProofOutcome.Unsettled) then
                 let mk : int array = Array.zeroCreate 4

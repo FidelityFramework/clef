@@ -2087,30 +2087,26 @@ let sdDescribeBound (ast: AstSoA) (ex: int array) (row: int) (site: int) (revisi
           Receiver = -1; First = -1; Last = -1; Slice = false; Direct = false }
     else
         let slice = phgSliceSite ast n
-        let parts = phgSliceParts ast ex n
+        let parts = certBoundParts ast ex n
         let direct = ast.Kind.[n] = NodeKind.Index || ast.Kind.[n] = NodeKind.AssignIdx
-        let start = if ast.Kind.[n] = NodeKind.Call then phgValueArgs ast n else -1
-        let call = start >= 0 && start <= ex.Length - 2 && ast.F3.[n].Idx >= 2
-        let receiver = if slice then parts.Receiver elif direct then ast.F1.[n].Idx elif call then ex.[start] else -1
-        let first = if slice then parts.Lower elif direct then ast.F2.[n].Idx elif call then ex.[start + 1] else -1
         { Row = row; Site = site; Owner = ast.Owner.[n] + 1; Revision = revision
-          Receiver = receiver; First = first; Last = if slice then parts.Upper else first
+          Receiver = parts.Receiver; First = parts.Lower; Last = parts.Upper
           Slice = slice; Direct = direct }
 
 /// @spec-rule: rule.saturation.evidence@0239, rule.saturation.identity@0239
-let sdReplayBound (ast: AstSoA) (ex: int array) (bound: SdBoundEvidence) (aux: int) (owner: int)
+let sdReplayBound (ast: AstSoA) (ex: int array) (bound: SdBoundEvidence) (aux: int) (owner: int) (proof: CertBoundProof)
                   (facts: int array) (premises: int array) (pOff: int) (pLen: int) : int =
     if bound.Owner <> owner || bound.Receiver < 0 || bound.Receiver >= ast.Kind.Length ||
        bound.First <> aux || bound.First < (if bound.Slice then -1 else 0) || bound.First >= ast.Kind.Length ||
        bound.Last < -1 || bound.Last >= ast.Kind.Length || pLen <> CSEQ_INDEX_FACTS ||
        pOff < 0 || pOff > premises.Length - CSEQ_INDEX_FACTS || facts.Length <> 15 ||
        facts.[1] <> owner || facts.[2] <> bound.Revision || facts.[3] <> premises.[pOff + 3] ||
-       facts.[11] <> bound.Receiver + 1 ||
+       facts.[10] <> bound.First + 1 || facts.[11] <> bound.Receiver + 1 || facts.[13] <> bound.Last + 1 ||
        premises.[pOff + 4] <> certIndexStorage ast bound.Receiver ||
        premises.[pOff + 5] <> certIndexStorage ast bound.First ||
        premises.[pOff + 6] <> certIndexStorage ast bound.Last then 0
     else
-        let mode = certSourceMode ast ex bound.Site facts
+        let mode = certSourceMode ast ex bound.Row bound.Site facts proof
         if mode < 0 then 0
         else certIndexGoal bound.Row bound.Site owner bound.Revision bound.Receiver bound.First bound.Last mode
 
@@ -2133,7 +2129,7 @@ let pkLiveObligationGoal (ast: AstSoA) (ex: int array) (rev: int) (cb: CertBufSo
             let bound = sdDescribeBound ast ex oi site rev
             expectGoalH <-
                 if k <> ObligationKind.ArrBounds then 0
-                else sdReplayBound ast ex bound aux cb.CertOwner.[cIdx].Idx cb.SourceFacts.[cIdx] premises pOff pLen
+                else sdReplayBound ast ex bound aux cb.CertOwner.[cIdx].Idx cb.BoundProofs.[cIdx] cb.SourceFacts.[cIdx] premises pOff pLen
         elif k = ObligationKind.ArrBounds &&
              (site <= 0 || site > ast.Kind.Length || ast.Kind.[site - 1] <> NodeKind.PatCons ||
               cb.CertFamily.[cIdx].Val <> CFAM_SEQ || cb.CertFlags.[cIdx].Bits <> CSEQ_SLICE_LEN) then
@@ -2146,7 +2142,14 @@ let pkLiveObligationGoal (ast: AstSoA) (ex: int array) (rev: int) (cb: CertBufSo
 let sdDescribeApplication (ast: AstSoA) (row: int) (site: int) (owner: int) (kind: int) (pred: int)
                           (goal: int) (rev: int) (sp: int array) (sa: int array) (sc: int) : int array =
     require (sc >= 0 && sc <= sp.Length && sc <= sa.Length)
-    let source : int array = Array.zeroCreate (7 + 3 * sc)
+    let cts = ast.Checks.[0].Contracts
+    let result = kind = int ContractKind.Ensure && site > 0 && site <= ast.Kind.Length &&
+                 ast.Kind.[site - 1] = NodeKind.Ensure && ast.F3.[site - 1].Idx >= 0 &&
+                 row >= 0 && row < cts.Rows.Aux.Length
+    // A lexical result can already be bound in the premise frame. Its
+    // exit still participates even when evaluation needed no substitution.
+    let lexical = result && sc = 0
+    let source : int array = Array.zeroCreate (if lexical then 10 else 7 + 3 * sc)
     source.[0] <- goal
     source.[1] <- owner
     source.[2] <- rev
@@ -2154,23 +2157,32 @@ let sdDescribeApplication (ast: AstSoA) (row: int) (site: int) (owner: int) (kin
     source.[4] <- kind
     source.[5] <- pred
     source.[6] <- certIndexStorage ast (pred - 1)
+    if lexical then
+        source.[7] <- certFormalKey cts.ProofTokens ast.F3.[site - 1].Idx
+        source.[8] <- -site
+        source.[9] <- certResultStorage ast site cts.Rows.Aux.[row].Idx
     let mutable j = 0
     while j < sc do
         invariant (0 <= j && j <= sc)
         decreases (sc - j)
         source.[7 + 3 * j] <- sp.[j]
         let arg = sa.[j]
-        let resultRef = kind = int ContractKind.Ensure && arg >= 0 && arg < ast.Kind.Length &&
-                        site > 0 && site <= ast.Kind.Length && ast.Kind.[site - 1] = NodeKind.Ensure &&
-                        arg >= ast.Work.[0].State.[AST_WORK_FROZEN_AST_CNT] &&
-                        (ast.Kind.[arg] = NodeKind.Param || ast.Kind.[arg] = NodeKind.Var) &&
-                        ast.Control.[arg] = site - 1 && ast.F1.[arg].Idx = ast.F3.[site - 1].Idx
-        if resultRef && row >= 0 && row < ast.Checks.[0].Contracts.Rows.Aux.Length then
+        let local = arg >= 0 && arg < ast.Kind.Length && arg >= ast.Work.[0].State.[AST_WORK_FROZEN_AST_CNT] &&
+                    (ast.Kind.[arg] = NodeKind.Param || ast.Kind.[arg] = NodeKind.Var)
+        if result && local && ast.Control.[arg] = site - 1 && ast.Definition.[arg].Idx = site &&
+           ast.F1.[arg].Idx = ast.F3.[site - 1].Idx then
             source.[8 + 3 * j] <- -site
-            source.[9 + 3 * j] <- certResultStorage ast site ast.Checks.[0].Contracts.Rows.Aux.[row].Idx
+            source.[9 + 3 * j] <- certResultStorage ast site cts.Rows.Aux.[row].Idx
         else
-            source.[8 + 3 * j] <- arg + 1
-            source.[9 + 3 * j] <- certIndexStorage ast arg
+            // An opaque argument skolem has only a worker-local ordinal.
+            // Its control edge names the evaluated occurrence at this call.
+            let term =
+                if kind = int ContractKind.Require && local && ast.Kind.[arg] = NodeKind.Param &&
+                   ast.F1.[arg].Idx = -1 && ast.F4.[arg].Idx = int VarKind.Local &&
+                   arg >= cts.Operands.FirstOperand.Length then ast.Control.[arg]
+                else arg
+            source.[8 + 3 * j] <- term + 1
+            source.[9 + 3 * j] <- certIndexStorage ast term
         j <- j + 1
     source
 
@@ -2405,19 +2417,10 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                 let instance = cb.CertFamily.[cIdx].Val = CFAM_SEQUENT_DAG && a >= 0 && a <= cb.I32Pool.Length - 6 &&
                                cb.I32Pool.[a + 3].Idx = CDAG_STEP_INSTANCE
                 let facts = cb.SourceFacts.[cIdx]
-                let mutable live = not instance || (facts.Length >= 7 && facts.[1] = phgContractOwner phgCts ci &&
-                                   facts.[2] = phgCts.Revision && facts.[3] = site && facts.[4] = ck && facts.[5] = predNode &&
-                                   facts.[6] = certIndexStorage ast (predNode - 1) && phgCurrentJudgmentIndexed consumers ast phgHdr phgCts ci)
-                let mutable arg = 7
-                while instance && live && arg <= facts.Length - 3 do
-                    decreases (facts.Length - arg)
-                    let id = facts.[arg + 1]
-                    live <-
-                        if id < 0 then
-                            id = -site && ck = int ContractKind.Ensure && facts.[arg + 2] <> 0 &&
-                            facts.[arg + 2] = certResultStorage ast site phgCts.Rows.Aux.[ci].Idx
-                        else facts.[arg + 2] = certIndexStorage ast (id - 1)
-                    arg <- arg + 3
+                let live = not instance || (facts.Length >= 7 && certApplicationStorage ast ex ci facts &&
+                           facts.[1] = phgContractOwner phgCts ci && facts.[2] = phgCts.Revision &&
+                           facts.[3] = site && facts.[4] = ck && facts.[5] = predNode &&
+                           phgCurrentJudgmentIndexed consumers ast phgHdr phgCts ci)
                 let current = live && matchesReturn && (not cover || certCoverMatches cb cIdx ast ex (predNode - 1) (phgContractOwner phgCts ci) phgHdr.[phgHdrSlot PhgHdrSlot.RevId] expectGoalH) &&
                               (not singleFact || headerFact || (b >= 0 && b <= cb.I64Pool.Length - 4 &&
                                certCurrentFactIndexed consumers ast phgHdr phgCts ci && cb.I64Pool.[b] = certDecidedSupport phgCts ci &&
@@ -2442,7 +2445,7 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                         outStats.[20] <- ck
                         outStats.[21] <- site
                         outStats.[22] <- cb.CertFamily.[cIdx].Val
-                        outStats.[23] <- if not live && arg > 7 then arg elif not live then 1 elif not matchesReturn then 2 elif not current && cover then 3 elif not current then 4 elif not scoped then 5 else 6
+                        outStats.[23] <- if not live then 1 elif not matchesReturn then 2 elif not current && cover then 3 elif not current then 4 elif not scoped then 5 else 6
                     rejectedCerts <- rejectedCerts + 1
         ci <- ci + 1
 

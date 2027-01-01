@@ -745,6 +745,163 @@ let fkRealFormal (f: FormSoA) (fn: int) : int =
         if ty >= 0 && ty < f.TypeTbl.Kind.Length && f.TypeTbl.Kind.[ty].Val = FTY_NUM_REAL then p else 0
     else 0
 
+/// The sentinel is a NaN encoding. Only finite, nonzero normal literals
+/// bind a formal. A zero proof can arise from exact cancellation.
+/// @spec-rule: rule.literal.float-rounded@0107, rule.arithmetic.real-rounded@0107
+let literal FK_NO_POINT = 9223372036854775807
+
+let fkBinaryLiteral (f: FormSoA) (r: int) : int =
+    let c = f.Core
+    if r < 1 || r >= c.Con.Length || c.Con.[r].Val <> FCON_TCONST || c.Count.[r].Idx <> 0 then FK_NO_POINT
+    else
+        let i = c.Num.[r].Idx - 1
+        let bits = formRealConstToIeee64Bits f i
+        let exponent = (bits >>> 52) &&& 2047
+        if exponent = 0 || exponent = 2047 then FK_NO_POINT else bits
+
+/// A required short-circuit conjunction projects both operands only
+/// when the false arm returns false and neither arm has a guard.
+/// @spec-rule: rule.require.premise@0038
+let rec fkBinaryEquality (f: FormSoA) (p: int) (param: int) : int =
+    require (p >= 0)
+    decreases p
+    let c = f.Core
+    if p <= 0 || p >= c.Con.Length then FK_NO_POINT
+    elif c.Con.[p].Val = FCON_TPRIM_AS && c.Num.[p].Idx = 134 && c.Count.[p].Idx = 2 then
+        let a = fkRealChild f p 0
+        let b = fkRealChild f p 1
+        if fkArenaName f a param then fkBinaryLiteral f b
+        elif fkArenaName f b param then fkBinaryLiteral f a
+        else FK_NO_POINT
+    elif c.Con.[p].Val = FCON_TMATCH && c.Count.[p].Idx = 3 then
+        let yes = fkRealChild f p 1
+        let no = fkRealChild f p 2
+        let wild = fkRealChild f no 0
+        if yes <= 0 || no <= 0 || wild <= 0 || c.Con.[yes].Val <> FCON_ARM || c.Con.[no].Val <> FCON_ARM ||
+           c.Count.[yes].Idx <> 3 || c.Count.[no].Idx <> 3 || c.Con.[wild].Val <> FCON_QWILD ||
+           fkRealChild f yes 1 <> 0 || fkRealChild f no 1 <> 0 ||
+           fkArenaLiteral f (fkRealChild f yes 0) FCON_QCONST FCONST_BOOL <> 1 ||
+           fkArenaLiteral f (fkRealChild f no 2) FCON_TCONST FCONST_BOOL <> 0 then FK_NO_POINT
+        else
+            let lhs = fkRealChild f p 0
+            let rhs = fkRealChild f yes 2
+            if lhs <= 0 || lhs >= p || rhs <= 0 || rhs >= p then FK_NO_POINT
+            else
+                let left = fkBinaryEquality f lhs param
+                if left <> FK_NO_POINT then left else fkBinaryEquality f rhs param
+    else FK_NO_POINT
+
+/// Walk only the dominating continuation of a require. Do not use a
+/// sibling branch, a checked assertion, or the predicate being checked.
+/// @spec-rule: rule.require.premise@0038, rule.saturation.identity@0239
+let fkBinaryPremise (f: FormSoA) (pm: FormPreMonoSoA) (useRow: int) : int =
+    let c = f.Core
+    let n = min pm.DomParent.Length c.Con.Length
+    let mutable result = FK_NO_POINT
+    if useRow > 0 && useRow < n && c.Con.[useRow].Val = FCON_TNAME then
+        let key = c.Num.[useRow].Idx
+        let fn = if key > 0 && key < useRow then pm.DomParent.[key].Idx else 0
+        if fn > useRow && fn < n && c.Con.[fn].Val = FCON_TFN && fkRealFormal f fn = key then
+            let mutable r = useRow
+            while r > 0 && r < fn && r < n && result = FK_NO_POINT do
+                decreases (fn - r)
+                let parent = pm.DomParent.[r].Idx
+                if parent > r && parent < fn && parent < n && c.Con.[parent].Val = FCON_TLET_IN_AS &&
+                   fkRealChild f parent 2 = r then
+                    let clause = fkRealChild f parent 1
+                    if fkClauseKindOfNode f clause = FCLAUSE_REQUIRE then
+                        let predicate = fkRealChild f clause 0
+                        if predicate > 0 && predicate < clause then result <- fkBinaryEquality f predicate key
+                r <- if parent > r && parent < fn then parent else fn
+    result
+
+/// For a private curried function each occurrence must be a full direct
+/// application. Every caller must independently supply the same point at
+/// this formal's ordinal. No helper premise is fed back into its callers.
+/// @spec-rule: rule.read.evaluated-where-passed@0063, rule.saturation.dependencies@0239
+let fkBinaryActual (f: FormSoA) (pm: FormPreMonoSoA) (useRow: int) : int =
+    require (f.Counts.Length = FC_COUNTS_LEN)
+    let c = f.Core
+    let n = formClampLim f.Counts.[FC_FORM] c.Con.Length
+    let mutable point = FK_NO_POINT
+    if useRow > 0 && useRow < n && n = pm.DomParent.Length && c.Con.[useRow].Val = FCON_TNAME then
+        let key = c.Num.[useRow].Idx
+        let fn = if key > 0 && key < useRow then pm.DomParent.[key].Idx else 0
+        let mutable first = fn
+        let mutable position = 1
+        let mutable ok = fn > useRow && fn < n && fkRealFormal f fn = key
+        let mutable ascend = ok
+        let mutable parents = n
+        while ascend && first > 0 && first < n && parents > 0 do
+            decreases parents
+            parents <- parents - 1
+            let parent = pm.DomParent.[first].Idx
+            if parent > first && parent < n && c.Con.[parent].Val = FCON_TFN && fkRealChild f parent 1 = first then
+                first <- parent
+                position <- position + 1
+            else ascend <- false
+        let decl = if first > 0 && first < n then pm.DomParent.[first].Idx else 0
+        let binder = fkRealChild f decl 0
+        ok <- ok && not ascend && decl > first && decl < n && binder > 0 && c.Con.[binder].Val = FCON_QVAR &&
+              c.Con.[decl].Val = FCON_TLET_IN_AS && formFlagsBound c.Flags.[decl].Val = FBOUND_IN_MODULE &&
+              fkRealChild f decl 1 = first
+        let mutable arity = 0
+        let mutable body = first
+        while ok && body > 0 && body < n && c.Con.[body].Val = FCON_TFN do
+            decreases body
+            arity <- arity + 1
+            let inner = fkRealChild f body 1
+            body <- if inner > 0 && inner < body then inner else 0
+        ok <- ok && position <= arity && body > 0 && body < n && c.Con.[body].Val = FCON_TPRIM_AS
+        let mutable r = 1
+        while ok && r < n && r < pm.DomParent.Length do
+            decreases (n - r)
+            if fkArenaName f r binder then
+                let app = pm.DomParent.[r].Idx
+                ok <- app > r && app < n && c.Con.[app].Val = FCON_TAPP_AS && c.Count.[app].Idx = arity + 1 &&
+                      c.From.[app].Idx >= 0 && fkRealChild f app 0 = r
+                if ok then
+                    let arg = fkRealChild f app position
+                    let lit = fkBinaryLiteral f arg
+                    let actual = if lit <> FK_NO_POINT then lit else fkBinaryPremise f pm arg
+                    ok <- actual <> FK_NO_POINT && (point = FK_NO_POINT || point = actual)
+                    point <- actual
+            r <- r + 1
+        if not ok then point <- FK_NO_POINT
+    point
+
+/// Replay each binary64 operation in source order. The only reduced
+/// sums are additive inverses and additions of a previously verified zero.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.arithmetic.not-fused@0108
+let rec fkBinaryPoint (hosted: bool) (f: FormSoA) (pm: FormPreMonoSoA) (r: int) : int =
+    require (r >= 0 && f.Counts.Length = FC_COUNTS_LEN)
+    decreases r
+    let c = f.Core
+    if r < 1 || r >= c.Con.Length then FK_NO_POINT
+    elif c.Con.[r].Val = FCON_TNAME then
+        let own = fkBinaryPremise f pm r
+        if own <> FK_NO_POINT || not hosted then own else fkBinaryActual f pm r
+    elif c.Con.[r].Val = FCON_TCONST then fkBinaryLiteral f r
+    elif c.Con.[r].Val <> FCON_TPRIM_AS then FK_NO_POINT
+    else
+        let op = c.Num.[r].Idx - 1
+        let left = fkRealChild f r 0
+        let right = fkRealChild f r 1
+        if op = 153 && c.Count.[r].Idx = 1 then
+            let v = fkBinaryLiteral f left
+            if v = FK_NO_POINT then v else v ^^^ FORM_NEG_ZERO_BITS
+        elif (op = 150 || op = 151) && c.Count.[r].Idx = 2 && left > 0 && right > 0 && left < r && right < r &&
+             (c.Con.[left].Val <> FCON_TCONST || c.Con.[right].Val <> FCON_TCONST) then
+            let a = fkBinaryPoint hosted f pm left
+            let b = fkBinaryPoint hosted f pm right
+            let y = if op = 150 then b else b ^^^ FORM_NEG_ZERO_BITS
+            if a = FK_NO_POINT || b = FK_NO_POINT then FK_NO_POINT
+            elif a = (y ^^^ FORM_NEG_ZERO_BITS) then 0
+            elif a = 0 then y
+            elif y = 0 then a
+            else FK_NO_POINT
+        else FK_NO_POINT
+
 // Only the continuation of a leading require can use its equality. Never assume
 // a prove, a condition in a sibling branch, or a precondition in its own predicate.
 /// @spec-rule: rule.require.premise@0038
@@ -2006,7 +2163,14 @@ let fkRunWholeKernelWithSiteFilterPreMonoForEntry (entry: EntryMode)
         decreases (gLim - gi)
         let gf = pm.GuardFlags.[gi].Bits
         // Only a proof for this exact site may settle its single guard.
-        let realVerified = gf = NGUARD_REAL_ARITH && gi < facts.Known.Length && facts.Known.[gi].Val = FK_REAL_VERIFIED
+        let envelope = gi < facts.Known.Length && facts.Known.[gi].Val = FK_REAL_VERIFIED
+        let realVerified =
+            gf = NGUARD_REAL_ARITH &&
+            (envelope ||
+             (st01Code = FVER_OK && emVerifyCode = EMIT_VER_OK && formDiffs = 0 && formPending = 0 &&
+              formRefusals = 0 && f.TargetInfo.Length = FT_TARGET_LEN && f.TargetInfo.[FT_REALS] = CREAL_FMT_IEEE64 &&
+              gi > 0 && gi < fCnt && cr.Con.[gi].Val = FCON_TPRIM_AS &&
+              fkBinaryPoint (entry = EntryMode.Hosted) f pm gi <> FK_NO_POINT))
         let arenaVerified = gf = NGUARD_LATER_FORM && st01Code = FVER_OK && emVerifyCode = EMIT_VER_OK &&
                             formDiffs = 0 && formPending = 0 && formRefusals = 0 && fkArenaReplay f pm gi
         if gf <> 0 && not realVerified && not arenaVerified then

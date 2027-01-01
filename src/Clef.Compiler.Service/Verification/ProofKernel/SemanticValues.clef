@@ -190,7 +190,6 @@ let sdObservedDisplacement (ast: AstSoA) (comparison: int) (site: int) : bool =
         sdReadIdentity ast step.First = original || sdReadIdentity ast step.Second = original
     else step.Arithmetic = int TokenKind.Minus && sdReadIdentity ast step.First = original
 
-
 let sdIntegerLiteralValue (ast: AstSoA) (src: int array) (tok: TokenSoA) (n: int) : int =
     if n >= 0 && n < ast.Kind.Length && ast.Kind.[n] = NodeKind.Int then parseIntVal src tok ast.F1.[n].Idx
     else -1
@@ -307,7 +306,7 @@ let sdClosedInteger (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
 
 type SdBranchPlan : struct =
     { Guarded: bool; Guard: int; First: int; Second: int; Start: int; Order: int; Leaf: bool
-      Eager: bool; Clamped: bool; Patterns: bool; Application: bool; BlockSize: int }
+      Eager: bool; Clamped: bool; Patterns: bool; Application: bool; Intrinsic: int; BlockSize: int }
 
 /// The sign identifies the comparison that selects the first argument.
 /// Branch consumers keep evaluation order and the original guard occurrence.
@@ -315,7 +314,7 @@ type SdBranchPlan : struct =
 let sdBranchPlan (ast: AstSoA) (node: int) : SdBranchPlan =
     if node < 0 || node >= ast.Kind.Length then
         { Guarded = false; Guard = -1; First = -1; Second = -1; Start = -1; Order = 0; Leaf = false
-          Eager = false; Clamped = false; Patterns = false; Application = false; BlockSize = 0 }
+          Eager = false; Clamped = false; Patterns = false; Application = false; Intrinsic = -1; BlockSize = 0 }
     else
         let op = sdOperands ast node
         let conditional = op.Kind = NodeKind.If
@@ -328,6 +327,7 @@ let sdBranchPlan (ast: AstSoA) (node: int) : SdBranchPlan =
           Clamped = intrinsic = int CallKind.Clamp && op.Second = 3 && ast.Ty.[node].Idx = int PrimType.Int
           Patterns = op.Kind = NodeKind.Match
           Application = intrinsic = int CallKind.User || intrinsic = int CallKind.FnLambda
+          Intrinsic = intrinsic
           BlockSize = if op.Kind = NodeKind.Block then op.First else 0 }
 
 let sdShortCircuit (ast: AstSoA) (node: int) : int =
@@ -342,6 +342,113 @@ let sdNumericPlan (ast: AstSoA) (node: int) : SdScalarPlan =
     else
         { Arity = 0; First = -1; Second = -1; Arithmetic = -1; SafetyOp = -1
           Signs = 0; Literal = -1; Mask = false; RoundedProduct = false }
+
+/// The integer solver consumes only typed, ordered transfers. A failed
+/// plan carries no usable operands, including for unary negation.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.bitwise.demand@0050
+let literal SD_QUOTIENT = -211
+let literal SD_REMAINDER = -212
+let literal SD_BV = -213
+let literal SD_ROUNDED = -214
+let literal SD_POLYNOMIAL = -215
+
+type SdAlgebra : struct =
+    { Domain: int; Op: int; Left: int; Right: int; Width: int; Signed: bool }
+
+let sdAlgebra (ast: AstSoA) (n: int) : SdAlgebra =
+    let plan = sdNumericPlan ast n
+    let op = plan.SafetyOp
+    let domain =
+        if plan.Arity <> 2 || op < 0 || plan.First < 0 || plan.Second < 0 ||
+           plan.First >= ast.Ty.Length || plan.Second >= ast.Ty.Length then 0
+        elif op = int TokenKind.Slash then SD_QUOTIENT
+        elif op = int TokenKind.Mod then SD_REMAINDER
+        elif op = int TokenKind.Star then SD_PRODUCT
+        elif op = int TokenKind.Plus || op = int TokenKind.Minus then SD_POLYNOMIAL
+        elif op = int TokenKind.Band || op = int TokenKind.Bor || op = int TokenKind.Bxor ||
+             op = int TokenKind.Shl || op = int TokenKind.Shr then SD_BV
+        else 0
+    { Domain = domain; Op = if domain = 0 then -1 else op
+      Left = if domain = 0 then -1 else plan.First
+      Right = if domain = 0 then -1 else plan.Second
+      Width = if domain = 0 then 0 else 64
+      Signed = domain <> 0 && ast.Ty.[n].Idx = int PrimType.Int }
+
+type SdRoundedInput =
+    | Unavailable
+    | Literal
+    | Binding
+    | Projection
+    | Computed
+
+/// Only scalar reads and actual float literals are leaves. An unsupported
+/// computation cannot become a fresh unconstrained polynomial variable.
+/// @spec-rule: rule.arithmetic.real-rounded@0107
+let sdRoundedInput (ast: AstSoA) (n: int) : SdRoundedInput =
+    if n < 0 || n >= ast.Kind.Length || n >= ast.Ty.Length || not (isFloatTy ast.Ty.[n].Idx) then SdRoundedInput.Unavailable
+    else
+        match ast.Kind.[n] with
+        | NodeKind.Float -> SdRoundedInput.Literal
+        | NodeKind.Var -> SdRoundedInput.Binding
+        | NodeKind.Index | NodeKind.Field -> SdRoundedInput.Projection
+        | NodeKind.Binop | NodeKind.Unary -> SdRoundedInput.Computed
+        | _ -> SdRoundedInput.Unavailable
+
+/// A rounded operation retains its evaluation tree, including operand
+/// order. It never enters the commutative integer product table.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.arithmetic.not-fused@0108
+let sdRoundedOperation (ast: AstSoA) (n: int) : SdAlgebra =
+    let mutable op = -1
+    let mutable left = -1
+    let mutable right = -1
+    if n >= 0 && n < ast.Ty.Length && isFloatTy ast.Ty.[n].Idx then
+        let pair = sdOperands ast n
+        if pair.Ordered && pair.First >= 0 && pair.First < ast.Ty.Length &&
+           ((pair.Kind = NodeKind.Binop && pair.Second >= 0 && pair.Second < ast.Ty.Length) ||
+            (pair.Kind = NodeKind.Unary && pair.Operation = int TokenKind.Minus)) then
+            op <- pair.Operation
+            left <- pair.First
+            if pair.Kind = NodeKind.Binop then right <- pair.Second
+    { Domain = (if op < 0 then 0 else SD_ROUNDED); Op = op; Left = left; Right = right
+      Width = if n >= 0 && n < ast.Ty.Length && ast.Ty.[n].Idx = int PrimType.Float then 64 else 32
+      Signed = true }
+
+/// Inspect the factored operation plan before allocating solver rows.
+/// @spec-rule: rule.saturation.delta@0239, rule.arithmetic.real-rounded@0107
+let rec sdContainsProduct (node: int) (ast: AstSoA) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if node < 0 || node >= ast.Kind.Length || depth >= ast.Kind.Length then false
+    elif isFloatTy ast.Ty.[node].Idx then
+        let plan = sdRoundedOperation ast node
+        plan.Domain = SD_ROUNDED && (plan.Op = int TokenKind.Star ||
+            sdContainsProduct plan.Left ast (depth + 1) || sdContainsProduct plan.Right ast (depth + 1))
+    else
+        let plan = sdNumericPlan ast node
+        plan.Arithmetic = int TokenKind.Star ||
+        (plan.Arithmetic >= 0 && (sdContainsProduct plan.First ast (depth + 1) ||
+            (plan.Arity = 2 && sdContainsProduct plan.Second ast (depth + 1))))
+
+let sdTrySquare (ast: AstSoA) (n: int) (binder: int) : bool =
+    let product = sdRoundedOperation ast n
+    let a = product.Left
+    let b = product.Right
+    binder > 0 && product.Op = int TokenKind.Star && product.Width = 64 &&
+    a >= 0 && a < ast.Kind.Length && b >= 0 && b < ast.Kind.Length &&
+    ast.Kind.[a] = NodeKind.Var && ast.Kind.[b] = NodeKind.Var &&
+    ast.Definition.[a].Idx = binder && ast.Definition.[b].Idx = binder
+
+let sdRoundedBinder (ast: AstSoA) (node: int) : int =
+    if node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Var &&
+       ast.Ty.[node].Idx = int PrimType.Float then ast.Definition.[node].Idx
+    else 0
+
+let sdParityOperand (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
+    let mask = sdAlgebra ast nid
+    if mask.Op <> int TokenKind.Band then -1
+    elif sdIntegerLiteralValue ast src tok mask.Right = 1 then mask.Left
+    elif sdIntegerLiteralValue ast src tok mask.Left = 1 then mask.Right
+    else -1
 
 let sdAbsoluteArgument (ast: AstSoA) (ex: int array) (node: int) : int =
     if node < 0 || node >= ast.Kind.Length then -1
@@ -384,3 +491,471 @@ let sdImmediateScalar (nid: int) (ast: AstSoA) : bool =
     else
         let plan = sdScalarPlan ast nid
         plan.Arity = 1 && plan.SafetyOp = int TokenKind.Minus && sdHasLiteralMagnitude ast plan.First
+
+/// A term is a congruence head with ordered dependencies. The symbol is
+/// a resolved declaration, constructor, projection key or typed operation.
+/// Only a signed integer operation may expose an associative spine.
+/// @spec-rule: rule.saturation.identity@0239, rule.read.evaluated-where-passed@0063
+type SdTermRole =
+    | Unsupported = 0
+    | Integer = 1
+    | Truth = 2
+    | Skolem = 3
+    | Binding = 4
+    | Global = 5
+    | Closure = 6
+    | Named = 7
+    | Constant = 8
+    | Constructor = 9
+    | Application = 10
+    | Indirect = 11
+    | Collection = 12
+    | Product = 13
+    | Read = 14
+    | Update = 15
+    | Extent = 16
+    | Projection = 17
+    | Cases = 18
+    | Select = 19
+    | Unary = 20
+    | Binary = 21
+    | Rounded = 22
+    | Definition = 23
+    | RealLiteral = 24
+    | Intrinsic = 25
+    | Qualified = 26
+    | Cast = 27
+    | ScalarConstant = 28
+
+type SdCongruence : struct =
+    { Role: SdTermRole; Symbol: int; First: int; Second: int
+      Start: int; Count: int; Carrier: int; Associative: bool }
+
+let sdHead (role: SdTermRole) (symbol: int) : SdCongruence =
+    { Role = role; Symbol = symbol; First = -1; Second = -1
+      Start = 0; Count = 0; Carrier = -1; Associative = false }
+
+let sdApplicationHead (ast: AstSoA) (ex: int array) (node: int) : SdCongruence =
+    let first = phgValueArgs ast node
+    let count = ast.F3.[node].Idx
+    let call = ast.F4.[node].Idx
+    let target = ast.F5.[node]
+    let unknown = sdHead SdTermRole.Unsupported 0
+    if first < 0 || count < 0 || count > ex.Length - first then unknown
+    else
+        let head = { unknown with Start = first; Count = count }
+        match toCallKind call with
+        | CallKind.User ->
+            if target < 0 then unknown else { head with Role = SdTermRole.Application; Symbol = target }
+        | CallKind.FnIndirect ->
+            { head with Role = SdTermRole.Indirect; First = ast.F1.[node].Idx }
+        | CallKind.ArrMap | CallKind.ListMap | CallKind.ArrFilter | CallKind.ListFilter | CallKind.ArrExists | CallKind.ListExists ->
+            if count <> 2 then unknown
+            else { head with Role = SdTermRole.Collection; Symbol = call; First = ex.[first]; Second = ex.[first + 1] }
+        | CallKind.CtorDu | CallKind.CtorSome | CallKind.CtorOk | CallKind.CtorErr ->
+            let tag =
+                if call = int CallKind.CtorSome then int EgBuiltinCtorTag.OptionSome
+                elif call = int CallKind.CtorOk then int EgBuiltinCtorTag.ResultOk
+                elif call = int CallKind.CtorErr then int EgBuiltinCtorTag.ResultError
+                else target
+            let tuple = if call = int CallKind.CtorDu && count = 1 then ex.[first] else -1
+            if tag < 0 then unknown
+            elif tuple >= 0 && tuple < ast.Kind.Length && ast.Kind.[tuple] = NodeKind.Tuple then
+                let start = ast.F1.[tuple].Idx
+                let arity = ast.F2.[tuple].Idx
+                if start < 0 || arity < 0 || arity > ex.Length - start then unknown
+                else { head with Role = SdTermRole.Constructor; Symbol = tag; Start = start; Count = arity }
+            else { head with Role = SdTermRole.Constructor; Symbol = tag }
+        | _ -> unknown
+
+/// @spec-rule: rule.arithmetic.not-fused@0108, rule.arithmetic.integer-exact@0044
+let sdAssociates (ast: AstSoA) (node: int) (op: int) : bool =
+    let exact = sdAlgebra ast node
+    exact.Signed && exact.Op = op && (op = int TokenKind.Plus || op = int TokenKind.Star ||
+        op = int TokenKind.Band || op = int TokenKind.Bor || op = int TokenKind.Bxor)
+
+let sdCongruence (ast: AstSoA) (ex: int array) (node: int) (unfold: bool) : SdCongruence =
+    let unknown = sdHead SdTermRole.Unsupported 0
+    if node < 0 || node >= ast.Kind.Length then unknown
+    else
+        let ty = ast.Ty.[node].Idx
+        let target = ast.F5.[node]
+        match ast.Kind.[node] with
+        | NodeKind.Int -> sdHead SdTermRole.Integer node
+        | NodeKind.Bool -> sdHead SdTermRole.Truth (sdScalarPlan ast node).Literal
+        | NodeKind.Forall | NodeKind.Param | NodeKind.Invariant -> sdHead SdTermRole.Skolem node
+        | NodeKind.Lambda -> sdHead SdTermRole.Closure node
+        | NodeKind.Var ->
+            match toVarKind ast.F4.[node].Idx with
+            | VarKind.FnRef -> sdHead SdTermRole.Named target
+            | VarKind.OptionNone -> sdHead SdTermRole.Constructor (int EgBuiltinCtorTag.OptionNone)
+            | VarKind.NullaryDu -> sdHead SdTermRole.Constructor target
+            | VarKind.ConstLit -> sdHead SdTermRole.Constant target
+            | VarKind.ZeroArgFn ->
+                if unfold then sdHead SdTermRole.Definition target
+                else sdHead SdTermRole.Global ast.F1.[node].Idx
+            | _ -> sdHead SdTermRole.Binding ast.F1.[node].Idx
+        | NodeKind.Call -> sdApplicationHead ast ex node
+        | NodeKind.Field ->
+            let memberKind = ast.F4.[node].Idx
+            if memberKind = int FieldKind.ModFnRef then sdHead SdTermRole.Named target
+            elif memberKind = int FieldKind.ModZeroArgFn && unfold then sdHead SdTermRole.Definition target
+            else
+                let receiver = ast.F1.[node].Idx
+                if receiver < 0 || receiver >= ast.Kind.Length then unknown
+                else { unknown with Role = SdTermRole.Projection; Symbol = ast.F2.[node].Idx
+                                    First = receiver; Count = 1; Carrier = ast.Ty.[receiver].Idx }
+        | NodeKind.Tuple ->
+            let first = ast.F1.[node].Idx
+            let count = ast.F2.[node].Idx
+            if first < 0 || count < 0 || count > ex.Length - first then unknown
+            else { unknown with Role = SdTermRole.Product; Start = first; Count = count }
+        | NodeKind.ArrLength -> { unknown with Role = SdTermRole.Extent; First = ast.F1.[node].Idx; Count = 1 }
+        | NodeKind.Index ->
+            { unknown with Role = SdTermRole.Read; First = ast.F1.[node].Idx; Second = ast.F2.[node].Idx; Count = 2 }
+        | NodeKind.Record | NodeKind.Match ->
+            let first = ast.F2.[node].Idx
+            let count = ast.F3.[node].Idx
+            let record = ast.Kind.[node] = NodeKind.Record
+            let stride = if record then 2 else 1
+            if first < 0 || count < 0 || count > (ex.Length - first) / stride then unknown
+            else
+                { unknown with Role = if record then SdTermRole.Update else SdTermRole.Cases
+                               First = ast.F1.[node].Idx; Start = first; Count = count; Carrier = ty }
+        | NodeKind.If ->
+            let branch = sdBranchPlan ast node
+            { unknown with Role = SdTermRole.Select; Symbol = branch.Guard; First = branch.First; Second = branch.Second }
+        | NodeKind.Unary | NodeKind.Binop ->
+            if isFloatTy ty then
+                let plan = sdRoundedOperation ast node
+                if plan.Domain <> SD_ROUNDED then unknown
+                else
+                    { unknown with Role = SdTermRole.Rounded; Symbol = plan.Op; First = plan.Left; Second = plan.Right
+                                   Count = if plan.Right < 0 then 1 else 2
+                                   Carrier = ty }
+            else
+                let pair = sdOperands ast node
+                if not pair.Ordered then unknown
+                elif pair.Kind = NodeKind.Unary then
+                    { unknown with Role = SdTermRole.Unary; Symbol = pair.Operation; First = pair.First; Count = 1; Carrier = ty }
+                else
+                    { unknown with Role = SdTermRole.Binary; Symbol = pair.Operation; First = pair.First; Second = pair.Second
+                                   Count = 2; Carrier = ty; Associative = sdAssociates ast node pair.Operation }
+        | _ -> unknown
+
+/// The polarity of a short-circuit expression determines whether both
+/// operands hold in this frame. The other polarity contributes no pair.
+/// @spec-rule: rule.saturation.dependencies@0239
+let sdAssumedRelation (head: SdCongruence) (truth: bool) : int =
+    let op = head.Symbol
+    if head.Role = SdTermRole.Unary && op = int TokenKind.Not then SD_NOT
+    elif head.Role <> SdTermRole.Binary then 0
+    elif truth && op = int TokenKind.And then SD_AND
+    elif not truth && op = int TokenKind.Or then SD_OR
+    elif op = int TokenKind.Eq then SD_EQ
+    elif op = int TokenKind.Neq then SD_NE
+    else 0
+
+/// Public observations compare resolved binders and typed paths. A constant
+/// declaration is still a distinct binding for the correlation check.
+/// @spec-rule: rule.saturation.identity@0239
+let sdPublicInput (ast: AstSoA) (tok: TokenSoA) (node: int) : SdCongruence =
+    let unknown = sdHead SdTermRole.Unsupported 0
+    if node < 0 || node >= ast.Kind.Length then unknown
+    else
+        let first = ast.F1.[node].Idx
+        match ast.Kind.[node] with
+        | NodeKind.Int -> sdHead SdTermRole.Integer node
+        | NodeKind.Var ->
+            if first < 0 || first >= tok.Binder.Length || tok.Binder.[first] <= 0 then unknown
+            else sdHead SdTermRole.Binding tok.Binder.[first]
+        | NodeKind.ArrLength -> { unknown with Role = SdTermRole.Extent; First = first; Count = 1 }
+        | NodeKind.Field ->
+            let name = ast.F2.[node].Idx
+            if name < 0 || name >= tok.Binder.Length then unknown
+            else { unknown with Role = SdTermRole.Projection; Symbol = name; First = first; Count = 1 }
+        | _ -> unknown
+
+/// A strict integer inequality is the same upper constraint displaced by
+/// one. Keep source order separately for read stability and proof replay.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.read.evaluated-where-passed@0063
+type SdDirectedOrder : struct =
+    { Directed: bool; Reversed: bool; Strict: bool; Equal: bool; Distinct: bool
+      Lower: int; Upper: int; Adjustment: int }
+
+let sdDirectedOrder (op: int) (left: int) (right: int) : SdDirectedOrder =
+    let signs = phgSigns op
+    let direction = signs &&& 5
+    let directed = direction = 1 || direction = 4
+    let reverse = direction = 4
+    let strict = directed && (signs &&& 2) = 0
+    { Directed = directed; Reversed = reverse; Strict = strict; Equal = signs = 2; Distinct = signs = 5
+      Lower = if not directed then -1 elif reverse then right else left
+      Upper = if not directed then -1 elif reverse then left else right
+      Adjustment = if strict then -1 else 0 }
+
+/// A wrapped product still preserves trailing zero bits. Only a literal
+/// factor of the same immutable definition is evidence for alignment.
+/// @spec-rule: rule.bitwise.demand@0050, rule.saturation.identity@0239
+let sdProductAligned (ast: AstSoA) (src: int array) (tok: TokenSoA) (node: int) (mask: int) : bool =
+    let binder = sdReadIdentity ast node - 1
+    if binder < 0 || binder >= ast.Kind.Length || ast.Kind.[binder] <> NodeKind.Let || ast.F2.[binder].Idx <> 0 then false
+    else
+        let product = sdAlgebra ast ast.F4.[binder].Idx
+        product.Domain = SD_PRODUCT && product.Signed &&
+        ((sdHasLiteralMagnitude ast product.Left && (sdIntegerLiteralValue ast src tok product.Left &&& mask) = 0) ||
+         (sdHasLiteralMagnitude ast product.Right && (sdIntegerLiteralValue ast src tok product.Right &&& mask) = 0))
+
+/// The ordered source arguments determine runtime safety. The eventual
+/// call atom independently binds the evaluated arguments and storage.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.read.evaluated-where-passed@0063
+let sdStorageCall (ast: AstSoA) (node: int) : SdCongruence =
+    let unknown = sdHead SdTermRole.Unsupported 0
+    if node < 0 || node >= ast.Kind.Length || ast.Kind.[node] <> NodeKind.Call ||
+       ast.F4.[node].Idx <> int CallKind.User || ast.StorageEffects.[node] = 0 then unknown
+    else
+        { unknown with Role = SdTermRole.Application; Symbol = ast.F5.[node]
+                       Start = ast.F2.[node].Idx; Count = ast.F3.[node].Idx }
+
+/// Preserve declaration and field identity when interning proof atoms.
+/// Unlike rewriting, this projection may not unfold zero-argument calls.
+/// @spec-rule: rule.saturation.identity@0239, rule.read.evaluated-where-passed@0063
+let sdIdentity (ast: AstSoA) (ex: int array) (n: int) : SdCongruence =
+    let missing = sdHead SdTermRole.Unsupported 0
+    if n < 0 || n >= ast.Kind.Length then missing
+    else
+        let first = ast.F1.[n].Idx
+        let target = ast.F5.[n]
+        let ty = ast.Ty.[n].Idx
+        match ast.Kind.[n] with
+        | NodeKind.Call ->
+            let start = ast.F2.[n].Idx
+            let count = ast.F3.[n].Idx
+            if count < 0 || (count > 0 && (start < 0 || count > ex.Length - start)) then missing
+            else { missing with Role = SdTermRole.Intrinsic; Symbol = ast.F4.[n].Idx
+                                First = target; Start = start; Count = count; Carrier = ty }
+        | NodeKind.Float -> { missing with Role = SdTermRole.RealLiteral; Symbol = first; First = ast.Aux.[n] }
+        | NodeKind.Qname -> { missing with Role = SdTermRole.Qualified; Symbol = first; First = ast.F2.[n].Idx }
+        | NodeKind.EnumCast -> { missing with Role = SdTermRole.Cast; First = ast.F3.[n].Idx }
+        | NodeKind.Field ->
+            if ast.F4.[n].Idx = int FieldKind.EnumMember then sdHead SdTermRole.ScalarConstant target
+            elif ast.F4.[n].Idx = int FieldKind.ModZeroArgFn then missing
+            else sdCongruence ast ex n false
+        | NodeKind.Var ->
+            let vk = toVarKind ast.F4.[n].Idx
+            if vk = VarKind.ConstLit && (ty = int PrimType.Int || ty = int PrimType.Char) then
+                sdHead SdTermRole.ScalarConstant ast.Aux.[n]
+            elif vk = VarKind.NullaryDu then sdHead SdTermRole.Constructor target
+            elif vk = VarKind.ZeroArgFn then missing
+            elif vk = VarKind.FnRef then sdHead SdTermRole.Named target
+            else sdHead SdTermRole.Binding first
+        | _ -> sdCongruence ast ex n false
+
+let sdProductStart (ast: AstSoA) (ex: int array) (value: int) (arity: int) : int =
+    let product = sdCongruence ast ex value false
+    if product.Role = SdTermRole.Product && product.Count = arity then product.Start else -1
+
+/// The result of a proof step is the left endpoint. Only equality
+/// steps may project a function into a pointwise equality proof.
+let sdStepResult (ast: AstSoA) (ex: int array) (step: int) (pointwise: bool) : int =
+    let head = sdIdentity ast ex step
+    let next = if pointwise then int CallKind.ProofEqualsPointwise else int CallKind.ProofAtmost
+    if head.Role = SdTermRole.Intrinsic && head.Count > 0 &&
+       (head.Symbol = int CallKind.ProofEquals || head.Symbol = next) then ex.[head.Start]
+    else step
+
+/// Only closed results can be recovered after later arguments have run.
+/// @spec-rule: rule.read.evaluated-where-passed@0063
+let sdArgumentExit (ast: AstSoA) (ex: int array) (value: int) : int =
+    let exit = sdBranchPlan ast value
+    if exit.BlockSize <= 0 || exit.Guard < 0 || exit.BlockSize > ex.Length - exit.Guard then value
+    else
+        let tail = ex.[exit.Guard + exit.BlockSize - 1]
+        let term = sdIdentity ast ex tail
+        if term.Role = SdTermRole.Integer || term.Role = SdTermRole.Truth ||
+           (term.Role = SdTermRole.Unary && term.Symbol = int TokenKind.Minus && sdHasLiteralMagnitude ast term.First) then tail
+        else value
+
+type SdCollectionPlan : struct =
+    { Known: int; Elements: int; Empty: bool; Comprehension: int; Operation: int; Arguments: int; Count: int }
+
+/// Extent and ordered argument positions share one checked range. A
+/// view preserves the element count but cannot introduce fresh storage.
+/// @spec-rule: rule.saturation.dependencies@0239
+let sdCollectionPlan (ast: AstSoA) (ex: int array) (node: int) : SdCollectionPlan =
+    let missing = { Known = -1; Elements = -1; Empty = false; Comprehension = -1; Operation = -1; Arguments = -1; Count = 0 }
+    if node < 0 || node >= ast.Kind.Length then missing
+    else
+        let start = ast.F1.[node].Idx
+        let count = ast.F2.[node].Idx
+        match ast.Kind.[node] with
+        | NodeKind.ArrLit ->
+            if count = 0 || (start >= 0 && count >= 0 && count <= ex.Length - start) then
+                { missing with Known = count; Elements = start }
+            else missing
+        | NodeKind.Var ->
+            let tag = toVarKind ast.F4.[node].Idx
+            { missing with Empty = tag = VarKind.ListEmpty || (isBuiltinListTy ast.Ty.[node].Idx && tag = VarKind.NullaryDu) }
+        | NodeKind.ArrComp -> { missing with Elements = start; Comprehension = count }
+        | NodeKind.Call ->
+            let args = phgValueArgs ast node
+            let n = ast.F3.[node].Idx
+            if n < 0 || args < 0 || n > ex.Length - args then missing
+            else { missing with Operation = ast.F4.[node].Idx; Arguments = args; Count = n }
+        | _ -> missing
+
+let sdExactCardinality (ast: AstSoA) (ex: int array) (node: int) : int =
+    let mutable current = node
+    let mutable length = -1
+    let mutable remaining = ast.Kind.Length
+    while current >= 0 && remaining > 0 do
+        decreases remaining
+        let plan = sdCollectionPlan ast ex current
+        if plan.Count > 0 && (plan.Operation = int CallKind.ViewAsRo || plan.Operation = int CallKind.ViewOfArray) then
+            current <- ex.[plan.Arguments]
+        else
+            length <- plan.Known
+            current <- -1
+        remaining <- remaining - 1
+    length
+
+let sdDistributionStart (ast: AstSoA) (ex: int array) (node: int) (composition: bool) : int =
+    let plan = sdIdentity ast ex node
+    if plan.Role <> SdTermRole.Intrinsic then -1
+    elif composition && plan.Symbol = int CallKind.DistCompose && plan.Count >= 2 then plan.Start
+    elif not composition && plan.Symbol = int CallKind.DistOf && plan.Count >= 1 then plan.Start
+    else -1
+
+let sdSharedApplication (ast: AstSoA) (ex: int array) (a: int) (b: int) : bool =
+    let left = sdCongruence ast ex a false
+    let right = sdCongruence ast ex b false
+    left.Role = SdTermRole.Application && right.Role = SdTermRole.Application &&
+    left.Symbol = right.Symbol && left.Count > 0 && left.Count = right.Count
+
+let sdAllocatedSize (ast: AstSoA) (ex: int array) (n: int) : int =
+    let source = sdCollectionPlan ast ex n
+    if source.Count > 0 && (source.Operation = int CallKind.ArrZero || source.Operation = int CallKind.ArrCreate ||
+                           source.Operation = int CallKind.ArrInit) then ex.[source.Arguments]
+    else -1
+
+let literal SD_FORALL = -201
+let literal SD_EXISTS = -202
+let literal SD_RANGE = -203
+let literal SD_COLLECTION = -204
+type SdQuantifier : struct =
+    { Tag: int; Domain: int; Binder: int; First: int; Last: int; Step: int; Body: int; Source: int }
+
+/// Retain the signed progression and source binder. The two endpoints are
+/// never exchanged in the identity, even when the interval is descending.
+/// @spec-rule: rule.range.step-required@0183, rule.saturation.identity@0239
+let sdQuantifier (ast: AstSoA) (n: int) : SdQuantifier =
+    let count = ast.Kind.Length
+    let neg = n >= 0 && n < count && ast.Kind.[n] = NodeKind.Unary && ast.F1.[n].Idx = int TokenKind.Not
+    let q = if neg then ast.F2.[n].Idx else n
+    if q < 0 || q >= count || ast.Kind.[q] <> NodeKind.Forall then
+        { Tag = 0; Domain = 0; Binder = -1; First = -1; Last = -1; Step = -1; Body = -1; Source = n }
+    else
+        let first = ast.F2.[q].Idx
+        let last = ast.F3.[q].Idx
+        let body = ast.F4.[q].Idx
+        let stride = ast.F5.[q]
+        let valid = first >= 0 && first < count && last >= -1 && last < count && body >= 0 && body < count &&
+                    stride >= 0 && stride <= count && (last >= 0 || stride = 0) && ast.F1.[q].Idx >= 0
+        { Tag = if not valid then 0 elif neg then SD_EXISTS else SD_FORALL
+          Domain = if last < 0 then SD_COLLECTION else SD_RANGE
+          Binder = ast.F1.[q].Idx; First = first; Last = last; Step = stride - 1; Body = body; Source = n }
+
+let sdIndexAtom (ast: AstSoA) (n: int) : SdCongruence =
+    let missing = sdHead SdTermRole.Unsupported 0
+    if n < 0 || n >= ast.Kind.Length then missing
+    else
+        match ast.Kind.[n] with
+        | NodeKind.Int -> sdHead SdTermRole.Integer n
+        | NodeKind.Var ->
+            if ast.F4.[n].Idx = int VarKind.ConstLit then sdHead SdTermRole.ScalarConstant ast.Aux.[n]
+            elif ast.F4.[n].Idx = int VarKind.Local then sdHead SdTermRole.Binding ast.F1.[n].Idx
+            else missing
+        | NodeKind.Binop ->
+            let term = sdAlgebra ast n
+            if term.Domain = 0 then missing
+            else { missing with Role = SdTermRole.Binary; Symbol = term.Op; First = term.Left; Second = term.Right
+                                Count = 2; Associative = sdAssociates ast n term.Op }
+        | _ -> missing
+
+/// A closed fold looks up the innermost binder before consulting a
+/// resolved global. Index atoms never consult a global by spelling.
+let sdClosedOperand (ast: AstSoA) (n: int) : SdCongruence =
+    let missing = sdHead SdTermRole.Unsupported 0
+    if n < 0 || n >= ast.Kind.Length then missing
+    else
+        match ast.Kind.[n] with
+        | NodeKind.Var ->
+            let vk = toVarKind ast.F4.[n].Idx
+            if vk = VarKind.NullaryDu then sdHead SdTermRole.ScalarConstant ast.Aux.[n]
+            elif vk = VarKind.Local then sdHead SdTermRole.Binding ast.F1.[n].Idx
+            else sdHead SdTermRole.Global ast.F1.[n].Idx
+        | NodeKind.Field ->
+            if ast.F4.[n].Idx = int FieldKind.EnumMember then sdHead SdTermRole.ScalarConstant ast.F5.[n] else missing
+        | NodeKind.EnumCast -> { missing with Role = SdTermRole.Cast; First = ast.F3.[n].Idx }
+        | NodeKind.Call ->
+            if ast.F4.[n].Idx = int CallKind.CastInt && ast.F5.[n] >= 0 then
+                { missing with Role = SdTermRole.Cast; First = ast.F5.[n] }
+            else missing
+        | NodeKind.Unary ->
+            let op = sdNumericPlan ast n
+            { missing with Role = SdTermRole.Unary; Symbol = op.SafetyOp; First = op.First }
+        | _ -> sdIndexAtom ast n
+
+
+/// Visit each occurrence of an ordered argument. Reusing a term ID
+/// must not collapse two occurrences in the variable condition.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.identity@0239
+let rec sdTemplateWeight (node: int) (formals: int array) (counts: int array)
+                         (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (remaining: int) : int =
+    require (remaining >= 0)
+    decreases remaining
+    if node < 0 || node >= ast.Kind.Length || remaining = 0 || formals.Length <> counts.Length then -1
+    else
+        let term = sdIdentity ast ex node
+        let mutable valid = term.Role <> SdTermRole.Unsupported
+        if term.Role = SdTermRole.Binding then
+            let key = if term.Symbol >= 0 then pkTokenKey src tok term.Symbol else 0
+            let mutable k = 0
+            while k < formals.Length && k < counts.Length do
+                decreases (formals.Length - k)
+                if key <> 0 && key = formals.[k] then
+                    if counts.[k] < 0 || counts.[k] >= 9223372036854775807 then valid <- false
+                    else counts.[k] <- counts.[k] + 1
+                k <- k + 1
+        let sequence = term.Role = SdTermRole.Intrinsic || term.Role = SdTermRole.Product
+        let pair = term.Role = SdTermRole.Read || term.Role = SdTermRole.Binary || term.Role = SdTermRole.Rounded
+        let single = term.Role = SdTermRole.Projection || term.Role = SdTermRole.Unary ||
+                     term.Role = SdTermRole.Extent || term.Role = SdTermRole.Cast
+        if term.Role = SdTermRole.Select || term.Role = SdTermRole.Cases || term.Role = SdTermRole.Update ||
+           term.Role = SdTermRole.Closure || term.Role = SdTermRole.Skolem then valid <- false
+        let arity = if sequence || pair then term.Count elif single then 1 else 0
+        let mutable weight = 1
+        let mutable i = 0
+        while valid && i < arity do
+            decreases (arity - i)
+            let child =
+                if sequence then
+                    if term.Start >= 0 && arity <= ex.Length - term.Start then ex.[term.Start + i] else -1
+                elif i = 0 then term.First else term.Second
+            let size = sdTemplateWeight child formals counts src tok ast ex (remaining - 1)
+            if size <= 0 || weight > 9223372036854775807 - size then valid <- false
+            else weight <- weight + size
+            i <- i + 1
+        if valid then weight else -1
+
+
+/// An unsupported operation cannot establish the absence of a rounded
+/// dependency in a proof chain.
+let rec sdContainsAbsolute (n: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    if n < 0 || n >= ast.Kind.Length then false
+    elif depth >= ast.Kind.Length then true
+    elif sdAbsoluteArgument ast ex n >= 0 then true
+    else
+        let plan = sdNumericPlan ast n
+        (plan.Arity > 0 && sdContainsAbsolute plan.First ast ex (depth + 1)) ||
+        (plan.Arity = 2 && sdContainsAbsolute plan.Second ast ex (depth + 1))

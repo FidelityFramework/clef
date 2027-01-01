@@ -65,24 +65,19 @@ let rec pkArgsIdentical (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (as
     if aN < 0 || bN < 0 || aN >= ast.Kind.Length || bN >= ast.Kind.Length || depth > ast.Kind.Length then false
     elif aN = bN then true
     else
-        let oa = aN
-        let ob = bN
-        let ka = (int ast.Kind.[oa])
-        if ast.Ty.[oa].Idx <> ast.Ty.[ob].Idx || ka <> (int ast.Kind.[ob]) then false
-        elif ka = (int NodeKind.Int) then
+        let a = sdPublicInput ast tok aN
+        let b = sdPublicInput ast tok bN
+        if ast.Ty.[aN].Idx <> ast.Ty.[bN].Idx || a.Role <> b.Role then false
+        elif a.Role = SdTermRole.Integer then
             let point : int array = Array.zeroCreate 1
-            let known = sdLiteralInteger oa src tok ast false point
-            let a = point.[0]
-            known && sdLiteralInteger ob src tok ast false point && a = point.[0]
-        elif ka = (int NodeKind.Var) then
-            let ta = ast.F1.[oa].Idx
-            let tb = ast.F1.[ob].Idx
-            ta >= 0 && tb >= 0 && tok.Binder.[ta] > 0 && tok.Binder.[ta] = tok.Binder.[tb]
-        elif ka = (int NodeKind.Field) || ka = (int NodeKind.ArrLength) then
-            let fa = ast.F2.[oa].Idx
-            let fb = ast.F2.[ob].Idx
-            pkArgsIdentical ast.F1.[oa].Idx ast.F1.[ob].Idx src tok ast (depth + 1) &&
-            (ka = (int NodeKind.ArrLength) || (fa >= 0 && fb >= 0 && bytesEq src (tokStart tok fa) (tokLen tok fa) src (tokStart tok fb) (tokLen tok fb)))
+            let known = sdLiteralInteger aN src tok ast false point
+            let literalValue = point.[0]
+            known && sdLiteralInteger bN src tok ast false point && literalValue = point.[0]
+        elif a.Role = SdTermRole.Binding then a.Symbol = b.Symbol
+        elif a.Role = SdTermRole.Projection || a.Role = SdTermRole.Extent then
+            pkArgsIdentical a.First b.First src tok ast (depth + 1) &&
+            (a.Role = SdTermRole.Extent ||
+             bytesEq src (tokStart tok a.Symbol) (tokLen tok a.Symbol) src (tokStart tok b.Symbol) (tokLen tok b.Symbol))
         else false
 
 /// Unwrap a `Trace.*` pipeline argument back to its root `(Trace.of callA, Trace.of callB)` tuple node.
@@ -540,11 +535,11 @@ let pkResolveTraceDef (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
         let mutable cur = nid
         let mutable endOfScope = min defCnt (min defHash.Length defNode.Length)
         let mutable progress = true
-        while progress && endOfScope > 0 && cur >= 0 && cur < ast.Kind.Length && (int ast.Kind.[cur]) = (int NodeKind.Var) do
+        while progress && endOfScope > 0 && cur >= 0 && cur < ast.Kind.Length do
             progress <- false
-            let nt = ast.F1.[cur].Idx
-            if nt >= 0 then
-                let vh = pkTokenKey src tok nt
+            let input = sdPublicInput ast tok cur
+            if input.Role = SdTermRole.Binding then
+                let vh = input.Symbol
                 let mutable di = endOfScope - 1
                 let mutable found = -1
                 while di >= 0 && found < 0 do

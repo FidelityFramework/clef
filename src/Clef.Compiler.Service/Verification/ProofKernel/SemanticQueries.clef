@@ -1,5 +1,9 @@
 module Clef.Compiler.Service.Verification.ProofKernel.SemanticQueries
 
+open Clef.Compiler.Service.Baker.PhgBuilder
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticPredicates
 open Clef.Arena.SyntaxKinds
 open PHG.PhgTypes
 open PHG.PhgCompilerSlots
@@ -84,3 +88,213 @@ let ccTraceCheck (relEnv: RelEnvStore) (phgHdr: int array) (phgCts: PhgCtsSoA) (
             dN.[i] <- fDef.AstN.[i]
             i <- i + 1
         pkVerifyTraceObs fEnv relEnv phgHdr phgCts ownerNid pairArgN ck src tok ast ex sym st fv.Hash fv.Flags fv.Lo fv.Hi fv.EqBase fv.EqOff (feTblCap fEnv.VarTbl) fMeta dH dN dc
+
+/// Resolve an occurrence in the current evaluation frame. Once a binding
+/// is crossed its actual belongs to the caller, even for self substitution.
+/// @spec-rule: rule.scope.fixed-where-written@0046, rule.read.evaluated-where-passed@0063
+type SdGoalBinding : struct =
+    { Key: int; Actual: int; Replaced: bool }
+
+let sdGoalBinding (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
+                  (keys: int array) (args: int array) (count: int) : SdGoalBinding =
+    let key =
+        if n < 0 || n >= ast.Kind.Length || ast.Kind.[n] <> NodeKind.Var then 0
+        else
+            let role = toVarKind ast.F4.[n].Idx
+            if role = VarKind.NullaryDu || role = VarKind.OptionNone || role = VarKind.ConstLit then 0
+            else ccHashTokSynth src tok ast.F1.[n].Idx
+    let mutable pos = count
+    let mutable value = n
+    let mutable hit = false
+    if key <> 0 && count <= keys.Length && count <= args.Length then
+        while pos > 0 && not hit do
+            decreases pos
+            pos <- pos - 1
+            if keys.[pos] = key then
+                value <- args.[pos]
+                hit <- true
+    { Key = key; Replaced = hit
+      Actual = if value >= 0 && value < ast.Kind.Length then value else -1 }
+
+/// A constructor's discriminator and evaluated payload remain separate.
+/// The declaration index of a nullary DU is distinct from its runtime tag.
+/// @spec-rule: rule.pattern.or.matches@0042, rule.match.required@0043
+type SdKnownCase : struct =
+    { Constructor: int; Tag: int; EmptyOption: bool; Nullary: int
+      Payload: int; Arity: int }
+
+let sdNullaryCase (ast: AstSoA) (n: int) : int =
+    ensure fun r -> r >= -1
+    if n >= 0 && n < ast.Kind.Length && ast.Kind.[n] = NodeKind.Var &&
+       ast.F4.[n].Idx = int VarKind.NullaryDu && ast.F5.[n] >= 0 then ast.F5.[n]
+    else -1
+
+let sdKnownCase (ast: AstSoA) (ex: int array) (sym: SymStore) (n: int) : SdKnownCase =
+    let unknown = { Constructor = -1; Tag = -1; EmptyOption = false; Nullary = -1; Payload = 0; Arity = 0 }
+    let value = sdCongruence ast ex n false
+    if n < 0 || n >= ast.Kind.Length || value.Role <> SdTermRole.Constructor then unknown
+    elif ast.Kind.[n] = NodeKind.Var && ast.F4.[n].Idx = int VarKind.OptionNone then { unknown with EmptyOption = true }
+    elif sdNullaryCase ast n >= 0 then { unknown with Nullary = value.Symbol; Tag = ast.Aux.[n] }
+    else
+        let first = phgValueArgs ast n
+        let count = ast.F3.[n].Idx
+        let kind = ast.F4.[n].Idx
+        let index = value.Symbol
+        let cases = sym.Core.DuCase
+        if first < 0 || count < 0 || count > ex.Length - first then unknown
+        elif kind = int CallKind.CtorDu && (index < 0 || index >= cases.Tag.Length) then unknown
+        else
+            let tag = if kind = int CallKind.CtorDu then cases.Tag.[index] else -1
+            { unknown with Constructor = kind; Tag = tag; Payload = first; Arity = count }
+
+/// View conversion preserves the value's origin. Slicing adds a bounded
+/// range without changing that origin. Use evaluated arguments throughout.
+/// @spec-rule: rule.view.same-elements@0060, rule.read.evaluated-where-passed@0063
+type SdViewRange : struct =
+    { Root: int; Offset: int; ExtentNode: int }
+
+let sdViewRange (ast: AstSoA) (ex: int array) (node: int) : SdViewRange =
+    let missing = { Root = -1; Offset = -1; ExtentNode = -1 }
+    let view = sdCollectionPlan ast ex node
+    let start = view.Arguments
+    if start < 0 || view.Count > ex.Length - start then missing
+    elif (view.Operation = int CallKind.ViewOfArray || view.Operation = int CallKind.ViewAsRo) && view.Count >= 1 then
+        { missing with Root = ex.[start] }
+    elif view.Operation = int CallKind.ViewSlice && view.Count = 3 &&
+         ex.[start] >= 0 && ex.[start + 1] >= 0 && ex.[start + 2] >= 0 then
+        { Root = ex.[start + 2]; Offset = ex.[start]; ExtentNode = ex.[start + 1] }
+    else missing
+
+/// A shared backing does not imply a shared cursor.
+/// @spec-rule: rule.view.disjoint.supplied@0154, rule.arena.alloc-capacity-required@0223
+let sdAllocationCursor (ast: AstSoA) (ex: int array) (seq: int) : int =
+    let allocation = sdCollectionPlan ast ex (seq - 1)
+    let start = allocation.Arguments
+    if allocation.Count < 2 || allocationCountOperand allocation.Operation <> 1 ||
+       start < 0 || allocation.Count > ex.Length - start then -1
+    else phgArenaOrigin ast ex.[start]
+
+/// Matching source bytes prove equality, never inequality. A string may
+/// have several spellings, so unequal byte sequences yield no evidence.
+/// @spec-rule: rule.saturation.identity@0239
+let sdStringWitness (left: int) (right: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
+    if left < 0 || left >= ast.Kind.Length || right < 0 || right >= ast.Kind.Length ||
+       ast.Kind.[left] <> NodeKind.Str || ast.Kind.[right] <> NodeKind.Str then -1
+    else
+        let a = ast.F1.[left].Idx
+        let b = ast.F1.[right].Idx
+        if a < 0 || a >= tok.Start.Length || b < 0 || b >= tok.Start.Length then -1
+        elif bytesEq src (tokStart tok a) (tokLen tok a) src (tokStart tok b) (tokLen tok b) then a
+        else -1
+
+/// A rounded comparison can be projected to arguments only for the same
+/// monotone operation in the same carrier. Domain checks remain mandatory.
+/// @spec-rule: rule.arithmetic.not-fused@0108, rule.saturation.dependencies@0239
+type SdMonotonePair : struct =
+    { Operation: int; Left: int; Right: int }
+
+let sdMonotonePair (ast: AstSoA) (ex: int array) (left: int) (right: int) : SdMonotonePair =
+    let none = { Operation = -1; Left = -1; Right = -1 }
+    let a = sdCollectionPlan ast ex left
+    let b = sdCollectionPlan ast ex right
+    let op = a.Operation
+    if op <> b.Operation || (op <> int CallKind.Exp && op <> int CallKind.Sqrt && op <> int CallKind.Log) ||
+       left < 0 || left >= ast.Ty.Length || right < 0 || right >= ast.Ty.Length ||
+       ast.Ty.[left].Idx <> ast.Ty.[right].Idx || a.Count <> 1 || b.Count <> 1 ||
+       a.Arguments < 0 || a.Arguments >= ex.Length || b.Arguments < 0 || b.Arguments >= ex.Length then none
+    else { Operation = op; Left = ex.[a.Arguments]; Right = ex.[b.Arguments] }
+
+/// Classify only dependencies that require an instance query. A plain
+/// arithmetic comparison has no per-application or per-read environment.
+/// @spec-rule: rule.saturation.dependencies@0239
+let sdPredicateInstance (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                        (sym: SymStore) (env: FEnvStore) (rel: RelEnvStore) (meta: int array)
+                        (keys: int array) (args: int array) (count: int) : int =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    let call = sdPredicateCall ast ex node
+    let relation = sdLogical ast node
+    if (sdBranchPlan ast node).Patterns || call.Effect = SdPredicateEffect.Formal ||
+       (call.Effect = SdPredicateEffect.Exit && not call.Named) ||
+       (phgSigns relation.Op <> 0 && relation.First >= 0 && relation.Second >= 0 &&
+        ((sdBranchPlan ast relation.First).Intrinsic >= 0 || (sdBranchPlan ast relation.Second).Intrinsic >= 0 ||
+         (sdCongruence ast ex relation.First false).Role = SdTermRole.Read ||
+         (sdCongruence ast ex relation.Second false).Role = SdTermRole.Read)) then
+        sdPredicate node src tok ast ex sym env rel meta keys args count
+    else 0
+
+/// A resolved constant, scalar binding or projection needs no further
+/// arithmetic decomposition in an empty definition environment.
+/// @spec-rule: rule.saturation.dependencies@0239
+let sdOrderLeaf (ast: AstSoA) (ex: int array) (node: int) : bool =
+    let head = sdCongruence ast ex node false
+    head.Role = SdTermRole.Integer || head.Role = SdTermRole.Binding || head.Role = SdTermRole.Constant ||
+    head.Role = SdTermRole.Extent || head.Role = SdTermRole.Projection || head.Role = SdTermRole.Global
+
+/// Follow a proved guard to a returned scalar. A non-erased statement in
+/// a block prefix would change the environment and stops this projection.
+/// @spec-rule: rule.ensure.premise@0038, rule.read.evaluated-where-passed@0063
+type SdScalarExit : struct =
+    { Value: int; Condition: int; Positive: int; Negative: int }
+
+let sdScalarExit (ast: AstSoA) (ex: int array) (node: int) : SdScalarExit =
+    let missing = { Value = -1; Condition = -1; Positive = -1; Negative = -1 }
+    let mutable term = node
+    let mutable valid = true
+    while valid && term >= 0 && term < ast.Kind.Length && ast.Kind.[term] = NodeKind.Block do
+        decreases (term + 1)
+        let first = ast.F1.[term].Idx
+        let size = ast.F2.[term].Idx
+        valid <- first >= 0 && size > 0 && size <= ex.Length - first
+        let mutable i = 0
+        while valid && i < size - 1 do
+            decreases (size - i)
+            let stmt = ex.[first + i]
+            valid <- stmt >= 0 && stmt < term && (ast.Kind.[stmt] = NodeKind.Require || ast.Kind.[stmt] = NodeKind.Ensure ||
+                      ast.Kind.[stmt] = NodeKind.Prove || ast.Kind.[stmt] = NodeKind.Decreases)
+            i <- i + 1
+        let result = if valid then ex.[first + size - 1] else -1
+        if result >= 0 && result < term && ast.Kind.[result] <> NodeKind.Let && ast.Kind.[result] <> NodeKind.LetTup then term <- result
+        else term <- -1
+    if not valid || term < 0 || term >= ast.Kind.Length then missing
+    elif ast.Kind.[term] <> NodeKind.If then { missing with Value = term }
+    else
+        let branch = sdBranchPlan ast term
+        if branch.Guard < 0 || branch.Guard >= term || branch.First < 0 || branch.First >= term || branch.Second >= term then missing
+        else { missing with Condition = branch.Guard; Positive = branch.First; Negative = branch.Second }
+
+/// A scaled window has a common stable stride and consecutive ordinal
+/// endpoints. Normalize factor order, leaving subtraction directional.
+/// @spec-rule: rule.slice.required@0067, rule.arithmetic.integer-exact@0044
+type SdScaledWindow : struct =
+    { Ordinal: int; Stride: int }
+
+let sdScaledWindow (first: int) (last: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
+                   (env: FEnvStore) (meta: int array) : SdScaledWindow =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && meta.Length >= FMETA_LEN)
+    let absent = { Ordinal = 0; Stride = 0 }
+    let lower = sdAlgebra ast first
+    let upper = sdAlgebra ast last
+    if first < 0 || first >= ast.Kind.Length || last < 0 || last >= ast.Kind.Length ||
+       not lower.Signed || lower.Domain <> SD_PRODUCT || not upper.Signed ||
+       upper.Op <> int TokenKind.Minus || sdIntegerLiteralValue ast src tok upper.Right <> 1 ||
+       ast.StorageEffects.[first] <> 0 || ast.StorageEffects.[last] <> 0 then absent
+    else
+        let finish = sdAlgebra ast upper.Left
+        if not finish.Signed || finish.Domain <> SD_PRODUCT then absent
+        else
+            let left = sdAlgebra ast finish.Left
+            let forward = left.Signed && left.Op = int TokenKind.Plus
+            let endIndex = if forward then left else sdAlgebra ast finish.Right
+            let stride = if forward then finish.Right else finish.Left
+            if not endIndex.Signed || endIndex.Op <> int TokenKind.Plus ||
+               sdIntegerLiteralValue ast src tok endIndex.Right <> 1 then absent
+            else
+                let i = ccKeyHash endIndex.Left src tok ast meta meta 0 0
+                let k = ccKeyHash stride src tok ast meta meta 0 0
+                let a = ccKeyHash lower.Left src tok ast meta meta 0 0
+                let b = ccKeyHash lower.Right src tok ast meta meta 0 0
+                if i <> 0 && k <> 0 && ((i = a && k = b) || (i = b && k = a)) &&
+                   sdStableOperand endIndex.Left i ast env meta && sdStableOperand stride k ast env meta &&
+                   sdStableOperand lower.Left a ast env meta && sdStableOperand lower.Right b ast env meta then
+                    { Ordinal = i; Stride = k }
+                else absent

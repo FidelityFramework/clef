@@ -1,0 +1,464 @@
+module Clef.Compiler.Service.Verification.ProofKernel.SemanticObservations
+
+open Clef.Arena.SyntaxKinds
+open PHG.PhgTypes
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+
+/// A binding can be an encoded proof local. Only source variables with
+/// a usable name may consume an ordinary formal substitution.
+/// @spec-rule: rule.saturation.identity@0239, rule.scope.fixed-where-written@0046
+type SdUse : struct =
+    { Bound: bool; Name: int; Substitutable: bool }
+
+let sdUse (ast: AstSoA) (n: int) : SdUse =
+    if n < 0 || n >= ast.Kind.Length || ast.Kind.[n] <> NodeKind.Var then
+        { Bound = false; Name = -1; Substitutable = false }
+    else
+        let tag = ast.F4.[n].Idx
+        { Bound = true; Name = ast.F1.[n].Idx
+          Substitutable = tag <> int VarKind.NullaryDu && tag <> int VarKind.OptionNone }
+
+let sdArgumentFor (key: int) (keys: int array) (args: int array) (count: int) : int =
+    let mutable i = 0
+    let mutable hit = -1
+    while i < count && i < keys.Length && i < args.Length && hit < 0 do
+        decreases (count - i)
+        if keys.[i] = key then hit <- args.[i]
+        i <- i + 1
+    hit
+
+let sdSubstitution (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
+                   (keys: int array) (args: int array) (count: int) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r < ast.Kind.Length)
+    let binding = sdUse ast n
+    if count <= 0 || count > keys.Length || count > args.Length || not binding.Substitutable || binding.Name < 0 then -1
+    else
+        let arg = sdArgumentFor (pkTokenKey src tok binding.Name) keys args count
+        if arg >= 0 && arg < ast.Kind.Length then arg else -1
+
+/// Named storage dependencies are independent of which projections are
+/// stable in the current frame. Offsets by literals retain the dependency.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
+type SdPathEdge : struct =
+    { Receiver: int; MemberName: int; MemberIndex: int; Projects: bool
+      RecordMember: bool; Binding: bool; ReadIndex: int; Extent: bool }
+
+let sdPathEdge (ast: AstSoA) (n: int) : SdPathEdge =
+    let stop = { Receiver = -1; MemberName = -1; MemberIndex = -1; Projects = false
+                 RecordMember = false; Binding = false; ReadIndex = -1; Extent = false }
+    if n < 0 || n >= ast.Kind.Length then stop
+    else
+        let baseN = ast.F1.[n].Idx
+        match ast.Kind.[n] with
+        | NodeKind.Field ->
+            { stop with Receiver = baseN; MemberName = ast.F2.[n].Idx; MemberIndex = ast.F5.[n]
+                        Projects = true; RecordMember = ast.F4.[n].Idx = int FieldKind.RecordField }
+        | NodeKind.Qname -> { stop with Projects = true; MemberName = ast.F2.[n].Idx }
+        | NodeKind.Var -> { stop with Binding = true; MemberName = baseN }
+        | NodeKind.ArrLength -> { stop with Receiver = baseN; Extent = true }
+        | NodeKind.Index -> { stop with Receiver = baseN; ReadIndex = ast.F2.[n].Idx }
+        | NodeKind.TyAnnot -> { stop with Receiver = baseN }
+        | NodeKind.EnumCast -> { stop with Receiver = ast.F3.[n].Idx }
+        | NodeKind.Call when ast.F4.[n].Idx = int CallKind.CastInt -> { stop with Receiver = ast.F5.[n] }
+        | NodeKind.Binop when baseN = int TokenKind.Plus || baseN = int TokenKind.Minus ->
+            let l = ast.F2.[n].Idx
+            let r = ast.F3.[n].Idx
+            if sdHasLiteralMagnitude ast r then { stop with Receiver = l }
+            elif sdHasLiteralMagnitude ast l then { stop with Receiver = r }
+            else stop
+        | _ -> stop
+
+/// A projected element denotes the underlying read through representational
+/// conversions only. Arithmetic and length queries have different identities.
+let sdProjectedRead (ast: AstSoA) (root: int) (remaining: int) : int =
+    let mutable n = root
+    let mutable left = remaining
+    let mutable read = -1
+    while n >= 0 && n < ast.Kind.Length && left > 0 && read < 0 do
+        decreases left
+        left <- left - 1
+        match ast.Kind.[n] with
+        | NodeKind.Index -> read <- n
+        | NodeKind.Field when ast.F4.[n].Idx <> int FieldKind.EnumMember -> n <- ast.F1.[n].Idx
+        | NodeKind.TyAnnot -> n <- ast.F1.[n].Idx
+        | NodeKind.EnumCast -> n <- ast.F3.[n].Idx
+        | NodeKind.Call when ast.F4.[n].Idx = int CallKind.CastInt -> n <- ast.F5.[n]
+        | _ -> n <- -1
+    read
+
+/// @spec-rule: rule.literal.float-rounded@0107, rule.real-constant.value@0107
+let sdDecimalToken (ast: AstSoA) (node: int) : int =
+    if node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Float then ast.F1.[node].Idx else -1
+
+
+/// Preserve the distinction between expressions worth saving for
+/// substitution and values that can wake the store congruence table.
+let sdSimpleInteger (ast: AstSoA) (n: int) : bool =
+    sdHasLiteralMagnitude ast n ||
+    (n >= 0 && n < ast.Kind.Length && ast.Kind.[n] = NodeKind.Unary && sdHasLiteralMagnitude ast ast.F2.[n].Idx)
+
+let sdTrivialDefinition (ast: AstSoA) (n: int) : bool =
+    if n < 0 || n >= ast.Kind.Length then true
+    else
+        match ast.Kind.[n] with
+        | NodeKind.Int | NodeKind.Bool | NodeKind.Str | NodeKind.Unit -> true
+        | NodeKind.Binop -> sdHasLiteralMagnitude ast ast.F2.[n].Idx && sdHasLiteralMagnitude ast ast.F3.[n].Idx
+        | _ -> false
+
+let sdInertStore (ast: AstSoA) (ex: int array) (n: int) : bool =
+    if n < 0 || n >= ast.Kind.Length || sdSimpleInteger ast n then true
+    else
+        match ast.Kind.[n] with
+        | NodeKind.Bool -> true
+        | NodeKind.Field -> ast.F4.[n].Idx = int FieldKind.EnumMember
+        | NodeKind.Var -> ast.F4.[n].Idx = int VarKind.NullaryDu
+        | NodeKind.Call when ast.F4.[n].Idx = int CallKind.User && ast.F3.[n].Idx = 1 ->
+            let at = ast.F2.[n].Idx
+            at >= 0 && at < ex.Length && sdSimpleInteger ast ex.[at]
+        | _ -> false
+
+/// Only a direct formal invocation without argument writes can survive
+/// a frame reset. A negation changes polarity but keeps its dependencies.
+let sdRetainedCallback (ast: AstSoA) (ex: int array) (root: int) (allowNegative: bool) : bool =
+    let op = sdNumericPlan ast root
+    let nid = if allowNegative && op.Arity = 1 && op.SafetyOp = int TokenKind.Not then op.First else root
+    if nid < 0 || nid >= ast.Kind.Length || ast.Kind.[nid] <> NodeKind.Call ||
+       ast.F4.[nid].Idx <> int CallKind.FnIndirect || ast.Ty.[nid].Idx <> int PrimType.Bool || ast.F3.[nid].Idx <> 1 then false
+    else
+        let cal = ast.F1.[nid].Idx
+        let aS = ast.F2.[nid].Idx
+        if cal < 0 || cal >= ast.Kind.Length || ast.Kind.[cal] <> NodeKind.Var || aS < 0 || aS >= ex.Length then false
+        else
+            let def = ast.Definition.[cal].Idx - 1
+            let arg0 = ex.[aS]
+            def >= 0 && def < ast.Kind.Length && ast.Kind.[def] = NodeKind.Param &&
+            arg0 >= 0 && arg0 < ast.Kind.Length && (ast.StorageEffects.[arg0] >>> STORAGE_WRITE_SHIFT) = 0
+
+/// Return the demanded carrier even for expressions whose numeric type
+/// is still open. Formal substitution consumes the caller frame once.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.saturation.identity@0239
+let rec sdDemandsReal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
+    require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0)
+    decreases (ast.Kind.Length - depth)
+    if subCnt > subParamH.Length || subCnt > subArgNode.Length then true
+    elif nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
+    else
+        let ty = ast.Ty.[nid].Idx
+        if isFloatTy ty then true
+        elif subCnt = 0 && (ty = (int PrimType.Int) || ty = (int PrimType.Bool) || ty = (int PrimType.Char) || ty = (int PrimType.Str) || ty = (int PrimType.Unit) || ty = (int PrimType.IntArr) || ty = (int PrimType.OctetArr)) then false
+        else
+            match toNodeKind ((int ast.Kind.[nid])) with
+            | NodeKind.Float -> true
+            | NodeKind.Var ->
+                if subCnt > 0 then
+                    let hit = sdSubstitution nid src tok ast subParamH subArgNode subCnt
+                    hit >= 0 && sdDemandsReal hit src tok ast subParamH subArgNode 0 (depth + 1)
+                else false
+            | NodeKind.Unary ->
+                ast.F1.[nid].Idx = (int TokenKind.Minus) && sdDemandsReal ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
+            | NodeKind.Binop ->
+                let op = ast.F1.[nid].Idx
+                (op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star) || op = (int TokenKind.Slash) || op = (int TokenKind.Pow)) &&
+                (sdDemandsReal ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1) ||
+                 sdDemandsReal ast.F3.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1))
+            | NodeKind.Call ->
+                match toCallKind (ast.F4.[nid].Idx) with
+                | CallKind.Sin | CallKind.Cos | CallKind.Tan | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Sqrt | CallKind.Asin | CallKind.Acos | CallKind.Atan | CallKind.Atan2 | CallKind.Sinh | CallKind.Cosh | CallKind.Tanh | CallKind.SinPi | CallKind.CosPi | CallKind.TanPi | CallKind.AsinPi | CallKind.AcosPi | CallKind.AtanPi | CallKind.Atan2Pi | CallKind.Fma | CallKind.Dot -> true
+                | _ -> false
+            | NodeKind.If ->
+                sdDemandsReal ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
+            | _ -> false
+
+/// Dependency edges are ordered by evaluation, excluding the callee
+/// slot. A read is identified before following its address and index.
+/// Unsupported inputs cannot establish independence.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.read.evaluated-where-passed@0063
+type SdDependencies : struct =
+    { Indexed: bool; Binding: bool; Complete: bool; Offset: int; Count: int }
+
+let sdDependencies (ast: AstSoA) (n: int) (branches: bool) (allInputs: bool) : SdDependencies =
+    let none = { Indexed = false; Binding = false; Complete = true; Offset = 0; Count = 0 }
+    if n < 0 || n >= ast.Kind.Length then { none with Complete = false }
+    else
+        match ast.Kind.[n] with
+        | NodeKind.Var -> { none with Binding = true }
+        | NodeKind.Int | NodeKind.Float | NodeKind.Bool | NodeKind.Unit | NodeKind.Str -> none
+        | NodeKind.Index -> { none with Indexed = true; Count = 2 }
+        | NodeKind.Field | NodeKind.ArrLength | NodeKind.Unary -> { none with Count = 1 }
+        | NodeKind.Binop -> { none with Count = 2 }
+        | NodeKind.If when branches -> { none with Count = 3 }
+        | NodeKind.Call -> { none with Offset = 1; Count = ast.F3.[n].Idx }
+        | _ -> { none with Complete = false; Count = if allInputs then acChildCnt n ast else 0 }
+
+let sdReadActual (ast: AstSoA) (src: int array) (tok: TokenSoA) (n: int) (keys: int array) (args: int array) (count: int) : int =
+    let name = (sdUse ast n).Name
+    let key = if name >= 0 then pkTokenKey src tok name else 0
+    sdArgumentFor key keys args count
+
+/// Track the first read in the demanded expression. Conditional arms are
+/// followed only by the all-occurrences query, never as unconditional facts.
+let rec sdFirstRead (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : int =
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then -1
+    else
+        let edges = sdDependencies ast nid false false
+        let mutable found = if edges.Indexed then nid else -1
+        let mutable i = 0
+        while i < edges.Count && found < 0 do
+            decreases (edges.Count - i)
+            found <- sdFirstRead (acChildAt nid (edges.Offset + i) ast ex) ast ex (depth + 1)
+            i <- i + 1
+        found
+
+/// Only operands whose bounds participate in the current transfer are
+/// scheduled. Conversion from an integer uses its own exact evaluator.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.arithmetic.not-fused@0108
+type SdRealTransfer =
+    | NoBounds
+    | IntegerConstant
+    | DecimalConstant
+    | Negated
+    | Observation
+    | Arithmetic
+    | Function
+
+type SdRealDemand : struct =
+    { Transfer: SdRealTransfer; Operation: int; Left: int; Right: int
+      Arity: int; Reads: int; Valid: bool; Pi: bool; Name: int }
+
+let sdRealDemand (ast: AstSoA) (ex: int array) (n: int) : SdRealDemand =
+    let none = { Transfer = SdRealTransfer.NoBounds; Operation = -1; Left = -1; Right = -1
+                 Arity = 0; Reads = 0; Valid = true; Pi = false; Name = -1 }
+    if n < 0 || n >= ast.Kind.Length then { none with Valid = false }
+    else
+        let pair = sdOperands ast n
+        match pair.Kind with
+        | NodeKind.Int -> { none with Transfer = SdRealTransfer.IntegerConstant }
+        | NodeKind.Float -> { none with Transfer = SdRealTransfer.DecimalConstant }
+        | NodeKind.Var when ast.F4.[n].Idx = int VarKind.ConstLit && ast.Ty.[n].Idx = int PrimType.Int ->
+            { none with Transfer = SdRealTransfer.IntegerConstant }
+        | NodeKind.Var ->
+            { none with Transfer = SdRealTransfer.Observation; Name = pair.Operation
+                        Pi = ast.F4.[n].Idx = int VarKind.BuiltinPi }
+        | NodeKind.Field | NodeKind.Index | NodeKind.Forall | NodeKind.Param | NodeKind.Invariant ->
+            { none with Transfer = SdRealTransfer.Observation }
+        | NodeKind.Unary when pair.Operation = int TokenKind.Minus ->
+            { none with Transfer = SdRealTransfer.Negated; Left = pair.First; Reads = 1; Valid = pair.First >= 0 }
+        | NodeKind.Binop ->
+            { none with Transfer = SdRealTransfer.Arithmetic; Operation = pair.Operation; Left = pair.First
+                        Right = pair.Second; Reads = 2; Valid = pair.First >= 0 && pair.Second >= 0 }
+        | NodeKind.Call ->
+            let intrinsic = ast.F4.[n].Idx
+            let need =
+                match toCallKind intrinsic with
+                | CallKind.Min | CallKind.Max | CallKind.Clamp -> 2
+                | CallKind.Abs | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Sqrt -> 1
+                | _ -> 0
+            let count = pair.Second
+            let start = pair.First
+            let reads = if count >= need then need else 0
+            let left = if count > 0 && start >= 0 && start < ex.Length then ex.[start] else -1
+            let right = if reads = 2 && start >= 0 && start < ex.Length - 1 then ex.[start + 1] else -1
+            { none with Transfer = SdRealTransfer.Function; Operation = intrinsic; Left = left; Right = right
+                        Reads = reads; Arity = count; Valid = (reads = 0 || left >= 0) && (reads < 2 || right >= 0) }
+        | _ -> none
+
+/// A domain demand either forwards a representation-preserving input,
+/// schedules all executable dependencies, or blocks a safety conclusion.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.saturation.dependencies@0239
+type SdSafetyDemand : struct =
+    { Accepted: bool; Blocked: bool; Forward: int; Offset: int; Count: int; Combine: bool
+      EmptyValue: bool; Intrinsic: int; Conditional: bool }
+
+let sdSafetyDemand (ast: AstSoA) (ex: int array) (n: int) : SdSafetyDemand =
+    let absent = { Accepted = false; Blocked = false; Forward = -1; Offset = 0; Count = 0; Combine = false
+                   EmptyValue = false; Intrinsic = -1; Conditional = false }
+    if n < 0 || n >= ast.Kind.Length then absent
+    else
+        let k = ast.Kind.[n]
+        let call = k = NodeKind.Call
+        let tag = if call then ast.F4.[n].Idx else -1
+        if k = NodeKind.EnumCast then { absent with Forward = ast.F3.[n].Idx }
+        elif k = NodeKind.TyAnnot then { absent with Forward = ast.F1.[n].Idx }
+        elif tag = int CallKind.CastInt && ast.F5.[n] >= 0 then { absent with Forward = ast.F5.[n] }
+        elif k = NodeKind.Unary || k = NodeKind.Binop || k = NodeKind.If || call ||
+             k = NodeKind.Field || k = NodeKind.Index || k = NodeKind.ArrLength || k = NodeKind.Record ||
+             k = NodeKind.Tuple || k = NodeKind.Let || k = NodeKind.LetTup || k = NodeKind.Block ||
+             k = NodeKind.Match || k = NodeKind.MatchArm then
+            let skip =
+                if (k = NodeKind.Record && ast.F1.[n].Idx < 0) ||
+                   (k = NodeKind.MatchArm && ast.F2.[n].Idx < 0) || call then 1 else 0
+            let count = if k = NodeKind.If && ast.F3.[n].Idx < 0 then 2 else acChildCnt n ast - skip
+            let unaryDomain = tag = int CallKind.BitsCtz || tag = int CallKind.BitsPopcount
+            let binaryDomain = tag = int CallKind.BitsShrU || tag = int CallKind.BitsDivU || tag = int CallKind.BitsRemU
+            let fixedArity =
+                if tag = int CallKind.Abs || unaryDomain then 1
+                elif tag = int CallKind.Min || tag = int CallKind.Max || binaryDomain then 2
+                elif tag = int CallKind.Clamp then 3
+                else 0
+            let valid = tag <> int CallKind.User && tag <> int CallKind.FnLambda &&
+                        (fixedArity = 0 || count = fixedArity) &&
+                        (not call || (ast.F2.[n].Idx >= 0 && ast.F2.[n].Idx <= ex.Length - count))
+            { Accepted = valid; Blocked = not valid; Forward = -1; Offset = skip; Count = count; Intrinsic = tag
+              Combine = k = NodeKind.Unary || k = NodeKind.Binop || k = NodeKind.If || fixedArity > 0
+              EmptyValue = call || k = NodeKind.Record || k = NodeKind.Tuple; Conditional = k = NodeKind.If }
+        else absent
+
+/// A record update contributes at most one field to a projection. On
+/// a miss continue at the prior receiver, resolving aliases in its frame.
+type SdMemberValue : struct =
+    { Found: int; Previous: int }
+
+let sdMemberValue (ast: AstSoA) (src: int array) (tok: TokenSoA) (ex: int array)
+                  (receiver: int) (name: int) : SdMemberValue =
+    let missing = { Found = -1; Previous = -1 }
+    if receiver < 0 || receiver >= ast.Kind.Length || ast.Kind.[receiver] <> NodeKind.Record ||
+       name < 0 || name >= tok.Start.Length || name >= tok.Len.Length then missing
+    else
+        let first = ast.F2.[receiver].Idx
+        let count = ast.F3.[receiver].Idx
+        if first < 0 || count < 0 || count > (ex.Length - first) / 2 then missing
+        else
+            let mutable value = -1
+            let mutable i = 0
+            while i < count && value < 0 do
+                decreases (count - i)
+                let token = ex.[first + 2 * i]
+                if token >= 0 && token < tok.Start.Length && token < tok.Len.Length &&
+                   bytesEq src (tokStart tok token) (tokLen tok token) src (tokStart tok name) (tokLen tok name) then
+                    value <- ex.[first + 2 * i + 1]
+                i <- i + 1
+            { Found = value; Previous = ast.F1.[receiver].Idx }
+
+/// An invariant cannot supply facts while its own receiver is being constructed.
+/// @spec-rule: rule.saturation.closure@0239
+let sdEstablishedReceiver (ast: AstSoA) (n: int) : bool =
+    n >= 0 && n < ast.Kind.Length && ast.Kind.[n] <> NodeKind.Param &&
+    ast.Kind.[n] <> NodeKind.Invariant && ast.Kind.[n] <> NodeKind.Record
+
+/// An extent of an owning array has an allocation limit. A borrowed view
+/// does not inherit an array limit from the spelling of the length call.
+type SdLengthDemand : struct =
+    { Receiver: int; Limited: bool; A: int; B: int; C: int }
+
+let sdLengthDemand (ast: AstSoA) (ex: int array) (node: int) : SdLengthDemand =
+    let none = { Receiver = -1; Limited = false; A = -1; B = -1; C = -1 }
+    if node < 0 || node >= ast.Kind.Length then none
+    else
+        let op = sdOperands ast node
+        match op.Kind with
+        | NodeKind.ArrLength ->
+            let r = op.Operation
+            let ty = if r >= 0 && r < ast.Ty.Length then ast.Ty.[r].Idx else -1
+            { none with Receiver = r; Limited = isAnyArrTyPhg ty || ty = int PrimType.Str }
+        | NodeKind.Call ->
+            let tag = ast.F4.[node].Idx
+            let start = op.First
+            if start < 0 || start >= ex.Length then none
+            elif (tag = int CallKind.ArrLen || tag = int CallKind.ViewLength) && op.Second >= 1 then
+                let r = ex.[start]
+                { none with Receiver = r; Limited = tag = int CallKind.ArrLen ||
+                               (r >= 0 && r < ast.Ty.Length && isAnyArrTyPhg ast.Ty.[r].Idx) }
+            elif (tag = int CallKind.Min || tag = int CallKind.Max) && op.Second = 2 && start < ex.Length - 1 then
+                { none with A = ex.[start]; B = ex.[start + 1] }
+            else none
+        | NodeKind.Binop -> { none with A = op.First; B = op.Second }
+        | NodeKind.Unary -> { none with A = op.First }
+        | NodeKind.If -> { none with A = op.Operation; B = op.First; C = op.Second }
+        | NodeKind.TyAnnot -> { none with A = op.Operation }
+        | NodeKind.Block when op.Operation >= 0 && op.First > 0 && op.First <= ex.Length - op.Operation ->
+            { none with A = ex.[op.Operation + op.First - 1] }
+        | _ -> none
+
+/// A saved premise can be replayed only through immutable observations.
+/// The visit table still owns cycle detection and the invocation lifetime.
+/// @spec-rule: rule.saturation.equivalence@0239, rule.premise.only-what-holds@0033
+type SdGuardInputs : struct =
+    { Allowed: bool; A: int; B: int; C: int }
+
+let sdGuardInputs (ast: AstSoA) (entry: int) (saved: bool) : SdGuardInputs =
+    let stop = { Allowed = false; A = -1; B = -1; C = -1 }
+    if entry < 0 || entry >= ast.Kind.Length then stop
+    else
+        let op = sdOperands ast entry
+        let a = op.Operation
+        let b = op.First
+        let c = op.Second
+        match op.Kind with
+        | NodeKind.Int | NodeKind.Bool -> { stop with Allowed = true }
+        | NodeKind.Var ->
+            let decl = ast.Definition.[entry].Idx - 1
+            let immutable = decl >= 0 && decl < ast.Kind.Length &&
+                            ((ast.Kind.[decl] = NodeKind.Param && not (isByRefTy ast.Ty.[decl].Idx || isOutRefTy ast.Ty.[decl].Idx)) ||
+                             (ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0))
+            { stop with Allowed = ast.F4.[entry].Idx = int VarKind.ConstLit ||
+                                  (ast.F4.[entry].Idx = int VarKind.Local && (not saved || immutable)) }
+        | NodeKind.Field when saved && ast.F4.[entry].Idx = int FieldKind.RecordField && ast.StorageEffects.[entry] = 0 && a < entry ->
+            { stop with Allowed = a >= 0; A = a }
+        | NodeKind.ArrLength -> { stop with Allowed = a >= 0; A = a }
+        | NodeKind.Unary when a = int TokenKind.Not || (a = int TokenKind.Minus && sdHasLiteralMagnitude ast b) ->
+            { stop with Allowed = b >= 0; A = b }
+        | NodeKind.Binop -> { stop with Allowed = b >= 0 && c >= 0; A = b; B = c }
+        | NodeKind.If -> { Allowed = a >= 0 && b >= 0 && c >= 0; A = a; B = b; C = c }
+        | _ -> stop
+
+/// Keep the same orientation in premise registration, cycle detection
+/// and interval propagation, including equality with two bound variables.
+type SdPremiseSides : struct =
+    { Output: int; Input: int; Retain: bool }
+
+let sdPremiseSides (ast: AstSoA) (op: int) (lhs: int) (rhs: int) : SdPremiseSides =
+    let target = if (sdUse ast lhs).Bound then lhs else rhs
+    let expr = if target = lhs then rhs else lhs
+    let valid = lhs >= 0 && lhs < ast.Kind.Length && rhs >= 0 && rhs < ast.Kind.Length
+    let logical = valid && ast.Ty.[lhs].Idx = int PrimType.Bool && ast.Ty.[rhs].Idx = int PrimType.Bool &&
+                  (sdNumericPlan ast lhs).Literal < 0 && (sdNumericPlan ast rhs).Literal < 0
+    let numeric = valid && op = int TokenKind.Eq && (sdIndexAtom ast target).Role = SdTermRole.Binding &&
+                  ast.Ty.[target].Idx = int PrimType.Int &&
+                  ((sdBranchPlan ast expr).Guarded ||
+                   (ast.Kind.[expr] = NodeKind.Binop && ast.F1.[expr].Idx = int TokenKind.Star))
+    { Output = target; Input = expr; Retain = logical || numeric }
+
+/// Named callbacks use their declaration summary. Anonymous callbacks
+/// must supply their body and discharge termination separately.
+type SdCallbackEvidence : struct =
+    { Anonymous: bool; Function: int; Body: int }
+
+let sdCallbackEvidence (ast: AstSoA) (ex: int array) (node: int) : SdCallbackEvidence =
+    let head = sdCongruence ast ex node false
+    if head.Role = SdTermRole.Closure then
+        { Anonymous = true; Function = ast.F5.[node]; Body = ast.F3.[node].Idx }
+    else
+        { Anonymous = false; Function = (if head.Role = SdTermRole.Named then head.Symbol else -1); Body = -1 }
+
+/// Conflict replay validates every evaluated actual against its class.
+/// Preserve a named reference even when the e-graph normally unfolds it.
+/// @spec-rule: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
+let sdConflictTerm (ast: AstSoA) (ex: int array) (n: int) : SdCongruence =
+    let binding = sdUse ast n
+    if binding.Bound then sdHead SdTermRole.Binding binding.Name
+    elif sdHasLiteralMagnitude ast n then sdHead SdTermRole.Integer ast.F1.[n].Idx
+    elif sdDecimalToken ast n >= 0 then sdHead SdTermRole.RealLiteral n
+    elif (sdBranchPlan ast n).Intrinsic = int CallKind.User then
+        let call = sdHead SdTermRole.Application ast.F5.[n]
+        { call with Start = phgValueArgs ast n; Count = ast.F3.[n].Idx }
+    else sdCongruence ast ex n false
+
+let sdAllArmsFalse (ast: AstSoA) (ex: int array) (site: int) (source: int) (start: int) (count: int) : bool =
+    let branch = sdBranchPlan ast site
+    let mutable valid = branch.Patterns && branch.Guard = source && source >= 0 && source < ast.Kind.Length &&
+                        count > 0 && count <= ex.Length && start >= 0 && start <= ex.Length - count &&
+                        phgValueArgs ast site = start && branch.Second = count
+    let mutable i = 0
+    while valid && i < count do
+        decreases (count - i)
+        let arm = ex.[start + i]
+        valid <- arm >= 0 && arm < ast.Kind.Length && (sdNumericPlan ast ast.F3.[arm].Idx).Literal = 0
+        i <- i + 1
+    valid

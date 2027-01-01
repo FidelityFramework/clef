@@ -16,6 +16,8 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
@@ -66,30 +68,12 @@ let ccAllDivisorsNonZero (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
             let row = pkVisit seen o
             if row < 0 || row >= seen.Values.Length || o < 0 || o >= ast.Kind.Length then ok <- false
             else
-                let k = ast.Kind.[o]
-                let a = ast.F1.[o].Idx
-                let b = ast.F2.[o].Idx
-                let c = ast.F3.[o].Idx
-                let many = k = NodeKind.Block || k = NodeKind.Call
-                let start = if k = NodeKind.Block then a else b
-                let count =
-                    if k = NodeKind.Block then b
-                    elif k = NodeKind.Call then c
-                    elif k = NodeKind.If then 3
-                    elif k = NodeKind.Binop || k = NodeKind.Index then 2
-                    elif k = NodeKind.Unary || k = NodeKind.Field then 1
-                    else 0
+                let demand = sdDomainDemand ast ex o
                 let i = seen.Values.[row]
-                if many && count <> 0 && (start < 0 || count < 0 || count > ex.Length - start) then ok <- false
-                elif i >= 0 && i < count then
+                if demand.Dependencies < 0 then ok <- false
+                elif i >= 0 && i < demand.Dependencies then
                     seen.Values.[row] <- i + 1
-                    let child =
-                        if many then ex.[start + i]
-                        elif k = NodeKind.Unary || k = NodeKind.Binop then
-                            if i = 0 then b else c
-                        elif i = 0 then a
-                        elif i = 1 then b
-                        else c
+                    let child = sdOrderedChild ast ex o (i + demand.Offset)
                     if child >= 0 then
                         let r = pkVisit seen child
                         if child >= ast.Kind.Length || r < 0 || r >= seen.Values.Length then ok <- false
@@ -99,9 +83,9 @@ let ccAllDivisorsNonZero (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                             stack.[top] <- child
                             top <- top + 1
                 else
-                    if k = NodeKind.Binop && (a = int TokenKind.Slash || a = int TokenKind.Mod) then
-                        let op = a
-                        let rN = c
+                    if demand.Divisor >= 0 then
+                        let op = demand.Division
+                        let rN = demand.Divisor
                         ok <-
                             if op = (int TokenKind.Slash) && ccIsFloatExpr rN src tok ast subParamH subArgNode subCnt 0 then
                                 let rB = egGrowWork relEnv.Summaries.DivisorBounds 8
@@ -142,26 +126,39 @@ let ccPolyGrow (words: int array) (needed: int) : int array =
         Array.blit words 0 grown 0 words.Length
         grown
 
+/// The cubic solver stores zero-padded factors in canonical key order.
+/// Repeated factors retain their multiplicity.
+/// @spec-rule: rule.saturation.identity@0239
+type SD_MONOMIAL : struct =
+    { Factor1: int; Factor2: int; Factor3: int }
+
+let sdMonomial (rawH1: int) (rawH2: int) (rawH3: int) : SD_MONOMIAL =
+    // Zero padding precedes the sorted nonzero factors.
+    let mutable h1 = rawH1
+    let mutable h2 = rawH2
+    let mutable h3 = rawH3
+    if ccFactorAfter h1 h2 then
+        let t = h1
+        h1 <- h2
+        h2 <- t
+    if ccFactorAfter h2 h3 then
+        let t = h2
+        h2 <- h3
+        h3 <- t
+    if ccFactorAfter h1 h2 then
+        let t = h1
+        h1 <- h2
+        h2 <- t
+    { Factor1 = h1; Factor2 = h2; Factor3 = h3 }
+
 let ccPolyAddTerm (terms: CcPolynomial) (cntBox: int array) (coeff: int) (rawH1: int) (rawH2: int) (rawH3: int) : bool =
     if coeff = 0 then true
     elif not (pkMagnitudeWithin coeff PK_SAFE_SUM) then false
     else
-        // Zero padding precedes the sorted nonzero factors.
-        let mutable h1 = rawH1
-        let mutable h2 = rawH2
-        let mutable h3 = rawH3
-        if ccFactorAfter h1 h2 then
-            let t = h1
-            h1 <- h2
-            h2 <- t
-        if ccFactorAfter h2 h3 then
-            let t = h2
-            h2 <- h3
-            h3 <- t
-        if ccFactorAfter h1 h2 then
-            let t = h1
-            h1 <- h2
-            h2 <- t
+        let mono = sdMonomial rawH1 rawH2 rawH3
+        let h1 = mono.Factor1
+        let h2 = mono.Factor2
+        let h3 = mono.Factor3
         let cnt = cntBox.[0]
         let mutable i = 0
         let mutable found = -1
@@ -212,99 +209,85 @@ let ccPolyAddProduct (terms: CcPolynomial) (count: int array) (coeff: int) (lhs:
         i <- i + 1
     fits && ccPolyAddTerm terms count coeff first second third
 
-let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (terms: CcPolynomial) (cntBox: int array) (depth: int) : bool =
-    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    require (subCnt >= 0 && depth >= 0)
-    if nid < 0 || depth > ast.Kind.Length || depth >= 9223372036854775807 then false
-    else
-        let nid = ccFormulaNode nid src tok ast fEnv fMeta subCnt
-        let o = nid
-        let k = (int ast.Kind.[o])
-        // @spec-rule: rule.arithmetic.real-rounded@0107
-        if isFloatTy ast.Ty.[o].Idx then false
-        elif k = (int NodeKind.Int) then
-            let v = parseIntVal src tok ast.F1.[o].Idx
-            ccPolyAddTerm terms cntBox v 0 0 0
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
-            let subT = ccPolyCreate ()
-            let subC : int array = Array.zeroCreate 1
-            if not (ccPolyBuild ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt subT subC (depth + 1)) then false
-            else
-                let mutable ok = true
-                let mutable i = 0
-                while i < subC.[0] && ok do
-                    let so = i * 4
-                    if so < 0 || so + 3 >= subT.Words.Length then ok <- false
-                    else
-                        ok <- ccPolyAddTerm terms cntBox (0 - subT.Words.[so]) subT.Words.[so + 1] subT.Words.[so + 2] subT.Words.[so + 3]
-                    i <- i + 1
-                ok
-        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus)) then
-            let isSub = ast.F1.[o].Idx = (int TokenKind.Minus)
-            if not (ccPolyBuild ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt terms cntBox (depth + 1)) then false
-            else
-                let rhsT = ccPolyCreate ()
-                let rhsC : int array = Array.zeroCreate 1
-                if not (ccPolyBuild ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rhsT rhsC (depth + 1)) then false
-                else
-                    let mutable ok = true
-                    let mutable i = 0
-                    while i < rhsC.[0] && ok do
-                        let ro = i * 4
-                        if ro < 0 || ro + 3 >= rhsT.Words.Length then ok <- false
-                        else
-                            let c = if isSub then 0 - rhsT.Words.[ro] else rhsT.Words.[ro]
-                            ok <- ccPolyAddTerm terms cntBox c rhsT.Words.[ro + 1] rhsT.Words.[ro + 2] rhsT.Words.[ro + 3]
-                        i <- i + 1
-                    ok
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Star) then
-            let lT = ccPolyCreate ()
-            let lC : int array = Array.zeroCreate 1
-            let rT = ccPolyCreate ()
-            let rC : int array = Array.zeroCreate 1
-            if not (ccPolyBuild ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lT lC (depth + 1)) then false
-            elif not (ccPolyBuild ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rT rC (depth + 1)) then false
-            else
-                let mutable ok = true
-                let mutable i = 0
-                while i < lC.[0] && ok do
-                    let lo = i * 4
-                    if lo < 0 || lo + 3 >= lT.Words.Length then ok <- false
-                    else
-                        let lc = lT.Words.[lo]
-                        let mutable j = 0
-                        while j < rC.[0] && ok do
-                            let ro = j * 4
-                            if ro < 0 || ro + 3 >= rT.Words.Length then ok <- false
-                            else
-                                let rc = rT.Words.[ro]
-                                if lc <> 0 && rc <> 0 then
-                                    if not (pkMagnitudeWithin lc PK_SAFE_LIM) || not (pkMagnitudeWithin rc PK_SAFE_LIM) then ok <- false
-                                    else
-                                        ok <- ccPolyAddProduct terms cntBox (lc * rc) lT.Words lo rT.Words ro
-                            j <- j + 1
-                    i <- i + 1
-                ok
+/// The cubic solvers consume a projection of factored semantic values.
+/// Pending products live in worker scratch. Only a solver request performs
+/// distribution, and a fourth factor declines this projection.
+/// @spec-rule: rule.saturation.identity@0239, rule.arithmetic.integer-exact@0044
+let sdExpandCubic (ast: AstSoA) (t: SdFnSummaryTable) (root: int) (terms: CcPolynomial) (count: int array) : bool =
+    require (count.Length >= 1)
+    let mutable work = sdGrow t.Work 4
+    let mutable top = 4
+    let mutable ok = sdPart ast root 0 = SD_VALUE && work.Length >= 4
+    if ok then
+        work.[0] <- 1
+        work.[1] <- root
+        work.[2] <- 0
+        work.[3] <- 0
+    while ok && top >= 4 && top <= work.Length do
+        top <- top - 4
+        let scale = work.[top]
+        let a = work.[top + 1]
+        let b = work.[top + 2]
+        let c = work.[top + 3]
+        let slot =
+            if sdPart ast a 0 = SD_VALUE then 1
+            elif sdPart ast b 0 = SD_VALUE then 2
+            elif sdPart ast c 0 = SD_VALUE then 3
+            else 0
+        if slot = 0 then ok <- ccPolyAddTerm terms count scale a b c
         else
-            let bnd : int array = Array.zeroCreate 8
-            ccEvalArith nid src tok ast fEnv fMeta subParamH subArgNode subCnt bnd 0
-            if bnd.[0] <> 0 && bnd.[2] <> 0 && bnd.[1] = bnd.[3] then
-                ccPolyAddTerm terms cntBox bnd.[1] 0 0 0
-            else
-                let hRaw = ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0
-                if hRaw <> 0 then
-                    ccPolyAddTerm terms cntBox 1 0 0 hRaw
-                else false
+            let value = if slot = 1 then a elif slot = 2 then b else c
+            let x = if slot = 1 then b else a
+            let y = if slot = 3 then b else c
+            let mutable link = sdPart ast value 3
+            let mutable constant = true
+            while ok && (constant || link <> 0) do
+                let coeff = if constant then sdPart ast value 2 else sdPart ast link 1
+                let key = if constant then 0 else sdPart ast link 2
+                let product = sdPart ast key 0 = SD_PRODUCT
+                let left = if product then sdPart ast key 2 else key
+                let right = if product then sdPart ast key 3 else 0
+                if not constant && (sdPart ast link 0 <> SD_TERM || key = 0) then ok <- false
+                elif product && (sdPart ast left 0 <> SD_VALUE || sdPart ast right 0 <> SD_VALUE ||
+                                 left >= value || right >= value || (x <> 0 && y <> 0)) then ok <- false
+                elif coeff <> 0 then
+                    if not (pkMulWithin scale coeff PK_SAFE_SUM) || top < 0 || top > PK_I64_MAX - 4 then ok <- false
+                    else
+                        let next = sdGrow work (top + 4)
+                        if top > next.Length - 4 then ok <- false
+                        else
+                            next.[top] <- scale * coeff
+                            next.[top + 1] <- left
+                            next.[top + 2] <- if product then right else x
+                            next.[top + 3] <- if product && x <> 0 then x else y
+                            work <- next
+                            top <- top + 4
+                if constant then constant <- false
+                else link <- sdPart ast link 3
+    t.Work <- work
+    ok && top = 0
 
-let ccPolyEqual (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+/// @spec-rule: rule.saturation.equivalence@0239, rule.saturation.dependencies@0239
+let sdPolynomial (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                 (sym: SymStore) (relEnv: RelEnvStore) (fEnv: FEnvStore) (fMeta: int array)
+                 (params: int array) (actuals: int array) (sc: int) (terms: CcPolynomial) (count: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && sc >= 0)
+    let root = ccFormulaNode nid src tok ast fEnv fMeta sc
+    if nid < 0 || nid >= ast.Erased.Length || root < 0 || root >= ast.Erased.Length || count.Length = 0 then false
+    else
+        let value = sdEvaluateSub params actuals sc (-1) 0 false root src tok ast ex sym fEnv relEnv fMeta ast.Erased.[nid]
+        relEnv.Summaries.Safety = SdSafety.Safe && sdExpandCubic ast relEnv.Summaries value terms count
+
+
+let ccPolyEqual (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (relEnv: RelEnvStore) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
     let lT = ccPolyCreate ()
     let lC : int array = Array.zeroCreate 1
     let rT = ccPolyCreate ()
     let rC : int array = Array.zeroCreate 1
-    if not (ccPolyBuild lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt lT lC 0) then false
-    elif not (ccPolyBuild rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rT rC 0) then false
+    if not (sdPolynomial lN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt lT lC) then false
+    elif not (sdPolynomial rN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt rT rC) then false
     else
         let mutable ok = true
         let mutable j = 0

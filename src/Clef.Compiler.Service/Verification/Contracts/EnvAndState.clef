@@ -21,6 +21,8 @@ open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Baker.FormBuilder
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticObservations
 open Clef.Compiler.Service.Verification.ProofKernel.RelationalStorage
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
@@ -2268,8 +2270,8 @@ let ccResolveDefVar (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (f
     let dc = fMeta.[fmSlot FMetaSlot.DefCnt]
     let mutable resolved = nid
     let mutable hops = 0
-    while resolved >= 0 && (int ast.Kind.[resolved]) = (int NodeKind.Var) && hops < dc do
-        let nt = ast.F1.[resolved].Idx
+    while resolved >= 0 && hops < dc && (sdUse ast resolved).Bound do
+        let nt = (sdUse ast resolved).Name
         let vh = pkTokenKey src tok nt
         let mutable found = -1
         let mutable di = dc - 1
@@ -2287,31 +2289,16 @@ let ccResolveDefVar (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (f
 /// @spec-rule: rule.saturation.equivalence@0239, rule.saturation.identity@0239
 let ccFormulaNode (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) (subCnt: int) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    if subCnt <> 0 || nid < 0 || nid >= ast.Kind.Length || ast.Kind.[nid] <> NodeKind.Var then nid
+    if subCnt <> 0 || not (sdUse ast nid).Bound then nid
     else
         let def = ccResolveDefVar nid src tok ast fEnv fMeta
         if def >= 0 && def < ast.Kind.Length && ast.Ty.[nid].Idx = ast.Ty.[def].Idx && ast.StorageEffects.[def] = 0 then def
         else nid
 
 /// Return the underlying `NodeKind.Index` node inside a field/enum-cast chain (`xs.[i].Val` -> `xs.[i]`), or `-1` if none.
-let rec ccFindIdxRoot (nid: int) (ast: AstSoA) (depth: int) : int =
+let ccFindIdxRoot (nid: int) (ast: AstSoA) (depth: int) : int =
     require (0 <= depth && depth <= ast.Kind.Length)
-    decreases (ast.Kind.Length - depth)
-    if nid < 0 || depth >= ast.Kind.Length || nid >= ast.Kind.Length then -1
-    else
-        let o = nid
-        match toNodeKind ((int ast.Kind.[o])) with
-        | NodeKind.Index -> nid
-        | NodeKind.Field ->
-            if toFieldKind ast.F4.[o].Idx = FieldKind.EnumMember then -1
-            else ccFindIdxRoot ast.F1.[o].Idx ast (depth + 1)
-        | NodeKind.EnumCast -> ccFindIdxRoot ast.F3.[o].Idx ast (depth + 1)
-        | NodeKind.TyAnnot -> ccFindIdxRoot ast.F1.[o].Idx ast (depth + 1)
-        | NodeKind.Call ->
-            if ast.F4.[o].Idx = (int CallKind.CastInt) && ast.F5.[o] >= 0 then
-                ccFindIdxRoot ast.F5.[o] ast (depth + 1)
-            else -1
-        | _ -> -1
+    sdProjectedRead ast nid (ast.Kind.Length - depth)
 
 /// Delegate directly to `pkKeyHash` — single source of truth across ProofKernel & ContractChecker!
 let ccKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
@@ -2469,9 +2456,9 @@ let ccFloatLiteral (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (grid
     require (grid.Length >= 4 && ratio.Length >= 2 && tmp.Length >= 1)
     ratio.[0] <- 0
     ratio.[1] <- -1
-    if o < 0 || o >= ast.Kind.Length || ast.Kind.[o] <> NodeKind.Float then false
+    let t = sdDecimalToken ast o
+    if t < 0 then false
     else
-        let t = ast.F1.[o].Idx
         if t >= 0 && t < tok.Start.Length && t < tok.Len.Length then
             let s = tokStart tok t
             let len = tokLen tok t
@@ -2564,46 +2551,9 @@ let ccWrittenLocalFreshAlloc (nid: int) (fi: int) (ast: AstSoA) : bool =
             ast.F2.[decl].Idx = 0 && ast.Owner.[decl] = fi && ccIsFreshAllocRhs ast.F4.[decl].Idx ast
 
 /// @spec-rule: rule.index.required@0062
-let rec ccIsFloatExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
+let ccIsFloatExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0)
-    decreases (ast.Kind.Length - depth)
-    if subCnt > subParamH.Length || subCnt > subArgNode.Length then true
-    elif nid < 0 || depth >= ast.Kind.Length then false
-    else
-        let ty = ast.Ty.[nid].Idx
-        if isFloatTy ty then true
-        elif subCnt = 0 && (ty = (int PrimType.Int) || ty = (int PrimType.Bool) || ty = (int PrimType.Char) || ty = (int PrimType.Str) || ty = (int PrimType.Unit) || ty = (int PrimType.IntArr) || ty = (int PrimType.OctetArr)) then false
-        else
-            match toNodeKind ((int ast.Kind.[nid])) with
-            | NodeKind.Float -> true
-            | NodeKind.Var ->
-                if subCnt > 0 then
-                    let nt = ast.F1.[nid].Idx
-                    if nt >= 0 then
-                        let vh = pkTokenKey src tok nt
-                        let mutable si = 0
-                        let mutable hit = -1
-                        while si < subCnt && hit < 0 do
-                            if subParamH.[si] = vh then hit <- subArgNode.[si]
-                            si <- si + 1
-                        if hit >= 0 then ccIsFloatExpr hit src tok ast subParamH subArgNode 0 (depth + 1)
-                        else false
-                    else false
-                else false
-            | NodeKind.Unary ->
-                ast.F1.[nid].Idx = (int TokenKind.Minus) && ccIsFloatExpr ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
-            | NodeKind.Binop ->
-                let op = ast.F1.[nid].Idx
-                (op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star) || op = (int TokenKind.Slash) || op = (int TokenKind.Pow)) &&
-                (ccIsFloatExpr ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1) ||
-                 ccIsFloatExpr ast.F3.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1))
-            | NodeKind.Call ->
-                match toCallKind (ast.F4.[nid].Idx) with
-                | CallKind.Sin | CallKind.Cos | CallKind.Tan | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Sqrt | CallKind.Asin | CallKind.Acos | CallKind.Atan | CallKind.Atan2 | CallKind.Sinh | CallKind.Cosh | CallKind.Tanh | CallKind.SinPi | CallKind.CosPi | CallKind.TanPi | CallKind.AsinPi | CallKind.AcosPi | CallKind.AtanPi | CallKind.Atan2Pi | CallKind.Fma | CallKind.Dot -> true
-                | _ -> false
-            | NodeKind.If ->
-                ccIsFloatExpr ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
-            | _ -> false
+    sdDemandsReal nid src tok ast subParamH subArgNode subCnt depth
 
 let feAddNeq0 (fEnv: FEnvStore) (fMeta: int array) (h: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -2678,15 +2628,7 @@ let feAddRelLe (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: int) 
     feAddRelLeTag relEnv fMeta lhsH rhsH delta RelEdgeKind.Le
 
 let feIsTrivialConstExpr (nid: int) (ast: AstSoA) : bool =
-    if nid < 0 then true
-    else
-        let k = (int ast.Kind.[nid])
-        if k = (int NodeKind.Int) || k = (int NodeKind.Bool) || k = (int NodeKind.Str) || k = (int NodeKind.Unit) then true
-        elif k = (int NodeKind.Binop) then
-            let lN = ast.F2.[nid].Idx
-            let rN = ast.F3.[nid].Idx
-            lN >= 0 && rN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Int) && (int ast.Kind.[rN]) = (int NodeKind.Int)
-        else false
+    sdTrivialDefinition ast nid
 
 let feAddDef (fEnv: FEnvStore) (fMeta: int array) (h: int) (exprN: int) (ast: AstSoA) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
@@ -3452,60 +3394,65 @@ let rec ccIsIrrefutablePat (pid: int) (ast: AstSoA) (ex: int array) (depth: int)
 
 /// Verify QF_LIA exhaustiveness for contiguous array/view `NK_MATCH` (`cons_exhaustiveness_qflia_k`).
 /// Returns `true` iff all lengths `dim >= 0` are covered by unguarded irrefutable arms; fails closed otherwise.
+/// @spec-rule: rule.saturation.unbounded@0239, rule.index.required@0062
 let ccIsContiguousMatchExhaustive (armStart: int) (armCnt: int) (ast: AstSoA) (ex: int array) : bool =
     let mutable coveredWild = false
-    let mutable fixedMask = 0
-    let mutable minConsK = 64
+    // A tail covering lengths >= k needs k distinct shorter fixed arms.
+    // No length >= armCnt can fill a gap below a reachable threshold.
+    let size = if armStart >= 0 && armCnt > 0 && armCnt <= ex.Length - armStart then armCnt else 0
+    let fixedLengths : int array = Array.zeroCreate size
+    let mutable minConsK = size
     let mutable ai = 0
-    while ai < armCnt && not coveredWild do
+    while ai < size && not coveredWild do
+        invariant (0 <= ai && ai <= size)
+        decreases (size - ai)
         let armN = ex.[armStart + ai]
-        if armN >= 0 && ast.F2.[armN].Idx < 0 then
+        if armN >= 0 && armN < ast.Kind.Length && ast.F2.[armN].Idx < 0 then
             let mutable patN = ast.F1.[armN].Idx
             // Unwrap outer `pat & var` conjunctive bindings
             let mutable unwrapSteps = 0
             let mutable peeling = true
-            while patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatAnd) && peeling && unwrapSteps < ast.Kind.Length do
+            while patN >= 0 && patN < ast.Kind.Length && (int ast.Kind.[patN]) = (int NodeKind.PatAnd) && peeling && unwrapSteps < ast.Kind.Length do
                 invariant (0 <= unwrapSteps && unwrapSteps <= ast.Kind.Length)
                 decreases (ast.Kind.Length - unwrapSteps)
                 if ccIsIrrefutablePat ast.F2.[patN].Idx ast ex 0 then patN <- ast.F1.[patN].Idx
                 elif ccIsIrrefutablePat ast.F1.[patN].Idx ast ex 0 then patN <- ast.F2.[patN].Idx
                 else peeling <- false
                 unwrapSteps <- unwrapSteps + 1
-            if patN >= 0 then
+            if patN >= 0 && patN < ast.Kind.Length then
                 if ccIsIrrefutablePat patN ast ex 0 then
                     coveredWild <- true
                 elif (int ast.Kind.[patN]) = (int NodeKind.PatArr) then
                     let pc = ast.F2.[patN].Idx
                     let ps = ast.F1.[patN].Idx
-                    let mutable allIrr = true
+                    let mutable allIrr = pc >= 0 && pc < fixedLengths.Length && (pc = 0 || (ps >= 0 && pc <= ex.Length - ps))
                     let mutable ei = 0
                     while ei < pc && allIrr do
                         if not (ccIsIrrefutablePat ex.[ps + ei] ast ex 0) then allIrr <- false
                         ei <- ei + 1
-                    if allIrr && pc >= 0 && pc <= 62 then
-                        fixedMask <- fixedMask ||| (1 <<< pc)
+                    if allIrr && pc >= 0 && pc < fixedLengths.Length then fixedLengths.[pc] <- 1
                 elif (int ast.Kind.[patN]) = (int NodeKind.PatCons) then
                     let mutable curP = patN
                     let mutable kLen = 0
                     let mutable allIrr = true
-                    while curP >= 0 && (int ast.Kind.[curP]) = (int NodeKind.PatCons) && kLen < 32 && allIrr do
-                        invariant (0 <= kLen && kLen <= 32)
-                        decreases (32 - kLen)
+                    while curP >= 0 && curP < ast.Kind.Length && (int ast.Kind.[curP]) = (int NodeKind.PatCons) && kLen < ast.Kind.Length && allIrr do
+                        invariant (0 <= kLen && kLen <= ast.Kind.Length)
+                        decreases (ast.Kind.Length - kLen)
                         if not (ccIsIrrefutablePat ast.F1.[curP].Idx ast ex 0) then allIrr <- false
                         curP <- ast.F2.[curP].Idx
                         kLen <- kLen + 1
-                    if allIrr && kLen >= 1 && ccIsIrrefutablePat curP ast ex 0 then
+                    if allIrr && kLen >= 1 && curP >= 0 && curP < ast.Kind.Length && ccIsIrrefutablePat curP ast ex 0 then
                         if kLen < minConsK then minConsK <- kLen
         ai <- ai + 1
     if coveredWild then true
-    elif minConsK <= 0 || minConsK > 62 then false
+    elif minConsK <= 0 || minConsK >= fixedLengths.Length then false
     else
         let mutable ok = true
         let mutable l = 0
         while l < minConsK && ok do
-            invariant (0 <= l && l <= minConsK && minConsK <= 62)
+            invariant (0 <= l && l <= minConsK && minConsK < fixedLengths.Length)
             decreases (minConsK - l)
-            if ((fixedMask >>> l) &&& 1) = 0 then ok <- false
+            if fixedLengths.[l] = 0 then ok <- false
             l <- l + 1
         ok
 
@@ -4725,36 +4672,19 @@ let ccTrackFieldPath (fMeta: int array) (key: int) (nid: int) (src: int array) (
     let mutable projected = false
     while key <> 0 && current >= 0 && current < ast.Kind.Length do
         let o = current
-        current <- -1
-        match ast.Kind.[o] with
-        | NodeKind.Field | NodeKind.Qname ->
+        let path = sdPathEdge ast o
+        current <- path.Receiver
+        if path.Projects then
             projected <- true
-            let ft = ast.F2.[o].Idx
-            if ft >= 0 && not (ccStableField o ast sym) then
-                feAddFld fEnv key (pkTokenKey src tok ft)
-            if ast.Kind.[o] = NodeKind.Field then current <- ast.F1.[o].Idx
-        | NodeKind.Var ->
-            let name = pkTokenKey src tok ast.F1.[o].Idx
+            if path.MemberName >= 0 && not (ccStableField o ast sym) then
+                feAddFld fEnv key (pkTokenKey src tok path.MemberName)
+        elif path.Binding then
+            let name = pkTokenKey src tok path.MemberName
             if projected && key <> name && (feIsMutHash fEnv fMeta name || (fEnv.Raw.[feSlot FeRegion.Ovf] &&& int FeOvfBit.Mut) <> 0) then
                 feAddFld fEnv key name
             if available > 0 then
-                let mutable i = 0
-                while i < available && i < subParamH.Length && i < subArgNode.Length && current < 0 do
-                    if subParamH.[i] = name then current <- subArgNode.[i]
-                    i <- i + 1
+                current <- sdArgumentFor name subParamH subArgNode available
                 available <- 0
-        | NodeKind.ArrLength | NodeKind.Index | NodeKind.TyAnnot -> current <- ast.F1.[o].Idx
-        | NodeKind.EnumCast -> current <- ast.F3.[o].Idx
-        | NodeKind.Call ->
-            if ast.F4.[o].Idx = (int CallKind.CastInt) && ast.F5.[o] >= 0 then
-                current <- ast.F5.[o]
-        | NodeKind.Binop ->
-            if ast.F1.[o].Idx = int TokenKind.Plus || ast.F1.[o].Idx = int TokenKind.Minus then
-                let lN = ast.F2.[o].Idx
-                let rN = ast.F3.[o].Idx
-                if rN >= 0 && ast.Kind.[rN] = NodeKind.Int then current <- lN
-                elif lN >= 0 && ast.Kind.[lN] = NodeKind.Int then current <- rN
-        | _ -> ()
 
 /// Wildcard field-name sentinel in `fEnv.FldTrk`: invalidated by ANY record field write
 /// (used for read-only pure calls whose transitive effect summary reads `STORAGE_FIELD`).
@@ -5044,19 +4974,7 @@ prove cc_eg_store_gate_sound =
 
 /// Fast check: is `valN` a trivial scalar/enum/wrapper-constant store value that should not wake an empty e-graph?
 let ccEgIsTrivialStoreVal (valN: int) (ast: AstSoA) (ex: int array) : bool =
-    if valN < 0 || valN >= ast.Kind.Length then true
-    else
-        let vk = (int ast.Kind.[valN])
-        if vk = (int NodeKind.Int) || vk = (int NodeKind.Bool) then true
-        elif vk = (int NodeKind.Unary) && ast.F2.[valN].Idx >= 0 && (int ast.Kind.[ast.F2.[valN].Idx]) = (int NodeKind.Int) then true
-        elif vk = (int NodeKind.Field) && toFieldKind ast.F4.[valN].Idx = FieldKind.EnumMember then true
-        elif vk = (int NodeKind.Var) && toVarKind ast.F4.[valN].Idx = VarKind.NullaryDu then true
-        elif vk = (int NodeKind.Call) && ast.F4.[valN].Idx = (int CallKind.User) && ast.F3.[valN].Idx = 1 then
-            let a0 = ex.[ast.F2.[valN].Idx]
-            a0 >= 0 && a0 < ast.Kind.Length &&
-            ((int ast.Kind.[a0]) = (int NodeKind.Int) ||
-             ((int ast.Kind.[a0]) = (int NodeKind.Unary) && ast.F2.[a0].Idx >= 0 && (int ast.Kind.[ast.F2.[a0].Idx]) = (int NodeKind.Int)))
-        else false
+    sdInertStore ast ex valN
 
 /// Record `a.[idxN] <- valN` in the e-graph using `EGK_STORE` and preserve `select(store(a,i,v),k) = select(a,k)` for provably distinct indices `i <> k`.
 let ccEgStoreArrayWrite (arrN: int) (arrH: int) (idxN: int) (valN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
@@ -5164,18 +5082,6 @@ let ccEgBuildSub (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA
         else outEg.[i] <- id
         i <- i + 1
     ok
-
-let rec ccExprHasAbs (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    if nid < 0 || depth > ast.Kind.Length then false
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.Abs) then true
-        elif k = (int NodeKind.Binop) then
-            ccExprHasAbs ast.F2.[o].Idx ast ex (depth + 1) || ccExprHasAbs ast.F3.[o].Idx ast ex (depth + 1)
-        elif k = (int NodeKind.Unary) then
-            ccExprHasAbs ast.F2.[o].Idx ast ex (depth + 1)
-        else false
 
 /// 4-wide SIMD alias-complete field invalidation over parallel SoA `(FE_FLD_KEY_BASE, FE_FLD_NAME_BASE)`.
 /// Drops every tracked field fact matching `fTok` (including arbitrarily deep `o.mid.inner.f` and `arr.[0].f` paths)
@@ -5670,25 +5576,11 @@ let ccCallHofArgsObsPure (callN: int) (ast: AstSoA) (ex: int array) (sym: SymSto
 
 /// True iff `nid` is a 1-arg indirect boolean call through an immutable formal HOF parameter (e.g. `pred a.[k]`).
 let ccIsParametricPredCall (nid: int) (ast: AstSoA) (ex: int array) : bool =
-    if nid < 0 || nid >= ast.Kind.Length || ast.Kind.[nid] <> NodeKind.Call ||
-       ast.F4.[nid].Idx <> int CallKind.FnIndirect || ast.Ty.[nid].Idx <> int PrimType.Bool || ast.F3.[nid].Idx <> 1 then false
-    else
-        let cal = ast.F1.[nid].Idx
-        let aS = ast.F2.[nid].Idx
-        if cal < 0 || cal >= ast.Kind.Length || ast.Kind.[cal] <> NodeKind.Var || aS < 0 || aS >= ex.Length then false
-        else
-            let def = ast.Definition.[cal].Idx - 1
-            let arg0 = ex.[aS]
-            def >= 0 && def < ast.Kind.Length && ast.Kind.[def] = NodeKind.Param &&
-            arg0 >= 0 && arg0 < ast.Kind.Length && (ast.StorageEffects.[arg0] >>> STORAGE_WRITE_SHIFT) = 0
+    sdRetainedCallback ast ex nid false
 
 /// True iff `predN` is a parametric predicate call (`pred ...` or `not (pred ...)`).
 let ccIsParametricQPred (predN: int) (ast: AstSoA) (ex: int array) : bool =
-    if predN < 0 || predN >= ast.Kind.Length then false
-    elif ccIsParametricPredCall predN ast ex then true
-    elif ast.Kind.[predN] = NodeKind.Unary && ast.F1.[predN].Idx = int TokenKind.Not then
-        ccIsParametricPredCall ast.F2.[predN].Idx ast ex
-    else false
+    sdRetainedCallback ast ex predN true
 
 /// Invalidate all non-parametric `QFact` entries (arithmetic/data bounds, `MapBounds`, `ArrayInit`, etc.),
 /// retaining only opaque parametric `pred ...` / `not (pred ...)` `QFact`s needed to prove HOF loop

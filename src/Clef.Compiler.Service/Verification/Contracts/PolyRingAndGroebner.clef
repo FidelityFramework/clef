@@ -46,7 +46,7 @@ let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
     require (subCnt >= 0 && margin > 0 && margin <= 10000)
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved)
     if (op <> (int TokenKind.Ge) && op <> (int TokenKind.Gt) && op <> (int TokenKind.Le) && op <> (int TokenKind.Lt)) ||
-       (not (ccExprHasMul lN ast 0) && not (ccExprHasMul rN ast 0)) then
+       (not (sdContainsProduct lN ast 0) && not (sdContainsProduct rN ast 0)) then
         (int ProofOutcome.Unsettled)
     else
         let isStrict = op = (int TokenKind.Gt) || op = (int TokenKind.Lt)
@@ -56,8 +56,8 @@ let ccCheckFloatQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
         let pC : int array = Array.zeroCreate 1
         let nT = ccPolyCreate ()
         let nC : int array = Array.zeroCreate 1
-        if not (ccFloatPolyBuild posN src tok ast ex subParamH subArgNode subCnt pT pC 0) then (int ProofOutcome.Unsettled)
-        elif not (ccFloatPolyBuild negN src tok ast ex subParamH subArgNode subCnt nT nC 0) then (int ProofOutcome.Unsettled)
+        if not (sdRealPolynomial posN src tok ast subParamH subArgNode subCnt pT pC) then (int ProofOutcome.Unsettled)
+        elif not (sdRealPolynomial negN src tok ast subParamH subArgNode subCnt nT nC) then (int ProofOutcome.Unsettled)
         else
             let mutable ok = true
             let mutable j = 0
@@ -248,41 +248,31 @@ let ccEvalFloatCubicInterval (a3: int) (a2: int) (a1: int) (uLo: int) (uHi: int)
     if r1a <= r1b then ccMulIntervalLra r1a r1b uLo uHi outB
     else ccMulIntervalLra r1b r1a uLo uHi outB
 
-/// Collect up to 2 distinct scalar variables `(vPos, vRaw)` from arithmetic polynomial expression `nid`.
-/// Collect the full keys of variables appearing in the polynomial.
-let rec ccCollectPolyVarMap (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (vPos: int array) (vRaw: int array) (vCnt: int array) (depth: int) : bool =
-    require (subCnt >= 0 && depth >= 0 && depth <= ast.Kind.Length && vPos.Length >= 2 && vRaw.Length >= 2 && vCnt.Length >= 1)
-    decreases (ast.Kind.Length - depth)
-    if nid < 0 || depth >= ast.Kind.Length then false
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Int) || k = (int NodeKind.Float) then true
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
-            ccCollectPolyVarMap ast.F2.[o].Idx src tok ast subParamH subArgNode subCnt vPos vRaw vCnt (depth + 1)
-        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus) || ast.F1.[o].Idx = (int TokenKind.Star)) then
-            ccCollectPolyVarMap ast.F2.[o].Idx src tok ast subParamH subArgNode subCnt vPos vRaw vCnt (depth + 1) &&
-            ccCollectPolyVarMap ast.F3.[o].Idx src tok ast subParamH subArgNode subCnt vPos vRaw vCnt (depth + 1)
-        elif k = (int NodeKind.Var) then
-            let kh = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
-            if kh = 0 then false
-            else
-                let hp = kh
-                let c = vCnt.[0]
-                if c >= 1 && vPos.[0] = hp then true
-                elif c >= 2 && vPos.[1] = hp then true
-                elif c = 0 then
-                    vPos.[0] <- hp
-                    vRaw.[0] <- kh
-                    vCnt.[0] <- 1
-                    true
-                elif c = 1 then
-                    vPos.[1] <- hp
-                    vRaw.[1] <- kh
-                    vCnt.[0] <- 2
-                    true
-                else false
-        else false
+/// This solver has two coordinates. Derive their keys from the actual
+/// monomials, after substitution and combination of equal coefficients.
+/// @spec-rule: rule.saturation.identity@0239
+let sdBoxCoordinates (terms: CcPolynomial) (count: int) (keys: int array) (used: int array) : bool =
+    require (keys.Length >= 2 && used.Length >= 1)
+    let mutable ok = count >= 0 && count <= terms.Words.Length / 4
+    let mutable i = 0
+    while ok && i < count do
+        decreases (count - i)
+        let off = i * 4
+        if off < 0 || off > terms.Words.Length - 4 then ok <- false
+        elif terms.Words.[off] <> 0 then
+            let mutable j = 1
+            while j <= 3 && ok do
+                invariant (1 <= j && j <= 4)
+                decreases (4 - j)
+                let key = terms.Words.[off + j]
+                if key <> 0 && key <> keys.[0] && key <> keys.[1] then
+                    if used.[0] = 0 then keys.[0] <- key
+                    elif used.[0] = 1 then keys.[1] <- key
+                    else ok <- false
+                    if ok then used.[0] <- used.[0] + 1
+                j <- j + 1
+        i <- i + 1
+    ok
 
 /// Exact O(1) integer maximum of `a3*x^3 + a2*x^2 + a1*x` over `x in [lo, hi] cap Z`.
 /// Writes `[exactMax, exactMax]` into `outR.[0..1]`; returns `false` on overflow.
@@ -489,7 +479,7 @@ let ccExactPolyVarMaxFloat (a3: int) (a2: int) (a1: int) (lo: int) (hi: int) (ou
 /// in the box cannot establish universal falsity or premise feasibility.
 /// @spec-rule: rule.standing.exactly-one@0009, rule.arithmetic.real-rounded@0107
 /// Normalizes all 4 inequality operators (`<=`, `<`, `>=`, `>`) to `P(x[, y]) <= 0` / `< 0` (Sin #9 invariant).
-let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (margin: int) : int =
+let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (relEnv: RelEnvStore) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (margin: int) : int =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
     require (margin >= 0 && margin <= 10000)
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved)
@@ -498,21 +488,35 @@ let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
     if lN < 0 || rN < 0 || lN >= ast.Kind.Length || rN >= ast.Kind.Length ||
        isFloatTy ast.Ty.[lN].Idx <> isFloat || isFloatTy ast.Ty.[rN].Idx <> isFloat ||
        (op <> (int TokenKind.Le) && op <> (int TokenKind.Lt) && op <> (int TokenKind.Ge) && op <> (int TokenKind.Gt)) ||
-       (not (ccExprHasMul lN ast 0) && not (ccExprHasMul rN ast 0)) then
+       (not (sdContainsProduct lN ast 0) && not (sdContainsProduct rN ast 0)) then
         (int ProofOutcome.Unsettled)
     else
+        // Normalize to `P = posN - negN <= 0` (or `< 0` when `isStrict`)
+        let isStrict = op = (int TokenKind.Lt) || op = (int TokenKind.Gt)
+        let posN = if op = (int TokenKind.Le) || op = (int TokenKind.Lt) then lN else rN
+        let negN = if op = (int TokenKind.Le) || op = (int TokenKind.Lt) then rN else lN
+        let pT = ccPolyCreate ()
+        let pC : int array = Array.zeroCreate 1
+        let nT = ccPolyCreate ()
+        let nC : int array = Array.zeroCreate 1
+        let builtPos =
+            if isFloat then sdRealPolynomial posN src tok ast subParamH subArgNode subCnt pT pC
+            else sdPolynomial posN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt pT pC
+        let builtNeg =
+            if not builtPos then false
+            elif isFloat then sdRealPolynomial negN src tok ast subParamH subArgNode subCnt nT nC
+            else sdPolynomial negN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt nT nC
         let vPos : int array = Array.zeroCreate 2
-        let vRaw : int array = Array.zeroCreate 2
         let vCnt : int array = Array.zeroCreate 1
-        if not (ccCollectPolyVarMap lN src tok ast subParamH subArgNode subCnt vPos vRaw vCnt 0) ||
-           not (ccCollectPolyVarMap rN src tok ast subParamH subArgNode subCnt vPos vRaw vCnt 0) then
+        if not builtPos || not builtNeg || not (sdBoxCoordinates pT pC.[0] vPos vCnt) ||
+           not (sdBoxCoordinates nT nC.[0] vPos vCnt) then
             (int ProofOutcome.Unsettled)
         else
             let nv = vCnt.[0]
             if nv < 1 || nv > 2 then (int ProofOutcome.Unsettled)
             else
-                let i0 = feFind fEnv fMeta vRaw.[0]
-                let i1 = if nv = 2 then feFind fEnv fMeta vRaw.[1] else -1
+                let i0 = feFind fEnv fMeta vPos.[0]
+                let i1 = if nv = 2 then feFind fEnv fMeta vPos.[1] else -1
                 let vCapP = feTblCap fEnv.VarTbl
                 if i0 < 0 || i0 >= vCapP || (nv = 2 && (i1 < 0 || i1 >= vCapP)) then (int ProofOutcome.Unsettled)
                 else
@@ -528,86 +532,69 @@ let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (src: int array) (tok: Tok
                         mutOk1 <- (feHasLo fv (i1)) <> 0 && (feHasHi fv (i1)) <> 0 && lo1 <= hi1
                     if not mutOk0 || not mutOk1 || lo0 > hi0 || lo1 > hi1 then (int ProofOutcome.Unsettled)
                     else
-                        // Normalize to `P = posN - negN <= 0` (or `< 0` when `isStrict`)
-                        let isStrict = op = (int TokenKind.Lt) || op = (int TokenKind.Gt)
-                        let posN = if op = (int TokenKind.Le) || op = (int TokenKind.Lt) then lN else rN
-                        let negN = if op = (int TokenKind.Le) || op = (int TokenKind.Lt) then rN else lN
-                        let pT = ccPolyCreate ()
-                        let pC : int array = Array.zeroCreate 1
-                        let nT = ccPolyCreate ()
-                        let nC : int array = Array.zeroCreate 1
-                        let builtPos =
-                            if isFloat then ccFloatPolyBuild posN src tok ast ex subParamH subArgNode subCnt pT pC 0
-                            else ccPolyBuild posN src tok ast ex fEnv fMeta subParamH subArgNode subCnt pT pC 0
-                        let builtNeg =
-                            if not builtPos then false
-                            elif isFloat then ccFloatPolyBuild negN src tok ast ex subParamH subArgNode subCnt nT nC 0
-                            else ccPolyBuild negN src tok ast ex fEnv fMeta subParamH subArgNode subCnt nT nC 0
-                        if not builtPos || not builtNeg then (int ProofOutcome.Unsettled)
-                        else
-                            let mutable ok = true
-                            let mutable j = 0
-                            while j < nC.[0] && ok do
-                                let ro = j * 4
-                                if ro < 0 || ro + 3 >= nT.Words.Length then ok <- false
-                                else
-                                    ok <- ccPolyAddTerm pT pC (0 - nT.Words.[ro]) nT.Words.[ro + 1] nT.Words.[ro + 2] nT.Words.[ro + 3]
-                                j <- j + 1
-                            if not ok then (int ProofOutcome.Unsettled)
+                        let mutable ok = true
+                        let mutable j = 0
+                        while j < nC.[0] && ok do
+                            let ro = j * 4
+                            if ro < 0 || ro + 3 >= nT.Words.Length then ok <- false
                             else
-                                // Extract separable coefficients `c0 + (a3*x^3 + a2*x^2 + a1*x) + (b3*y^3 + b2*y^2 + b1*y)`
-                                let mutable c0 = 0
-                                let mutable a1 = 0
-                                let mutable a2 = 0
-                                let mutable a3 = 0
-                                let mutable b1 = 0
-                                let mutable b2 = 0
-                                let mutable b3 = 0
-                                let mutable separable = true
-                                let vp0 = vPos.[0]
-                                let vp1 = if nv = 2 then vPos.[1] else -1
-                                let cnt = pC.[0]
-                                let mutable i = 0
-                                while i < cnt && separable do
-                                    let toff = i * 4
-                                    if toff < 0 || toff + 3 >= pT.Words.Length then separable <- false
-                                    else
-                                        let cf = pT.Words.[toff]
-                                        let h1 = pT.Words.[toff + 1]
-                                        let h2 = pT.Words.[toff + 2]
-                                        let h3 = pT.Words.[toff + 3]
-                                        if cf <> 0 then
-                                            if h1 = 0 && h2 = 0 && h3 = 0 then c0 <- cf
-                                            elif h1 = 0 && h2 = 0 && h3 = vp0 then a1 <- cf
-                                            elif h1 = 0 && h2 = vp0 && h3 = vp0 then a2 <- cf
-                                            elif h1 = vp0 && h2 = vp0 && h3 = vp0 then a3 <- cf
-                                            elif nv = 2 && h1 = 0 && h2 = 0 && h3 = vp1 then b1 <- cf
-                                            elif nv = 2 && h1 = 0 && h2 = vp1 && h3 = vp1 then b2 <- cf
-                                            elif nv = 2 && h1 = vp1 && h2 = vp1 && h3 = vp1 then b3 <- cf
-                                            else separable <- false
-                                    i <- i + 1
-                                if not separable then (int ProofOutcome.Unsettled)
+                                ok <- ccPolyAddTerm pT pC (0 - nT.Words.[ro]) nT.Words.[ro + 1] nT.Words.[ro + 2] nT.Words.[ro + 3]
+                            j <- j + 1
+                        if not ok then (int ProofOutcome.Unsettled)
+                        else
+                            // Extract separable coefficients `c0 + (a3*x^3 + a2*x^2 + a1*x) + (b3*y^3 + b2*y^2 + b1*y)`
+                            let mutable c0 = 0
+                            let mutable a1 = 0
+                            let mutable a2 = 0
+                            let mutable a3 = 0
+                            let mutable b1 = 0
+                            let mutable b2 = 0
+                            let mutable b3 = 0
+                            let mutable separable = true
+                            let vp0 = vPos.[0]
+                            let vp1 = if nv = 2 then vPos.[1] else -1
+                            let cnt = pC.[0]
+                            let mutable i = 0
+                            while i < cnt && separable do
+                                let toff = i * 4
+                                if toff < 0 || toff + 3 >= pT.Words.Length then separable <- false
                                 else
-                                    let r0 : int array = Array.zeroCreate 2
-                                    let r1 : int array = Array.zeroCreate 2
-                                    let ok0 =
-                                        if isFloat then ccExactPolyVarMaxFloat a3 a2 a1 lo0 hi0 r0
-                                        else ccExactPolyVarMaxInt a3 a2 a1 lo0 hi0 r0
-                                    let ok1 =
-                                        if not ok0 then false
-                                        elif nv = 1 then
-                                            r1.[0] <- 0
-                                            r1.[1] <- 0
-                                            true
-                                        elif isFloat then ccExactPolyVarMaxFloat b3 b2 b1 lo1 hi1 r1
-                                        else ccExactPolyVarMaxInt b3 b2 b1 lo1 hi1 r1
-                                    if not ok0 || not ok1 then (int ProofOutcome.Unsettled)
-                                    else
-                                        if pkMagnitudeWithin c0 PK_SAFE_SUM && pkMagnitudeWithin r0.[0] PK_SAFE_SUM && pkMagnitudeWithin r1.[0] PK_SAFE_SUM then
-                                            let maxUpper = c0 + r0.[0] + r1.[0] + margin
-                                            if maxUpper < 0 || (not isStrict && maxUpper = 0) then int ProofOutcome.Proved
-                                            else int ProofOutcome.Unsettled
+                                    let cf = pT.Words.[toff]
+                                    let h1 = pT.Words.[toff + 1]
+                                    let h2 = pT.Words.[toff + 2]
+                                    let h3 = pT.Words.[toff + 3]
+                                    if cf <> 0 then
+                                        if h1 = 0 && h2 = 0 && h3 = 0 then c0 <- cf
+                                        elif h1 = 0 && h2 = 0 && h3 = vp0 then a1 <- cf
+                                        elif h1 = 0 && h2 = vp0 && h3 = vp0 then a2 <- cf
+                                        elif h1 = vp0 && h2 = vp0 && h3 = vp0 then a3 <- cf
+                                        elif nv = 2 && h1 = 0 && h2 = 0 && h3 = vp1 then b1 <- cf
+                                        elif nv = 2 && h1 = 0 && h2 = vp1 && h3 = vp1 then b2 <- cf
+                                        elif nv = 2 && h1 = vp1 && h2 = vp1 && h3 = vp1 then b3 <- cf
+                                        else separable <- false
+                                i <- i + 1
+                            if not separable then (int ProofOutcome.Unsettled)
+                            else
+                                let r0 : int array = Array.zeroCreate 2
+                                let r1 : int array = Array.zeroCreate 2
+                                let ok0 =
+                                    if isFloat then ccExactPolyVarMaxFloat a3 a2 a1 lo0 hi0 r0
+                                    else ccExactPolyVarMaxInt a3 a2 a1 lo0 hi0 r0
+                                let ok1 =
+                                    if not ok0 then false
+                                    elif nv = 1 then
+                                        r1.[0] <- 0
+                                        r1.[1] <- 0
+                                        true
+                                    elif isFloat then ccExactPolyVarMaxFloat b3 b2 b1 lo1 hi1 r1
+                                    else ccExactPolyVarMaxInt b3 b2 b1 lo1 hi1 r1
+                                if not ok0 || not ok1 then (int ProofOutcome.Unsettled)
+                                else
+                                    if pkMagnitudeWithin c0 PK_SAFE_SUM && pkMagnitudeWithin r0.[0] PK_SAFE_SUM && pkMagnitudeWithin r1.[0] PK_SAFE_SUM then
+                                        let maxUpper = c0 + r0.[0] + r1.[0] + margin
+                                        if maxUpper < 0 || (not isStrict && maxUpper = 0) then int ProofOutcome.Proved
                                         else int ProofOutcome.Unsettled
+                                    else int ProofOutcome.Unsettled
 
 /// Bound the error of each rounded operation before algebraic rewriting.
 /// Round the sum of the two absolute errors up to the coefficient scale.
@@ -627,18 +614,6 @@ let ccRoundedPolyMargin (lhs: int) (rhs: int) (src: int array) (tok: TokenSoA) (
             let ticks = 1 + (l + r) / CC_ATTO_SCALE_PER_LRA
             if ticks > 0 && ticks <= 10000 then ticks else 0
 
-/// Resolve the operand of a square only for identical resolved reads.
-/// @spec-rule: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
-let ccSquareBinder (ast: AstSoA) (node: int) (binder: int) : bool =
-    if node < 0 || node >= ast.Kind.Length || binder <= 0 || ast.Kind.[node] <> NodeKind.Binop ||
-       ast.F1.[node].Idx <> int TokenKind.Star || ast.Ty.[node].Idx <> int PrimType.Float then false
-    else
-        let a = ast.F2.[node].Idx
-        let b = ast.F3.[node].Idx
-        a >= 0 && b >= 0 && a < ast.Kind.Length && b < ast.Kind.Length &&
-        ast.Kind.[a] = NodeKind.Var && ast.Kind.[b] = NodeKind.Var &&
-        ast.Definition.[a].Idx = binder && ast.Definition.[b].Idx = binder
-
 /// In binary round-to-nearest, x in [0,1] gives x * round(1-x) <= 1/4
 /// after rounding. For x >= 1/2 the subtraction is exact. Below 1/2 its
 /// error times x is strictly below half an upward ulp at 1/4. Replacing
@@ -648,33 +623,32 @@ let ccSquareBinder (ast: AstSoA) (node: int) (binder: int) : bool =
 /// @spec-rule: rule.arithmetic.real-rounded@0107, rule.arithmetic.not-fused@0108, rule.saturation.identity@0239
 let ccRoundedUnitBound (term: int) (lower: bool) (ast: AstSoA) (src: int array) (tok: TokenSoA) (fEnv: FEnvStore) (fMeta: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
-    if term < 0 || term >= ast.Kind.Length || ast.Ty.[term].Idx <> int PrimType.Float || ast.Kind.[term] <> NodeKind.Binop then false
+    let product = sdRoundedOperation ast term
+    if product.Domain <> SD_ROUNDED || product.Width <> 64 then false
     else
-        let left = ast.F2.[term].Idx
-        let right = ast.F3.[term].Idx
         let mutable variable = -1
-        let mutable factor = left
-        if lower && ast.F1.[term].Idx = int TokenKind.Minus then variable <- right
-        elif not lower && ast.F1.[term].Idx = int TokenKind.Star then
-            let swap = left >= 0 && ast.Kind.[left] = NodeKind.Binop && ast.F1.[left].Idx = int TokenKind.Minus
-            let diff = if swap then left else right
-            factor <- if swap then right else left
-            if diff >= 0 && ast.Kind.[diff] = NodeKind.Binop && ast.F1.[diff].Idx = int TokenKind.Minus then
-                let one = ast.F2.[diff].Idx
+        let mutable factor = product.Left
+        if lower && product.Op = int TokenKind.Minus then variable <- product.Right
+        elif not lower && product.Op = int TokenKind.Star then
+            let left = sdRoundedOperation ast product.Left
+            let swap = left.Op = int TokenKind.Minus && left.Right >= 0
+            let diff = if swap then left else sdRoundedOperation ast product.Right
+            factor <- if swap then product.Right else product.Left
+            if diff.Op = int TokenKind.Minus && diff.Left >= 0 && diff.Right >= 0 then
                 let lit : int array = Array.zeroCreate 4
-                if one >= 0 && ast.Kind.[one] = NodeKind.Float && ccParseFloatScaledNode one src tok ast lit &&
+                if sdFloatEndpoint ast diff.Left && (sdRoundedOperation ast diff.Left).Domain = 0 &&
+                   ccParseFloatScaledNode diff.Left src tok ast lit &&
                    lit.[0] = LRA_SCALE && lit.[1] = LRA_SCALE && lit.[2] = 0 && lit.[3] = 0 then
-                    variable <- ast.F3.[diff].Idx
-        if variable < 0 || factor < 0 || ast.Kind.[variable] <> NodeKind.Var ||
-           ast.Ty.[variable].Idx <> int PrimType.Float || ast.Definition.[variable].Idx <= 0 then false
+                    variable <- diff.Right
+        let binder = sdRoundedBinder ast variable
+        if binder <= 0 || factor < 0 || variable < 0 || variable >= ast.Ty.Length then false
         else
-            let binder = ast.Definition.[variable].Idx
-            let same = not lower && ast.Kind.[factor] = NodeKind.Var && ast.Definition.[factor].Idx = binder
-            let idx = feFind fEnv fMeta (pkTokenKey src tok ast.F1.[variable].Idx)
+            let same = not lower && sdRoundedBinder ast factor = binder
+            let idx = feFind fEnv fMeta (pkTokenKey src tok (sdOperands ast variable).Operation)
             let fv = fEnv.Var
             idx >= 0 && feHasLo fv idx <> 0 && feHasHi fv idx <> 0 &&
             fv.Lo.[idx] >= 0 && fv.Hi.[idx] <= LRA_SCALE &&
-            (same || ccSquareBinder ast factor binder)
+            (same || sdTrySquare ast factor binder)
 
 /// A real polynomial proposal needs an independent bound on the rounded
 /// expression. A witness at one point cannot refute the entire domain.
@@ -700,7 +674,7 @@ let ccRoundedPolyVerdict (lhs: int) (rhs: int) (op: int) (lB: int array) (rB: in
 
 /// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.equivalence@0239
 /// Universal bitwise AC/idempotent/identity normalizer (`|||`, `&&&`, `^^^`) for `TK_EQ`.
-let ccBitCollect (nid: int) (bitOp: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (state: int array) : int array =
+let sdBitFactors (nid: int) (bitOp: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (state: int array) : int array =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0 && state.Length >= 2)
     let mutable pending : int array = Array.zeroCreate 16
@@ -713,13 +687,13 @@ let ccBitCollect (nid: int) (bitOp: int) (src: int array) (tok: TokenSoA) (ast: 
         top <- top - 1
         let o = pending.[top]
         if o < 0 || o >= ast.Kind.Length then ok <- false
-        elif ast.Kind.[o] = NodeKind.Binop && ast.F1.[o].Idx = bitOp then
+        elif (sdAlgebra ast o).Op = bitOp then
             if top + 2 > pending.Length then
                 let more : int array = Array.zeroCreate (2 * pending.Length)
                 Array.blit pending 0 more 0 top
                 pending <- more
-            pending.[top] <- ast.F3.[o].Idx
-            pending.[top + 1] <- ast.F2.[o].Idx
+            pending.[top] <- (sdAlgebra ast o).Right
+            pending.[top + 1] <- (sdAlgebra ast o).Left
             top <- top + 2
         else
             let bnd : int array = Array.zeroCreate 8
@@ -750,11 +724,12 @@ let ccBitCollect (nid: int) (bitOp: int) (src: int array) (tok: TokenSoA) (ast: 
     atoms
 let ccBitwiseEqual (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    let mutable bitOp = -1
-    if lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Binop) && (ast.F1.[lN].Idx = (int TokenKind.Bor) || ast.F1.[lN].Idx = (int TokenKind.Band) || ast.F1.[lN].Idx = (int TokenKind.Bxor)) then
-        bitOp <- ast.F1.[lN].Idx
-    elif rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Binop) && (ast.F1.[rN].Idx = (int TokenKind.Bor) || ast.F1.[rN].Idx = (int TokenKind.Band) || ast.F1.[rN].Idx = (int TokenKind.Bxor)) then
-        bitOp <- ast.F1.[rN].Idx
+    let left = sdAlgebra ast lN
+    let right = sdAlgebra ast rN
+    let bitOp =
+        if left.Op = int TokenKind.Bor || left.Op = int TokenKind.Band || left.Op = int TokenKind.Bxor then left.Op
+        elif right.Op = int TokenKind.Bor || right.Op = int TokenKind.Band || right.Op = int TokenKind.Bxor then right.Op
+        else -1
     if bitOp < 0 || subCnt < 0 then false
     else
         let lC : int array = Array.zeroCreate 2
@@ -762,8 +737,8 @@ let ccBitwiseEqual (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: As
         let idVal = if bitOp = int TokenKind.Band then -1 else 0
         lC.[1] <- idVal
         rC.[1] <- idVal
-        let lA = ccBitCollect lN bitOp src tok ast ex fEnv fMeta subParamH subArgNode subCnt lC
-        let rA = ccBitCollect rN bitOp src tok ast ex fEnv fMeta subParamH subArgNode subCnt rC
+        let lA = sdBitFactors lN bitOp src tok ast ex fEnv fMeta subParamH subArgNode subCnt lC
+        let rA = sdBitFactors rN bitOp src tok ast ex fEnv fMeta subParamH subArgNode subCnt rC
         if lC.[0] < 0 || rC.[0] < 0 || lC.[0] > lA.Length || rC.[0] > rA.Length then false
         else
             // Absorbing element: `x &&& 0 = 0`, `x ||| -1 = -1`
@@ -791,13 +766,13 @@ let ccCheckExactDivMul (divN: int) (targetN: int) (src: int array) (tok: TokenSo
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     let mutable negSign = false
     let mutable qN = divN
-    if qN >= 0 && (int ast.Kind.[qN]) = (int NodeKind.Unary) && ast.F1.[qN].Idx = (int TokenKind.Minus) then
+    if qN >= 0 && (sdNumericPlan ast qN).Arity = 1 && (sdNumericPlan ast qN).Arithmetic = int TokenKind.Minus then
         negSign <- true
-        qN <- ast.F2.[qN].Idx
-    if qN < 0 || (int ast.Kind.[qN]) <> (int NodeKind.Binop) || ast.F1.[qN].Idx <> (int TokenKind.Slash) then false
+        qN <- (sdNumericPlan ast qN).First
+    if qN < 0 || (sdAlgebra ast qN).Op <> (int TokenKind.Slash) then false
     else
-        let numN = ast.F2.[qN].Idx
-        let denN = ast.F3.[qN].Idx
+        let numN = (sdAlgebra ast qN).Left
+        let denN = (sdAlgebra ast qN).Right
         if not (ccCheckGe0Helper denN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
         else
             // Check whether polynomial `numN - targetN * denN = 0` (or `numN + targetN * denN = 0` when negated)!
@@ -807,9 +782,9 @@ let ccCheckExactDivMul (divN: int) (targetN: int) (src: int array) (tok: TokenSo
             let tC : int array = Array.zeroCreate 1
             let dT = ccPolyCreate ()
             let dC : int array = Array.zeroCreate 1
-            if not (ccPolyBuild numN src tok ast ex fEnv fMeta subParamH subArgNode subCnt nT nC 0) then false
-            elif not (ccPolyBuild targetN src tok ast ex fEnv fMeta subParamH subArgNode subCnt tT tC 0) then false
-            elif not (ccPolyBuild denN src tok ast ex fEnv fMeta subParamH subArgNode subCnt dT dC 0) then false
+            if not (sdPolynomial numN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt nT nC) then false
+            elif not (sdPolynomial targetN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt tT tC) then false
+            elif not (sdPolynomial denN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt dT dC) then false
             else
                 let mutable ok = true
                 let mutable i = 0
@@ -921,18 +896,18 @@ let ccGbTryAdd (width: int) (r: int) (hPos: int) (coeff: int) (gbVCnt: int array
 /// Builds a fully reduced Gauss-Jordan linear basis from exact `relEnv`/`linEnv` equalities
 /// and reduces `lN - rN` to normal form (terminating, uncapped); fails closed (`false`) on degree > 3,
 /// coefficient overflow, or polynomial buffer capacity.
-let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let rEdge = relEnv.Edge
-    if (fMeta.[fmSlot FMetaSlot.RelCnt] <= 0 && fMeta.[fmSlot FMetaSlot.LinCnt] <= 0) || (not (ccExprHasMul lN ast 0) && not (ccExprHasMul rN ast 0)) then
+    if (fMeta.[fmSlot FMetaSlot.RelCnt] <= 0 && fMeta.[fmSlot FMetaSlot.LinCnt] <= 0) || (not (sdContainsProduct lN ast 0) && not (sdContainsProduct rN ast 0)) then
         false
     else
         let lT = ccPolyCreate ()
         let lC : int array = Array.zeroCreate 1
         let rT = ccPolyCreate ()
         let rC : int array = Array.zeroCreate 1
-        if not (ccPolyBuild lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt lT lC 0) then false
-        elif not (ccPolyBuild rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rT rC 0) then false
+        if not (sdPolynomial lN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt lT lC) then false
+        elif not (sdPolynomial rN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt rT rC) then false
         else
             let mutable ok = true
             let mutable j = 0
@@ -1604,7 +1579,7 @@ let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (egCore: EgNodeCoreSoA) 
 
 /// Wave 5 (Opt 8b): Degree-<=3 nonlinear `grevlex` Buchberger ideal-membership checker with Gebauer-Moller criteria.
 /// Pre-filtered in O(1): exits immediately if zero `BinOp(*)` nodes exist in `relEnv`'s E-graph.
-let ccCheckGroebnerNonlinear (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+let ccCheckGroebnerNonlinear (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && subCnt >= 0)
     let egCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] (feTblCap relEnv.EgCoreTbl)
     if egCnt <= 1 then false
@@ -1631,8 +1606,8 @@ let ccCheckGroebnerNonlinear (lN: int) (rN: int) (src: int array) (tok: TokenSoA
             let goalC : int array = Array.zeroCreate 1
             let rhsT = ccPolyCreate ()
             let rhsC : int array = Array.zeroCreate 1
-            if not (ccPolyBuild lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt goalT goalC 0) then false
-            elif not (ccPolyBuild rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rhsT rhsC 0) then false
+            if not (sdPolynomial lN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt goalT goalC) then false
+            elif not (sdPolynomial rN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt rhsT rhsC) then false
             else
                 let rc0 = ccClampCnt rhsC.[0] (rhsT.Words.Length / 4)
                 if not (ccPolyAddScaledMul goalT goalC rhsT.Words 0 rc0 (-1) 0 0 0) then false
@@ -1764,22 +1739,22 @@ type CcParity = { mutable Keys: int array }
 
 /// Duplicate leaves cancel in GF(2). Grow for each new unmatched value.
 /// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.identity@0239
-let rec ccCollectParityGf2 (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (leaves: CcParity) (cntBox: int array) (constBit: int array) (depth: int) : bool =
+let rec sdAccumulateParity (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (leaves: CcParity) (cntBox: int array) (constBit: int array) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && cntBox.Length >= 1 && constBit.Length >= 1)
     decreases (ast.Kind.Length - depth)
     if nid < 0 || depth >= ast.Kind.Length then false
     else
         let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Int) then
-            let v = parseIntVal src tok ast.F1.[o].Idx
-            constBit.[0] <- constBit.[0] ^^^ (v &&& 1)
+        let point = sdIntegerLiteralValue ast src tok o
+        let plan = sdNumericPlan ast o
+        if point >= 0 then
+            constBit.[0] <- constBit.[0] ^^^ (point &&& 1)
             true
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
-            ccCollectParityGf2 ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1)
-        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus) || ast.F1.[o].Idx = (int TokenKind.Bxor)) then
-            ccCollectParityGf2 ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1) &&
-            ccCollectParityGf2 ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1)
+        elif plan.Arity = 1 && plan.Arithmetic = int TokenKind.Minus then
+            sdAccumulateParity plan.First src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1)
+        elif plan.Arity = 2 && (plan.Arithmetic = int TokenKind.Plus || plan.Arithmetic = int TokenKind.Minus || plan.SafetyOp = int TokenKind.Bxor) then
+            sdAccumulateParity plan.First src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1) &&
+            sdAccumulateParity plan.Second src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1)
         else
             let h = ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0
             if h = 0 then false
@@ -1810,16 +1785,6 @@ let rec ccCollectParityGf2 (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                         cntBox.[0] <- c + 1
                         true
 
-/// Strip `(&&& 1)` / `(1 &&& _)` parity mask from `nid`; returns inner node id or -1.
-let ccStripParityMask1 (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
-    if nid >= 0 && (int ast.Kind.[nid]) = (int NodeKind.Binop) && ast.F1.[nid].Idx = (int TokenKind.Band) then
-        let a = ast.F2.[nid].Idx
-        let b = ast.F3.[nid].Idx
-        if b >= 0 && (int ast.Kind.[b]) = (int NodeKind.Int) && parseIntVal src tok ast.F1.[b].Idx = 1 then a
-        elif a >= 0 && (int ast.Kind.[a]) = (int NodeKind.Int) && parseIntVal src tok ast.F1.[a].Idx = 1 then b
-        else -1
-    else -1
-
 /// Word-level O(1) bitvector shift/mul, non-negative mask/mod, non-negative shift/div, and GF(2) add/sub/xor parity identities.
 let ccCheckBvWordEquiv (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
@@ -1829,82 +1794,82 @@ let ccCheckBvWordEquiv (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast
         // 1. Power-of-two shift/multiply equivalence: `(x <<< k) = x * 2^k` (both directions & factor orders, overflow-guarded!)
         let lo = lN
         let ro = rN
-        if (int ast.Kind.[lo]) = (int NodeKind.Binop) && ast.F1.[lo].Idx = (int TokenKind.Shl) && (int ast.Kind.[ro]) = (int NodeKind.Binop) && ast.F1.[ro].Idx = (int TokenKind.Star) then
-            let shX = ast.F2.[lo].Idx
-            let shK = ast.F3.[lo].Idx
-            if shK >= 0 && (int ast.Kind.[shK]) = (int NodeKind.Int) then
-                let k = parseIntVal src tok ast.F1.[shK].Idx
-                if k >= 0 && k <= 50 then
+        if (sdAlgebra ast lo).Op = (int TokenKind.Shl) && (sdAlgebra ast ro).Op = (int TokenKind.Star) then
+            let shX = (sdAlgebra ast lo).Left
+            let shK = (sdAlgebra ast lo).Right
+            if shK >= 0 && sdIntegerLiteralValue ast src tok shK >= 0 then
+                let k = sdIntegerLiteralValue ast src tok shK
+                if k >= 0 && k <= 62 then
                     let p2 = 1 <<< k
-                    let m1 = ast.F2.[ro].Idx
-                    let m2 = ast.F3.[ro].Idx
+                    let m1 = (sdAlgebra ast ro).Left
+                    let m2 = (sdAlgebra ast ro).Right
                     let matched =
-                        (m2 >= 0 && (int ast.Kind.[m2]) = (int NodeKind.Int) && parseIntVal src tok ast.F1.[m2].Idx = p2 && ccExprSame shX m1 src tok ast ex subParamH subArgNode subCnt) ||
-                        (m1 >= 0 && (int ast.Kind.[m1]) = (int NodeKind.Int) && parseIntVal src tok ast.F1.[m1].Idx = p2 && ccExprSame shX m2 src tok ast ex subParamH subArgNode subCnt)
+                        (m2 >= 0 && sdIntegerLiteralValue ast src tok m2 = p2 && ccExprSame shX m1 src tok ast ex subParamH subArgNode subCnt) ||
+                        (m1 >= 0 && sdIntegerLiteralValue ast src tok m1 = p2 && ccExprSame shX m2 src tok ast ex subParamH subArgNode subCnt)
                     if matched then
                         let xB : int array = Array.zeroCreate 8
                         ccEvalArith shX src tok ast fEnv fMeta subParamH subArgNode subCnt xB 0
-                        let safeLim = 1 <<< (61 - k)
-                        if xB.[abSlot ArithBoundSlot.HasLo] <> 0 && xB.[abSlot ArithBoundSlot.HasHi] <> 0 && xB.[abSlot ArithBoundSlot.Lo] >= (0 - safeLim) && xB.[abSlot ArithBoundSlot.Hi] <= safeLim then
+                        if xB.[abSlot ArithBoundSlot.HasLo] <> 0 && xB.[abSlot ArithBoundSlot.HasHi] <> 0 &&
+                           pkSignedShlFits xB.[abSlot ArithBoundSlot.Lo] xB.[abSlot ArithBoundSlot.Hi] k then
                             ok <- true
         // 2. Non-negative power-of-two mask/mod equivalence: `x >= 0 => (x &&& (2^k - 1)) = (x % 2^k)`
-        if not ok && (int ast.Kind.[lo]) = (int NodeKind.Binop) && ast.F1.[lo].Idx = (int TokenKind.Band) && (int ast.Kind.[ro]) = (int NodeKind.Binop) && ast.F1.[ro].Idx = (int TokenKind.Mod) then
-            let mA = ast.F2.[lo].Idx
-            let mB = ast.F3.[lo].Idx
-            let dX = ast.F2.[ro].Idx
-            let dC = ast.F3.[ro].Idx
-            if dC >= 0 && (int ast.Kind.[dC]) = (int NodeKind.Int) then
-                let dVal = parseIntVal src tok ast.F1.[dC].Idx
+        if not ok && (sdAlgebra ast lo).Op = (int TokenKind.Band) && (sdAlgebra ast ro).Op = (int TokenKind.Mod) then
+            let mA = (sdAlgebra ast lo).Left
+            let mB = (sdAlgebra ast lo).Right
+            let dX = (sdAlgebra ast ro).Left
+            let dC = (sdAlgebra ast ro).Right
+            if dC >= 0 && sdIntegerLiteralValue ast src tok dC >= 0 then
+                let dVal = sdIntegerLiteralValue ast src tok dC
                 if dVal >= 2 && (dVal &&& (dVal - 1)) = 0 then
                     let maskVal = dVal - 1
                     let matched =
-                        (mB >= 0 && (int ast.Kind.[mB]) = (int NodeKind.Int) && parseIntVal src tok ast.F1.[mB].Idx = maskVal && ccExprSame mA dX src tok ast ex subParamH subArgNode subCnt) ||
-                        (mA >= 0 && (int ast.Kind.[mA]) = (int NodeKind.Int) && parseIntVal src tok ast.F1.[mA].Idx = maskVal && ccExprSame mB dX src tok ast ex subParamH subArgNode subCnt)
+                        (mB >= 0 && sdIntegerLiteralValue ast src tok mB = maskVal && ccExprSame mA dX src tok ast ex subParamH subArgNode subCnt) ||
+                        (mA >= 0 && sdIntegerLiteralValue ast src tok mA = maskVal && ccExprSame mB dX src tok ast ex subParamH subArgNode subCnt)
                     if matched && ccCheckGe0Helper dX false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt then
                         ok <- true
         // 3. Non-negative power-of-two logical/arith right-shift vs division: `x >= 0 => (x >>> k) = (x / 2^k)`
-        if not ok && (int ast.Kind.[lo]) = (int NodeKind.Binop) && ast.F1.[lo].Idx = (int TokenKind.Shr) && (int ast.Kind.[ro]) = (int NodeKind.Binop) && ast.F1.[ro].Idx = (int TokenKind.Slash) then
-            let shX = ast.F2.[lo].Idx
-            let shK = ast.F3.[lo].Idx
-            let dX = ast.F2.[ro].Idx
-            let dC = ast.F3.[ro].Idx
-            if shK >= 0 && (int ast.Kind.[shK]) = (int NodeKind.Int) && dC >= 0 && (int ast.Kind.[dC]) = (int NodeKind.Int) then
-                let k = parseIntVal src tok ast.F1.[shK].Idx
-                let dVal = parseIntVal src tok ast.F1.[dC].Idx
+        if not ok && (sdAlgebra ast lo).Op = (int TokenKind.Shr) && (sdAlgebra ast ro).Op = (int TokenKind.Slash) then
+            let shX = (sdAlgebra ast lo).Left
+            let shK = (sdAlgebra ast lo).Right
+            let dX = (sdAlgebra ast ro).Left
+            let dC = (sdAlgebra ast ro).Right
+            if shK >= 0 && sdIntegerLiteralValue ast src tok shK >= 0 && dC >= 0 && sdIntegerLiteralValue ast src tok dC >= 0 then
+                let k = sdIntegerLiteralValue ast src tok shK
+                let dVal = sdIntegerLiteralValue ast src tok dC
                 if k >= 0 && k <= 62 && dVal = (1 <<< k) &&
                    ccExprSame shX dX src tok ast ex subParamH subArgNode subCnt &&
                    ccCheckGe0Helper dX false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt then
                     ok <- true
         // 4. GF(2) LSB parity equivalence: `((a + b) &&& 1) = ((a ^^^ b) &&& 1)`, `((a - b) &&& 1) = ((a ^^^ b) &&& 1)`
         if not ok then
-            let pL = ccStripParityMask1 lN src tok ast
-            let pR = ccStripParityMask1 rN src tok ast
+            let pL = sdParityOperand lN src tok ast
+            let pR = sdParityOperand rN src tok ast
             if pL >= 0 && pR >= 0 then
                 let leaves : CcParity = { Keys = Array.zeroCreate 8 }
                 let cntBox : int array = Array.zeroCreate 1
                 let cBit : int array = Array.zeroCreate 1
-                if ccCollectParityGf2 pL src tok ast ex subParamH subArgNode subCnt leaves cntBox cBit 0 &&
-                   ccCollectParityGf2 pR src tok ast ex subParamH subArgNode subCnt leaves cntBox cBit 0 &&
+                if sdAccumulateParity pL src tok ast ex subParamH subArgNode subCnt leaves cntBox cBit 0 &&
+                   sdAccumulateParity pR src tok ast ex subParamH subArgNode subCnt leaves cntBox cBit 0 &&
                    cntBox.[0] = 0 && cBit.[0] = 0 then
                     ok <- true
         ok
 
 /// Check universal odd-parity `(2*k ± 1) % 2 <> 0` via polynomial parity inspection.
-let ccCheckOddMod2Neq0 (modN: int) (zeroN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+let ccCheckOddMod2Neq0 (modN: int) (zeroN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (relEnv: RelEnvStore) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
-    if modN < 0 || (int ast.Kind.[modN]) <> (int NodeKind.Binop) || ast.F1.[modN].Idx <> (int TokenKind.Mod) then false
+    if modN < 0 || (sdAlgebra ast modN).Op <> (int TokenKind.Mod) then false
     else
         let zB : int array = Array.zeroCreate 8
         let dB : int array = Array.zeroCreate 8
         ccEvalArith zeroN src tok ast fEnv fMeta subParamH subArgNode subCnt zB 0
-        ccEvalArith ast.F3.[modN].Idx src tok ast fEnv fMeta subParamH subArgNode subCnt dB 0
+        ccEvalArith (sdAlgebra ast modN).Right src tok ast fEnv fMeta subParamH subArgNode subCnt dB 0
         if not (zB.[abSlot ArithBoundSlot.HasLo] <> 0 && zB.[abSlot ArithBoundSlot.HasHi] <> 0 && zB.[abSlot ArithBoundSlot.Lo] = 0 && zB.[abSlot ArithBoundSlot.Hi] = 0 &&
                 dB.[abSlot ArithBoundSlot.HasLo] <> 0 && dB.[abSlot ArithBoundSlot.HasHi] <> 0 && dB.[abSlot ArithBoundSlot.Lo] = 2 && dB.[abSlot ArithBoundSlot.Hi] = 2) then false
         else
             let pT = ccPolyCreate ()
             let pC : int array = Array.zeroCreate 1
-            if not (ccPolyBuild ast.F2.[modN].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt pT pC 0) then false
+            if not (sdPolynomial (sdAlgebra ast modN).Left src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt pT pC) then false
             else
                 let mutable allEvenNonConst = true
                 let mutable hasOddConst = false
@@ -1943,13 +1908,13 @@ let ccIsSafeBitIdx (kN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
         b.[2] <> 0 && b.[3] <= 63
 
 /// Extract `(innerNode, constMask)` from `x &&& M` or `M &&& x` with `M >= 0` into `outPair.[0..1]`.
-let ccExtractConstMask (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outPair: int array) : bool =
+let sdTryMask (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outPair: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0 && outPair.Length >= 2)
-    if nid < 0 || (int ast.Kind.[nid]) <> (int NodeKind.Binop) || ast.F1.[nid].Idx <> (int TokenKind.Band) then false
+    if nid < 0 || (sdAlgebra ast nid).Op <> (int TokenKind.Band) then false
     else
-        let aN = ast.F2.[nid].Idx
-        let bN = ast.F3.[nid].Idx
+        let aN = (sdAlgebra ast nid).Left
+        let bN = (sdAlgebra ast nid).Right
         let aB : int array = Array.zeroCreate 8
         let bB : int array = Array.zeroCreate 8
         ccEvalArith aN src tok ast fEnv fMeta subParamH subArgNode subCnt aB 0
@@ -1976,12 +1941,12 @@ let ccCheckSubMaskEq (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (a
     else
         let lp : int array = mutable [ 0; 0 ]
         let rp : int array = mutable [ 0; 0 ]
-        let lHas = ccExtractConstMask lhsN src tok ast fEnv fMeta subParamH subArgNode subCnt lp
+        let lHas = sdTryMask lhsN src tok ast fEnv fMeta subParamH subArgNode subCnt lp
         if not lHas then false
         else
             let pSym = ccSymbolicValue lp.[0] src tok ast ex subParamH subArgNode subCnt 0
             let mSub = lp.[1]
-            let rHas = ccExtractConstMask rhsN src tok ast fEnv fMeta subParamH subArgNode subCnt rp
+            let rHas = sdTryMask rhsN src tok ast fEnv fMeta subParamH subArgNode subCnt rp
             if rHas && rp.[1] = mSub then
                 let wSym = ccSymbolicValue rp.[0] src tok ast ex subParamH subArgNode subCnt 0
                 let mutable hit = false
@@ -2016,78 +1981,78 @@ let ccCheckBitAlgebra (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
-    if lhsN < 0 || (int ast.Kind.[lhsN]) <> (int NodeKind.Binop) then false
+    if lhsN < 0 || (sdAlgebra ast lhsN).Domain <> SD_BV then false
     else
-        let op = ast.F1.[lhsN].Idx
-        let x = ast.F2.[lhsN].Idx
-        let y = ast.F3.[lhsN].Idx
+        let op = (sdAlgebra ast lhsN).Op
+        let x = (sdAlgebra ast lhsN).Left
+        let y = (sdAlgebra ast lhsN).Right
         // (1) Absorption: `(a ||| b) &&& a = a`, `(a &&& b) ||| a = a`
         let absMatch =
             if op = (int TokenKind.Band) || op = (int TokenKind.Bor) then
                 let innerOp = if op = (int TokenKind.Band) then (int TokenKind.Bor) else (int TokenKind.Band)
                 let m1 =
-                    x >= 0 && (int ast.Kind.[x]) = (int NodeKind.Binop) && ast.F1.[x].Idx = innerOp &&
+                    x >= 0 && (sdAlgebra ast x).Op = innerOp &&
                     ccExprSame y rhsN src tok ast ex subParamH subArgNode subCnt &&
-                    (ccExprSame ast.F2.[x].Idx rhsN src tok ast ex subParamH subArgNode subCnt ||
-                     ccExprSame ast.F3.[x].Idx rhsN src tok ast ex subParamH subArgNode subCnt)
+                    (ccExprSame (sdAlgebra ast x).Left rhsN src tok ast ex subParamH subArgNode subCnt ||
+                     ccExprSame (sdAlgebra ast x).Right rhsN src tok ast ex subParamH subArgNode subCnt)
                 let m2 =
                     if m1 then true
                     else
-                        y >= 0 && (int ast.Kind.[y]) = (int NodeKind.Binop) && ast.F1.[y].Idx = innerOp &&
+                        y >= 0 && (sdAlgebra ast y).Op = innerOp &&
                         ccExprSame x rhsN src tok ast ex subParamH subArgNode subCnt &&
-                        (ccExprSame ast.F2.[y].Idx rhsN src tok ast ex subParamH subArgNode subCnt ||
-                         ccExprSame ast.F3.[y].Idx rhsN src tok ast ex subParamH subArgNode subCnt)
+                        (ccExprSame (sdAlgebra ast y).Left rhsN src tok ast ex subParamH subArgNode subCnt ||
+                         ccExprSame (sdAlgebra ast y).Right rhsN src tok ast ex subParamH subArgNode subCnt)
                 m2
             else false
         if absMatch then true
         elif ccCheckSubMaskEq lhsN rhsN src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt then true
         elif op = (int TokenKind.Band) && (ccIsExactConst y 1 src tok ast fEnv fMeta subParamH subArgNode subCnt || ccIsExactConst x 1 src tok ast fEnv fMeta subParamH subArgNode subCnt) then
             let shN = if ccIsExactConst y 1 src tok ast fEnv fMeta subParamH subArgNode subCnt then x else y
-            if shN >= 0 && (int ast.Kind.[shN]) = (int NodeKind.Binop) && ast.F1.[shN].Idx = (int TokenKind.Shr) then
-                let valN = ast.F2.[shN].Idx
-                let kN = ast.F3.[shN].Idx
+            if shN >= 0 && (sdAlgebra ast shN).Op = (int TokenKind.Shr) then
+                let valN = (sdAlgebra ast shN).Left
+                let kN = (sdAlgebra ast shN).Right
                 if not (ccIsSafeBitIdx kN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
                 elif ccIsExactConst rhsN 1 src tok ast fEnv fMeta subParamH subArgNode subCnt then
                     // (2) `(((1 <<< k) >>> k) &&& 1) = 1` or `(((acc ||| (1 <<< k)) >>> k) &&& 1) = 1`
                     let matchOneShl =
-                        valN >= 0 && (int ast.Kind.[valN]) = (int NodeKind.Binop) && ast.F1.[valN].Idx = (int TokenKind.Shl) &&
-                        ccIsExactConst ast.F2.[valN].Idx 1 src tok ast fEnv fMeta subParamH subArgNode subCnt &&
-                        ccExprSame ast.F3.[valN].Idx kN src tok ast ex subParamH subArgNode subCnt
+                        valN >= 0 && (sdAlgebra ast valN).Op = (int TokenKind.Shl) &&
+                        ccIsExactConst (sdAlgebra ast valN).Left 1 src tok ast fEnv fMeta subParamH subArgNode subCnt &&
+                        ccExprSame (sdAlgebra ast valN).Right kN src tok ast ex subParamH subArgNode subCnt
                     if matchOneShl then true
-                    elif valN >= 0 && (int ast.Kind.[valN]) = (int NodeKind.Binop) && ast.F1.[valN].Idx = (int TokenKind.Bor) then
-                        let v1 = ast.F2.[valN].Idx
-                        let v2 = ast.F3.[valN].Idx
+                    elif valN >= 0 && (sdAlgebra ast valN).Op = (int TokenKind.Bor) then
+                        let v1 = (sdAlgebra ast valN).Left
+                        let v2 = (sdAlgebra ast valN).Right
                         let m1 =
-                            v1 >= 0 && (int ast.Kind.[v1]) = (int NodeKind.Binop) && ast.F1.[v1].Idx = (int TokenKind.Shl) &&
-                            ccIsExactConst ast.F2.[v1].Idx 1 src tok ast fEnv fMeta subParamH subArgNode subCnt &&
-                            ccExprSame ast.F3.[v1].Idx kN src tok ast ex subParamH subArgNode subCnt
+                            v1 >= 0 && (sdAlgebra ast v1).Op = (int TokenKind.Shl) &&
+                            ccIsExactConst (sdAlgebra ast v1).Left 1 src tok ast fEnv fMeta subParamH subArgNode subCnt &&
+                            ccExprSame (sdAlgebra ast v1).Right kN src tok ast ex subParamH subArgNode subCnt
                         let m2 =
-                            v2 >= 0 && (int ast.Kind.[v2]) = (int NodeKind.Binop) && ast.F1.[v2].Idx = (int TokenKind.Shl) &&
-                            ccIsExactConst ast.F2.[v2].Idx 1 src tok ast fEnv fMeta subParamH subArgNode subCnt &&
-                            ccExprSame ast.F3.[v2].Idx kN src tok ast ex subParamH subArgNode subCnt
+                            v2 >= 0 && (sdAlgebra ast v2).Op = (int TokenKind.Shl) &&
+                            ccIsExactConst (sdAlgebra ast v2).Left 1 src tok ast fEnv fMeta subParamH subArgNode subCnt &&
+                            ccExprSame (sdAlgebra ast v2).Right kN src tok ast ex subParamH subArgNode subCnt
                         m1 || m2
                     else false
-                elif valN >= 0 && (int ast.Kind.[valN]) = (int NodeKind.Binop) && ast.F1.[valN].Idx = (int TokenKind.Bor) &&
-                     rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && ast.F1.[rhsN].Idx = (int TokenKind.Bor) then
+                elif valN >= 0 && (sdAlgebra ast valN).Op = (int TokenKind.Bor) &&
+                     rhsN >= 0 && (sdAlgebra ast rhsN).Op = (int TokenKind.Bor) then
                     // (3) `(((a ||| b) >>> k) &&& 1) = (((a >>> k) &&& 1) ||| ((b >>> k) &&& 1))`
-                    let aN = ast.F2.[valN].Idx
-                    let bN = ast.F3.[valN].Idx
-                    let r1 = ast.F2.[rhsN].Idx
-                    let r2 = ast.F3.[rhsN].Idx
+                    let aN = (sdAlgebra ast valN).Left
+                    let bN = (sdAlgebra ast valN).Right
+                    let r1 = (sdAlgebra ast rhsN).Left
+                    let r2 = (sdAlgebra ast rhsN).Right
                     let mutable s1 = -1
-                    if r1 >= 0 && (int ast.Kind.[r1]) = (int NodeKind.Binop) && ast.F1.[r1].Idx = (int TokenKind.Band) then
-                        if ccIsExactConst ast.F3.[r1].Idx 1 src tok ast fEnv fMeta subParamH subArgNode subCnt then s1 <- ast.F2.[r1].Idx
-                        elif ccIsExactConst ast.F2.[r1].Idx 1 src tok ast fEnv fMeta subParamH subArgNode subCnt then s1 <- ast.F3.[r1].Idx
+                    if r1 >= 0 && (sdAlgebra ast r1).Op = (int TokenKind.Band) then
+                        if ccIsExactConst (sdAlgebra ast r1).Right 1 src tok ast fEnv fMeta subParamH subArgNode subCnt then s1 <- (sdAlgebra ast r1).Left
+                        elif ccIsExactConst (sdAlgebra ast r1).Left 1 src tok ast fEnv fMeta subParamH subArgNode subCnt then s1 <- (sdAlgebra ast r1).Right
                     let mutable s2 = -1
-                    if r2 >= 0 && (int ast.Kind.[r2]) = (int NodeKind.Binop) && ast.F1.[r2].Idx = (int TokenKind.Band) then
-                        if ccIsExactConst ast.F3.[r2].Idx 1 src tok ast fEnv fMeta subParamH subArgNode subCnt then s2 <- ast.F2.[r2].Idx
-                        elif ccIsExactConst ast.F2.[r2].Idx 1 src tok ast fEnv fMeta subParamH subArgNode subCnt then s2 <- ast.F3.[r2].Idx
-                    if s1 >= 0 && (int ast.Kind.[s1]) = (int NodeKind.Binop) && ast.F1.[s1].Idx = (int TokenKind.Shr) &&
-                       s2 >= 0 && (int ast.Kind.[s2]) = (int NodeKind.Binop) && ast.F1.[s2].Idx = (int TokenKind.Shr) &&
-                       ccExprSame ast.F3.[s1].Idx kN src tok ast ex subParamH subArgNode subCnt &&
-                       ccExprSame ast.F3.[s2].Idx kN src tok ast ex subParamH subArgNode subCnt then
-                        let v1 = ast.F2.[s1].Idx
-                        let v2 = ast.F2.[s2].Idx
+                    if r2 >= 0 && (sdAlgebra ast r2).Op = (int TokenKind.Band) then
+                        if ccIsExactConst (sdAlgebra ast r2).Right 1 src tok ast fEnv fMeta subParamH subArgNode subCnt then s2 <- (sdAlgebra ast r2).Left
+                        elif ccIsExactConst (sdAlgebra ast r2).Left 1 src tok ast fEnv fMeta subParamH subArgNode subCnt then s2 <- (sdAlgebra ast r2).Right
+                    if s1 >= 0 && (sdAlgebra ast s1).Op = (int TokenKind.Shr) &&
+                       s2 >= 0 && (sdAlgebra ast s2).Op = (int TokenKind.Shr) &&
+                       ccExprSame (sdAlgebra ast s1).Right kN src tok ast ex subParamH subArgNode subCnt &&
+                       ccExprSame (sdAlgebra ast s2).Right kN src tok ast ex subParamH subArgNode subCnt then
+                        let v1 = (sdAlgebra ast s1).Left
+                        let v2 = (sdAlgebra ast s2).Left
                         (ccExprSame v1 aN src tok ast ex subParamH subArgNode subCnt && ccExprSame v2 bN src tok ast ex subParamH subArgNode subCnt) ||
                         (ccExprSame v1 bN src tok ast ex subParamH subArgNode subCnt && ccExprSame v2 aN src tok ast ex subParamH subArgNode subCnt)
                     else false
@@ -2110,20 +2075,20 @@ let ccCheckModSmall (modN: int) (targetN: int) (src: int array) (tok: TokenSoA) 
     require (subCnt >= 0 && fMeta.Length >= FMETA_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    if modN < 0 || (int ast.Kind.[modN]) <> (int NodeKind.Binop) || ast.F1.[modN].Idx <> (int TokenKind.Mod) then false
+    if modN < 0 || (sdAlgebra ast modN).Op <> (int TokenKind.Mod) then false
     else
-        let numN = ast.F2.[modN].Idx
-        let denN = ast.F3.[modN].Idx
+        let numN = (sdAlgebra ast modN).Left
+        let denN = (sdAlgebra ast modN).Right
         if not (ccCheckGe0Helper targetN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
         elif not (ccCheckLeHelper targetN denN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
-        elif ccPolyEqual numN targetN src tok ast ex fEnv fMeta subParamH subArgNode subCnt then true
-        elif numN >= 0 && (int ast.Kind.[numN]) = (int NodeKind.Binop) && ast.F1.[numN].Idx = (int TokenKind.Plus) then
-            let p1 = ast.F2.[numN].Idx
-            let p2 = ast.F3.[numN].Idx
-            (ccPolyEqual p1 targetN src tok ast ex fEnv fMeta subParamH subArgNode subCnt &&
-             ccPolyEqual p2 denN src tok ast ex fEnv fMeta subParamH subArgNode subCnt) ||
-            (ccPolyEqual p2 targetN src tok ast ex fEnv fMeta subParamH subArgNode subCnt &&
-             ccPolyEqual p1 denN src tok ast ex fEnv fMeta subParamH subArgNode subCnt)
+        elif ccPolyEqual numN targetN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt then true
+        elif numN >= 0 && (sdAlgebra ast numN).Op = (int TokenKind.Plus) then
+            let p1 = (sdAlgebra ast numN).Left
+            let p2 = (sdAlgebra ast numN).Right
+            (ccPolyEqual p1 targetN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt &&
+             ccPolyEqual p2 denN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt) ||
+            (ccPolyEqual p2 targetN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt &&
+             ccPolyEqual p1 denN src tok ast ex sym relEnv fEnv fMeta subParamH subArgNode subCnt)
         else false
 
 prove cc_mod_small_sound =
@@ -2137,35 +2102,35 @@ prove cc_sum_mono_sound (a1: int) (b1: int) (a2: int) (b2: int) =
 let ccCheckAlignUpLe (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0 && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    if rhsN < 0 || (int ast.Kind.[rhsN]) <> (int NodeKind.Binop) || ast.F1.[rhsN].Idx <> (int TokenKind.Star) then false
+    if rhsN < 0 || (sdAlgebra ast rhsN).Op <> (int TokenKind.Star) then false
     else
-        let f1 = ast.F2.[rhsN].Idx
-        let f2 = ast.F3.[rhsN].Idx
+        let f1 = (sdAlgebra ast rhsN).Left
+        let f2 = (sdAlgebra ast rhsN).Right
         let mutable qN = -1
         let mutable dN = -1
-        if f1 >= 0 && (int ast.Kind.[f1]) = (int NodeKind.Binop) && ast.F1.[f1].Idx = (int TokenKind.Slash) && ccExprSame ast.F3.[f1].Idx f2 src tok ast ex subParamH subArgNode subCnt then
+        if f1 >= 0 && (sdAlgebra ast f1).Op = (int TokenKind.Slash) && ccExprSame (sdAlgebra ast f1).Right f2 src tok ast ex subParamH subArgNode subCnt then
             qN <- f1
             dN <- f2
-        elif f2 >= 0 && (int ast.Kind.[f2]) = (int NodeKind.Binop) && ast.F1.[f2].Idx = (int TokenKind.Slash) && ccExprSame ast.F3.[f2].Idx f1 src tok ast ex subParamH subArgNode subCnt then
+        elif f2 >= 0 && (sdAlgebra ast f2).Op = (int TokenKind.Slash) && ccExprSame (sdAlgebra ast f2).Right f1 src tok ast ex subParamH subArgNode subCnt then
             qN <- f2
             dN <- f1
         if qN < 0 || dN < 0 then false
         else
-            let numN = ast.F2.[qN].Idx
+            let numN = (sdAlgebra ast qN).Left
             let dPos = ccCheckGe0Helper dN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt
             let numGe0 = ccCheckGe0Helper numN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt
             if not (dPos && numGe0) then false
             else
                 // Verify `lhsN + dN - 1 <= numN` (equivalently `numN` is `(a + dN) - 1` or `a + (dN - 1)` with `lhsN <= a`).
-                if numN >= 0 && (int ast.Kind.[numN]) = (int NodeKind.Binop) && ast.F1.[numN].Idx = (int TokenKind.Minus) then
-                    let mL = ast.F2.[numN].Idx
-                    let mR = ast.F3.[numN].Idx
+                if numN >= 0 && (sdAlgebra ast numN).Op = (int TokenKind.Minus) then
+                    let mL = (sdAlgebra ast numN).Left
+                    let mR = (sdAlgebra ast numN).Right
                     let mrB : int array = Array.zeroCreate 8
                     ccEvalArith mR src tok ast fEnv fMeta subParamH subArgNode subCnt mrB 0
                     if mrB.[abSlot ArithBoundSlot.HasLo] <> 0 && mrB.[abSlot ArithBoundSlot.HasHi] <> 0 && mrB.[abSlot ArithBoundSlot.Lo] = 1 && mrB.[abSlot ArithBoundSlot.Hi] = 1 &&
-                       mL >= 0 && (int ast.Kind.[mL]) = (int NodeKind.Binop) && ast.F1.[mL].Idx = (int TokenKind.Plus) then
-                        let p1 = ast.F2.[mL].Idx
-                        let p2 = ast.F3.[mL].Idx
+                       mL >= 0 && (sdAlgebra ast mL).Op = (int TokenKind.Plus) then
+                        let p1 = (sdAlgebra ast mL).Left
+                        let p2 = (sdAlgebra ast mL).Right
                         if ccExprSame p2 dN src tok ast ex subParamH subArgNode subCnt then
                             ccCheckLeHelper lhsN p1 false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt
                         elif ccExprSame p1 dN src tok ast ex subParamH subArgNode subCnt then
@@ -2180,38 +2145,38 @@ let ccCheckEuclidDivRem (sumN: int) (targetN: int) (src: int array) (tok: TokenS
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
-    if sumN < 0 || (int ast.Kind.[sumN]) <> (int NodeKind.Binop) || ast.F1.[sumN].Idx <> (int TokenKind.Plus) then false
+    if sumN < 0 || (sdAlgebra ast sumN).Op <> (int TokenKind.Plus) then false
     else
-        let t1 = ccFormulaNode ast.F2.[sumN].Idx src tok ast fEnv fMeta subCnt
-        let t2 = ccFormulaNode ast.F3.[sumN].Idx src tok ast fEnv fMeta subCnt
+        let t1 = ccFormulaNode (sdAlgebra ast sumN).Left src tok ast fEnv fMeta subCnt
+        let t2 = ccFormulaNode (sdAlgebra ast sumN).Right src tok ast fEnv fMeta subCnt
         let mutable mulN = -1
         let mutable modN = -1
-        if t1 >= 0 && (int ast.Kind.[t1]) = (int NodeKind.Binop) && ast.F1.[t1].Idx = (int TokenKind.Star) &&
-           t2 >= 0 && (int ast.Kind.[t2]) = (int NodeKind.Binop) && ast.F1.[t2].Idx = (int TokenKind.Mod) then
+        if t1 >= 0 && (sdAlgebra ast t1).Op = (int TokenKind.Star) &&
+           t2 >= 0 && (sdAlgebra ast t2).Op = (int TokenKind.Mod) then
             mulN <- t1
             modN <- t2
-        elif t2 >= 0 && (int ast.Kind.[t2]) = (int NodeKind.Binop) && ast.F1.[t2].Idx = (int TokenKind.Star) &&
-             t1 >= 0 && (int ast.Kind.[t1]) = (int NodeKind.Binop) && ast.F1.[t1].Idx = (int TokenKind.Mod) then
+        elif t2 >= 0 && (sdAlgebra ast t2).Op = (int TokenKind.Star) &&
+             t1 >= 0 && (sdAlgebra ast t1).Op = (int TokenKind.Mod) then
             mulN <- t2
             modN <- t1
         if mulN < 0 || modN < 0 then false
         else
-            let modNum = ast.F2.[modN].Idx
-            let modDen = ast.F3.[modN].Idx
+            let modNum = (sdAlgebra ast modN).Left
+            let modDen = (sdAlgebra ast modN).Right
             if not (ccExprSame modNum targetN src tok ast ex subParamH subArgNode subCnt) then false
             elif not (ccCheckGe0Helper modDen true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
             else
-                let m1 = ccFormulaNode ast.F2.[mulN].Idx src tok ast fEnv fMeta subCnt
-                let m2 = ccFormulaNode ast.F3.[mulN].Idx src tok ast fEnv fMeta subCnt
+                let m1 = ccFormulaNode (sdAlgebra ast mulN).Left src tok ast fEnv fMeta subCnt
+                let m2 = ccFormulaNode (sdAlgebra ast mulN).Right src tok ast fEnv fMeta subCnt
                 let ok1 =
-                    m1 >= 0 && (int ast.Kind.[m1]) = (int NodeKind.Binop) && ast.F1.[m1].Idx = (int TokenKind.Slash) &&
-                    ccExprSame ast.F2.[m1].Idx targetN src tok ast ex subParamH subArgNode subCnt &&
-                    ccExprSame ast.F3.[m1].Idx modDen src tok ast ex subParamH subArgNode subCnt &&
+                    m1 >= 0 && (sdAlgebra ast m1).Op = (int TokenKind.Slash) &&
+                    ccExprSame (sdAlgebra ast m1).Left targetN src tok ast ex subParamH subArgNode subCnt &&
+                    ccExprSame (sdAlgebra ast m1).Right modDen src tok ast ex subParamH subArgNode subCnt &&
                     ccExprSame m2 modDen src tok ast ex subParamH subArgNode subCnt
                 let ok2 =
-                    m2 >= 0 && (int ast.Kind.[m2]) = (int NodeKind.Binop) && ast.F1.[m2].Idx = (int TokenKind.Slash) &&
-                    ccExprSame ast.F2.[m2].Idx targetN src tok ast ex subParamH subArgNode subCnt &&
-                    ccExprSame ast.F3.[m2].Idx modDen src tok ast ex subParamH subArgNode subCnt &&
+                    m2 >= 0 && (sdAlgebra ast m2).Op = (int TokenKind.Slash) &&
+                    ccExprSame (sdAlgebra ast m2).Left targetN src tok ast ex subParamH subArgNode subCnt &&
+                    ccExprSame (sdAlgebra ast m2).Right modDen src tok ast ex subParamH subArgNode subCnt &&
                     ccExprSame m1 modDen src tok ast ex subParamH subArgNode subCnt
                 ok1 || ok2
 
@@ -2221,19 +2186,24 @@ let ccCheckMulModZero (modN: int) (zeroN: int) (src: int array) (tok: TokenSoA) 
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
-    if modN < 0 || (int ast.Kind.[modN]) <> (int NodeKind.Binop) || ast.F1.[modN].Idx <> (int TokenKind.Mod) then false
+    if modN < 0 || (sdAlgebra ast modN).Op <> (int TokenKind.Mod) then false
     else
         let zB : int array = Array.zeroCreate 8
         ccEvalArith zeroN src tok ast fEnv fMeta subParamH subArgNode subCnt zB 0
         if not (zB.[abSlot ArithBoundSlot.HasLo] <> 0 && zB.[abSlot ArithBoundSlot.HasHi] <> 0 && zB.[abSlot ArithBoundSlot.Lo] = 0 && zB.[abSlot ArithBoundSlot.Hi] = 0) then false
         else
-            let numN = ccFormulaNode ast.F2.[modN].Idx src tok ast fEnv fMeta subCnt
-            let denN = ast.F3.[modN].Idx
-            if numN < 0 || (int ast.Kind.[numN]) <> (int NodeKind.Binop) || ast.F1.[numN].Idx <> (int TokenKind.Star) then false
-            elif not (ccCheckGe0Helper denN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
+            let numN = ccFormulaNode (sdAlgebra ast modN).Left src tok ast fEnv fMeta subCnt
+            let denN = (sdAlgebra ast modN).Right
+            if not (ccCheckGe0Helper denN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
+            elif numN < 0 || numN >= ast.Erased.Length || denN < 0 || denN >= ast.Erased.Length then false
             else
-                ccExprSame ast.F2.[numN].Idx denN src tok ast ex subParamH subArgNode subCnt
-                || ccExprSame ast.F3.[numN].Idx denN src tok ast ex subParamH subArgNode subCnt
+                let numerator = sdEvaluateSub subParamH subArgNode subCnt (-1) 0 false numN src tok ast ex sym fEnv relEnv fMeta ast.Erased.[numN]
+                let product = sdAtomKey ast numerator
+                if relEnv.Summaries.Safety <> SdSafety.Safe || sdPart ast product 0 <> SD_PRODUCT then false
+                else
+                    let divisor = sdEvaluateSub subParamH subArgNode subCnt (-1) 0 false denN src tok ast ex sym fEnv relEnv fMeta ast.Erased.[denN]
+                    relEnv.Summaries.Safety = SdSafety.Safe && divisor <> 0 &&
+                    (sdPart ast product 2 = divisor || sdPart ast product 3 = divisor)
 
 /// Evaluate a contract boolean predicate under `(fEnv, relEnv)`.
 // Proof-first invariant: `if c then t else e` predicate evaluation is sound under exhaustive case split.

@@ -821,3 +821,28 @@ let sdApplicationFrame (call: int) (fi: int) (projectView: bool)
                 i <- i + 1
             if valid then { Result = -1; Site = call; Params = params; Args = args; Count = count }
             else missing
+
+type SdCallable : struct =
+    { FunctionId: int; FormalStart: int; FormalCount: int; Expression: int; Captures: bool }
+
+/// Callable identity is resolved before inspecting captures. Foreign and
+/// non-function declarations cannot contribute bodies to funext.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+let sdPureCallable (ast: AstSoA) (ex: int array) (sym: SymStore) (n: int) : SdCallable =
+    let missing = { FunctionId = -1; FormalStart = 0; FormalCount = 0; Expression = -1; Captures = false }
+    let head = sdCongruence ast ex n false
+    let fn = sym.Core.Fn
+    if head.Role = SdTermRole.Closure then
+        { FunctionId = -1; FormalStart = ast.F1.[n].Idx; FormalCount = ast.F2.[n].Idx
+          Expression = pkBodyExprNode ast.F3.[n].Idx ast ex; Captures = true }
+    else
+        let local = head.Role = SdTermRole.Binding && ast.F4.[n].Idx = int VarKind.Local && ast.Aux.[n] > 0
+        let index = if local then ast.Aux.[n] - 1 elif head.Role = SdTermRole.Named then head.Symbol else -1
+        if index < 0 || index >= fn.Flags.Length || index >= fn.DeclNode.Length || hasAnyForeignFnFlag fn.Flags.[index] then missing
+        else
+            let dn = fn.DeclNode.[index]
+            if not local && (dn < 0 || dn >= ast.Kind.Length || ast.Kind.[dn] <> NodeKind.DeclFn) then missing
+            else
+                let body = if local then ccFnBodyNode index ast sym else ast.F5.[dn]
+                { FunctionId = index; FormalStart = fn.ParamStart.[index]; FormalCount = fn.ParamCnt.[index]
+                  Expression = pkBodyExprNode body ast ex; Captures = local }

@@ -2406,10 +2406,10 @@ let ccCounterUpper (w: ExtentWork) (ast: AstSoA) (guard: int) (key: int) (head: 
         let limit = sdExtentEndpoint w.Query ast guard order.Negative
         if limit < 0 || limit >= w.Need.Length then -1
         else
-            let d = ast.Definition.[limit].Idx - 1
+            let d = sdStorageDecl ast limit
             let hi =
                 if ccCounterExact w ast limit then w.Size.[limit]
-                elif ast.Kind.[limit] = NodeKind.Var && d >= 0 && d < w.Need.Length && ast.Kind.[d] = NodeKind.Param &&
+                elif d >= 0 && d < w.Need.Length && ast.Kind.[d] = NodeKind.Param &&
                      w.Need.[d] = 0 && w.Stable.[d] <> 0 && w.Change.[d] = -2 then w.ParamHi.[d]
                 else -1
             if hi >= 0 && sdCanAdd hi (0 - order.Offset) then hi - order.Offset else -1
@@ -3900,7 +3900,8 @@ let ccUnresolvedProjections (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: 
 /// a certificate. The receiver and index evidence are read from the PHG
 /// extent pass, whose generation is the current graph revision.
 /// @spec-rule: rule.saturation.evidence@0239, rule.index.required@0062
-let ccFreezeExtent (ledger: LiveCertLedger) (goal: int) (owner: int) (revision: int) (arr: int)
+let ccFreezeExtent (ledger: LiveCertLedger) (w: ExtentWork) (floor: int array) (ast: AstSoA) (row: int) (site: int) (mode: int)
+                   (goal: int) (owner: int) (revision: int) (arr: int)
                    (key: int) (lower: int) (distance: int) (upper: int) (extent: int) : bool =
     if not (liveCertEnsureBuf ledger 1 0 (CSEQ_BOUND_WORDS + 2) 0) then false
     else
@@ -3916,8 +3917,39 @@ let ccFreezeExtent (ledger: LiveCertLedger) (goal: int) (owner: int) (revision: 
         source.[8] <- if distance > 0 then 0 else upper
         source.[9] <- if distance > 0 then 0 else extent
         source.[11] <- arr + 1
-        liveCertFreezeInputs ledger source
-        true
+        let parts = certBoundParts ast ledger.Buf.SourceArgs site
+        certBoundChildren ast site parts.Lower parts.Upper source
+        let proof =
+            if certSourceMode ast ledger.Buf.SourceArgs row (site + 1) source certNoBoundProof = mode ||
+               mode = CSEQ_EMPTY_SLICE || arr < 0 || arr >= w.Size.Length then certNoBoundProof
+            else
+                let available =
+                    if w.Need.[arr] = 0 && w.Stable.[arr] <> 0 then w.Size.[arr]
+                    elif arr < floor.Length then floor.[arr] else -1
+                let exact = mode = CSEQ_INCLUSIVE
+                let minimum =
+                    if exact then (if parts.Lower < 0 then 0 else ccArenaNumber w parts.Lower)
+                    elif distance > 0 then available - distance else 0
+                let maximum =
+                    if distance > 0 then 0
+                    elif exact then ccArenaNumber w parts.Upper
+                    else certObservedRange ast row (site + 1) revision parts.Upper
+                let relative =
+                    if exact then parts.Upper = -1 && distance = 1
+                    else distance > 0 && distance = ccFromEndDistance w ast arr parts.Upper && distance <= available
+                if minimum < 0 || (if distance > 0 then not relative else maximum < 0 || maximum >= available) then certNoBoundProof
+                else
+                    let inputs = certBoundScope ledger.Buf ast site revision certNoSourceFacts 0
+                    { Inputs = inputs; Store = ledger.Buf.BoundScopes; Row = row; Site = site + 1; Revision = revision; Generation = revision
+                      First = parts.Lower; Last = parts.Upper; Receiver = arr; Minimum = minimum; Maximum = maximum
+                      LengthFloor = if distance > 0 then 0 else available
+                      Extent = key; Base = (if distance > 0 then key else 0); Offset = 0 - distance }
+        let next = ledger.Buf.Hdr.[CH_CERT_CNT]
+        if next < 0 || next >= ledger.Buf.BoundProofs.Length || certSourceMode ast ledger.Buf.SourceArgs row (site + 1) source proof <> mode then false
+        else
+            ledger.Buf.BoundProofs.[next] <- proof
+            liveCertFreezeInputs ledger source
+            true
 
 
 /// Use settled nonnegative endpoint values and the minimum length over
@@ -3959,7 +3991,7 @@ let ccCommitSliceExtent (w: ExtentWork) (floor: int array) (ast: AstSoA) (ex: in
             if hi < 0 then certIndexUpper scope 0 (arr + 1) lengthKey lengthKey (-1) 0 0 CSEQ_INCLUSIVE
             else certIndexUpper scope (hi + 1) (arr + 1) lengthKey 0 0 upper minimum mode
         if (hi < 0 || empty || upper < extent) &&
-           ccFreezeExtent ledger goal owner rev arr lengthKey lower (if hi < 0 then 1 else 0) upper minimum &&
+           ccFreezeExtent ledger w floor ast row site mode goal owner rev arr lengthKey lower (if hi < 0 then 1 else 0) upper minimum &&
            ccPublishIndex ledger hdr ast row site arr lengthKey lo hi lower (if hi < 0 then lengthKey else 0)
                 (if hi < 0 then 0 else upper) (if hi < 0 then -1 else 0) (if hi < 0 then 0 else minimum) mode rev lowFact highFact then
             phgSetObligationStatus hdr obs row (site + 1) ObligationKind.ArrBounds ObligationStatus.Static
@@ -3987,7 +4019,10 @@ let ccCommitExtentIndex (w: ExtentWork) (floor: int array) (src: int array) (tok
     if arr >= 0 && arr < w.Size.Length && valid && obs.Aux.[row].Idx = idx && phgUniqueObligation hdr obs (site + 1) ObligationKind.ArrBounds = row &&
        (site >= ast.Work.[0].BoundsConflict.Length || not ast.Work.[0].BoundsConflict.[site]) then
         let key = pkProjection ast.Values (pkSkolemKey arr) ".Length"
-        let lower = if distance then extent - bound elif rule = PhgInference.ExtentDischarge then bound else 0
+        // The extent lattice proves a nonnegative interval on every incoming path.
+        // Preserve that observation separately from the eventual certificate.
+        if not distance && not observed then phgJoinIndexRange obs row 1 bound
+        let lower = if distance then extent - bound elif rule = PhgInference.ExtentDischarge && certClosedInt ast idx = bound then bound else 0
         let rev = hdr.[phgHdrSlot PhgHdrSlot.RevId]
         let owner = ast.Owner.[site] + 1
         let goal = certIndexGoal row (site + 1) owner rev arr idx idx CSEQ_INDEX
@@ -3996,7 +4031,7 @@ let ccCommitExtentIndex (w: ExtentWork) (floor: int array) (src: int array) (tok
         let highFact =
             if distance then certIndexUpper scope (idx + 1) (arr + 1) key key (0 - bound) 0 0 CSEQ_INDEX
             else certIndexUpper scope (idx + 1) (arr + 1) key 0 0 bound extent CSEQ_INDEX
-        if ccFreezeExtent ledger goal owner rev arr key lower (if distance then bound else 0) bound extent &&
+        if ccFreezeExtent ledger w floor ast row site CSEQ_INDEX goal owner rev arr key lower (if distance then bound else 0) bound extent &&
            ccPublishIndex ledger hdr ast row site arr key idx idx lower (if distance then key else 0)
                (if distance then 0 else bound) (if distance then 0 - bound else 0) (if distance then 0 else extent) CSEQ_INDEX rev lowFact highFact then
             phgCommitIndexBound ast hdr obs w.Journal rule row site idx extent bound

@@ -268,6 +268,10 @@ let sdTrigger (ast: AstSoA) (ex: int array) (n: int) : SdTrigger =
     { Valid = valid; Call = call; Head = (if valid && call then ast.F5.[n] + 1 else 0)
       Receiver = receiver; Argument = arg; Source = n }
 
+/// @spec-rule: rule.saturation.dependencies@0239
+let sdCloseTriggers (t: SdFnSummaryTable) : unit =
+    t.Triggers.Depth <- t.Triggers.Depth - 1
+
 /// An occurrence in an actual is already in caller scope. Visit the two
 /// scopes separately, even when they share a syntax node. The worklist
 /// enumerates PHG operands only. No arithmetic identity is derived here.
@@ -277,7 +281,7 @@ let sdTriggerTerms (root: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
                    (bound: int) (count: int array) (t: SdFnSummaryTable) : int array =
     require (sc >= 0 && count.Length >= 1)
     let mutable todo = sdGrow t.Work 1
-    let mutable terms = t.Results
+    let mutable terms = sdBorrow t.Triggers 0
     let mutable top = 1
     let mutable used = 0
     let mutable free = 0
@@ -354,14 +358,14 @@ let sdTriggerTerms (root: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
                                     space.[top] <- if ground then -1 - child else child
                                     top <- next
     t.Work <- todo
-    t.Results <- terms
+    let slot = t.Triggers.Depth - 1
+    if slot >= 0 && slot < t.Triggers.Slots.Length then t.Triggers.Slots.[slot] <- { QueryBuffer = terms }
     let size = if ok && top = 0 && used >= 0 && used <= terms.Length then used else 0
     count.[0] <- size
     if count.Length >= 2 then count.[1] <- if ok then free else -1
-    // The caller may suspend while another instantiation reuses this scratch.
-    let result : int array = Array.zeroCreate size
-    Array.blit terms 0 result 0 size
-    result
+    // The caller owns the live prefix until sdCloseTriggers, including
+    // while a nested tactic borrows another slot.
+    terms
 
 type SdGround : struct =
     { Key: int; Value: int; Source: int }
@@ -707,3 +711,69 @@ let sdBooleanApplication (ast: AstSoA) (n: int) : bool =
     else
         let op = ast.F4.[n].Idx
         op = int CallKind.User || op = int CallKind.FnLambda || op = int CallKind.ArrExists || op = int CallKind.ListExists
+
+/// A predicate application contributes a clause, a witness, a separation
+/// fact or a proved exit. Raw argument slots are never used as binders.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.read.evaluated-where-passed@0063
+type SdPredicateEffect =
+    | Opaque = 0
+    | Witness = 1
+    | Separation = 2
+    | Exit = 3
+    | Formal = 4
+
+type SdPredicateCall : struct =
+    { Effect: SdPredicateEffect; Target: int; Named: bool; ArrayDomain: bool
+      First: int; Second: int; Count: int }
+
+let sdPredicateCall (ast: AstSoA) (ex: int array) (n: int) : SdPredicateCall =
+    let none = { Effect = SdPredicateEffect.Opaque; Target = -1; Named = false
+                 ArrayDomain = false; First = -1; Second = -1; Count = 0 }
+    if n < 0 || n >= ast.Kind.Length || ast.Kind.[n] <> NodeKind.Call then none
+    else
+        let op = ast.F4.[n].Idx
+        let start = phgValueArgs ast n
+        let count = ast.F3.[n].Idx
+        let available = start >= 0 && count >= 0 && count <= ex.Length - start
+        if op = int CallKind.FnIndirect then { none with Effect = SdPredicateEffect.Formal }
+        elif not available then none
+        elif op = int CallKind.User || op = int CallKind.FnLambda then
+            { none with Effect = SdPredicateEffect.Exit; Target = ast.F5.[n]
+                        Named = op = int CallKind.User
+                        First = if count = 1 then ex.[start] else -1
+                        Count = count }
+        elif count <> 2 then none
+        elif op = int CallKind.ArrExists || op = int CallKind.ListExists then
+            { none with Effect = SdPredicateEffect.Witness; ArrayDomain = op = int CallKind.ArrExists
+                        First = ex.[start]; Second = ex.[start + 1]; Count = 2 }
+        elif op = int CallKind.ViewDisjoint then
+            { none with Effect = SdPredicateEffect.Separation
+                        First = ex.[start]; Second = ex.[start + 1]; Count = 2 }
+        else none
+
+type SdUnaryClosure : struct =
+    { Parameter: int; Binder: int; Body: int; Function: int }
+
+/// @spec-rule: rule.scope.fixed-where-written@0046, rule.saturation.identity@0239
+let sdUnaryClosure (ast: AstSoA) (ex: int array) (n: int) : SdUnaryClosure =
+    let none = { Parameter = -1; Binder = -1; Body = -1; Function = -1 }
+    let head = sdCongruence ast ex n false
+    if head.Role = SdTermRole.Named then { none with Function = head.Symbol }
+    elif head.Role = SdTermRole.Binding && ast.F4.[n].Idx = int VarKind.Local && ast.Aux.[n] > 0 then
+        { none with Function = ast.Aux.[n] - 1 }
+    elif head.Role <> SdTermRole.Closure || ast.F2.[n].Idx <> 1 then none
+    else
+        let start = ast.F1.[n].Idx
+        let formal = if start >= 0 && start < ex.Length then ex.[start] else -1
+        let body = ast.F3.[n].Idx
+        if formal < 0 || formal >= ast.Kind.Length || body < 0 || body >= ast.Kind.Length then none
+        else { none with Parameter = formal; Binder = ast.F1.[formal].Idx; Body = body }
+
+/// A source conditional contributes only the guard forced by a literal arm.
+/// @spec-rule: rule.saturation.dependencies@0239
+let sdForcedArm (ast: AstSoA) (choice: SdBranchPlan) (truth: bool) : int =
+    let yes = (sdNumericPlan ast choice.First).Literal
+    let no = (sdNumericPlan ast choice.Second).Literal
+    if no >= 0 && (no <> 0) <> truth then 1
+    elif yes >= 0 && (yes <> 0) <> truth then 0
+    else -1

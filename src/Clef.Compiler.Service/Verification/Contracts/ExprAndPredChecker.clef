@@ -372,7 +372,8 @@ let ccCaptureArgument (arg: int) (value: int) (src: int array) (tok: TokenSoA) (
            (ast.F4.[arg].Idx = int CallKind.ArrZero || ast.F4.[arg].Idx = int CallKind.ArrCreate) then
             let size = ex.[phgValueArgs ast arg]
             let bounds : int array = Array.zeroCreate 8
-            if size >= 0 && (ast.Kind.[size] = NodeKind.Int || ast.Kind.[size] = NodeKind.Var) then
+            if size >= 0 && size < ast.Kind.Length && ast.StorageEffects.[size] = 0 &&
+               (sdImmediateScalar size ast || ccRuntimeValueSafe size src tok ast ex sym fEnv relEnv fMeta) then
                 ccEvalArith size src tok ast fEnv fMeta fMeta fMeta 0 bounds 0
                 if bounds.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta length bounds.[abSlot ArithBoundSlot.Lo]
                 if bounds.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta length bounds.[abSlot ArithBoundSlot.Hi]
@@ -413,8 +414,9 @@ let ccSeedZeroReads (decl: int) (vh: int) (length: int) (src: int array) (tok: T
         let parent = ast.Control.[site]
         if parent >= 0 && ast.Kind.[parent] = NodeKind.Index && ast.F1.[parent].Idx = site then
             let index = ast.F2.[parent].Idx
-            if index >= 0 && ast.Kind.[index] = NodeKind.Int then
-                let zi = parseIntVal src tok ast.F1.[index].Idx
+            let zi = sdIntegerLiteralValue ast src tok index
+            if zi >= 0 then
+
                 if zi >= 0 && zi < length then
                     let key = pkIndexConst ast.Values vh zi
                     let row = feFindOrAdd fEnv fMeta key
@@ -629,15 +631,6 @@ let ccDischargeDeadSubtree (branch: int) (arm: int) (src: int array) (tok: Token
             phgSetObligationStatus hdr obs i (n + 1) obs.Kind.[i] ObligationStatus.Static
         i <- i + 1
 
-let ccUnwrapArrLitLen (n0: int) (ast: AstSoA) (ex: int array) : int =
-    let n1 =
-        if n0 >= 0 && n0 < ast.Kind.Length && (int ast.Kind.[n0]) = (int NodeKind.Call) && ast.F3.[n0].Idx >= 1 &&
-           (ast.F4.[n0].Idx = (int CallKind.ViewAsRo) || ast.F4.[n0].Idx = (int CallKind.ViewOfArray)) &&
-           ast.F2.[n0].Idx >= 0 && ast.F2.[n0].Idx < ex.Length then
-            ex.[ast.F2.[n0].Idx]
-        else n0
-    if n1 >= 0 && n1 < ast.Kind.Length && (int ast.Kind.[n1]) = (int NodeKind.ArrLit) then ast.F2.[n1].Idx else -1
-
 /// Record linear length equality `arr.Length = lenArg` (or lower bound `arr.Length >= thenExpr` for
 /// `if c then (n * K) else C`) into `linEnv` when `lenArg` is a provably non-overflowing linear
 /// expression (e.g. `Array.zeroCreate (n * 15)`, `Array.zeroCreate (n * STRIDE)`).
@@ -727,13 +720,15 @@ let ccRecordAllocLenLinear (lh: int) (lenArg: int) (ownerIsProve: bool) (src: in
                                             if cPos > 0 then
                                                 feAddHi fEnv fMeta pH.[1 + si] ((fEnv.Eval.LengthLimit - constTerm) / cPos)
                                             si <- si + 1
-        if (int ast.Kind.[lenArg]) = (int NodeKind.If) && ast.F3.[lenArg].Idx >= 0 then
+        let choice = sdBranchPlan ast lenArg
+        if choice.Guarded then
             // Common guard pattern `Array.zeroCreate (if n > 0 then n * K else 1)`:
             // if `thenN` is non-overflowing under `cond` and under `not cond` either the else branch is unreachable
             // or `elseN >= thenN` holds, then `arr.Length >= thenN` holds unconditionally!
-            let cN = ast.F1.[lenArg].Idx
-            let tN = ast.F2.[lenArg].Idx
-            let eN = ast.F3.[lenArg].Idx
+            let cN = choice.Guard
+            let tN = choice.First
+            let eN = choice.Second
+
             let eB : int array = Array.zeroCreate 8
             ccEvalArith eN src tok ast fEnv fMeta emptyP emptyP 0 eB 0
             if eB.[abSlot ArithBoundSlot.HasLo] <> 0 && eB.[abSlot ArithBoundSlot.Lo] >= 0 then
@@ -769,7 +764,7 @@ let ccRecordAllocLenLinear (lh: int) (lenArg: int) (ownerIsProve: bool) (src: in
 let ccAllocLenNeedsLinear (baseH: int) (lh: int) (lenArg: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) (emptyP: int array) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
     if baseH = 0 || baseH = lh then true
-    elif fMeta.[fmSlot FMetaSlot.DefCnt] > 0 && lenArg >= 0 && lenArg < ast.Kind.Length && (int ast.Kind.[lenArg]) = (int NodeKind.Var) then
+    elif fMeta.[fmSlot FMetaSlot.DefCnt] > 0 && sdLocalKey ast tok lenArg > 0 then
         let kh = ccKeyHash lenArg src tok ast emptyP emptyP 0 0
         if kh <> 0 then
             let dN = feFindDef fEnv fMeta kh
@@ -783,7 +778,7 @@ let ccAllocLenNeedsLinear (baseH: int) (lh: int) (lenArg: int) (src: int array) 
 let ccClosedResultBounds (n: int) (bounds: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                          (ex: int array) (sym: SymStore) : bool =
     if bounds.Length < 8 || n < 0 || n >= ast.Kind.Length then false
-    elif ast.Kind.[n] = NodeKind.Call then ccProvedCallBounds n bounds src tok ast ex sym
+    elif (sdIdentity ast ex n).Role = SdTermRole.Intrinsic then ccProvedCallBounds n bounds src tok ast ex sym
     elif ccEvalEnsureConstStrict n src tok ast bounds then
         let value = bounds.[0]
         bounds.[abSlot ArithBoundSlot.HasLo] <- 1
@@ -1121,7 +1116,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                               (int ContractKind.Require) predN COVER_REPLY 3
                         ()
                 if ccPublished accepted st then ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-            elif predN >= 0 && (int ast.Kind.[predN]) = (int NodeKind.Call) && ast.F4.[predN].Idx = (int CallKind.User) &&
+            elif (sdCongruence ast ex predN false).Role = SdTermRole.Application &&
                ast.F5.[predN] >= 0 && (_sFn.Flags.[ast.F5.[predN]] &&& 32) <> 0 &&
                _sFn.DeclNode.[ast.F5.[predN]] >= 0 &&
                (int ast.Kind.[_sFn.DeclNode.[ast.F5.[predN]]]) = (int NodeKind.DeclProve) then
@@ -1180,9 +1175,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                         let paramH = pkKeyHash decInfo.[decSlot DecInfoSlot.Expr0] src tok ast subP subA 0 0
                                         let argH = pkKeyHash decInfo.[decSlot DecInfoSlot.Expr0] src tok ast subP subA lpCnt 0
                                         if feIsStrictSubterm relEnv fMeta (ccStructuralOrigin argH src tok ast fEnv fMeta) paramH 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
-                                    elif decInfo.[decSlot DecInfoSlot.Count] = 1 && decInfo.[decSlot DecInfoSlot.Expr0] >= 0 && (int ast.Kind.[decInfo.[decSlot DecInfoSlot.Expr0]]) = (int NodeKind.If) then
+                                    elif decInfo.[decSlot DecInfoSlot.Count] = 1 && (sdBranchPlan ast decInfo.[decSlot DecInfoSlot.Expr0]).Guarded then
                                         let preM = ccResolveCondDecBranch decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
-                                        if preM >= 0 && (int ast.Kind.[preM]) <> (int NodeKind.If) && ccCheckRecDecCondStep preM decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA lpCnt 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
+                                        if preM >= 0 && not (sdBranchPlan ast preM).Guarded && ccCheckRecDecCondStep preM decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA lpCnt 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
                                     else
                                         let dv0 = pkCheckLexStepExact fEnv relEnv fMeta decInfo.[decSlot DecInfoSlot.Expr0] decInfo.[decSlot DecInfoSlot.Expr1] decInfo.[decSlot DecInfoSlot.Count] src tok ast ex sym st subP subA lpCnt
                                         if dv0 = (int ProofOutcome.Unsettled) && decInfo.[decSlot DecInfoSlot.Count] = 1 then
@@ -1342,9 +1337,10 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             ccCheckDefinedness mN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0
             if not (ccIsPureLeafPred mN ast 0) then
                 ccCheckExpr mN ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
-            if mN >= 0 && (int ast.Kind.[mN]) = (int NodeKind.Tuple) && ast.F2.[mN].Idx = 2 then
+            let measureStart = sdProductStart ast ex mN 2
+            if measureStart >= 0 then
                 // T3 Lexicographic pair `decreases (e1, e2)`: both components must be >= 0!
-                let tStart = ast.F1.[mN].Idx
+                let tStart = measureStart
                 let ok1 = ccCheckGe0Joined ex.[tStart] false src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                 let ok2 = ccCheckGe0Joined ex.[tStart + 1] false src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                 if st.[stSlotIdx StateSlot.ContractErr] = childErrors && ok1 && ok2 then
@@ -1422,7 +1418,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             ccCheckDefinedness rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs emptyP emptyA 0 0
             ccCheckExpr rhsN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
             let ownerIsProvePT = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
-            let isTupLit = rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Tuple) && ast.F2.[rhsN].Idx = arity
+            let tupleStart = sdProductStart ast ex rhsN arity
+            let isTupLit = tupleStart >= 0
             let mutable ti = 0
             while ti < arity do
                 let vt = ex.[nStart + ti]
@@ -1432,7 +1429,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         feDropVar fEnv relEnv fMeta vh
                         feDropDefsDependingOn fEnv fMeta vh src tok ast ex
                     if isTupLit then
-                        let elN = ex.[ast.F1.[rhsN].Idx + ti]
+                        let elN = ex.[tupleStart + ti]
                         let isFltEl = ccIsFloatExpr elN src tok ast emptyP emptyA 0 0
                         let arithOkEl =
                             not isReqTup || ownerIsProvePT || isFltEl || ccRuntimeValueSafe elN src tok ast ex sym fEnv relEnv fMeta
@@ -1507,17 +1504,18 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     if rhsN >= 0 && ast.Kind.[rhsN] = NodeKind.Block && ast.F1.[rhsN].Idx >= 0 &&
                        ast.F2.[rhsN].Idx > 0 && ast.F2.[rhsN].Idx <= ex.Length - ast.F1.[rhsN].Idx then
                         let tail = ex.[ast.F1.[rhsN].Idx + ast.F2.[rhsN].Idx - 1]
-                        if tail >= 0 && tail < ast.Kind.Length && ast.Kind.[tail] = NodeKind.Var &&
-                           ast.F4.[tail].Idx = int VarKind.Local && ast.Ty.[tail].Idx = int PrimType.Int then tail else rhsN
+                        if sdLocalKey ast tok tail > 0 && ast.Ty.[tail].Idx = int PrimType.Int then tail else rhsN
+
                     else rhsN
                 let isFltLet = ccIsFloatExpr rhsN src tok ast emptyP emptyA 0 0
-                let rhsK0 = if rhsN >= 0 then (int ast.Kind.[rhsN]) else -1
-                let rhsIsSimpleLeaf = rhsK0 = (int NodeKind.Int) || rhsK0 = (int NodeKind.Var) || rhsK0 = (int NodeKind.Bool) || rhsK0 = (int NodeKind.Str) || rhsK0 = (int NodeKind.Float) || rhsK0 = (int NodeKind.ArrLength)
+                let boundTerm = sdIdentity ast ex rhsN
+                let rhsIsSimpleLeaf = sdImmediateLeaf rhsN ast || boundTerm.Role = SdTermRole.Extent
+
                 let rhsReadsIdx = not rhsIsSimpleLeaf && rhsN >= 0 && ccFindFirstIndexNode rhsN ast ex 0 >= 0
                 let rB : int array = Array.zeroCreate 8
                 let ownerIsProveL = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
                 let mutable rhsArithOk = false
-                if rhsK0 = (int NodeKind.ArrLength) && rhsN >= 0 then
+                if boundTerm.Role = SdTermRole.Extent then
                     ccLinkSoaColLen ast.F1.[rhsN].Idx src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
                 let spQLet =
                     if rhsReadsIdx && fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 then
@@ -1536,7 +1534,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     distilled <- ccScalarBinding ownerIsProveL rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB
                     rhsArithOk <- ownerIsProveL || distilled <> 0 || ccRuntimeJoinedSafe rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool
                 if spQLet >= 0 then ccPoolPop ccPool spQLet fEnv relEnv fMeta
-                if rhsArithOk && not isFltLet && rhsN >= 0 && (ast.Kind.[rhsN] = NodeKind.Call || (ast.Kind.[rhsN] = NodeKind.Binop && ast.F1.[rhsN].Idx = int TokenKind.Mod)) then
+                let arithmetic = sdAlgebra ast rhsN
+                let choice = sdBranchPlan ast rhsN
+                if rhsArithOk && not isFltLet && rhsN >= 0 && (choice.Intrinsic >= 0 || arithmetic.Domain = SD_REMAINDER) then
                     ccRefineAtom rhsN src tok ast ex fEnv fMeta emptyP emptyA 0 rB
                 let mutable selecting = true
                 while selecting && sdPart ast distilled 0 = SD_IF do
@@ -1573,7 +1573,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 // `feDropVar`, which clears all definitions: assignment, loop havoc, a call that may assign it through `&`
                 // (`ccCalleeMayAssignRef`), and any call while it is captured (`fEnv.Captured`). Field projections such as
                 // `x.F.Length` therefore unfold only while the literal is the current value.
-                let mutRecordLit = isMut <> 0 && rhsK0 = (int NodeKind.Record)
+                let mutRecordLit = isMut <> 0 && boundTerm.Role = SdTermRole.Update
                 if sdPart ast distilled 0 = SD_LENGTH then
                     let length = pkProjection ast.Values vh ".Length"
                     sdProjectRow ast (sdCompare relEnv.Summaries ast (int TokenKind.Eq) (sdAtom ast length) (sdPart ast distilled 2)) fEnv relEnv fMeta
@@ -1590,8 +1590,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             let cmp = if op = -(int CallKind.Min) then int TokenKind.Le else int TokenKind.Ge
                             sdProjectRow ast (sdCompare relEnv.Summaries ast cmp (sdAtom ast vh) operand) fEnv relEnv fMeta
                             side <- side + 1
-                if rhsK0 = int NodeKind.Call || rhsK0 = int NodeKind.If then ccBindCallInterval rhsN vh src tok ast ex sym fEnv fMeta
-                if not rhsArithOk && not isFltLet && (rhsK0 = int NodeKind.Call || rhsK0 = int NodeKind.Binop) then
+                if boundTerm.Role = SdTermRole.Intrinsic || boundTerm.Role = SdTermRole.Select then ccBindCallInterval rhsN vh src tok ast ex sym fEnv fMeta
+                if not rhsArithOk && not isFltLet && (boundTerm.Role = SdTermRole.Intrinsic || boundTerm.Role = SdTermRole.Binary) then
                     ccOpaqueArgumentBounds rhsN vh src tok ast ex fEnv fMeta
                 if (isMut = 0 || mutRecordLit) && rhsArithOk && not rhsReadsIdx && not (feIsTrivialConstExpr rhsN ast) then feAddDef fEnv fMeta vh rhsN ast
                 if rhsArithOk then
@@ -1609,7 +1609,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             feAddLo fEnv fMeta vh bv
                             feAddHi fEnv fMeta vh bv
                         if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh rB.[abSlot ArithBoundSlot.Lo]
-                        if (rB.[abSlot ArithBoundSlot.HasLo] = 0 || rB.[abSlot ArithBoundSlot.Lo] <= 0) && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && (ast.F1.[rhsN].Idx = (int TokenKind.Plus) || ast.F1.[rhsN].Idx = (int TokenKind.Minus)) then
+                        if (rB.[abSlot ArithBoundSlot.HasLo] = 0 || rB.[abSlot ArithBoundSlot.Lo] <= 0) && arithmetic.Domain = SD_POLYNOMIAL then
                             if ccCheckGe0Helper rhsN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 then
                                 feAddLo fEnv fMeta vh 1
                             elif (rB.[abSlot ArithBoundSlot.HasLo] = 0 || rB.[abSlot ArithBoundSlot.Lo] < 0) && ccCheckGe0Helper rhsN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 then
@@ -1681,23 +1681,18 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                         eqC2.[2] <- if pair.Sign = 1 then 1 else -1
                                         feAddLinLe relEnv fMeta eqH eqC1 3 cOff
                                         feAddLinLe relEnv fMeta eqH eqC2 3 (0 - cOff)
-                        let rhsIsMinMaxL =
-                            rhsN >= 0 && ast.Kind.[rhsN] = NodeKind.Call && ast.Ty.[rhsN].Idx = int PrimType.Int && ast.F3.[rhsN].Idx = 2 &&
-                            (ast.F4.[rhsN].Idx = int CallKind.Min || ast.F4.[rhsN].Idx = int CallKind.Max)
-                        if (rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.If) && ast.F3.[rhsN].Idx >= 0) || rhsIsMinMaxL then
+                        if choice.Guarded || choice.Order <> 0 then
                             if (ast.StorageEffects.[rhsN] >>> STORAGE_WRITE_SHIFT) = 0 then
                                 ccLinkSoaLenInExpr rhsN src tok ast ex sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] 0
                             let joined = ccJoinBranches (ccBranchStart fMeta (-1)) vh rhsN ownerIsProveL src tok ast ex sym st fEnv relEnv fMeta ccPool 0
                             ccPublishBranchRelations joined vh relEnv fMeta
                         // Sound Euclidean division / right-shift law: for `vh = num / k` or `num >>> s` (2 <= k <= PK_SAFE_LIM, num >= 0):
                         // `0 <= vh`, `k * vh <= num`, `num <= k * vh + (k - 1)`, and when `num >= 1`, `vh <= num - 1`.
-                        if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && (ast.F1.[rhsN].Idx = (int TokenKind.Slash) || ast.F1.[rhsN].Idx = (int TokenKind.Shr)) then
-                            let divOp = ast.F1.[rhsN].Idx
-                            let divL = ast.F2.[rhsN].Idx
-                            let divR = ast.F3.[rhsN].Idx
-                            if divR >= 0 && (int ast.Kind.[divR]) = (int NodeKind.Int) then
-                                let rv = parseIntVal src tok ast.F1.[divR].Idx
-                                let kDiv = if divOp = (int TokenKind.Slash) then rv elif rv >= 1 && rv <= 29 then (1 <<< rv) else 0
+                        if arithmetic.Domain = SD_QUOTIENT || arithmetic.Op = int TokenKind.Shr then
+                            let divL = arithmetic.Left
+                            let rv = sdIntegerLiteralValue ast src tok arithmetic.Right
+                            if rv >= 1 then
+                                let kDiv = if arithmetic.Domain = SD_QUOTIENT then rv elif rv <= 62 then (1 <<< rv) else 0
                                 if kDiv >= 2 && kDiv <= PK_SAFE_LIM then
                                     let numB : int array = Array.zeroCreate 8
                                     ccEvalArith divL src tok ast fEnv fMeta emptyP emptyA 0 numB 0
@@ -1723,9 +1718,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                                 feAddRelLe relEnv fMeta vh numH 0
                         // Sound Euclidean modulo law: for `vh = num % den` with `num >= 0 && den > 0`,
                         // `0 <= vh` and `vh <= den - 1` (i.e. `vh < den`), including symbolic `den` such as `arr.Length`.
-                        if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && ast.F1.[rhsN].Idx = (int TokenKind.Mod) then
-                            let modL = ast.F2.[rhsN].Idx
-                            let modR = ast.F3.[rhsN].Idx
+                        if arithmetic.Domain = SD_REMAINDER && arithmetic.Op = int TokenKind.Mod then
+                            let modL = arithmetic.Left
+                            let modR = arithmetic.Right
                             let lModB : int array = Array.zeroCreate 8
                             let rModB : int array = Array.zeroCreate 8
                             ccEvalArith modL src tok ast fEnv fMeta emptyP emptyA 0 lModB 0
@@ -1738,9 +1733,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                     feAddRelLe relEnv fMeta vh rModB.[abSlot ArithBoundSlot.BaseH] (rModB.[abSlot ArithBoundSlot.BaseOff] - 1)
                         // Sound linear equality for overflow-safe immutable constant scaling `vh = x * c` or `c * x` (1 <= c <= PK_SAFE_LIM),
                         // handling both raw integer literals and named `let literal` constants (Cardinal Sin #9).
-                        if isMut = 0 && not rhsReadsIdx && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && ast.F1.[rhsN].Idx = (int TokenKind.Star) then
-                            let mL = ast.F2.[rhsN].Idx
-                            let mR = ast.F3.[rhsN].Idx
+                        if isMut = 0 && not rhsReadsIdx && arithmetic.Domain = SD_PRODUCT && arithmetic.Op = int TokenKind.Star then
+                            let mL = arithmetic.Left
+                            let mR = arithmetic.Right
                             let mutable mVarN = -1
                             let mutable mConst = 0
                             let mLB : int array = Array.zeroCreate 8
@@ -1789,9 +1784,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 // Sound bitwise-AND non-negative upper-bound law (independent of other operand's wraparound):
                 // For any 64-bit signed ints `a, b`, if `b` is overflow-safe and `b >= 0`, then `0 <= (a &&& b) <= b`
                 // (and symmetrically if `a` is overflow-safe and `a >= 0`, `0 <= (a &&& b) <= a`).
-                if not isFltLet && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && ast.F1.[rhsN].Idx = (int TokenKind.Band) && (ast.StorageEffects.[rhsN] >>> STORAGE_WRITE_SHIFT) = 0 then
-                    let bL = ast.F2.[rhsN].Idx
-                    let bR = ast.F3.[rhsN].Idx
+                if not isFltLet && arithmetic.Domain = SD_BV && arithmetic.Op = int TokenKind.Band && (ast.StorageEffects.[rhsN] >>> STORAGE_WRITE_SHIFT) = 0 then
+                    let bL = arithmetic.Left
+                    let bR = arithmetic.Right
                     let bROk = bR >= 0 && (ownerIsProveL || ccRuntimeValueSafe bR src tok ast ex sym fEnv relEnv fMeta)
                     if bROk then
                         let rBandB : int array = Array.zeroCreate 8
@@ -1885,19 +1880,20 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                                         feAddFld fEnv dstLenH fnHA
                                                     linkedFirst <- true
                                     rfiA <- rfiA + 1
-                if rhsN >= 0 && ast.Kind.[rhsN] = NodeKind.Var && (toVarKind ast.F4.[rhsN].Idx = VarKind.ListEmpty || (isBuiltinListTy ast.Ty.[rhsN].Idx && toVarKind ast.F4.[rhsN].Idx = VarKind.NullaryDu)) then
+                let collection = sdCollectionPlan ast ex rhsN
+                if collection.Empty then
                     let lhE = pkProjection ast.Values vh ".Length"
                     feAddLo fEnv fMeta lhE 0
                     feAddHi fEnv fMeta lhE 0
                 // Record known array lengths & fresh unaliased local status for `NK_ARR_LIT` / `Array.zeroCreate` / `Array.create`!
-                if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.ArrLit) then
+                if collection.Known >= 0 then
                     let lh = pkProjection ast.Values vh ".Length"
-                    let nElem = ast.F2.[rhsN].Idx
+                    let nElem = collection.Known
                     feAddLo fEnv fMeta lh nElem
                     feAddHi fEnv fMeta lh nElem
                     if privateStorage then feAddFreshArr fEnv vh
                     if nElem > 0 then
-                        let eS = ast.F1.[rhsN].Idx
+                        let eS = collection.Elements
                         let elB : int array = Array.zeroCreate 8
                         let mutable allHasLo = true
                         let mutable allHasHi = true
@@ -1942,11 +1938,11 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                 fQb.HiOff.[qiLit] <- 0
                                 fQb.Arr2H.[qiLit] <- 0
                                 fQb.Flags.[qiLit] <- if allNeq0 then 1 else 0
-                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.ArrLength) then
+                elif boundTerm.Role = SdTermRole.Extent then
                     ccLinkSoaColLen ast.F1.[rhsN].Idx src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
                 elif rhsN >= 0 && ((int ast.Kind.[rhsN]) = (int NodeKind.Var) || (int ast.Kind.[rhsN]) = (int NodeKind.Field)) && isContiguousTy ast.Ty.[rhsN].Idx then
                     // Local array/view aliasing (`let b = a` or `let b = x.Col`): clear fresh status on BOTH `a` and `b` (fail-closed)!
-                    if (int ast.Kind.[rhsN]) = (int NodeKind.Field) then
+                    if boundTerm.Role = SdTermRole.Projection then
                         ccLinkSoaColLen rhsN src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
                     let srcArrH = ccKeyHash rhsN src tok ast emptyP emptyA 0 0
                     if srcArrH <> 0 then
@@ -1994,12 +1990,13 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     elif sLoN >= 0 && sHiN < 0 && sLenH <> 0 then
                         if loBS.[abSlot ArithBoundSlot.HasLo] <> 0 && ccSliceCanSubtract fv (feFind fEnv fMeta sLenH) sLenH loBS.[abSlot ArithBoundSlot.Lo] then
                             feAddRelLe relEnv fMeta lh sLenH (-loBS.[abSlot ArithBoundSlot.Lo])
-                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.ArrComp) then
+                elif collection.Comprehension >= 0 then
                     let lh = pkProjection ast.Values vh ".Length"
                     feAddLo fEnv fMeta lh 0
                     if privateStorage then feAddFreshArr fEnv vh
-                    let exS = ast.F1.[rhsN].Idx
-                    let cKind = toArrCompKind ast.F2.[rhsN].Idx
+                    let exS = collection.Elements
+                    let cKind = toArrCompKind collection.Comprehension
+
                     if cKind = ArrCompKind.Range || cKind = ArrCompKind.ForRange then
                         let loBC : int array = Array.zeroCreate 8
                         let hiBC : int array = Array.zeroCreate 8
@@ -2070,15 +2067,16 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                         fQb.Arr2H.[newIdx] <- fQb.Arr2H.[qiV]
                                         fQb.Flags.[newIdx] <- fQb.Flags.[qiV]
                             qiV <- qiV + 1
-                    elif srcArg >= 0 && (int ast.Kind.[srcArg]) = (int NodeKind.ArrLit) then
-                        let alen = ast.F2.[srcArg].Idx
+                    elif sdExactCardinality ast ex srcArg >= 0 then
+                        let alen = sdExactCardinality ast ex srcArg
+
                         if alen >= 0 then
                             feAddLo fEnv fMeta lh alen
                             feAddHi fEnv fMeta lh alen
-                    elif srcArg >= 0 && (int ast.Kind.[srcArg]) = (int NodeKind.Call) && ast.F3.[srcArg].Idx >= 1 &&
-                         (ast.F4.[srcArg].Idx = (int CallKind.ArrZero) || ast.F4.[srcArg].Idx = (int CallKind.ArrCreate) || ast.F4.[srcArg].Idx = (int CallKind.ArrInit)) then
+                    elif sdAllocatedSize ast ex srcArg >= 0 then
+
                         let lenB : int array = Array.zeroCreate 8
-                        ccEvalArith ex.[phgValueArgs ast srcArg] src tok ast fEnv fMeta emptyP emptyA 0 lenB 0
+                        ccEvalArith (sdAllocatedSize ast ex srcArg) src tok ast fEnv fMeta emptyP emptyA 0 lenB 0
                         if lenB.[abSlot ArithBoundSlot.HasLo] <> 0 && lenB.[abSlot ArithBoundSlot.Lo] >= 0 then
                             feAddLo fEnv fMeta lh lenB.[abSlot ArithBoundSlot.Lo]
                         if lenB.[abSlot ArithBoundSlot.HasHi] <> 0 && lenB.[abSlot ArithBoundSlot.Hi] >= 0 then
@@ -2087,7 +2085,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             feAddEq fEnv fMeta lh lenB.[abSlot ArithBoundSlot.BaseH] lenB.[abSlot ArithBoundSlot.BaseOff]
                             feAddRelLe relEnv fMeta lh lenB.[abSlot ArithBoundSlot.BaseH] lenB.[abSlot ArithBoundSlot.BaseOff]
                             feAddRelLe relEnv fMeta lenB.[abSlot ArithBoundSlot.BaseH] lh (0 - lenB.[abSlot ArithBoundSlot.BaseOff])
-                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && ast.F3.[rhsN].Idx = 1 &&
+                elif collection.Count = 1 &&
                      (ast.F4.[rhsN].Idx = int CallKind.ListOf ||
                       (ast.F4.[rhsN].Idx = int CallKind.User && ast.F5.[rhsN] >= 0 && ast.F5.[rhsN] < _sFn.Flags.Length &&
                        hasFnFlag _sFn.Flags.[ast.F5.[rhsN]] FnFlag.CoreIntrinsic && isContiguousTy ast.Ty.[ex.[phgValueArgs ast rhsN]].Idx)) then
@@ -2233,7 +2231,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     if ccAllocLenNeedsLinear lB.[abSlot ArithBoundSlot.BaseH] lh lenArg src tok ast fEnv fMeta emptyP then
                         ccRecordAllocLenLinear lh lenArg ownerIsProveL src tok ast ex sym st fEnv relEnv fMeta ccPool
                     if privateStorage then feAddFreshArr fEnv vh
-                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && (ast.F4.[rhsN].Idx = (int CallKind.ArrCreate) || ast.F4.[rhsN].Idx = (int CallKind.ArrZero)) && ast.F3.[rhsN].Idx >= 1 then
+                elif (collection.Operation = int CallKind.ArrCreate || collection.Operation = int CallKind.ArrZero) && collection.Count >= 1 then
                     let lh = pkProjection ast.Values vh ".Length"
                     let lenArg = ex.[phgValueArgs ast rhsN]
                     let lB : int array = Array.zeroCreate 8
@@ -2248,20 +2246,16 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         feAddRelLe relEnv fMeta lB.[abSlot ArithBoundSlot.BaseH] lh (-lB.[abSlot ArithBoundSlot.BaseOff])
                     if ccAllocLenNeedsLinear lB.[abSlot ArithBoundSlot.BaseH] lh lenArg src tok ast fEnv fMeta emptyP then
                         ccRecordAllocLenLinear lh lenArg ownerIsProveL src tok ast ex sym st fEnv relEnv fMeta ccPool
-                    // A maximum dominates both inputs. Restrict the transfer to
-                    // value reads without intervening effects during allocation.
-                    if lenArg >= 0 && ast.Kind.[lenArg] = NodeKind.Call && ast.F4.[lenArg].Idx = int CallKind.Max &&
-                       ast.F3.[lenArg].Idx = 2 && ast.F4.[rhsN].Idx = int CallKind.ArrZero then
-                        let args = phgValueArgs ast lenArg
-                        let left = ex.[args]
-                        let right = ex.[args + 1]
-                        if left >= 0 && right >= 0 &&
-                           (ast.Kind.[left] = NodeKind.Int || ast.Kind.[left] = NodeKind.Var) &&
-                           (ast.Kind.[right] = NodeKind.Int || ast.Kind.[right] = NodeKind.Var) then
-                            if ast.Kind.[left] = NodeKind.Var && ast.F4.[left].Idx = int VarKind.Local then
-                                feAddRelLe relEnv fMeta (pkTokenKey src tok ast.F1.[left].Idx) lh 0
-                            if ast.Kind.[right] = NodeKind.Var && ast.F4.[right].Idx = int VarKind.Local then
-                                feAddRelLe relEnv fMeta (pkTokenKey src tok ast.F1.[right].Idx) lh 0
+                    let choice = sdBranchPlan ast lenArg
+                    if choice.Order < 0 && collection.Operation = int CallKind.ArrZero &&
+                       choice.Start >= 0 && choice.Start <= ex.Length - 2 && ast.StorageEffects.[lenArg] = 0 then
+                        let mutable iMax = 0
+                        while iMax < 2 do
+                            let operand = ex.[choice.Start + iMax]
+                            let key = sdLocalKey ast tok operand
+                            if key > 0 then feAddRelLe relEnv fMeta (pkTokenKey src tok ast.F1.[operand].Idx) lh 0
+                            iMax <- iMax + 1
+
                     if privateStorage then feAddFreshArr fEnv vh
                     if ast.F4.[rhsN].Idx = (int CallKind.ArrZero) && lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] > 0 then
                         let arrTyZ = ast.Ty.[rhsN].Idx
@@ -2271,7 +2265,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             || (arrTyZ >= (int TypeRange.ArrBase) && arrTyZ <= (int TypeRangeMax.ArrMax) && (sym.Aux.Arr.[arrTyZ - (int TypeRange.ArrBase)] = (int PrimType.Int) || sym.Aux.Arr.[arrTyZ - (int TypeRange.ArrBase)] = (int PrimType.Float)))
                         if isZeroNumArr then
                             ccSeedZeroReads nid vh lB.[abSlot ArithBoundSlot.Lo] src tok ast fEnv fMeta
-                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && ast.F4.[rhsN].Idx = (int CallKind.ArrInit) && ast.F3.[rhsN].Idx >= 2 then
+                elif collection.Operation = int CallKind.ArrInit && collection.Count >= 2 then
                     let lh = pkProjection ast.Values vh ".Length"
                     let lenArg = ex.[phgValueArgs ast rhsN]
                     let fnArg = ex.[ast.F2.[rhsN].Idx + 1]
@@ -2288,11 +2282,13 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     if ccAllocLenNeedsLinear lB.[abSlot ArithBoundSlot.BaseH] lh lenArg src tok ast fEnv fMeta emptyP then
                         ccRecordAllocLenLinear lh lenArg ownerIsProveL src tok ast ex sym st fEnv relEnv fMeta ccPool
                     if privateStorage then feAddFreshArr fEnv vh
-                    if fnArg >= 0 && (int ast.Kind.[fnArg]) = (int NodeKind.Lambda) && ast.F2.[fnArg].Idx >= 1 then
-                        let lpStart = ast.F1.[fnArg].Idx
+                    let callback = sdPureCallable ast ex sym fnArg
+                    if callback.FunctionId < 0 && callback.FormalCount > 0 then
+                        let lpStart = callback.FormalStart
+
                         let ipn = ex.[lpStart]
                         let itok = ast.F1.[ipn].Idx
-                        let lBody = pkBodyExprNode ast.F3.[fnArg].Idx ast ex
+                        let lBody = callback.Expression
                         if itok >= 0 && lBody >= 0 then
                             let ih = pkTokenKey src tok itok
                             let qiInit = fMeta.[fmSlot FMetaSlot.QFactCnt]
@@ -2314,11 +2310,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                     fQb.HiVal.[qiInit] <- lh
                                     fQb.HiOff.[qiInit] <- -1
                     elif fnArg >= 0 && ccCallHofArgsObsPure rhsN ast ex sym st then
-                        let mFi =
-                            if ast.Kind.[fnArg] = NodeKind.Var && ast.F4.[fnArg].Idx = int VarKind.FnRef then ast.F5.[fnArg]
-                            elif ast.Kind.[fnArg] = NodeKind.Field && ast.F4.[fnArg].Idx = int FieldKind.ModFnRef then ast.F5.[fnArg]
-                            elif ast.Kind.[fnArg] = NodeKind.Var && ast.F4.[fnArg].Idx = int VarKind.Local && ast.Aux.[fnArg] > 0 then ast.Aux.[fnArg] - 1
-                            else -1
+                        let mFi = callback.FunctionId
+
                         if mFi >= 0 && mFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[mFi] = 1 then
                             let mBody0 = ccFnBodyNode mFi ast sym
                             let mStart = _sFn.ParamStart.[mFi]
@@ -2376,7 +2369,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                                 fQb.HiOff.[qiI] <- 0
                                                 fQb.Arr2H.[qiI] <- 0
                                                 fQb.Flags.[qiI] <- outIB.[abSlot ArithBoundSlot.Neq0]
-                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && (ast.F4.[rhsN].Idx = (int CallKind.ArrFilter) || ast.F4.[rhsN].Idx = (int CallKind.ListFilter)) && ast.F3.[rhsN].Idx >= 2 then
+                elif (collection.Operation = int CallKind.ArrFilter || collection.Operation = int CallKind.ListFilter) && collection.Count >= 2 then
                     let pArg = ex.[ast.F2.[rhsN].Idx]
                     let xsArg = ex.[ast.F2.[rhsN].Idx + 1]
                     let xsH = ccKeyHash xsArg src tok ast emptyP emptyA 0 0
@@ -2411,10 +2404,12 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                     fQb.Flags.[newIdx] <- fQb.Flags.[qiF]
                             qiF <- qiF + 1
                     // Record filter predicate `for x in vh -> p(x)` as collection qFact `qKind = 1`!
-                    if pArg >= 0 && (int ast.Kind.[pArg]) = (int NodeKind.Lambda) && ast.F2.[pArg].Idx >= 1 then
-                        let xpn = ex.[ast.F1.[pArg].Idx]
+                    let callback = sdPureCallable ast ex sym pArg
+                    if callback.FunctionId < 0 && callback.FormalCount > 0 then
+                        let xpn = ex.[callback.FormalStart]
                         let xtok = ast.F1.[xpn].Idx
-                        let pBody = pkBodyExprNode ast.F3.[pArg].Idx ast ex
+                        let pBody = callback.Expression
+
                         if xtok >= 0 && pBody >= 0 then
                             let xh = pkTokenKey src tok xtok
                             feAddQFact fEnv relEnv fMeta QFactKind.Coll xh vh (-1) (-1) pBody emptyP emptyA 0
@@ -2425,7 +2420,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         if ccResolveUnaryPredSpec pArg src tok ast ex sym st pTokOut pBodyOut pNegOut then
                             let xh = pkTokenKey src tok pTokOut.[0]
                             sdRecordCollection fEnv relEnv fMeta xh vh (-1) pBodyOut.[0] (pNegOut.[0] <> 0) emptyP emptyA 0
-                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && (ast.F4.[rhsN].Idx = (int CallKind.ArrMap) || ast.F4.[rhsN].Idx = (int CallKind.ListMap)) && ast.F3.[rhsN].Idx >= 2 then
+                elif (collection.Operation = int CallKind.ArrMap || collection.Operation = int CallKind.ListMap) && collection.Count >= 2 then
                     let fArg = ex.[ast.F2.[rhsN].Idx]
                     let xsArg = ex.[ast.F2.[rhsN].Idx + 1]
                     let xsH = ccKeyHash xsArg src tok ast emptyP emptyA 0 0
@@ -2443,10 +2438,12 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                 if (feHasHi fv (xli)) <> 0 then feAddHi fEnv fMeta lh fv.Hi.[xli]
                         if privateStorage then feAddFreshArr fEnv vh
                     // Infer output element bounds of `fArg` under active collection `qFacts` on `xs` and record as `qKind = 4`!
-                    if fArg >= 0 && (int ast.Kind.[fArg]) = (int NodeKind.Lambda) && ast.F2.[fArg].Idx >= 1 then
-                        let xpn = ex.[ast.F1.[fArg].Idx]
+                    let callback = sdPureCallable ast ex sym fArg
+                    if callback.FunctionId < 0 && callback.FormalCount > 0 then
+                        let xpn = ex.[callback.FormalStart]
                         let xtok = ast.F1.[xpn].Idx
-                        let mBody = pkBodyExprNode ast.F3.[fArg].Idx ast ex
+                        let mBody = callback.Expression
+
                         if xtok >= 0 && mBody >= 0 then
                             let xh = pkTokenKey src tok xtok
                             let spMap = ccPoolPush ccPool fEnv relEnv fMeta
@@ -2469,11 +2466,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                     fQb.Arr2H.[qiM] <- 0
                                     fQb.Flags.[qiM] <- outMB.[abSlot ArithBoundSlot.Neq0]
                     elif fArg >= 0 && ccCallHofArgsObsPure rhsN ast ex sym st then
-                        let mFi =
-                            if ast.Kind.[fArg] = NodeKind.Var && ast.F4.[fArg].Idx = int VarKind.FnRef then ast.F5.[fArg]
-                            elif ast.Kind.[fArg] = NodeKind.Field && ast.F4.[fArg].Idx = int FieldKind.ModFnRef then ast.F5.[fArg]
-                            elif ast.Kind.[fArg] = NodeKind.Var && ast.F4.[fArg].Idx = int VarKind.Local && ast.Aux.[fArg] > 0 then ast.Aux.[fArg] - 1
-                            else -1
+                        let mFi = callback.FunctionId
+
                         if mFi >= 0 && mFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[mFi] = 1 then
                             let mBody0 = ccFnBodyNode mFi ast sym
                             let mStart = _sFn.ParamStart.[mFi]
@@ -2530,16 +2524,16 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                             fQb.HiOff.[qiM] <- 0
                                             fQb.Arr2H.[qiM] <- 0
                                             fQb.Flags.[qiM] <- outMB.[abSlot ArithBoundSlot.Neq0]
-                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && (ast.F4.[rhsN].Idx = (int CallKind.ArrExists) || ast.F4.[rhsN].Idx = (int CallKind.ListExists)) && ast.F3.[rhsN].Idx >= 2 && ccCallHofArgsObsPure rhsN ast ex sym st then
+                elif (collection.Operation = int CallKind.ArrExists || collection.Operation = int CallKind.ListExists) && collection.Count >= 2 && ccCallHofArgsObsPure rhsN ast ex sym st then
                     let resultVar = ccBinderRef nid ast sym st
                     sdDeferResult ast fEnv resultVar rhsN
                 if isMut = 0 && ccIsFreshAllocRhs rhsN ast then
                     ccMarkFreshAllocDisjointFromParams vh ownerNid src tok ast ex relEnv
                 // Propagate refined HOF `ensure fun r -> P` onto bound local variable `vh` (`let y = f v`)!
-                if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && ast.F4.[rhsN].Idx = (int CallKind.FnIndirect) then
+                if collection.Operation = int CallKind.FnIndirect then
                     let calN = ast.F1.[rhsN].Idx
                     let rfnIdL =
-                        if calN >= 0 && (int ast.Kind.[calN]) = (int NodeKind.Var) && ast.F1.[calN].Idx >= 0 then
+                        if (sdCongruence ast ex calN false).Role = SdTermRole.Binding && ast.F1.[calN].Idx >= 0 then
                             ccLookupOwnerParamRfnId ast.F1.[calN].Idx ownerNid src tok ast ex
                         else -1
                     if rfnIdL >= 0 then
@@ -2569,7 +2563,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             elif rscL >= 0 && rscL <= 3 then
                                 ccAssumePred rEnsL true src tok ast ex sym st fEnv relEnv fMeta rSubPL rSubAL rscL 0
                 // Propagate callee `ensure fun r -> P` onto bound local variable `vh` (both top-level & nested functions)!
-                if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && (ast.F4.[rhsN].Idx = (int CallKind.User) || ast.F4.[rhsN].Idx = (int CallKind.FnLambda)) then
+                if (sdBranchPlan ast rhsN).Application then
                     let cfi = ast.F5.[rhsN]
                     let calleeHasEns =
                         if cfi >= 0 && cfi < sym.Writes.Summary.Bits.Length && (sym.Writes.Summary.Bits.[cfi] &&& 512) <> 0 then
@@ -2663,15 +2657,16 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     ccEvalFloatJoined rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool rB 0
                     0
                 else ccScalarBinding false rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB
-            if not isFltAsg && rhsN >= 0 && ast.Kind.[rhsN] = NodeKind.Call then
+            let assignedTerm = sdIdentity ast ex rhsN
+            if not isFltAsg && assignedTerm.Role = SdTermRole.Intrinsic then
                 ccRefineAtom rhsN src tok ast ex fEnv fMeta emptyP emptyA 0 rB
             // Substitution of a head value requires the current cell to still equal it.
             // @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.identity@0239
             let preH = if not isFltAsg && fMeta.[fmSlot FMetaSlot.VarCnt] > 0 then feLoopSnapshot ast.Values ast.LoopOwner.[o] vh else 0
             let cell = if preH = 0 then -1 else feFind fEnv fMeta vh
             let hasPre = cell >= 0 && fv.EqBase.[cell] = preH && fv.EqOff.[cell] = 0
-            let rhsKA = if rhsN >= 0 then (int ast.Kind.[rhsN]) else -1
-            let rhsIsSimpleLeafA = rhsKA = (int NodeKind.Int) || rhsKA = (int NodeKind.Var) || rhsKA = (int NodeKind.Bool) || rhsKA = (int NodeKind.Str) || rhsKA = (int NodeKind.Float) || rhsKA = (int NodeKind.ArrLength)
+            let rhsIsSimpleLeafA = sdImmediateLeaf rhsN ast || assignedTerm.Role = SdTermRole.Extent
+
             let ownerIsProveA = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
             let unaryJoin = sdIntervalJoin rhsN ast ex sym st
             let rhsArithOkA =
@@ -2730,10 +2725,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     linNC <- nC
                     hasLinEq <- true
             // PK-03: Capture branch-joined relational upper bounds `rhsN <= u + d` BEFORE `feDropVar vh`!
-            let rhsIsMinMaxA =
-                rhsN >= 0 && ast.Kind.[rhsN] = NodeKind.Call && ast.Ty.[rhsN].Idx = int PrimType.Int && ast.F3.[rhsN].Idx = 2 &&
-                (ast.F4.[rhsN].Idx = int CallKind.Min || ast.F4.[rhsN].Idx = int CallKind.Max)
-            let needAsgIf = not isFltAsg && rhsArithOkA && ((rhsKA = (int NodeKind.If) && ast.F3.[rhsN].Idx >= 0) || rhsIsMinMaxA)
+            let assignmentChoice = sdBranchPlan ast rhsN
+            let needAsgIf = not isFltAsg && rhsArithOkA && (assignmentChoice.Guarded || assignmentChoice.Order <> 0)
+
             let asgRelations =
                 if needAsgIf then ccJoinBranches (ccBranchStart fMeta (-1)) vh rhsN ownerIsProveA src tok ast ex sym st fEnv relEnv fMeta ccPool 0
                 else ccBranchStart fMeta 0
@@ -2868,11 +2862,13 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             // After rebinding, record the prefix guaranteed readable on this
             // path. The PHG joins possible extents across writes at commitment.
             // @spec-rule: rule.saturation.dependencies@0239, rule.index.required@0062
-            if rhsN >= 0 && ast.Kind.[rhsN] = NodeKind.ArrLit then
+            let readable = (sdCollectionPlan ast ex rhsN).Known
+            if readable >= 0 then
                 let length = pkProjection ast.Values vh ".Length"
-                feAddLo fEnv fMeta length ast.F2.[rhsN].Idx
-            if rhsKA = int NodeKind.Call || rhsKA = int NodeKind.If then ccBindCallInterval rhsN vh src tok ast ex sym fEnv fMeta
-            if not rhsArithOkA && not isFltAsg && (rhsKA = int NodeKind.Call || rhsKA = int NodeKind.Binop) then
+                feAddLo fEnv fMeta length readable
+            if assignedTerm.Role = SdTermRole.Intrinsic || assignedTerm.Role = SdTermRole.Select then ccBindCallInterval rhsN vh src tok ast ex sym fEnv fMeta
+            if not rhsArithOkA && not isFltAsg && (assignedTerm.Role = SdTermRole.Intrinsic || assignedTerm.Role = SdTermRole.Binary) then
+
                 ccOpaqueArgumentBounds rhsN vh src tok ast ex fEnv fMeta
             if unaryJoin && not rhsArithOkA then
                 if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh rB.[abSlot ArithBoundSlot.Lo]
@@ -2904,8 +2900,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     else
                         ccRecordAddSubMonotonicity vh (sdAffinePair ast assigned) fEnv relEnv fMeta
                     if needAsgIf then ccPublishBranchRelations asgRelations vh relEnv fMeta
-                    if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Var) then
-                        let rhsVarH = pkTokenKey src tok ast.F1.[rhsN].Idx
+                    if assignedTerm.Role = SdTermRole.Binding then
+                        let rhsVarH = pkTokenKey src tok assignedTerm.Symbol
+
                         if rhsVarH <> 0 && rhsVarH <> vh && rhsVarH <> rB.[abSlot ArithBoundSlot.BaseH] then
                             feAddRelLe relEnv fMeta vh rhsVarH 0
                             feAddRelLe relEnv fMeta rhsVarH vh 0
@@ -2920,9 +2917,10 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     let xiB : int array = Array.zeroCreate 8
                     ccRecordIdxMetaSub rhsN src tok ast ex fEnv fMeta emptyP emptyA 0 xiB 0
             // Sound bitwise-AND non-negative upper-bound law after `feDropVar vh` (independent of other operand's wraparound):
-            if not isFltAsg && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && ast.F1.[rhsN].Idx = (int TokenKind.Band) && (ast.StorageEffects.[rhsN] >>> STORAGE_WRITE_SHIFT) = 0 then
-                let bL = ast.F2.[rhsN].Idx
-                let bR = ast.F3.[rhsN].Idx
+            let arithmetic = sdAlgebra ast rhsN
+            if not isFltAsg && arithmetic.Domain = SD_BV && arithmetic.Op = int TokenKind.Band && (ast.StorageEffects.[rhsN] >>> STORAGE_WRITE_SHIFT) = 0 then
+                let bL = arithmetic.Left
+                let bR = arithmetic.Right
                 let bROk = bR >= 0 && (ownerIsProveA || ccRuntimeValueSafe bR src tok ast ex sym fEnv relEnv fMeta)
                 if bROk then
                     let rBandB : int array = Array.zeroCreate 8
@@ -3256,8 +3254,10 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     let raw = parseIntVal src tok ast.F1.[patN].Idx
                     let value = if ast.F2.[patN].Idx <> 0 then phgNegatedLiteral raw else raw
                     let row = feFind fEnv fMeta key
-                    if ast.Kind.[scrutN] = NodeKind.Int then
-                        mustMatch <- value = parseIntVal src tok ast.F1.[scrutN].Idx
+                    let point = sdIntegerLiteralValue ast src tok scrutN
+                    if point >= 0 then
+                        mustMatch <- value = point
+
                         missed <- not mustMatch
                     elif feHasNeq relEnv key 0 value then missed <- true
                     elif row >= 0 && feHasLo fv row <> 0 && feHasHi fv row <> 0 then
@@ -4449,7 +4449,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     sdExportAffine fEnv relEnv fMeta idxN 1 src tok ast ex sym emptyP emptyA 0 dHG dNG dcG tTermsG tMetaG
                 if tMetaG.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tTermsG.Keys tTermsG.Coeffs tMetaG (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                     ge0 <- true
-            if indexSafe && not ge0 && idxN >= 0 && ast.Kind.[idxN] = NodeKind.Binop && ast.F1.[idxN].Idx = int TokenKind.Minus && ast.StorageEffects.[idxN] = 0 then
+            if indexSafe && not ge0 && (sdAlgebra ast idxN).Op = int TokenKind.Minus && ast.StorageEffects.[idxN] = 0 then
                 ge0 <- ccCheckGe0Helper idxN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
             let boundedCall =
                 if not changedReceiver && not indexSafe && lenH <> 0 && iB.Length >= 8 &&
@@ -4486,8 +4486,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let valN = demand.Second
                 ccCheckExpr valN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                 let isFltVal = ccIsFloatExpr valN src tok ast emptyP emptyA 0 0
-                let valKIdx = if valN >= 0 then (int ast.Kind.[valN]) else -1
-                let valIsSimpleLeafIdx = valKIdx = (int NodeKind.Int) || valKIdx = (int NodeKind.Var) || valKIdx = (int NodeKind.Bool) || valKIdx = (int NodeKind.Str) || valKIdx = (int NodeKind.Float) || valKIdx = (int NodeKind.ArrLength)
+                let valIsSimpleLeafIdx = sdImmediateLeaf valN ast || (sdIdentity ast ex valN).Role = SdTermRole.Extent
+
                 let valReadsIdx = not valIsSimpleLeafIdx && valN >= 0 && ccFindFirstIndexNode valN ast ex 0 >= 0
                 let wValB : int array = Array.zeroCreate 8
                 let ownerIsProveIdx = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
@@ -4805,8 +4805,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                 dotLenOk <- true
                 if not dotLenOk then
                     // Check direct ArrLit / View.asReadOnly(ArrLit) equal constant lengths
-                    let laC = ccUnwrapArrLitLen aN ast ex
-                    let lbC = ccUnwrapArrLitLen bN ast ex
+                    let laC = sdExactCardinality ast ex aN
+                    let lbC = sdExactCardinality ast ex bN
                     if laC >= 0 && laC = lbC then dotLenOk <- true
                 if dotLenOk then
                     // Equal lengths entail both oriented inequalities. Keep
@@ -4929,8 +4929,10 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let nArg = ex.[aStart]
                 let fArg = ex.[aStart + 1]
                 ccHavocCallback fArg src tok ast ex sym fEnv relEnv fMeta ccPool
-                if fArg >= 0 && (int ast.Kind.[fArg]) = (int NodeKind.Lambda) && ast.F2.[fArg].Idx >= 1 then
-                    let ipn = ex.[ast.F1.[fArg].Idx]
+                let callback = sdPureCallable ast ex sym fArg
+                if callback.FunctionId < 0 && callback.FormalCount > 0 then
+                    let ipn = ex.[callback.FormalStart]
+
                     let itok = ast.F1.[ipn].Idx
                     let lBody = ast.F3.[fArg].Idx
                     let spInit = ccPoolPush ccPool fEnv relEnv fMeta
@@ -4947,11 +4949,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     ccPoolPop ccPool spInit fEnv relEnv fMeta
                 else
                     // Element-`require` discharge once under `0 <= i < n` for `Array.init n f`!
-                    let gFi =
-                        if fArg >= 0 && ast.Kind.[fArg] = NodeKind.Var && ast.F4.[fArg].Idx = int VarKind.FnRef then ast.F5.[fArg]
-                        elif fArg >= 0 && ast.Kind.[fArg] = NodeKind.Field && ast.F4.[fArg].Idx = int FieldKind.ModFnRef then ast.F5.[fArg]
-                        elif fArg >= 0 && ast.Kind.[fArg] = NodeKind.Var && ast.F4.[fArg].Idx = int VarKind.Local && ast.Aux.[fArg] > 0 then ast.Aux.[fArg] - 1
-                        else -1
+                    let gFi = callback.FunctionId
+
                     if gFi >= 0 && gFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[gFi] = 1 then
                         let gBody = ccFnBodyNode gFi ast sym
                         let gPStart = _sFn.ParamStart.[gFi]
@@ -4999,8 +4998,10 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let xsArg = ex.[aStart + 1]
                 ccHavocCallback fnArg src tok ast ex sym fEnv relEnv fMeta ccPool
                 let xsH = ccKeyHash xsArg src tok ast emptyP emptyA 0 0
-                if fnArg >= 0 && (int ast.Kind.[fnArg]) = (int NodeKind.Lambda) && ast.F2.[fnArg].Idx >= 1 then
-                    let xpn = ex.[ast.F1.[fnArg].Idx]
+                let callback = sdPureCallable ast ex sym fnArg
+                if callback.FunctionId < 0 && callback.FormalCount > 0 then
+                    let xpn = ex.[callback.FormalStart]
+
                     let xtok = ast.F1.[xpn].Idx
                     let lBody = ast.F3.[fnArg].Idx
                     let spColl = ccPoolPush ccPool fEnv relEnv fMeta
@@ -5015,11 +5016,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 else
                     // Element-`require` discharge once under quantified collection precondition (`spec/erasable-contracts.md` §3):
                     // e.g. `Array.map safeInv xs` verifies `safeInv`'s `require` under `for x in xs -> P x`.
-                    let gFi =
-                        if fnArg >= 0 && ast.Kind.[fnArg] = NodeKind.Var && ast.F4.[fnArg].Idx = int VarKind.FnRef then ast.F5.[fnArg]
-                        elif fnArg >= 0 && ast.Kind.[fnArg] = NodeKind.Field && ast.F4.[fnArg].Idx = int FieldKind.ModFnRef then ast.F5.[fnArg]
-                        elif fnArg >= 0 && ast.Kind.[fnArg] = NodeKind.Var && ast.F4.[fnArg].Idx = int VarKind.Local && ast.Aux.[fnArg] > 0 then ast.Aux.[fnArg] - 1
-                        else -1
+                    let gFi = callback.FunctionId
+
                     if gFi >= 0 && gFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[gFi] = 1 then
                         let gBody = ccFnBodyNode gFi ast sym
                         let gPStart = _sFn.ParamStart.[gFi]
@@ -5075,10 +5073,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let targetN = ex.[aStart]
                 let curN = ex.[aStart + 1]
                 // If `curN` is itself a `Proof.equals`/`Proof.atMost` step, its semantic value is its `arg0`!
-                let effCur =
-                    if curN >= 0 && (int ast.Kind.[curN]) = (int NodeKind.Call) && (ast.F4.[curN].Idx = (int CallKind.ProofEquals) || ast.F4.[curN].Idx = (int CallKind.ProofAtmost)) && ast.F3.[curN].Idx >= 1 then
-                        ex.[ast.F2.[curN].Idx]
-                    else curN
+                let effCur = sdStepResult ast ex curN false
+
                 let cmpOp = if ck = (int CallKind.ProofEquals) then (int TokenKind.Eq) else (int TokenKind.Le)
                 // Select the representation before any exact comparison,
                 // equality merge, or monotone sum rule is attempted.
@@ -5128,13 +5124,15 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         let sR = ccSymbolicValue targetN src tok ast ex emptyP emptyA 0 0
                         if sL <> 0 && sR <> 0 && feCheckRelLe relEnv fMeta sL sR 0 then
                             stepV <- (int ProofOutcome.Proved)
-                    if not rounded && stepV = (int ProofOutcome.Unsettled) && effCur >= 0 && targetN >= 0 &&
-                       (int ast.Kind.[effCur]) = (int NodeKind.Binop) && ast.F1.[effCur].Idx = (int TokenKind.Plus) &&
-                       (int ast.Kind.[targetN]) = (int NodeKind.Binop) && ast.F1.[targetN].Idx = (int TokenKind.Plus) then
-                        let x1 = ast.F2.[effCur].Idx
-                        let x2 = ast.F3.[effCur].Idx
-                        let y1 = ast.F2.[targetN].Idx
-                        let y2 = ast.F3.[targetN].Idx
+                    let lhsSum = sdAlgebra ast effCur
+                    let rhsSum = sdAlgebra ast targetN
+                    if not rounded && stepV = (int ProofOutcome.Unsettled) &&
+                       lhsSum.Signed && rhsSum.Signed && lhsSum.Op = int TokenKind.Plus && rhsSum.Op = int TokenKind.Plus then
+                        let x1 = lhsSum.Left
+                        let x2 = lhsSum.Right
+                        let y1 = rhsSum.Left
+                        let y2 = rhsSum.Right
+
                         let hx1 = ccSymbolicValue x1 src tok ast ex emptyP emptyA 0 0
                         let hx2 = ccSymbolicValue x2 src tok ast ex emptyP emptyA 0 0
                         let hy1 = ccSymbolicValue y1 src tok ast ex emptyP emptyA 0 0
@@ -5160,7 +5158,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     let cEg = egInternExpr effCur relEnv src tok ast ex sym st emptyP emptyA 0 EG_UNFOLD 0
                     let tEg = egInternExpr targetN relEnv src tok ast ex sym st emptyP emptyA 0 EG_UNFOLD 0
                     if cEg >= 0 && tEg >= 0 then egUnion relEnv cEg tEg
-                if stepV = (int ProofOutcome.Proved) && (rounded || ccExprHasAbs effCur ast ex 0 || ccExprHasAbs targetN ast ex 0) then
+                if stepV = (int ProofOutcome.Proved) && (rounded || sdContainsAbsolute effCur ast ex 0 || sdContainsAbsolute targetN ast ex 0) then
                     phgSetT4Flag phgHdr (int PhgT4Flag.NoFastMath)
                     st.[(stSlotIdx StateSlot.T4Flags)] <- st.[(stSlotIdx StateSlot.T4Flags)] ||| (int PhgT4Flag.NoFastMath)
                 if stepV = (int ProofOutcome.Refuted) then
@@ -5173,10 +5171,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let gNode = ex.[aStart]
                 let proofLamN = ex.[aStart + 1]
                 let fNode = ex.[aStart + 2]
-                let effF =
-                    if fNode >= 0 && (int ast.Kind.[fNode]) = (int NodeKind.Call) && (ast.F4.[fNode].Idx = (int CallKind.ProofEquals) || ast.F4.[fNode].Idx = (int CallKind.ProofEqualsPointwise)) && ast.F3.[fNode].Idx >= 1 then
-                        ex.[ast.F2.[fNode].Idx]
-                    else fNode
+                let effF = sdStepResult ast ex fNode true
+
                 let mutable stepV = (int ProofOutcome.Unsettled)
                 let fInfo : int array = Array.zeroCreate 4
                 let gInfo : int array = Array.zeroCreate 4
@@ -5332,7 +5328,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let pairN = ex.[aStart + 1]
                 let resPairN = ccResolveDefVar pairN src tok ast fEnv fMeta
                 let dv =
-                    if resPairN >= 0 && (int ast.Kind.[resPairN]) = (int NodeKind.Call) && ast.F4.[resPairN].Idx = (int CallKind.DistCompose) && ast.F3.[resPairN].Idx >= 2 then
+                    if sdDistributionStart ast ex resPairN true >= 0 then
                         ccVerifyComposeNWay pairN epsN src tok ast ex sym st fEnv relEnv fMeta
                     else
                         ccVerifySingleDistPair pairN epsN src tok ast ex sym st fEnv relEnv fMeta
@@ -5556,9 +5552,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                             let paramH = pkKeyHash decInfo.[decSlot DecInfoSlot.Expr0] src tok ast subP subA 0 0
                                             let argH = pkKeyHash decInfo.[decSlot DecInfoSlot.Expr0] src tok ast subP subA pCnt 0
                                             if feIsStrictSubterm relEnv fMeta (ccStructuralOrigin argH src tok ast fEnv fMeta) paramH 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
-                                        elif decInfo.[decSlot DecInfoSlot.Count] = 1 && decInfo.[decSlot DecInfoSlot.Expr0] >= 0 && (int ast.Kind.[decInfo.[decSlot DecInfoSlot.Expr0]]) = (int NodeKind.If) then
+                                        elif decInfo.[decSlot DecInfoSlot.Count] = 1 && (sdBranchPlan ast decInfo.[decSlot DecInfoSlot.Expr0]).Guarded then
                                             let preM = ccResolveCondDecBranch decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
-                                            if preM >= 0 && (int ast.Kind.[preM]) <> (int NodeKind.If) && ccCheckRecDecCondStep preM decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA pCnt 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
+                                            if preM >= 0 && not (sdBranchPlan ast preM).Guarded && ccCheckRecDecCondStep preM decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA pCnt 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
                                         else
                                             let dv0 = pkCheckLexStepExact fEnv relEnv fMeta decInfo.[decSlot DecInfoSlot.Expr0] decInfo.[decSlot DecInfoSlot.Expr1] decInfo.[decSlot DecInfoSlot.Count] src tok ast ex sym st subP subA pCnt
                                             if dv0 = (int ProofOutcome.Unsettled) && decInfo.[decSlot DecInfoSlot.Count] = 1 then
@@ -5646,9 +5642,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                     let paramH = pkKeyHash decInfo.[decSlot DecInfoSlot.Expr0] src tok ast subPR subAR 0 0
                                     let argH = pkKeyHash decInfo.[decSlot DecInfoSlot.Expr0] src tok ast subPR subAR pCnt 0
                                     if feIsStrictSubterm relEnv fMeta (ccStructuralOrigin argH src tok ast fEnv fMeta) paramH 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
-                                elif decInfo.[decSlot DecInfoSlot.Count] = 1 && decInfo.[decSlot DecInfoSlot.Expr0] >= 0 && (int ast.Kind.[decInfo.[decSlot DecInfoSlot.Expr0]]) = (int NodeKind.If) then
+                                elif decInfo.[decSlot DecInfoSlot.Count] = 1 && (sdBranchPlan ast decInfo.[decSlot DecInfoSlot.Expr0]).Guarded then
                                     let preM = ccResolveCondDecBranch decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
-                                    if preM >= 0 && (int ast.Kind.[preM]) <> (int NodeKind.If) && ccCheckRecDecCondStep preM decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool subPR subAR pCnt 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
+                                    if preM >= 0 && not (sdBranchPlan ast preM).Guarded && ccCheckRecDecCondStep preM decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool subPR subAR pCnt 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
                                 else
                                     let dv0 = pkCheckLexStepExact fEnv relEnv fMeta decInfo.[decSlot DecInfoSlot.Expr0] decInfo.[decSlot DecInfoSlot.Expr1] decInfo.[decSlot DecInfoSlot.Count] src tok ast ex sym st subPR subAR pCnt
                                     if dv0 = (int ProofOutcome.Unsettled) && decInfo.[decSlot DecInfoSlot.Count] = 1 then
@@ -5697,19 +5693,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                 let pnt = ast.F1.[ex.[pStart + pi]].Idx
                                 subP.[pi] <- if pnt >= 0 then pkTokenKey src tok pnt else 0
                                 let rawArg = ex.[aStart + pi]
-                                let effArg =
-                                    if rawArg >= 0 && rawArg < ast.Kind.Length && ast.Kind.[rawArg] = NodeKind.Block then
-                                        let bsA = ast.F1.[rawArg].Idx
-                                        let bcA = ast.F2.[rawArg].Idx
-                                        if bcA >= 1 && bsA >= 0 && bsA + bcA <= ex.Length then
-                                            let lastA = ex.[bsA + bcA - 1]
-                                            if lastA >= 0 && lastA < ast.Kind.Length &&
-                                               (ast.Kind.[lastA] = NodeKind.Int || ast.Kind.[lastA] = NodeKind.Bool ||
-                                                (ast.Kind.[lastA] = NodeKind.Unary && ast.F1.[lastA].Idx = int TokenKind.Minus && ast.F2.[lastA].Idx >= 0 && ast.Kind.[ast.F2.[lastA].Idx] = NodeKind.Int)) then
-                                                lastA
-                                            else rawArg
-                                        else rawArg
-                                    else rawArg
+                                let effArg = sdArgumentExit ast ex rawArg
+
                                 subA.[pi] <- ccRequireActual nid effArg src tok ast ex sym st fEnv relEnv fMeta
                                 pi <- pi + 1
                             // RFC 0006 §2.2.2 #3: substitute callee preamble `require let` / `prove let` top-down into caller `require` discharge!
@@ -5880,9 +5865,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                     let paramH = pkKeyHash decInfo.[decSlot DecInfoSlot.Expr0] src tok ast subP subA 0 0
                                     let argH = pkKeyHash decInfo.[decSlot DecInfoSlot.Expr0] src tok ast subP subA pCnt 0
                                     if feIsStrictSubterm relEnv fMeta (ccStructuralOrigin argH src tok ast fEnv fMeta) paramH 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
-                                elif decInfo.[decSlot DecInfoSlot.Count] = 1 && decInfo.[decSlot DecInfoSlot.Expr0] >= 0 && (int ast.Kind.[decInfo.[decSlot DecInfoSlot.Expr0]]) = (int NodeKind.If) then
+                                elif decInfo.[decSlot DecInfoSlot.Count] = 1 && (sdBranchPlan ast decInfo.[decSlot DecInfoSlot.Expr0]).Guarded then
                                     let preM = ccResolveCondDecBranch decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
-                                    if preM >= 0 && (int ast.Kind.[preM]) <> (int NodeKind.If) && ccCheckRecDecCondStep preM decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA pCnt 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
+                                    if preM >= 0 && not (sdBranchPlan ast preM).Guarded && ccCheckRecDecCondStep preM decInfo.[decSlot DecInfoSlot.Expr0] src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA pCnt 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
                                 else
                                     let dv0 = pkCheckLexStepExact fEnv relEnv fMeta decInfo.[decSlot DecInfoSlot.Expr0] decInfo.[decSlot DecInfoSlot.Expr1] decInfo.[decSlot DecInfoSlot.Count] src tok ast ex sym st subP subA pCnt
                                     if dv0 = (int ProofOutcome.Unsettled) && decInfo.[decSlot DecInfoSlot.Count] = 1 then
@@ -5974,7 +5959,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 // Verify refined function-type parameter precondition `P_f[x := arg]` BEFORE havocing!
                 let calN = demand.Operation
                 let rfnId =
-                    if calN >= 0 && (int ast.Kind.[calN]) = (int NodeKind.Var) && ast.F1.[calN].Idx >= 0 then
+                    if (sdCongruence ast ex calN false).Role = SdTermRole.Binding && ast.F1.[calN].Idx >= 0 then
                         ccLookupOwnerParamRfnId ast.F1.[calN].Idx ownerNid src tok ast ex
                     else -1
                 if rfnId >= 0 then
@@ -6055,7 +6040,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     level <- level + 1
                 ccCheckExpr child ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts level
                 i <- i + 1
-            if ast.Kind.[o] = NodeKind.ArrLength then
+            if (sdIdentity ast ex o).Role = SdTermRole.Extent then
                 ccLinkSoaColLen demand.Operation src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
             elif ast.Kind.[o] = NodeKind.Record && tyDirectInvBlk sym ast.Ty.[o].Idx >= 0 then
                 ccDischargeRecordIntroInv nid ownerNid src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgCts
@@ -6519,132 +6504,6 @@ let ccCheckSignatureSubtyping (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                 ei <- ei + 1
         m1 <- m1 + 1
 
-/// Run full RFC 0004 contract verification & symbolic obligation discharge over all functions in the module.
-/// Check whether every pattern variable in `pHashes.[0..pCnt-1]` appearing in `rhsN` also appears in `lhsN`
-/// so matching `lhsN` grounds all variables needed to instantiate `rhsN` without unbound variables.
-let rec ccRwExprMentionsVar (nid: int) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (depth >= 0 && depth <= ast.Kind.Length + 1)
-    decreases (ast.Kind.Length + 1 - depth)
-    if nid < 0 || depth > ast.Kind.Length || depth >= 9223372036854775807 then false
-    else
-        let o = nid
-        let demand = sdOperands ast o
-        let k = int demand.Kind
-        if k = (int NodeKind.Var) then
-            let vk = toVarKind ast.F4.[o].Idx
-            if vk = VarKind.OptionNone || vk = VarKind.NullaryDu || vk = VarKind.ConstLit then false
-            else
-                let nt = demand.Operation
-                nt >= 0 && pkTokenKey src tok nt = varH
-        elif k = (int NodeKind.Unary) then
-            ccRwExprMentionsVar demand.First varH src tok ast ex (depth + 1)
-        elif k = (int NodeKind.Binop) then
-            ccRwExprMentionsVar demand.First varH src tok ast ex (depth + 1) ||
-            ccRwExprMentionsVar demand.Second varH src tok ast ex (depth + 1)
-        elif k = (int NodeKind.Field) || k = (int NodeKind.ArrLength) then
-            ccRwExprMentionsVar demand.Operation varH src tok ast ex (depth + 1)
-        elif k = (int NodeKind.Index) then
-            ccRwExprMentionsVar demand.Operation varH src tok ast ex (depth + 1) ||
-            ccRwExprMentionsVar demand.First varH src tok ast ex (depth + 1)
-        elif k = (int NodeKind.Call) then
-            let aStart = demand.First
-            let aCnt = demand.Second
-            let mutable hit = false
-            let mutable i = 0
-            while i < aCnt && not hit do
-                if ccRwExprMentionsVar ex.[aStart + i] varH src tok ast ex (depth + 1) then hit <- true
-                i <- i + 1
-            hit
-        else false
-
-/// Compute AST node size of rewrite pattern `nid` (depth-bounded by the finite AST height `ast.Kind.Length`, capped at 10000) for Knuth-Bendix orientation (Opt 6).
-let rec ccRwTermSize (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : int =
-    require (0 <= depth && depth <= ast.Kind.Length + 1)
-    ensure fun r -> 0 <= r && r <= 10000
-    decreases (ast.Kind.Length + 1 - depth)
-    if nid < 0 || depth > ast.Kind.Length || depth >= 9223372036854775807 then 0
-    else
-        let o = nid
-        let demand = sdOperands ast o
-        let k = int demand.Kind
-        if k = (int NodeKind.Binop) || k = (int NodeKind.Index) then
-            let c1 = if k = (int NodeKind.Binop) then demand.First else demand.Operation
-            let c2 = if k = (int NodeKind.Binop) then demand.Second else demand.First
-            let s1 = ccRwTermSize c1 ast ex (depth + 1)
-            let s2 = ccRwTermSize c2 ast ex (depth + 1)
-            let mutable t1 = 0
-            if s1 > 0 && s1 <= 4000 then t1 <- s1 elif s1 > 4000 then t1 <- 4000
-            let mutable t2 = 0
-            if s2 > 0 && s2 <= 4000 then t2 <- s2 elif s2 > 4000 then t2 <- 4000
-            let sum = 1 + t1 + t2
-            if sum > 10000 then 10000 else sum
-        elif k = (int NodeKind.Unary) || k = (int NodeKind.Field) || k = (int NodeKind.ArrLength) then
-            let ch = if k = (int NodeKind.Unary) then demand.First else demand.Operation
-            let s1 = ccRwTermSize ch ast ex (depth + 1)
-            let mutable t1 = 0
-            if s1 > 0 && s1 <= 9999 then t1 <- s1 elif s1 > 9999 then t1 <- 9999
-            let sum = 1 + t1
-            if sum > 10000 then 10000 else sum
-        elif k = (int NodeKind.Call) then
-            let aStart = demand.First
-            let lim = ccClampCnt demand.Second 8
-            let mutable acc = 1
-            let mutable i = 0
-            while i < lim do
-                invariant (0 <= i && i <= lim && 1 <= acc && acc <= 10000)
-                decreases (lim - i)
-                let add = ccClampCnt (ccRwTermSize ex.[aStart + i] ast ex (depth + 1)) 1000
-                let nextAcc = acc + add
-                if nextAcc <= 10000 then acc <- nextAcc else acc <- 10000
-                i <- i + 1
-            acc
-        else 1
-
-/// Count occurrences of variable `varH` in rewrite pattern `nid` (depth-bounded by the finite AST height `ast.Kind.Length`, capped at 10000) for KBO variable condition (Opt 6).
-let rec ccRwCountVar (nid: int) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : int =
-    require (0 <= depth && depth <= ast.Kind.Length + 1)
-    ensure fun r -> 0 <= r && r <= 10000
-    decreases (ast.Kind.Length + 1 - depth)
-    if nid < 0 || varH = 0 || depth > ast.Kind.Length || depth >= 9223372036854775807 then 0
-    else
-        let o = nid
-        let demand = sdOperands ast o
-        let k = int demand.Kind
-        if k = (int NodeKind.Var) then
-            let nt = demand.Operation
-            if nt >= 0 && pkTokenKey src tok nt = varH then 1 else 0
-        elif k = (int NodeKind.Binop) || k = (int NodeKind.Index) then
-            let c1 = if k = (int NodeKind.Binop) then demand.First else demand.Operation
-            let c2 = if k = (int NodeKind.Binop) then demand.Second else demand.First
-            let s1 = ccRwCountVar c1 varH src tok ast ex (depth + 1)
-            let s2 = ccRwCountVar c2 varH src tok ast ex (depth + 1)
-            let mutable t1 = 0
-            if s1 > 0 && s1 <= 4000 then t1 <- s1 elif s1 > 4000 then t1 <- 4000
-            let mutable t2 = 0
-            if s2 > 0 && s2 <= 4000 then t2 <- s2 elif s2 > 4000 then t2 <- 4000
-            let sum = t1 + t2
-            if sum > 10000 then 10000 else sum
-        elif k = (int NodeKind.Unary) || k = (int NodeKind.Field) || k = (int NodeKind.ArrLength) then
-            let ch = if k = (int NodeKind.Unary) then demand.First else demand.Operation
-            let s1 = ccRwCountVar ch varH src tok ast ex (depth + 1)
-            let mutable t1 = 0
-            if s1 > 0 && s1 <= 10000 then t1 <- s1 elif s1 > 10000 then t1 <- 10000
-            t1
-        elif k = (int NodeKind.Call) then
-            let aStart = demand.First
-            let lim = ccClampCnt demand.Second 8
-            let mutable acc = 0
-            let mutable i = 0
-            while i < lim do
-                invariant (0 <= i && i <= lim && 0 <= acc && acc <= 10000)
-                decreases (lim - i)
-                let add = ccClampCnt (ccRwCountVar ex.[aStart + i] varH src tok ast ex (depth + 1)) 1000
-                let nextAcc = acc + add
-                if nextAcc <= 10000 then acc <- nextAcc else acc <- 10000
-                i <- i + 1
-            acc
-        else 0
-
 /// Index a proved unconditional equality and its resolved pattern variables.
 /// @spec-rule: rule.saturation.unbounded@0239
 /// Uses KBO orientation when strictly simplifying, while preserving associative/commutative non-KBO rules for congruence closure.
@@ -6668,8 +6527,10 @@ let ccTryIndexRwRule (ccPool: CcPoolStore) (lhsN: int) (rhsN: int) (pStart: int)
             let hasL = egExtractPatHead lhsN src tok ast ex hdL
             let hasR = egExtractPatHead rhsN src tok ast ex hdR
             if hasL || hasR then
-                let sizeL = ccRwTermSize lhsN ast ex 0
-                let sizeR = ccRwTermSize rhsN ast ex 0
+                let leftCounts : int array = Array.zeroCreate pCnt
+                let rightCounts : int array = Array.zeroCreate pCnt
+                let sizeL = sdTemplateWeight lhsN pHashes leftCounts src tok ast ex ast.Kind.Length
+                let sizeR = sdTemplateWeight rhsN pHashes rightCounts src tok ast ex ast.Kind.Length
                 let mutable covLR = hasL
                 let mutable covRL = hasR
                 let mutable kboLR = hasL && sizeL > sizeR
@@ -6678,16 +6539,15 @@ let ccTryIndexRwRule (ccPool: CcPoolStore) (lhsN: int) (rhsN: int) (pStart: int)
                 while ci < pCnt do
                     invariant (0 <= ci && ci <= pCnt)
                     decreases (pCnt - ci)
-                    let ph = pHashes.[ci]
-                    let cL = ccRwCountVar lhsN ph src tok ast ex 0
-                    let cR = ccRwCountVar rhsN ph src tok ast ex 0
+                    let cL = leftCounts.[ci]
+                    let cR = rightCounts.[ci]
                     if cR > 0 && cL = 0 then covLR <- false
                     if cL > 0 && cR = 0 then covRL <- false
                     if cR > cL then kboLR <- false
                     if cL > cR then kboRL <- false
                     ci <- ci + 1
                 let useRL = (not kboLR && kboRL && covRL) || (not covLR && covRL)
-                let canIndex = if useRL then covRL else covLR
+                let canIndex = sizeL > 0 && sizeR > 0 && (if useRL then covRL else covLR)
                 if canIndex then
                     let rLhs = if useRL then rhsN else lhsN
                     let rRhs = if useRL then lhsN else rhsN
@@ -6699,7 +6559,7 @@ let ccTryIndexRwRule (ccPool: CcPoolStore) (lhsN: int) (rhsN: int) (pStart: int)
                     while ai < pCnt do
                         invariant (0 <= ai && ai <= pCnt && 0 <= actCnt && actCnt <= ai)
                         decreases (pCnt - ai)
-                        if ccRwExprMentionsVar rLhs pHashes.[ai] src tok ast ex 0 then
+                        if (if useRL then rightCounts.[ai] else leftCounts.[ai]) > 0 then
                             actH.[actCnt] <- pHashes.[ai]
                             actCnt <- actCnt + 1
                         ai <- ai + 1

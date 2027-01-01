@@ -16,6 +16,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
@@ -217,88 +218,96 @@ let ccFloatHalfUlpAtto (maxMagLra: int) : int =
         if lim >= maxMagLra && p2 <= 1048576 then 112 * p2
         else -1
 
-/// Build exact-real degree-<=2 float polynomial over `LRA_SCALE` (`10^6`) into `(terms, cntBox)` to check algebraic real equality `a_R = b_R`.
-let rec ccFloatPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (terms: CcPolynomial) (cntBox: int array) (depth: int) : bool =
-    require (subCnt >= 0 && depth >= 0 && depth <= ast.Kind.Length)
-    decreases (ast.Kind.Length - depth)
-    if nid < 0 || depth >= ast.Kind.Length then false
-    else
-        let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Float) then
-            let fa : int array = Array.zeroCreate 4
-            if ccParseFloatAttoNode o src tok ast fa && fa.[0] = 1 && pkMagnitudeWithin fa.[3] 1000000000 then
-                ccPolyAddTerm terms cntBox fa.[3] 0 0 0
-            else false
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
-            let subT = ccPolyCreate ()
-            let subC : int array = Array.zeroCreate 1
-            if not (ccFloatPolyBuild ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt subT subC (depth + 1)) then false
-            else
-                let mutable ok = true
-                let mutable i = 0
-                while i < subC.[0] && ok do
-                    let so = i * 4
-                    if so < 0 || so + 3 >= subT.Words.Length then ok <- false
-                    else
-                        ok <- ccPolyAddTerm terms cntBox (0 - subT.Words.[so]) subT.Words.[so + 1] subT.Words.[so + 2] subT.Words.[so + 3]
-                    i <- i + 1
-                ok
-        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus)) then
-            let isSub = ast.F1.[o].Idx = (int TokenKind.Minus)
-            if not (ccFloatPolyBuild ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt terms cntBox (depth + 1)) then false
-            else
-                let rhsT = ccPolyCreate ()
-                let rhsC : int array = Array.zeroCreate 1
-                if not (ccFloatPolyBuild ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt rhsT rhsC (depth + 1)) then false
+type SdRealWork : struct =
+    { Root: int; Phase: int; Target: CcPolynomial; Used: int array
+      Lhs: CcPolynomial; LhsCount: int array; Rhs: CcPolynomial; RhsCount: int array }
+
+let sdRealRequest (n: int) (target: CcPolynomial) (used: int array) : SdRealWork =
+    { Root = n; Phase = 0; Target = target; Used = used
+      Lhs = target; LhsCount = used; Rhs = target; RhsCount = used }
+
+/// Project the ordered operation plan into the exact-real polynomial used
+/// only by the error envelope. No rounding judgment follows from this alone.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.arithmetic.not-fused@0108
+let sdRealPolynomial (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (terms: CcPolynomial) (cntBox: int array) : bool =
+    require (subCnt >= 0)
+    let mutable stack : SdRealWork array = Array.zeroCreate 8
+    let mutable top = 1
+    let mutable ok = true
+    stack.[0] <- sdRealRequest nid terms cntBox
+    while ok && top > 0 && top <= stack.Length do
+        top <- top - 1
+        let work = stack.[top]
+        let node = work.Root
+        let dst = work.Target
+        let used = work.Used
+        if work.Phase = 1 || work.Phase = 2 then
+            let mutable i = 0
+            while ok && i < work.RhsCount.[0] do
+                let ro = i * 4
+                let r = work.Rhs.Words
+                if ro < 0 || ro > r.Length - 4 then ok <- false
                 else
-                    let mutable ok = true
-                    let mutable i = 0
-                    while i < rhsC.[0] && ok do
-                        let ro = i * 4
-                        if ro < 0 || ro + 3 >= rhsT.Words.Length then ok <- false
-                        else
-                            let c = if isSub then 0 - rhsT.Words.[ro] else rhsT.Words.[ro]
-                            ok <- ccPolyAddTerm terms cntBox c rhsT.Words.[ro + 1] rhsT.Words.[ro + 2] rhsT.Words.[ro + 3]
-                        i <- i + 1
-                    ok
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Star) then
-            let lT = ccPolyCreate ()
-            let lC : int array = Array.zeroCreate 1
-            let rT = ccPolyCreate ()
-            let rC : int array = Array.zeroCreate 1
-            if not (ccFloatPolyBuild ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt lT lC (depth + 1)) then false
-            elif not (ccFloatPolyBuild ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt rT rC (depth + 1)) then false
-            else
-                let mutable ok = true
-                let mutable i = 0
-                while i < lC.[0] && ok do
-                    let lo = i * 4
-                    if lo < 0 || lo + 3 >= lT.Words.Length then ok <- false
+                    let c = if work.Phase = 2 then 0 - r.[ro] else r.[ro]
+                    ok <- ccPolyAddTerm dst used c r.[ro + 1] r.[ro + 2] r.[ro + 3]
+                i <- i + 1
+        elif work.Phase = 3 then
+            let l = work.Lhs.Words
+            let r = work.Rhs.Words
+            let mutable i = 0
+            while ok && i < work.LhsCount.[0] do
+                let lo = i * 4
+                let mutable j = 0
+                while ok && j < work.RhsCount.[0] do
+                    let ro = j * 4
+                    if lo < 0 || lo > l.Length - 4 || ro < 0 || ro > r.Length - 4 then ok <- false
                     else
-                        let lc = lT.Words.[lo]
-                        let mutable j = 0
-                        while j < rC.[0] && ok do
-                            let ro = j * 4
-                            if ro < 0 || ro + 3 >= rT.Words.Length then ok <- false
+                        let lc = l.[lo]
+                        let rc = r.[ro]
+                        if lc <> 0 && rc <> 0 then
+                            if not (pkMagnitudeWithin lc LRA_MUL_LIM && pkMagnitudeWithin rc LRA_MUL_LIM) then ok <- false
                             else
-                                let rc = rT.Words.[ro]
-                                if lc <> 0 && rc <> 0 then
-                                    if not (pkMagnitudeWithin lc LRA_MUL_LIM) || not (pkMagnitudeWithin rc LRA_MUL_LIM) then ok <- false
-                                    else
-                                        let prod = lc * rc
-                                        if (prod % LRA_SCALE) <> 0 then ok <- false
-                                        else
-                                            let sc = prod / LRA_SCALE
-                                            ok <- ccPolyAddProduct terms cntBox sc lT.Words lo rT.Words ro
-                            j <- j + 1
-                    i <- i + 1
-                ok
+                                let prod = lc * rc
+                                ok <- prod % LRA_SCALE = 0 && ccPolyAddProduct dst used (prod / LRA_SCALE) l lo r ro
+                    j <- j + 1
+                i <- i + 1
+        elif node < 0 || node >= ast.Kind.Length || phgMayWrite ast node then ok <- false
         else
-            let hRaw = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
-            if hRaw <> 0 then
-                ccPolyAddTerm terms cntBox LRA_SCALE 0 0 hRaw
-            else false
+            let input = sdRoundedInput ast node
+            if input = SdRoundedInput.Literal then
+                let fa : int array = Array.zeroCreate 4
+                ok <- ccParseFloatAttoNode node src tok ast fa && fa.[0] = 1 && pkMagnitudeWithin fa.[3] 1000000000 &&
+                      ccPolyAddTerm dst used fa.[3] 0 0 0
+            elif input = SdRoundedInput.Binding || input = SdRoundedInput.Projection then
+                let h = ccKeyHash node src tok ast subParamH subArgNode subCnt 0
+                ok <- h <> 0 && ccPolyAddTerm dst used LRA_SCALE 0 0 h
+            else
+                let plan = sdRoundedOperation ast node
+                let mul = plan.Op = int TokenKind.Star
+                let neg = plan.Op = int TokenKind.Minus
+                let unary = plan.Right < 0
+                if plan.Domain <> SD_ROUNDED || not (mul || neg || plan.Op = int TokenKind.Plus) ||
+                   plan.Left >= node || plan.Right >= node || top > PK_I64_MAX - 3 then ok <- false
+                else
+                    if top > stack.Length - 3 then
+                        let size = if stack.Length <= PK_I64_MAX / 2 then stack.Length * 2 else top + 3
+                        let next : SdRealWork array = Array.zeroCreate (max 0 size)
+                        Array.blit stack 0 next 0 top
+                        stack <- next
+                    if top < 0 || top > stack.Length - 3 then ok <- false
+                    else
+                        let lhs = if mul then ccPolyCreate () else dst
+                        let lc = if mul then Array.zeroCreate 1 else used
+                        let rhs = ccPolyCreate ()
+                        let rc : int array = Array.zeroCreate 1
+                        let action = if mul then 3 elif neg then 2 else 1
+                        stack.[top] <- { work with Phase = action; Lhs = lhs; LhsCount = lc; Rhs = rhs; RhsCount = rc }
+                        stack.[top + 1] <- sdRealRequest (if unary then plan.Left else plan.Right) rhs rc
+                        if unary then top <- top + 2
+                        else
+                            stack.[top + 2] <- sdRealRequest plan.Left lhs lc
+                            top <- top + 3
+    ok && top = 0
 
 let ccFloatPolyEqual (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (subCnt >= 0)
@@ -306,8 +315,8 @@ let ccFloatPolyEqual (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: 
     let lC : int array = Array.zeroCreate 1
     let rT = ccPolyCreate ()
     let rC : int array = Array.zeroCreate 1
-    if not (ccFloatPolyBuild aN src tok ast ex subParamH subArgNode subCnt lT lC 0) then false
-    elif not (ccFloatPolyBuild bN src tok ast ex subParamH subArgNode subCnt rT rC 0) then false
+    if not (sdRealPolynomial aN src tok ast subParamH subArgNode subCnt lT lC) then false
+    elif not (sdRealPolynomial bN src tok ast subParamH subArgNode subCnt rT rC) then false
     else
         let mutable ok = true
         let mutable j = 0
@@ -342,8 +351,9 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
     if nid < 0 || depth >= ast.Kind.Length then false
     else
         let o = nid
-        let k = (int ast.Kind.[o])
-        if k = (int NodeKind.Float) then
+        let input = sdRoundedInput ast o
+        let plan = sdRoundedOperation ast o
+        if input = SdRoundedInput.Literal then
             let fa : int array = Array.zeroCreate 4
             if not (ccParseFloatAttoNode o src tok ast fa) || fa.[0] <> 1 then false
             else
@@ -367,7 +377,7 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                         outE.[feErrSlot FloatErrSlot.ErrAtto] <- err
                         outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 0
                         true
-        elif k = (int NodeKind.Var) || k = (int NodeKind.Field) || k = (int NodeKind.Index) then
+        elif input = SdRoundedInput.Binding || input = SdRoundedInput.Projection then
             let bnd : int array = Array.zeroCreate 8
             ccEvalFloat nid src tok ast ex fEnv fMeta subParamH subArgNode subCnt bnd 0
             if bnd.[0] = 0 || bnd.[2] = 0 then false
@@ -379,9 +389,9 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                 outE.[feErrSlot FloatErrSlot.ErrAtto] <- 0
                 outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 0
                 true
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
+        elif plan.Right < 0 && plan.Op = int TokenKind.Minus then
             let subE : int array = Array.zeroCreate 5
-            if not (ccEvalFloatErrNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt subE (depth + 1)) then false
+            if not (ccEvalFloatErrNode plan.Left src tok ast ex fEnv fMeta subParamH subArgNode subCnt subE (depth + 1)) then false
             else
                 outE.[feErrSlot FloatErrSlot.Ok] <- 1
                 outE.[feErrSlot FloatErrSlot.LoLra] <- 0 - subE.[2]
@@ -389,12 +399,12 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                 outE.[feErrSlot FloatErrSlot.ErrAtto] <- subE.[3]
                 outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- subE.[4]
                 true
-        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus)) then
-            let isSub = ast.F1.[o].Idx = (int TokenKind.Minus)
+        elif plan.Right >= 0 && (plan.Op = int TokenKind.Plus || plan.Op = int TokenKind.Minus) then
+            let isSub = plan.Op = int TokenKind.Minus
             let lE : int array = Array.zeroCreate 5
             let rE : int array = Array.zeroCreate 5
-            if not (ccEvalFloatErrNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lE (depth + 1)) then false
-            elif not (ccEvalFloatErrNode ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rE (depth + 1)) then false
+            if not (ccEvalFloatErrNode plan.Left src tok ast ex fEnv fMeta subParamH subArgNode subCnt lE (depth + 1)) then false
+            elif not (ccEvalFloatErrNode plan.Right src tok ast ex fEnv fMeta subParamH subArgNode subCnt rE (depth + 1)) then false
             else
                 let loR = if isSub then lE.[feErrSlot FloatErrSlot.LoLra] - rE.[feErrSlot FloatErrSlot.HiLra] else lE.[feErrSlot FloatErrSlot.LoLra] + rE.[feErrSlot FloatErrSlot.LoLra]
                 let hiR = if isSub then lE.[feErrSlot FloatErrSlot.HiLra] - rE.[feErrSlot FloatErrSlot.LoLra] else lE.[feErrSlot FloatErrSlot.HiLra] + rE.[feErrSlot FloatErrSlot.HiLra]
@@ -422,11 +432,11 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                             outE.[feErrSlot FloatErrSlot.ErrAtto] <- tot
                             outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 0
                             true
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Star) then
+        elif plan.Op = int TokenKind.Star then
             let lE : int array = Array.zeroCreate 5
             let rE : int array = Array.zeroCreate 5
-            if not (ccEvalFloatErrNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lE (depth + 1)) then false
-            elif not (ccEvalFloatErrNode ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rE (depth + 1)) then false
+            if not (ccEvalFloatErrNode plan.Left src tok ast ex fEnv fMeta subParamH subArgNode subCnt lE (depth + 1)) then false
+            elif not (ccEvalFloatErrNode plan.Right src tok ast ex fEnv fMeta subParamH subArgNode subCnt rE (depth + 1)) then false
             else
                 let maxL = if pkAbs lE.[feErrSlot FloatErrSlot.LoLra] > pkAbs lE.[feErrSlot FloatErrSlot.HiLra] then pkAbs lE.[feErrSlot FloatErrSlot.LoLra] else pkAbs lE.[feErrSlot FloatErrSlot.HiLra]
                 let maxR = if pkAbs rE.[feErrSlot FloatErrSlot.LoLra] > pkAbs rE.[feErrSlot FloatErrSlot.HiLra] then pkAbs rE.[feErrSlot FloatErrSlot.LoLra] else pkAbs rE.[feErrSlot FloatErrSlot.HiLra]
@@ -552,7 +562,7 @@ let ccTryTightenFloatLinearRange (nid: int) (src: int array) (tok: TokenSoA) (as
     let fv = fEnv.Var
     let pT = ccPolyCreate ()
     let pC : int array = Array.zeroCreate 1
-    if not (ccFloatPolyBuild nid src tok ast ex subParamH subArgNode subCnt pT pC 0) then false
+    if not (sdRealPolynomial nid src tok ast subParamH subArgNode subCnt pT pC) then false
     else
         let cnt = ccClampCnt pC.[0] (pT.Words.Length / 4)
         let mutable ok = true
@@ -615,9 +625,10 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
        ast.Ty.[nid].Idx <> int PrimType.Float || phgMayWrite ast nid then false
     else
         let o = nid
-        let k = (int ast.Kind.[o])
+        let input = sdRoundedInput ast o
+        let plan = sdRoundedOperation ast o
         let symH = ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0
-        if k = (int NodeKind.Float) then
+        if input = SdRoundedInput.Literal then
             let fa : int array = Array.zeroCreate 4
             if not (ccParseFloatAttoNode o src tok ast fa) then false
             elif fa.[0] = 0 then
@@ -651,7 +662,7 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                         else
                             outA.Remainder <- err
                             true
-        elif k = (int NodeKind.Var) || k = (int NodeKind.Field) || k = (int NodeKind.Index) then
+        elif input = SdRoundedInput.Binding || input = SdRoundedInput.Projection then
             let bnd : int array = Array.zeroCreate 8
             ccEvalFloat nid src tok ast ex fEnv fMeta subParamH subArgNode subCnt bnd 0
             if bnd.[0] = 0 || bnd.[2] = 0 then false
@@ -659,9 +670,9 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
             else
                 outA.Valid <- 1; outA.Lo <- bnd.[1]; outA.Hi <- bnd.[3]; outA.Dyadic <- 0
                 true
-        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
+        elif plan.Right < 0 && plan.Op = int TokenKind.Minus then
             let subA = ccAffine ()
-            if not (ccEvalFloatAffineNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt subA (depth + 1)) then false
+            if not (ccEvalFloatAffineNode plan.Left src tok ast ex fEnv fMeta subParamH subArgNode subCnt subA (depth + 1)) then false
             else
                 outA.Valid <- 1
                 outA.Lo <- 0 - subA.Hi
@@ -680,12 +691,12 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                         ok <- ccAffAddTerm outA subA.Symbols.[i] (0 - subA.Coeffs.[i]) subA.Bounds.[i]
                     i <- i + 1
                 ok
-        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus)) then
-            let isSub = ast.F1.[o].Idx = (int TokenKind.Minus)
+        elif plan.Right >= 0 && (plan.Op = int TokenKind.Plus || plan.Op = int TokenKind.Minus) then
+            let isSub = plan.Op = int TokenKind.Minus
             let lA = ccAffine ()
             let rA = ccAffine ()
-            if not (ccEvalFloatAffineNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lA (depth + 1)) then false
-            elif not (ccEvalFloatAffineNode ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rA (depth + 1)) then false
+            if not (ccEvalFloatAffineNode plan.Left src tok ast ex fEnv fMeta subParamH subArgNode subCnt lA (depth + 1)) then false
+            elif not (ccEvalFloatAffineNode plan.Right src tok ast ex fEnv fMeta subParamH subArgNode subCnt rA (depth + 1)) then false
             else
                 let mutable loR = if isSub then lA.Lo - rA.Hi else lA.Lo + rA.Lo
                 let mutable hiR = if isSub then lA.Hi - rA.Lo else lA.Hi + rA.Hi
@@ -735,11 +746,11 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                                 elif outA.Remainder + hu <= CC_ATTO_CAP then outA.Remainder <- outA.Remainder + hu
                                 else ok <- false
                             ok
-        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Star) then
+        elif plan.Op = int TokenKind.Star then
             let lA = ccAffine ()
             let rA = ccAffine ()
-            if not (ccEvalFloatAffineNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lA (depth + 1)) then false
-            elif not (ccEvalFloatAffineNode ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rA (depth + 1)) then false
+            if not (ccEvalFloatAffineNode plan.Left src tok ast ex fEnv fMeta subParamH subArgNode subCnt lA (depth + 1)) then false
+            elif not (ccEvalFloatAffineNode plan.Right src tok ast ex fEnv fMeta subParamH subArgNode subCnt rA (depth + 1)) then false
             else
                 let errL = ccAffTotalErrAtto lA
                 let errR = ccAffTotalErrAtto rA
@@ -792,7 +803,7 @@ let ccEvalFloatErrorBound (aN: int) (bN: int) (epsN: int) (isStrict: bool) (src:
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved)
-    if aN < 0 || bN < 0 || epsN < 0 || (int ast.Kind.[epsN]) <> (int NodeKind.Float) then (int ProofOutcome.Unsettled)
+    if aN < 0 || bN < 0 || epsN < 0 || sdRoundedInput ast epsN <> SdRoundedInput.Literal then (int ProofOutcome.Unsettled)
     else
         let epsA : int array = Array.zeroCreate 4
         if not (ccParseFloatAttoNode epsN src tok ast epsA) || epsA.[1] < 0 then (int ProofOutcome.Unsettled)
@@ -864,19 +875,17 @@ let ccRoundedStep (lhs: int) (rhs: int) (op: int) (src: int array) (tok: TokenSo
     if a < 0 || b < 0 || a >= ast.Kind.Length || b >= ast.Kind.Length ||
        not (isFloatTy ast.Ty.[a].Idx && isFloatTy ast.Ty.[b].Idx) || phgMayWrite ast a || phgMayWrite ast b then
         int ProofOutcome.Unsettled
-    elif op = int TokenKind.Le && ast.Kind.[a] = NodeKind.Call && ast.F4.[a].Idx = int CallKind.Abs &&
-         ast.F3.[a].Idx = 1 && ast.Kind.[b] = NodeKind.Float then
-        let pos = phgValueArgs ast a
-        let delta = if pos >= 0 && pos < ex.Length then ex.[pos] else -1
-        if delta >= 0 && delta < ast.Kind.Length && ast.Kind.[delta] = NodeKind.Binop && ast.F1.[delta].Idx = int TokenKind.Minus then
-            ccEvalFloatErrorBound ast.F2.[delta].Idx ast.F3.[delta].Idx b false src tok ast ex fEnv fMeta fMeta fMeta 0
+    elif op = int TokenKind.Le && sdAbsoluteArgument ast ex a >= 0 && sdRoundedInput ast b = SdRoundedInput.Literal then
+        let delta = sdRoundedOperation ast (sdAbsoluteArgument ast ex a)
+        if delta.Op = int TokenKind.Minus && delta.Right >= 0 then
+            ccEvalFloatErrorBound delta.Left delta.Right b false src tok ast ex fEnv fMeta fMeta fMeta 0
         else int ProofOutcome.Unsettled
     else
         let l : int array = Array.zeroCreate 5
         let r : int array = Array.zeroCreate 5
         if not (ccEvalFloatErrNode a src tok ast ex fEnv fMeta fMeta fMeta 0 l 0 &&
                 ccEvalFloatErrNode b src tok ast ex fEnv fMeta fMeta fMeta 0 r 0) then int ProofOutcome.Unsettled
-        elif ast.Kind.[a] = NodeKind.Var && ast.Kind.[b] = NodeKind.Var then
+        elif sdRoundedInput ast a = SdRoundedInput.Binding && sdRoundedInput ast b = SdRoundedInput.Binding then
             let left : int array = Array.zeroCreate 8
             let right : int array = Array.zeroCreate 8
             ccEvalFloat a src tok ast ex fEnv fMeta fMeta fMeta 0 left 0

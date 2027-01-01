@@ -1714,6 +1714,25 @@ let ccPartitionRoot (parents: int array) (item: int) : int =
         root <- parents.[root]
     root
 
+/// A worker can send an endpoint whose closed value or dominating guard
+/// the parent can reconstruct. A dependency on a local path environment
+/// instead belongs to the coordinator, just like an arena cursor proof.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.evidence@0239
+let ccNeedsBoundContext (ast: AstSoA) (ex: int array) (site: int) : bool =
+    if site < 0 || site >= ast.Kind.Length then false
+    else
+        let parts = certBoundParts ast ex site
+        let first = parts.Lower
+        let last = parts.Upper
+        if parts.Receiver < 0 then false
+        else
+            let lo = if first < 0 then 0 else certClosedInt ast first
+            let hi = if last = first then lo else certClosedInt ast last
+            (lo = PHG_NO_COMPONENT && certSliceChild ast site first true 0 (-1) = 0) ||
+            (last >= 0 && hi = PHG_NO_COMPONENT &&
+             certSliceChild ast site last false (-1) parts.Receiver = 0 &&
+             certSliceChild ast site last false (-1) (-1) = 0)
+
 let ccProofPartitions (ast: AstSoA) (ex: int array) (sym: SymStore) (fnCnt: int) (workers: int) (obs: PhgObsSoA) (obCnt: int) : int array =
     let fns = sym.Core.Fn
     let groups : int array = Array.zeroCreate (max 0 (fnCnt + 1))
@@ -1726,13 +1745,15 @@ let ccProofPartitions (ast: AstSoA) (ex: int array) (sym: SymStore) (fnCnt: int)
             fi <- fi + 1
         // The arena cursor proof runs at coordinator closure. Its canonical
         // terms and sign witnesses belong to the producing worker's revision.
-        // Pin only owners of capacity obligations before joining dependencies.
+        // Pin owners of local evidence before joining dependencies.
         // @spec-rule: rule.saturation.dependencies@0239, rule.arena.alloc-capacity-required@0223
         let mutable oi = 0
         while oi < obCnt && oi < obs.Site.Length do
             decreases (obCnt - oi)
-            if obs.Kind.[oi] = ObligationKind.ArenaCapacity then
-                let site = obs.Site.[oi].Idx - 1
+            let site = obs.Site.[oi].Idx - 1
+            if obs.Kind.[oi] = ObligationKind.ArenaCapacity ||
+               (obs.Kind.[oi] = ObligationKind.ArrBounds && obs.Status.[oi] = ObligationStatus.Pending &&
+                ccNeedsBoundContext ast ex site) then
                 if site >= 0 && site < ast.Owner.Length then
                     let owner = ast.Owner.[site]
                     if owner >= 0 && owner < fnCnt then groups.[owner + 1] <- 0
