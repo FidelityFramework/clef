@@ -11,6 +11,23 @@ open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 
+type SdShiftEvidence : struct =
+    { Proved: bool; Refuted: bool; CheckValue: bool; Lower: int; Upper: int }
+
+/// Resolve the count separately from signed value overflow. A relational
+/// lower bound is useful only together with a compatible upper bound.
+/// @spec-rule: rule.bitwise.demand@0050, rule.shift.left-value@0050, rule.contract.partial-proved@0032
+let sdShiftEvidence (plan: SdBinaryDemand) (hasLo: bool) (lo: int) (hasHi: bool) (hi: int) (nonnegative: bool) : SdShiftEvidence =
+    let lower = if hasLo && lo >= 0 then lo else 0
+    let safe = plan.Ordered && (plan.Duty = SdBinaryDuty.LeftShift || plan.Duty = SdBinaryDuty.RightShift) &&
+               (nonnegative || (hasLo && lo >= 0)) && hasHi && lower <= hi && hi < 64
+    { Proved = safe; Refuted = (hasHi && hi < 0) || (hasLo && lo >= 64)
+      CheckValue = safe && plan.Duty = SdBinaryDuty.LeftShift && hasLo && lo = hi
+      Lower = lower; Upper = hi }
+
+let sdShiftOverflow (proof: SdShiftEvidence) (hasLo: bool) (lo: int) (hasHi: bool) (hi: int) : bool =
+    proof.CheckValue && hasLo && hasHi && lo = hi && not (pkSignedShlFits lo hi proof.Lower)
+
 /// A binding can be an encoded proof local. Only source variables with
 /// a usable name may consume an ordinary formal substitution.
 /// @spec-rule: rule.saturation.identity@0239, rule.scope.fixed-where-written@0046
@@ -98,6 +115,26 @@ let sdDecimalToken (ast: AstSoA) (node: int) : int =
     if node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Float then ast.F1.[node].Idx else -1
 
 
+type SdRealConstant : struct =
+    { Token: int; Grid: bool; Lower: int; Upper: int; LowerStrict: bool; UpperStrict: bool
+      HasAtto: bool; Atto: int; HasScaled: bool; Dyadic: bool }
+
+/// A folded constant can retain an enclosure without an exact scaled
+/// value. Keep the independent validity bits for each representation.
+/// @spec-rule: rule.literal.float-rounded@0107, rule.real-constant.value@0107
+let sdRealConstant (ast: AstSoA) (n: int) : SdRealConstant =
+    let token = sdDecimalToken ast n
+    let folded = token <= -2
+    let flags = if folded then ast.F4.[n].Idx else 0
+    let hasAtto = (flags &&& 16) <> 0
+    { Token = if folded then -1 else token
+      Grid = (flags &&& 1) <> 0
+      Lower = if folded then ast.F2.[n].Idx else 0
+      Upper = if folded then ast.F3.[n].Idx else 0
+      LowerStrict = (flags &&& 2) <> 0; UpperStrict = (flags &&& 4) <> 0
+      HasAtto = hasAtto; Atto = if hasAtto then ast.F5.[n] else -1
+      HasScaled = (flags &&& 64) <> 0; Dyadic = (flags &&& 8) <> 0 }
+
 /// Preserve the distinction between expressions worth saving for
 /// substitution and values that can wake the store congruence table.
 let sdSimpleInteger (ast: AstSoA) (n: int) : bool =
@@ -141,40 +178,18 @@ let sdRetainedCallback (ast: AstSoA) (ex: int array) (root: int) (allowNegative:
             def >= 0 && def < ast.Kind.Length && ast.Kind.[def] = NodeKind.Param &&
             arg0 >= 0 && arg0 < ast.Kind.Length && (ast.StorageEffects.[arg0] >>> STORAGE_WRITE_SHIFT) = 0
 
-/// Return the demanded carrier even for expressions whose numeric type
-/// is still open. Formal substitution consumes the caller frame once.
+/// A formal changes frame once. Its actual carries the selected type,
+/// independent of syntax, operand order and the shape of its definition.
 /// @spec-rule: rule.arithmetic.real-rounded@0107, rule.saturation.identity@0239
-let rec sdDemandsReal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
-    require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0)
-    decreases (ast.Kind.Length - depth)
-    if subCnt > subParamH.Length || subCnt > subArgNode.Length then true
-    elif nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
+let sdUsesRoundedDomain (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
+                        (keys: int array) (args: int array) (count: int) : bool =
+    require (count >= 0)
+    if count > keys.Length || count > args.Length then true
+    elif sdCarrierDomain ast n false = SdDomain.Rounded then true
+    elif count = 0 then false
     else
-        let ty = ast.Ty.[nid].Idx
-        if isFloatTy ty then true
-        elif subCnt = 0 && (ty = (int PrimType.Int) || ty = (int PrimType.Bool) || ty = (int PrimType.Char) || ty = (int PrimType.Str) || ty = (int PrimType.Unit) || ty = (int PrimType.IntArr) || ty = (int PrimType.OctetArr)) then false
-        else
-            match toNodeKind ((int ast.Kind.[nid])) with
-            | NodeKind.Float -> true
-            | NodeKind.Var ->
-                if subCnt > 0 then
-                    let hit = sdSubstitution nid src tok ast subParamH subArgNode subCnt
-                    hit >= 0 && sdDemandsReal hit src tok ast subParamH subArgNode 0 (depth + 1)
-                else false
-            | NodeKind.Unary ->
-                ast.F1.[nid].Idx = (int TokenKind.Minus) && sdDemandsReal ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
-            | NodeKind.Binop ->
-                let op = ast.F1.[nid].Idx
-                (op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star) || op = (int TokenKind.Slash) || op = (int TokenKind.Pow)) &&
-                (sdDemandsReal ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1) ||
-                 sdDemandsReal ast.F3.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1))
-            | NodeKind.Call ->
-                match toCallKind (ast.F4.[nid].Idx) with
-                | CallKind.Sin | CallKind.Cos | CallKind.Tan | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Sqrt | CallKind.Asin | CallKind.Acos | CallKind.Atan | CallKind.Atan2 | CallKind.Sinh | CallKind.Cosh | CallKind.Tanh | CallKind.SinPi | CallKind.CosPi | CallKind.TanPi | CallKind.AsinPi | CallKind.AcosPi | CallKind.AtanPi | CallKind.Atan2Pi | CallKind.Fma | CallKind.Dot -> true
-                | _ -> false
-            | NodeKind.If ->
-                sdDemandsReal ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
-            | _ -> false
+        let actual = sdSubstitution n src tok ast keys args count
+        actual >= 0 && sdCarrierDomain ast actual false = SdDomain.Rounded
 
 /// Dependency edges are ordered by evaluation, excluding the callee
 /// slot. A read is identified before following its address and index.

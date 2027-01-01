@@ -3089,6 +3089,7 @@ let checkContractsIncrementalSharded
         let order = ccSummaryOrder ast sym fnCnt bareProves bpCnt
         let mutable cursor = 0
         while cursor < fnCnt do
+            sdResetMemo relEnv.Summaries.Memo
             let fi = order.[cursor]
             let fo = fi
             let flags = _sFn.Flags.[fo]

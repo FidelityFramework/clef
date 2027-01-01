@@ -20,6 +20,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticObservations
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticQueries
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
@@ -2462,17 +2463,17 @@ let ccChoiceIndexUpper (w: ExtentWork) (ast: AstSoA) (node: int) : int =
     let choice = ccExtentOrigin w ast node
     if choice < 0 || choice >= w.Need.Length || ast.Ty.[choice].Idx <> int PrimType.Int then -1
     else
-        let parts = sdOperands ast choice
-        if sdExtentIndexRule parts <> SdIndexRule.Join || not (ccCounterExact w ast parts.First && ccCounterExact w ast parts.Second) ||
+        let parts = sdBranchPlan ast choice
+        if sdExtentIndexRule ast choice <> SdIndexRule.Join || not (ccCounterExact w ast parts.First && ccCounterExact w ast parts.Second) ||
            w.FromElement.[parts.First] || w.FromElement.[parts.Second] then -1
-        else sdExtentIndexUpper w.Query ast parts w.Size.[parts.First] true w.Size.[parts.Second] true
+        else sdExtentIndexUpper w.Query ast choice w.Size.[parts.First] true w.Size.[parts.Second] true
 
 let rec ccIndexUpper (w: ExtentWork) (ast: AstSoA) (node: int) (depth: int) : int =
     if node < 0 || node >= w.Need.Length || depth >= w.Need.Length || ast.Ty.[node].Idx <> int PrimType.Int then -1
     elif depth > 0 && ccCounterExact w ast node then w.Size.[node]
     else
-        let parts = sdOperands ast node
-        let rule = sdExtentIndexRule parts
+        let parts = sdNumericPlan ast node
+        let rule = sdExtentIndexRule ast node
         if rule = SdIndexRule.Join then ccChoiceIndexUpper w ast node
         elif rule = SdIndexRule.Binding then
             let d = sdLocalOwner ast node
@@ -2498,7 +2499,7 @@ let rec ccIndexUpper (w: ExtentWork) (ast: AstSoA) (node: int) (depth: int) : in
         elif rule = SdIndexRule.Transfer then
             let l = ccIndexUpper w ast parts.First (depth + 1)
             let r = ccIndexUpper w ast parts.Second (depth + 1)
-            sdExtentIndexUpper w.Query ast parts l (ccCounterExact w ast parts.First) r (ccCounterExact w ast parts.Second)
+            sdExtentIndexUpper w.Query ast node l (ccCounterExact w ast parts.First) r (ccCounterExact w ast parts.Second)
         else -1
 
 let ccFromEndDistance (w: ExtentWork) (ast: AstSoA) (a: int) (idx: int) : int =
@@ -2570,8 +2571,7 @@ let ccAllocationFloor (w: ExtentWork) (ast: AstSoA) (sym: SymStore) (fnCnt: int)
 let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let fns = sym.Core.Fn
     let fnCnt = st.[stSlotIdx StateSlot.FnCnt]
-    let input = sdOperands ast node
-    match input.Kind with
+    match ast.Kind.[node] with
     | NodeKind.Str ->
         if ast.F1.[node].Idx >= 0 && ast.Extent.[node] > 0 then w.Size.[node] <- ast.Extent.[node] - 1
     | NodeKind.Int ->
@@ -2583,7 +2583,7 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
         // their own proof path. A positive Signed entry is an exponent
         // enclosure, never a scalar integer or an allocation length.
         let parts : int array = Array.zeroCreate 4
-        if ast.F1.[node].Idx >= 0 && isFloatTy ast.Ty.[node].Idx &&
+        if sdDecimalToken ast node >= 0 && sdCarrierDomain ast node false = SdDomain.Rounded &&
            ccParseFloatAttoNode node src tok ast parts && (parts.[1] > 0 || parts.[3] <> 0) then
             w.Signed.[node] <- 64
             w.Size.[node] <- -3 - node
@@ -2622,13 +2622,14 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
     | NodeKind.ArrLit -> w.Size.[node] <- ast.F2.[node].Idx
     | NodeKind.ArrLength | NodeKind.TyAnnot -> ccExtentLink w node ast.F1.[node].Idx
     | NodeKind.Var ->
-        if ast.F4.[node].Idx = int VarKind.ConstLit && ast.Ty.[node].Idx = int PrimType.Int then
-            let value = ast.Aux.[node]
+        let atom = sdIndexAtom ast node
+        if atom.Role = SdTermRole.ScalarConstant && sdCarrierDomain ast node false = SdDomain.MachineInteger then
+            let value = atom.Symbol
             if value >= 0 then w.Size.[node] <- value
             else
                 w.Signed.[node] <- value
                 w.Size.[node] <- -3 - node
-        elif ast.F4.[node].Idx = int VarKind.Local then
+        elif atom.Role = SdTermRole.Binding then
             ccExtentLink w node (sdStoredInput ast node)
     | NodeKind.Tuple ->
         w.Size.[node] <- -3 - node
@@ -2898,7 +2899,7 @@ let ccExtentChanges (w: ExtentWork) (src: int array) (tok: TokenSoA) (ast: AstSo
                 if rhs >= 0 && rhs < w.Need.Length && w.Need.[rhs] = 0 then ccExtentEnqueue ast q w decl w.Size.[rhs]
                 ai <- ai + 1
         if ast.Kind.[decl] = NodeKind.If && (w.Need.[decl] <> 0 || w.Size.[decl] = -1 || w.Minimum.[decl]) then
-            let arms = sdOperands ast decl
+            let arms = sdBranchPlan ast decl
             let left = arms.First
             let right = arms.Second
             if left >= 0 && left < w.Need.Length && w.Need.[left] = 0 then ccExtentEnqueue ast q w decl w.Size.[left]
@@ -3920,7 +3921,7 @@ let ccFreezeExtent (ledger: LiveCertLedger) (w: ExtentWork) (floor: int array) (
         let parts = certBoundParts ast ledger.Buf.SourceArgs site
         certBoundChildren ast site parts.Lower parts.Upper source
         let proof =
-            if certSourceMode ast ledger.Buf.SourceArgs row (site + 1) source certNoBoundProof = mode ||
+            if certProposedMode ast ledger.Buf.SourceArgs row (site + 1) source certNoBoundProof = mode ||
                mode = CSEQ_EMPTY_SLICE || arr < 0 || arr >= w.Size.Length then certNoBoundProof
             else
                 let available =
@@ -3945,7 +3946,7 @@ let ccFreezeExtent (ledger: LiveCertLedger) (w: ExtentWork) (floor: int array) (
                       LengthFloor = if distance > 0 then 0 else available
                       Extent = key; Base = (if distance > 0 then key else 0); Offset = 0 - distance }
         let next = ledger.Buf.Hdr.[CH_CERT_CNT]
-        if next < 0 || next >= ledger.Buf.BoundProofs.Length || certSourceMode ast ledger.Buf.SourceArgs row (site + 1) source proof <> mode then false
+        if next < 0 || next >= ledger.Buf.BoundProofs.Length || certProposedMode ast ledger.Buf.SourceArgs row (site + 1) source proof <> mode then false
         else
             ledger.Buf.BoundProofs.[next] <- proof
             liveCertFreezeInputs ledger source
@@ -4177,7 +4178,7 @@ let ccCloseExtents (query: SdExtentContext) (rows: PkVisitTable) (src: int array
                     else w.Size.[dest] <- -1
                 elif action = SdExtentAction.Envelope then
                     if w.Need.[dest] = 1 then
-                        let inputs = sdOperands ast dest
+                        let inputs = sdNumericPlan ast dest
                         w.Size.[dest] <- ccFloatEnvelope w dest w.Size.[inputs.First] w.Size.[inputs.Second]
                 elif action = SdExtentAction.Compute then
                     if w.Need.[dest] = 1 then w.Size.[dest] <- ccExtentCompute w ast dest
@@ -4459,7 +4460,7 @@ let ccCheckDecStepFallback (mN: int) (src: int array) (tok: TokenSoA) (ast: AstS
         ccEvalArith mN src tok ast fEnv fMeta subP subA pCnt aB 0
         // @spec-rule: rule.decreases.smaller@0038, rule.arithmetic.integer-exact@0044
         let strictDec =
-            not (ccIsFloatExpr mN src tok ast subP subA pCnt 0) &&
+            not (sdUsesRoundedDomain mN src tok ast subP subA pCnt) &&
             ccCheckedOrder (int TokenKind.Lt) aB cB relEnv fMeta = int ProofOutcome.Proved
         if strictDec then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
 

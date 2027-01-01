@@ -255,6 +255,22 @@ let pkAuditHasRecordedBaseEdge (eg: RelEnvStore) (cnt: int) (u: int) (v: int) (k
             remaining <- remaining - 1
         found
 
+/// Payload lengths are serialized as signed NodeIndex fields. Check before multiplying.
+/// @spec-rule: rule.saturation.unbounded@0239
+let pkAuditEqualityWords (nodes: int) (edges: int) : int =
+    ensure fun r -> r >= -1 && r <= PHG_INDEX_MAX
+    if nodes < 1 || nodes > (PHG_INDEX_MAX - 4) / 8 || edges < 0 then -1
+    elif edges > (PHG_INDEX_MAX - 4 - nodes * 8) / 3 then -1
+    else
+        let words = 4 + nodes * 8 + edges * 3
+        if words >= 4 && words <= PHG_INDEX_MAX then words else -1
+
+/// @spec-rule: rule.saturation.unbounded@0239
+let pkAuditCycleWords (edges: int) : int =
+    ensure fun r -> r >= -1 && r <= PHG_INDEX_MAX
+    if edges < 1 || edges > (PHG_INDEX_MAX - 1) / 3 then -1
+    else 1 + edges * 3
+
 /// Bridge Family 4 (Equality / Congruence proof-forest) from live `RelEnvStore` e-graph into `CertBufSoA`.
 /// Emits exact `CEQ_FULL_ARITY4` tuples `(Kind, Sym, Arity, CommFlag, Arg0..Arg3)` (zero hash collisions, full arity 1..4).
 let pkBridgeEqualityToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
@@ -263,7 +279,7 @@ let pkBridgeEqualityToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
     ensure fun r -> r >= -1 && r < cb.CertFamily.Length
     let cnt = eg.Raw.[egHdrIdx EgHeaderSlot.Cnt]
     if cnt < 1 || cnt > feTblCap eg.EgCoreTbl || lhs < 0 || lhs >= cnt || rhs < 0 || rhs >= cnt then -1
-    elif edgeCnt < 0 || edgeCnt > edges.Length / 3 then -1
+    elif edgeCnt < 0 || edgeCnt > edges.Length / 3 || pkAuditEqualityWords cnt edgeCnt < 0 then -1
     else
         let egCore = eg.EgCore
         let sc = eg.AuditScratch
@@ -374,7 +390,7 @@ let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let cnt = eg.Raw.[egHdrIdx EgHeaderSlot.Cnt]
     if cnt < 0 || cnt > feTblCap eg.EgCoreTbl || lhs < 0 || rhs < 0 || lhs >= cnt || rhs >= cnt then false
-    elif edgeCnt < 0 || edgeCnt > edges.Length / 3 then false
+    elif edgeCnt < 0 || edgeCnt > edges.Length / 3 || pkAuditEqualityWords cnt edgeCnt < 0 then false
     elif edgeCnt = 0 then lhs = rhs
     else
         let sc = eg.AuditScratch
@@ -488,11 +504,14 @@ let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int
         let localOk = ok && pending = 0 && cnt <= forest.Parent.Length && pkAuditUfSame forest.Parent cnt lhs rhs
         if not localOk then false
         else
-            let i32Need = 4 + cnt * 8 + topoCnt * 3
+            let i32Need = pkAuditEqualityWords cnt topoCnt
             let bNeed = if topoCnt > 0 then topoCnt else 1
-            if i32Need >= 1 && i32Need <= 8388608 && bNeed <= 4194304 then
-                if liveCertIsEnabled eg.LiveCerts && liveCertEnsureBuf eg.LiveCerts 1 i32Need (topoCnt + 2) bNeed then
-                    let cIdx = pkBridgeEqualityToCertBuf eg.LiveCerts.Buf 0 0 eg lhs rhs topoEdges topoCnt
+            if i32Need >= 1 then
+                if liveCertIsEnabled eg.LiveCerts then
+                    let cIdx =
+                        if liveCertEnsureBuf eg.LiveCerts 1 i32Need (topoCnt + 2) bNeed then
+                            pkBridgeEqualityToCertBuf eg.LiveCerts.Buf 0 0 eg lhs rhs topoEdges topoCnt
+                        else -1
                     if cIdx >= 0 then
                         let cb = eg.LiveCerts.Buf
                         let eqI32Off = cb.CertI32Off.[cIdx].Idx
@@ -535,7 +554,8 @@ let pkBridgeOctagonToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
                              (relEnv: RelEnvStore) (liveEdges: int) (edges: int array) (edgeCnt: int) : int =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     ensure fun r -> r >= -1 && r < cb.CertFamily.Length
-    if liveEdges < 1 || liveEdges > feTblCap relEnv.EdgeTbl || edgeCnt < 1 || edgeCnt > edges.Length then -1
+    let words = pkAuditCycleWords edgeCnt
+    if liveEdges < 1 || liveEdges > feTblCap relEnv.EdgeTbl || edgeCnt < 1 || words < 1 || edgeCnt > edges.Length then -1
     else
         let rEdge = relEnv.Edge
         let i32Off = certTopI32 cb
@@ -556,7 +576,10 @@ let pkBridgeOctagonToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
                 ()
             i <- i + 1
         if not ok then -1
-        else certCommit cb CFAM_LINEAR_OCTAGON 0 site owner i32Off (1 + edgeCnt * 3) i64Off edgeCnt 0 0
+        elif i32Off < 0 || i64Off < 0 || words < 1 || edgeCnt < 1 then -1
+        else
+            let idx = certCommit cb CFAM_LINEAR_OCTAGON 0 site owner i32Off words i64Off edgeCnt 0 0
+            if idx >= 0 && idx < cb.CertFamily.Length then idx else -1
 
 /// Independent Octagon / Difference-Graph closed negative-cycle witness verifier (`Opt 7b-audit`).
 /// `edges.[0 .. edgeCnt-1]` holds active edge indices into `relEnv.Edge`.
@@ -598,10 +621,13 @@ let pkAuditNegCycleWitness (relEnv: RelEnvStore) (liveEdges: int) (edges: int ar
             i <- i + 1
         if not (ok && (sumW < 0 || (sumW = 0 && anyStrict))) then false
         else
-            let i32Need = 1 + edgeCnt * 3
-            if i32Need >= 1 && i32Need <= 8388608 && edgeCnt <= 8388608 then
-                if liveCertIsEnabled relEnv.LiveCerts && liveCertEnsureBuf relEnv.LiveCerts 1 i32Need (edgeCnt * 2 + 2) 1 then
-                    let cIdx = pkBridgeOctagonToCertBuf relEnv.LiveCerts.Buf 0 0 relEnv liveEdges edges edgeCnt
+            let i32Need = pkAuditCycleWords edgeCnt
+            if i32Need >= 1 then
+                if liveCertIsEnabled relEnv.LiveCerts then
+                    let cIdx =
+                        if liveCertEnsureBuf relEnv.LiveCerts 1 i32Need (edgeCnt * 2 + 2) 1 then
+                            pkBridgeOctagonToCertBuf relEnv.LiveCerts.Buf 0 0 relEnv liveEdges edges edgeCnt
+                        else -1
                     if cIdx >= 0 then
                         let cb = relEnv.LiveCerts.Buf
                         let octI32Off = cb.CertI32Off.[cIdx].Idx
@@ -643,7 +669,8 @@ let pkBridgeFarkasToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
                             (rhs: int array) (rhsBase: int) (mults: int array) (cnt: int) (varCnt: int) : int =
     require (rowBase >= 0 && rhsBase >= 0 && rowStride >= 1)
     ensure fun r -> r >= -1 && r < cb.CertFamily.Length
-    if cnt < 1 || varCnt < 1 || varCnt > rowStride || cnt > rows.Length / rowStride then -1
+    if cnt < 1 || varCnt < 1 || varCnt > rowStride || cnt > rows.Length / rowStride ||
+       cnt > PHG_INDEX_MAX / 2 || varCnt > PHG_INDEX_MAX then -1
     elif rowBase > rows.Length - cnt * rowStride || rhsBase > rhs.Length - cnt || mults.Length < cnt then -1
     else
         // P3: Sparse CSR layout `i32 = [rowCnt, varCnt, nnz, rowOff_0..rowOff_rowCnt, varId_0..varId_{nnz-1}]`,
@@ -712,7 +739,7 @@ let pkBridgeFarkasToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
             r <- r + 1
         let i32Len = 4 + cnt + nnz
         let i64Len = nnz + cnt + cnt
-        if i32Len >= 4 && i64Len >= 0 then
+        if i32Len >= 4 && i64Len >= 0 && i32Len <= PHG_INDEX_MAX && i64Len <= PHG_INDEX_MAX then
             certCommit cb CFAM_LINEAR_FARKAS 0 site owner i32Off i32Len i64Off i64Len 0 0
         else -1
 
@@ -721,9 +748,10 @@ let pkBridgeFarkasToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
 /// and `sum_i mults.[i] * b[i] < 0` with strict overflow guards and flat `CertBufSoA` dual-check.
 /// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.premise.only-what-holds@0033
 let pkAuditFarkasOrCutWitness (sc: PkAuditScratch) (rows: int array) (rowBase: int) (rowStride: int) (rhs: int array) (rhsBase: int) (mults: int array) (cnt: int) (varCnt: int) : bool =
-    require (rowBase >= 0 && rhsBase >= 0 && rowStride >= 1 && rowStride <= 64)
-    ensure fun r -> r = false || (cnt >= 1 && cnt <= 64 && varCnt >= 1 && varCnt <= 64 && varCnt <= rowStride)
-    if cnt < 1 || cnt > 64 || varCnt < 1 || varCnt > 64 || varCnt > rowStride then false
+    require (rowBase >= 0 && rhsBase >= 0 && rowStride >= 1)
+    ensure fun r -> r = false || (cnt >= 1 && cnt <= rows.Length / rowStride && varCnt >= 1 && varCnt <= rowStride)
+    if cnt < 1 || cnt > rows.Length / rowStride || varCnt < 1 || varCnt > rowStride ||
+       cnt > PHG_INDEX_MAX / 2 || varCnt > PHG_INDEX_MAX then false
     elif rowBase > rows.Length - cnt * rowStride || rhsBase > rhs.Length - cnt || mults.Length < cnt then false
     else
         let safeFac = 1000000
@@ -737,7 +765,8 @@ let pkAuditFarkasOrCutWitness (sc: PkAuditScratch) (rows: int array) (rowBase: i
             let m = mults.[i]
             if m < 0 || m > safeFac then ok <- false
             i <- i + 1
-        // 2. Every variable column sum `sum_i m_i * A[i, v]` MUST vanish identically (`= 0`)
+        // All rows are serialized, including those with a zero multiplier.
+        let mutable nnz = 0
         let mutable v = 0
         while v < varCnt && ok do
             invariant (0 <= v && v <= varCnt)
@@ -748,11 +777,12 @@ let pkAuditFarkasOrCutWitness (sc: PkAuditScratch) (rows: int array) (rowBase: i
                 invariant (0 <= r && r <= cnt)
                 decreases (cnt - r)
                 let m = mults.[r]
-                if m > 0 then
-                    let index = rowBase + r * rowStride + v
-                    if index < 0 || index >= rows.Length then ok <- false
-                    else
-                        let a = rows.[index]
+                let index = rowBase + r * rowStride + v
+                if index < 0 || index >= rows.Length then ok <- false
+                else
+                    let a = rows.[index]
+                    if a <> 0 then nnz <- nnz + 1
+                    if m > 0 then
                         if a < -safeFac || a > safeFac || not (pkMagnitudeWithin colSum safeAcc) then
                             ok <- false
                         else
@@ -780,22 +810,43 @@ let pkAuditFarkasOrCutWitness (sc: PkAuditScratch) (rows: int array) (rowBase: i
             r2 <- r2 + 1
         if not (ok && rhsSum < 0) then false
         else
-            let i32Need = 4 + cnt + cnt * varCnt
-            let i64Need = cnt * varCnt + cnt + cnt
-            if i32Need >= 4 && i64Need >= 1 then
+            let i32Need = 4 + cnt + nnz
+            let i64Need = nnz + cnt + cnt
+            if i32Need >= 4 && i64Need >= 1 && i32Need <= PHG_INDEX_MAX && i64Need <= PHG_INDEX_MAX then
                 let cb = pkAuditScratchEnsureBuf sc 1 i32Need i64Need 1
                 let cIdx = pkBridgeFarkasToCertBuf cb 0 0 rows rowBase rowStride rhs rhsBase mults cnt varCnt
                 cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
             else false
 
+// Existing relational queries pass padded eight-column rows. Wider inputs
+// are dense. Scratch matrices and proof payloads always use the logical width.
+let pkAuditInputStride (width: int) : int =
+    ensure fun r -> r >= width && r >= 8
+    if width < 8 then 8 else width
+
+/// Check the input slices and the representability of the packed input rows.
+/// @spec-rule: rule.saturation.unbounded@0239
+let pkAuditLiaShape (rows: int array) (off: int) (rhs: int array) (rhsOff: int) (count: int) (width: int) : bool =
+    count > 0 && width > 0 && off >= 0 && off <= rows.Length && rhsOff >= 0 && rhsOff <= rhs.Length &&
+    count <= rhs.Length - rhsOff && count <= (rows.Length - off) / (pkAuditInputStride width) &&
+    count <= (PHG_INDEX_MAX - count) / width
+
+// One three-word header, one triple and two multipliers per step.
+let pkAuditCutFits (count: int) (width: int) (steps: int) : bool =
+    count > 0 && width > 0 && steps > 0 && steps <= (PHG_INDEX_MAX - 3) / 3 &&
+    count <= (PHG_INDEX_MAX - count - 2 * steps) / width &&
+    steps <= (PK_I64_MAX / 8 - steps) / width
+
 /// Bridge Family 2 (Chvatal-Gomory cutting-plane chain) into a flat `CertBufSoA` slice.
 let pkBridgeCutToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
                          (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int)
                          (stOp: int array) (stA: int array) (stB: int array) (stM1: int array) (stM2: int array) (stepCnt: int) : int =
-    require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && 1 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
+    require (inRowsOff >= 0 && inRhsOff >= 0 && inCnt >= 0 && varCnt >= 0)
     ensure fun r -> r >= -1 && r < cb.CertFamily.Length
     if inCnt < 1 || stepCnt < 1 || stepCnt > stOp.Length || stepCnt > stA.Length || stepCnt > stB.Length || stepCnt > stM1.Length || stepCnt > stM2.Length then -1
+    elif not (pkAuditLiaShape inRows inRowsOff inRhs inRhsOff inCnt varCnt) || not (pkAuditCutFits inCnt varCnt stepCnt) then -1
     else
+        let stride = pkAuditInputStride varCnt
         let i32Off = certTopI32 cb
         let _ = certPushI32 cb inCnt
         let _ = certPushI32 cb varCnt
@@ -817,7 +868,7 @@ let pkBridgeCutToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
             while v < varCnt do
                 invariant (0 <= v && v <= varCnt)
                 decreases (varCnt - v)
-                let _ = certPushI64 cb inRows.[inRowsOff + r * 8 + v]
+                let _ = certPushI64 cb inRows.[inRowsOff + r * stride + v]
                 v <- v + 1
             r <- r + 1
         r <- 0
@@ -833,18 +884,27 @@ let pkBridgeCutToCertBuf (cb: CertBufSoA) (site: int) (owner: int)
             let _ = certPushI64 cb stM1.[s]
             let _ = certPushI64 cb stM2.[s]
             s <- s + 1
-        certCommit cb CFAM_LINEAR_CUT 0 site owner i32Off (3 + stepCnt * 3) i64Off (inCnt * varCnt + inCnt + stepCnt * 2) 0 0
+        let len32 = 3 + stepCnt * 3
+        let len64 = inCnt * varCnt + inCnt + stepCnt * 2
+        if i32Off < 0 || i64Off < 0 || len32 < 3 || len64 < 1 then -1
+        else
+            let idx = certCommit cb CFAM_LINEAR_CUT 0 site owner i32Off len32 i64Off len64 0 0
+            if idx >= 0 && idx < cb.CertFamily.Length then idx else -1
 
-/// Independent Chvatal-Gomory / cutting-plane step chain verifier for integer linear systems (`varCnt <= 8`).
+/// Independent Chvatal-Gomory / cutting-plane step chain verifier for integer linear systems.
 /// Each step `s in 0..stepCnt-1` is encoded in 5 parallel arrays:
 ///   `stOp.[s]`: `1` = copy input row `stA.[s]`, `2` = non-negative combination `stM1.[s]*row(stA.[s]) + stM2.[s]*row(stB.[s])`,
 ///               `3` = integer Chvatal-Gomory cut `floor(row(stA.[s]) / stM1.[s])` (requires `g >= 2` dividing every coeff!).
 /// Returns `true` iff EVERY step is sound and the final step has all-zero coefficients and `rhs < 0`.
 let pkAuditVerifyCuttingPlaneChain (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (stOp: int array) (stA: int array) (stB: int array) (stM1: int array) (stM2: int array) (stepCnt: int) : bool =
-    require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 1 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
+    require (inRowsOff >= 0 && inRhsOff >= 0 && inCnt >= 0 && varCnt >= 0)
+    let matrixWords = if pkAuditCutFits inCnt varCnt stepCnt then stepCnt * varCnt else -1
     if stepCnt < 1 || stepCnt > stOp.Length || stepCnt > stA.Length || stepCnt > stB.Length || stepCnt > stM1.Length || stepCnt > stM2.Length ||
-       not (pkAuditScratchEnsureCp sc 0 stepCnt) || sc.DRhs.Length < stepCnt || sc.DRows.Length < stepCnt * 8 then false
+       matrixWords < 1 || not (pkAuditLiaShape inRows inRowsOff inRhs inRhsOff inCnt varCnt) then false
     else
+        let stride = pkAuditInputStride varCnt
+        sc.DRows <- pkAuditEnsureInt sc.DRows matrixWords
+        sc.DRhs <- pkAuditEnsureInt sc.DRhs stepCnt
         let dRows = sc.DRows
         let dRhs = sc.DRhs
         let safeFac = PK_SAFE_LIM
@@ -859,31 +919,40 @@ let pkAuditVerifyCuttingPlaneChain (sc: PkAuditScratch) (inRows: int array) (inR
             let b = stB.[s]
             let m1 = stM1.[s]
             let m2 = stM2.[s]
-            if op = 1 then
-                if a < 0 || a >= inCnt then ok <- false
+            if s < 0 || s >= dRhs.Length then ok <- false
+            elif op = 1 then
+                if a < 0 || a >= inCnt || a >= inRhs.Length - inRhsOff then ok <- false
                 else
                     let mutable v = 0
-                    while v < varCnt do
+                    while v < varCnt && ok do
                         invariant (0 <= v && v <= varCnt)
                         decreases (varCnt - v)
-                        dRows.[s * 8 + v] <- inRows.[inRowsOff + a * 8 + v]
+                        let dst = s * varCnt + v
+                        let src = inRowsOff + a * stride + v
+                        if dst < 0 || dst >= dRows.Length || src < 0 || src >= inRows.Length then ok <- false
+                        else dRows.[dst] <- inRows.[src]
                         v <- v + 1
                     dRhs.[s] <- inRhs.[inRhsOff + a]
             elif op = 2 then
-                if a < 0 || a >= s || b < 0 || b >= s || m1 < 0 || m2 < 0 || m1 > safeFac || m2 > safeFac then
+                if a < 0 || a >= s || a >= dRhs.Length || b < 0 || b >= s || b >= dRhs.Length || m1 < 0 || m2 < 0 || m1 > safeFac || m2 > safeFac then
                     ok <- false
                 else
                     let mutable v = 0
                     while v < varCnt && ok do
                         invariant (0 <= v && v <= varCnt)
                         decreases (varCnt - v)
-                        let ca = dRows.[a * 8 + v]
-                        let cb = dRows.[b * 8 + v]
-                        if not (pkMagnitudeWithin ca safeFac) || not (pkMagnitudeWithin cb safeFac) then ok <- false
+                        let dst = s * varCnt + v
+                        let ia = a * varCnt + v
+                        let ib = b * varCnt + v
+                        if dst < 0 || dst >= dRows.Length || ia < 0 || ia >= dRows.Length || ib < 0 || ib >= dRows.Length then ok <- false
                         else
-                            let sumC = m1 * ca + m2 * cb
-                            if not (pkMagnitudeWithin sumC safeAcc) then ok <- false
-                            else dRows.[s * 8 + v] <- sumC
+                            let ca = dRows.[ia]
+                            let cb = dRows.[ib]
+                            if not (pkMagnitudeWithin ca safeFac) || not (pkMagnitudeWithin cb safeFac) then ok <- false
+                            else
+                                let sumC = m1 * ca + m2 * cb
+                                if not (pkMagnitudeWithin sumC safeAcc) then ok <- false
+                                else dRows.[dst] <- sumC
                         v <- v + 1
                     if ok then
                         let ra = dRhs.[a]
@@ -896,15 +965,19 @@ let pkAuditVerifyCuttingPlaneChain (sc: PkAuditScratch) (inRows: int array) (inR
                             if not (pkMagnitudeWithin sumR safeAcc) then ok <- false
                             else dRhs.[s] <- sumR
             elif op = 3 then
-                if a < 0 || a >= s || m1 < 2 then ok <- false
+                if a < 0 || a >= s || a >= dRhs.Length || m1 < 2 then ok <- false
                 else
                     let mutable v = 0
                     while v < varCnt && ok do
                         invariant (0 <= v && v <= varCnt)
                         decreases (varCnt - v)
-                        let ca = dRows.[a * 8 + v]
-                        if ca % m1 <> 0 then ok <- false
-                        else dRows.[s * 8 + v] <- ca / m1
+                        let dst = s * varCnt + v
+                        let ia = a * varCnt + v
+                        if dst < 0 || dst >= dRows.Length || ia < 0 || ia >= dRows.Length then ok <- false
+                        else
+                            let ca = dRows.[ia]
+                            if ca % m1 <> 0 then ok <- false
+                            else dRows.[dst] <- ca / m1
                         v <- v + 1
                     if ok then dRhs.[s] <- pkFloorDiv dRhs.[a] m1
             else
@@ -918,9 +991,10 @@ let pkAuditVerifyCuttingPlaneChain (sc: PkAuditScratch) (inRows: int array) (inR
             while v < varCnt do
                 invariant (0 <= v && v <= varCnt)
                 decreases (varCnt - v)
-                if dRows.[last * 8 + v] <> 0 then allZero <- false
+                let idx = last * varCnt + v
+                if idx < 0 || idx >= dRows.Length || dRows.[idx] <> 0 then allZero <- false
                 v <- v + 1
-            if not (allZero && dRhs.[last] < 0) then false
+            if last < 0 || last >= dRhs.Length || not (allZero && dRhs.[last] < 0) then false
             else
                 let i32Need = 3 + stepCnt * 3
                 let i64Need = inCnt * varCnt + inCnt + stepCnt * 2
@@ -930,15 +1004,39 @@ let pkAuditVerifyCuttingPlaneChain (sc: PkAuditScratch) (inRows: int array) (inR
                     cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
                 else false
 
+/// Keep the initialized prefix when a new derived row outgrows the workspace.
+/// Every active row has a distinct signed NodeIndex proof step.
+/// @spec-rule: rule.saturation.unbounded@0239
+let pkAuditLiaReserveNext (sc: PkAuditScratch) (live: int) (width: int) : bool =
+    require (live >= 0 && width >= 1)
+    let maxRows = min PHG_INDEX_MAX ((PK_I64_MAX / 8) / width)
+    if live >= maxRows then false
+    elif live < sc.FmNxtRhs.Length && live < sc.FmNxtSid.Length && live < sc.FmNxtRows.Length / width then true
+    else
+        let cap = if live > 0 && live <= maxRows / 2 then live * 2 else live + 1
+        let words = cap * width
+        if words < 1 || cap < 1 then false
+        else
+            if live >= sc.FmNxtRows.Length / width then sc.FmNxtRows <- pkAuditGrowInt sc.FmNxtRows (live * width) words
+            if live >= sc.FmNxtRhs.Length then sc.FmNxtRhs <- pkAuditGrowInt sc.FmNxtRhs live cap
+            if live >= sc.FmNxtSid.Length then sc.FmNxtSid <- pkAuditGrowInt sc.FmNxtSid live cap
+            true
+
 /// Combine one `(pos, neg)` row pair `(rp, rn)` eliminating `bestV`, recording cutting-plane step(s) directly into `sc.LiaDag` (single-pass ProofDagSoA).
-let pkAuditLiaCombinePair (sc: PkAuditScratch) (curRows: int array) (curRhs: int array) (curSid: int array) (nxtRows: int array) (nxtRhs: int array) (nxtSid: int array) (rp: int) (rn: int) (bestV: int) (varCnt: int) (stateBox: int array) : unit =
-    require (0 <= rp && rp < 64 && 0 <= rn && rn < 64 && 0 <= bestV && bestV < varCnt && 1 <= varCnt && varCnt <= 8 && curRows.Length >= 512 && curRhs.Length >= 64 && curSid.Length >= 64 && nxtRows.Length >= 512 && nxtRhs.Length >= 64 && nxtSid.Length >= 64 && stateBox.Length >= 3)
+let pkAuditLiaCombinePair (sc: PkAuditScratch) (curRows: int array) (curRhs: int array) (curSid: int array) (rp: int) (rn: int) (bestV: int) (varCnt: int) (stateBox: int array) : unit =
+    require (0 <= rp && 0 <= rn && 0 <= bestV && bestV < varCnt && stateBox.Length >= 3)
+    require (rp < curRhs.Length && rn < curRhs.Length && rp < curSid.Length && rn < curSid.Length)
+    require (rp < curRows.Length / varCnt && rn < curRows.Length / varCnt)
     // stateBox.[0]=nxtCnt, stateBox.[1]=contraStep, stateBox.[2]=foundContra
     let nxtCnt = stateBox.[0]
     let dag = sc.LiaDag
-    if bestV >= 0 && bestV < 8 && nxtCnt >= 0 && nxtCnt < 64 && stateBox.[2] = 0 then
-        let cp = curRows.[rp * 8 + bestV]
-        let cn = curRows.[rn * 8 + bestV]
+    if nxtCnt < 0 || not (pkAuditLiaReserveNext sc nxtCnt varCnt) then stateBox.[2] <- -1
+    else
+        let nxtRows = sc.FmNxtRows
+        let nxtRhs = sc.FmNxtRhs
+        let nxtSid = sc.FmNxtSid
+        let cp = curRows.[rp * varCnt + bestV]
+        let cn = curRows.[rn * varCnt + bestV]
         if cp > 0 && cn < 0 then
             let safeFac = PK_SAFE_LIM
             let safeAcc = PK_SAFE_SUM / 4
@@ -954,14 +1052,14 @@ let pkAuditLiaCombinePair (sc: PkAuditScratch) (curRows: int array) (curRhs: int
                 while k < varCnt && rowOk do
                     invariant (0 <= k && k <= varCnt)
                     decreases (varCnt - k)
-                    let c1 = curRows.[rp * 8 + k]
-                    let c2 = curRows.[rn * 8 + k]
+                    let c1 = curRows.[rp * varCnt + k]
+                    let c2 = curRows.[rn * varCnt + k]
                     if not (pkMagnitudeWithin c1 safeFac) || not (pkMagnitudeWithin c2 safeFac) then rowOk <- false
                     else
                         let sumC = mp * c1 + mn * c2
                         if not (pkMagnitudeWithin sumC safeAcc) then rowOk <- false
                         else
-                            nxtRows.[nxtCnt * 8 + k] <- sumC
+                            nxtRows.[nxtCnt * varCnt + k] <- sumC
                             if sumC <> 0 then
                                 let ac = pkAbs sumC
                                 gRow <- if gRow = 0 then ac else pkGcd gRow ac
@@ -971,58 +1069,73 @@ let pkAuditLiaCombinePair (sc: PkAuditScratch) (curRows: int array) (curRhs: int
                 if rowOk && pkMagnitudeWithin r1 safeAcc && pkMagnitudeWithin r2 safeAcc && pkMagnitudeWithin r1 (safeAcc / mp) && pkMagnitudeWithin r2 (safeAcc / mn) then
                     let sumR = mp * r1 + mn * r2
                     if pkMagnitudeWithin sumR safeAcc then
-                        let sComb = proofDagPushStep dag PDAG_OP_COMBINE curSid.[rp] curSid.[rn] mp mn
-                        if sComb >= 0 then
-                            if gRow = 0 then
-                                if sumR < 0 then
-                                    stateBox.[1] <- sComb
-                                    stateBox.[2] <- 1
-                            elif gRow > 1 then
-                                let sDiv = proofDagPushStep dag PDAG_OP_CUTDIV sComb 0 gRow 0
-                                if sDiv >= 0 then
-                                    k <- 0
-                                    while k < varCnt do
-                                        invariant (0 <= k && k <= varCnt)
-                                        decreases (varCnt - k)
-                                        nxtRows.[nxtCnt * 8 + k] <- nxtRows.[nxtCnt * 8 + k] / gRow
-                                        k <- k + 1
-                                    nxtRhs.[nxtCnt] <- pkFloorDiv sumR gRow
-                                    nxtSid.[nxtCnt] <- sDiv
-                                    stateBox.[0] <- nxtCnt + 1
+                        // Parallel half-spaces have the same normalized left side.
+                        // Retain only the strongest inequality and its own proof.
+                        if gRow > 1 then
+                            k <- 0
+                            while k < varCnt do
+                                invariant (0 <= k && k <= varCnt)
+                                decreases (varCnt - k)
+                                let at = nxtCnt * varCnt + k
+                                nxtRows.[at] <- nxtRows.[at] / gRow
+                                k <- k + 1
+                        let bound = if gRow > 1 then pkFloorDiv sumR gRow else sumR
+                        let mutable dst = nxtCnt
+                        let mutable prev = nxtCnt
+                        while gRow > 0 && prev > 0 && dst = nxtCnt do
+                            decreases prev
+                            prev <- prev - 1
+                            k <- 0
+                            while k < varCnt && nxtRows.[prev * varCnt + k] = nxtRows.[nxtCnt * varCnt + k] do
+                                invariant (0 <= k && k <= varCnt)
+                                decreases (varCnt - k)
+                                k <- k + 1
+                            if k = varCnt then dst <- prev
+                        if (gRow = 0 && bound < 0) || (gRow > 0 && (dst = nxtCnt || bound < nxtRhs.[dst])) then
+                            let sComb = proofDagPushStep dag PDAG_OP_COMBINE curSid.[rp] curSid.[rn] mp mn
+                            if sComb < 0 then stateBox.[2] <- -1
+                            elif gRow = 0 then
+                                stateBox.[1] <- sComb
+                                stateBox.[2] <- 1
                             else
-                                nxtRhs.[nxtCnt] <- sumR
-                                nxtSid.[nxtCnt] <- sComb
-                                stateBox.[0] <- nxtCnt + 1
+                                let sid = if gRow > 1 then proofDagPushStep dag PDAG_OP_CUTDIV sComb 0 gRow 0 else sComb
+                                if sid < 0 then stateBox.[2] <- -1
+                                else
+                                    nxtRhs.[dst] <- bound
+                                    nxtSid.[dst] <- sid
+                                    if dst = nxtCnt then stateBox.[0] <- nxtCnt + 1
 
 /// Single-pass `ProofDagSoA` LIA UNSAT solver & kernel certificate emitter (Spec 5 §3.2):
 /// Runs GCD-tightened Fourier-Motzkin ONCE directly into persistent `sc.LiaDag`, extracts the
 /// minimal core via `proofDagExtractMinimalCore`, and verifies ONCE via `certVerifyBoundOne` / `certCheckOne`.
 /// Eliminates the double-solve and per-call allocation churn of legacy `pkLiaCheckUnsatAudited`!
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.evidence@0239
 let pkAuditLiaSolveSinglePass (needId: int) (site: int) (owner: int) (targetGoal: int) (sc: PkAuditScratch) (ledger: LiveCertLedger) (emitToLedger: bool)
                               (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int)
                               (inCnt: int) (varCnt: int) : bool =
-    require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
+    require (inRowsOff >= 0 && inRhsOff >= 0 && inCnt >= 0 && varCnt >= 0)
     let dag = sc.LiaDag
     if dag.Hdr.Length >= PDAG_LEN then
         dag.Hdr.[PDAG_TOTAL_SOLVES] <- dag.Hdr.[PDAG_TOTAL_SOLVES] + 1
-    if inCnt <= 0 || varCnt <= 0 || dag.Hdr.Length < PDAG_LEN ||
-       sc.CurRows.Length < 512 || sc.CurRhs.Length < 64 || sc.CurSid.Length < 64 ||
-       sc.NxtRows.Length < 512 || sc.NxtRhs.Length < 64 || sc.NxtSid.Length < 64 ||
-       sc.Elim.Length < 8 || sc.StateBox.Length < 3 then false
+    let inputWords = if pkAuditLiaShape inRows inRowsOff inRhs inRhsOff inCnt varCnt then inCnt * varCnt else -1
+    if dag.Hdr.Length < PDAG_LEN || sc.StateBox.Length < 3 || inputWords < 1 ||
+       inCnt < 1 || inCnt > PHG_INDEX_MAX || varCnt < 1 || varCnt > PHG_INDEX_MAX then false
     else
         proofDagReset dag
-        let curRows = sc.CurRows
-        let curRhs = sc.CurRhs
-        let curSid = sc.CurSid
-        let nxtRows = sc.NxtRows
-        let nxtRhs = sc.NxtRhs
-        let nxtSid = sc.NxtSid
-        let elim = sc.Elim
+        let stride = pkAuditInputStride varCnt
+        sc.FmCurRows <- pkAuditEnsureInt sc.FmCurRows inputWords
+        sc.FmCurRhs <- pkAuditEnsureInt sc.FmCurRhs inCnt
+        sc.FmCurSid <- pkAuditEnsureInt sc.FmCurSid inCnt
+        sc.FmElim <- pkAuditEnsureInt sc.FmElim varCnt
+        let curRows = sc.FmCurRows
+        let curRhs = sc.FmCurRhs
+        let curSid = sc.FmCurSid
+        let elim = sc.FmElim
         let stateBox = sc.StateBox
         let mutable zi = 0
-        while zi < 8 do
-            invariant (0 <= zi && zi <= 8)
-            decreases (8 - zi)
+        while zi < varCnt do
+            invariant (0 <= zi && zi <= varCnt)
+            decreases (varCnt - zi)
             elim.[zi] <- 0
             zi <- zi + 1
         stateBox.[0] <- 0
@@ -1030,35 +1143,39 @@ let pkAuditLiaSolveSinglePass (needId: int) (site: int) (owner: int) (targetGoal
         stateBox.[2] <- 0
         let mutable curCnt = 0
         let mutable i = 0
-        while i < inCnt && curCnt < 64 && stateBox.[2] = 0 do
-            invariant (0 <= i && i <= inCnt && 0 <= curCnt && curCnt <= 64)
+        while i < inCnt && stateBox.[2] = 0 do
+            invariant (0 <= i && i <= inCnt && 0 <= curCnt && curCnt <= i)
             decreases (inCnt - i)
             let sIn = proofDagPushStep dag PDAG_OP_INPUT i 0 0 0
-            if sIn >= 0 then
+            if sIn < 0 then stateBox.[2] <- -1
+            else
                 let mutable g = 0
                 let mutable v = 0
                 while v < varCnt do
                     invariant (0 <= v && v <= varCnt)
                     decreases (varCnt - v)
-                    let c = inRows.[inRowsOff + i * 8 + v]
-                    curRows.[curCnt * 8 + v] <- c
-                    if c <> 0 then
+                    let c = inRows.[inRowsOff + i * stride + v]
+                    curRows.[curCnt * varCnt + v] <- c
+                    if c < 0 - PK_I64_MAX then stateBox.[2] <- -1
+                    elif c <> 0 then
                         let ac = pkAbs c
                         g <- if g = 0 then ac else pkGcd g ac
                     v <- v + 1
                 let rv = inRhs.[inRhsOff + i]
-                if g = 0 then
+                if stateBox.[2] < 0 then ()
+                elif g = 0 then
                     if rv < 0 then
                         stateBox.[1] <- sIn
                         stateBox.[2] <- 1
                 elif g > 1 then
                     let sDiv = proofDagPushStep dag PDAG_OP_CUTDIV sIn 0 g 0
-                    if sDiv >= 0 then
+                    if sDiv < 0 then stateBox.[2] <- -1
+                    else
                         v <- 0
                         while v < varCnt do
                             invariant (0 <= v && v <= varCnt)
                             decreases (varCnt - v)
-                            curRows.[curCnt * 8 + v] <- curRows.[curCnt * 8 + v] / g
+                            curRows.[curCnt * varCnt + v] <- curRows.[curCnt * varCnt + v] / g
                             v <- v + 1
                         curRhs.[curCnt] <- pkFloorDiv rv g
                         curSid.[curCnt] <- sDiv
@@ -1071,10 +1188,13 @@ let pkAuditLiaSolveSinglePass (needId: int) (site: int) (owner: int) (targetGoal
         let mutable round = 0
         let mutable stopElim = false
         while round < varCnt && stateBox.[2] = 0 && not stopElim && curCnt > 0 do
-            invariant (0 <= round && round <= varCnt && 0 <= curCnt && curCnt <= 64)
+            invariant (0 <= round && round <= varCnt && 0 <= curCnt && curCnt <= PHG_INDEX_MAX)
             decreases (varCnt - round)
+            let curRows = sc.FmCurRows
+            let curRhs = sc.FmCurRhs
+            let curSid = sc.FmCurSid
             let mutable bestV = -1
-            let mutable bestCost = 1000000
+            let mutable bestCost = 0
             let mutable v = 0
             while v < varCnt do
                 invariant (0 <= v && v <= varCnt)
@@ -1086,7 +1206,7 @@ let pkAuditLiaSolveSinglePass (needId: int) (site: int) (owner: int) (targetGoal
                     while r < curCnt do
                         invariant (0 <= r && r <= curCnt)
                         decreases (curCnt - r)
-                        let c = curRows.[r * 8 + v]
+                        let c = curRows.[r * varCnt + v]
                         if c > 0 then pc <- pc + 1
                         elif c < 0 then nc <- nc + 1
                         r <- r + 1
@@ -1095,20 +1215,28 @@ let pkAuditLiaSolveSinglePass (needId: int) (site: int) (owner: int) (targetGoal
                         bestV <- v
                         bestCost <- cost
                 v <- v + 1
-            if bestV < 0 || bestV >= varCnt then stopElim <- true
+            let words = curCnt * varCnt
+            if bestV < 0 || bestV >= varCnt || words < 1 || words > curRows.Length ||
+               curCnt > curRhs.Length || curCnt > curSid.Length then stopElim <- true
             else
                 elim.[bestV] <- 1
+                sc.FmNxtRows <- pkAuditEnsureInt sc.FmNxtRows words
+                sc.FmNxtRhs <- pkAuditEnsureInt sc.FmNxtRhs curCnt
+                sc.FmNxtSid <- pkAuditEnsureInt sc.FmNxtSid curCnt
+                let nxtRows = sc.FmNxtRows
+                let nxtRhs = sc.FmNxtRhs
+                let nxtSid = sc.FmNxtSid
                 let mutable nxtCnt = 0
                 let mutable r = 0
-                while r < curCnt && nxtCnt < 64 do
-                    invariant (0 <= r && r <= curCnt && 0 <= nxtCnt && nxtCnt <= 64)
+                while r < curCnt do
+                    invariant (0 <= r && r <= curCnt && 0 <= nxtCnt && nxtCnt <= r)
                     decreases (curCnt - r)
-                    if curRows.[r * 8 + bestV] = 0 then
+                    if curRows.[r * varCnt + bestV] = 0 then
                         let mutable k = 0
                         while k < varCnt do
                             invariant (0 <= k && k <= varCnt)
                             decreases (varCnt - k)
-                            nxtRows.[nxtCnt * 8 + k] <- curRows.[r * 8 + k]
+                            nxtRows.[nxtCnt * varCnt + k] <- curRows.[r * varCnt + k]
                             k <- k + 1
                         nxtRhs.[nxtCnt] <- curRhs.[r]
                         nxtSid.[nxtCnt] <- curSid.[r]
@@ -1116,39 +1244,37 @@ let pkAuditLiaSolveSinglePass (needId: int) (site: int) (owner: int) (targetGoal
                     r <- r + 1
                 stateBox.[0] <- nxtCnt
                 let mutable rp = 0
-                while rp < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 do
+                while rp < curCnt && stateBox.[2] = 0 do
                     invariant (0 <= rp && rp <= curCnt)
                     decreases (curCnt - rp)
-                    if curRows.[rp * 8 + bestV] > 0 then
+                    if curRows.[rp * varCnt + bestV] > 0 then
                         let mutable rn = 0
-                        while rn < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 do
+                        while rn < curCnt && stateBox.[2] = 0 do
                             invariant (0 <= rn && rn <= curCnt)
                             decreases (curCnt - rn)
-                            pkAuditLiaCombinePair sc curRows curRhs curSid nxtRows nxtRhs nxtSid rp rn bestV varCnt stateBox
+                            if curRows.[rn * varCnt + bestV] < 0 then
+                                if rp >= curRows.Length / varCnt || rn >= curRows.Length / varCnt ||
+                                   rp >= curRhs.Length || rn >= curRhs.Length || rp >= curSid.Length || rn >= curSid.Length then
+                                    stateBox.[2] <- -1
+                                else pkAuditLiaCombinePair sc curRows curRhs curSid rp rn bestV varCnt stateBox
                             rn <- rn + 1
                     rp <- rp + 1
                 if stateBox.[2] = 0 then
-                    let finNxt = if stateBox.[0] < 0 then 0 elif stateBox.[0] > 64 then 64 else stateBox.[0]
-                    let mutable ci = 0
-                    while ci < finNxt do
-                        invariant (0 <= ci && ci <= finNxt)
-                        decreases (finNxt - ci)
-                        let mutable k = 0
-                        while k < varCnt do
-                            invariant (0 <= k && k <= varCnt)
-                            decreases (varCnt - k)
-                            curRows.[ci * 8 + k] <- nxtRows.[ci * 8 + k]
-                            k <- k + 1
-                        curRhs.[ci] <- nxtRhs.[ci]
-                        curSid.[ci] <- nxtSid.[ci]
-                        ci <- ci + 1
-                    curCnt <- finNxt
+                    sc.FmCurRows <- sc.FmNxtRows
+                    sc.FmCurRhs <- sc.FmNxtRhs
+                    sc.FmCurSid <- sc.FmNxtSid
+                    sc.FmNxtRows <- curRows
+                    sc.FmNxtRhs <- curRhs
+                    sc.FmNxtSid <- curSid
+                    let next = stateBox.[0]
+                    if next < 0 || next > PHG_INDEX_MAX then stateBox.[2] <- -1
+                    else curCnt <- next
             round <- round + 1
         let contraStep = stateBox.[1]
-        if stateBox.[2] <> 0 && contraStep >= 0 then
+        if stateBox.[2] = 1 && contraStep >= 0 then
             dag.Hdr.[PDAG_TOTAL_UNSAT] <- dag.Hdr.[PDAG_TOTAL_UNSAT] + 1
             let minSteps = proofDagExtractMinimalCore dag contraStep
-            if minSteps >= 1 && minSteps <= dag.MinOp.Length && minSteps <= dag.MinA.Length &&
+            if pkAuditCutFits inCnt varCnt minSteps && minSteps <= dag.MinOp.Length && minSteps <= dag.MinA.Length &&
                minSteps <= dag.MinB.Length && minSteps <= dag.MinM1.Length && minSteps <= dag.MinM2.Length then
                 let i32Need = 3 + minSteps * 3
                 let i64Need = inCnt * varCnt + inCnt + minSteps * 2 + inCnt + 2
@@ -1189,12 +1315,12 @@ let pkAuditLiaSolveSinglePass (needId: int) (site: int) (owner: int) (targetGoal
 
 /// Single-pass LIA UNSAT solver + certificate verifier (`sc.Buf` -> `certCheckOne`).
 let pkAuditLiaUnsatCertificate (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
-    require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
+    require (inRowsOff >= 0 && inRhsOff >= 0 && inCnt >= 0 && varCnt >= 0)
     pkAuditLiaSolveSinglePass 0 0 0 0 sc sc.Ledger false inRows inRowsOff inRhs inRhsOff inCnt varCnt
 
 /// Single-pass LIA UNSAT solver + bound `CFAM_LINEAR_CUT` certificate emitter (`ledger.Buf` -> `certVerifyBoundOne`).
 let pkAuditLiaUnsatToLedger (needId: int) (site: int) (owner: int) (targetGoal: int) (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
-    require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
+    require (inRowsOff >= 0 && inRhsOff >= 0 && inCnt >= 0 && varCnt >= 0)
     pkAuditLiaSolveSinglePass needId site owner targetGoal sc ledger true inRows inRowsOff inRhs inRhsOff inCnt varCnt
 
 /// Independent binary resolution proof verifier (`Opt 7b-audit`).
@@ -1316,15 +1442,16 @@ let pkAuditResolutionWitness (sc: PkAuditScratch) (lits: int array) (offsets: in
 
 /// Independent naive unit-propagation RUP check on `cdcl` clauses `0 .. clauseLimit - 1`:
 /// Assumes every literal in `assumeClauseIdx` (if `>= 0`) is FALSE, runs pure scan unit propagation
-/// (ZERO trust in Kissat 2WL watches or solver trail!), and returns `true` iff a conflict is derived.
-let pkAuditCdclCheckRupClause (sc: PkAuditScratch) (cdcl: CdclStore) (clauseLimit: int) (assumeClauseIdx: int) : bool =
+/// Return the exact number of propagation and conflict hints, or -1 if the
+/// independent scan cannot derive a conflict. The solver's trail is never trusted.
+let pkAuditCdclCheckRupClause (sc: PkAuditScratch) (cdcl: CdclStore) (clauseLimit: int) (assumeClauseIdx: int) : int =
     require (cdcl.Hdr.Length >= CDCL_HDR_LEN && 0 <= clauseLimit)
     let nVars = cdcl.Hdr.[CDCL_NVARS]
     let nCl = cdcl.Hdr.[CDCL_NCL]
     let arenaTop = cdcl.Hdr.[CDCL_ARENA_TOP]
     if nVars <= 0 || nVars > CDCL_ADDRESSABLE_VARS || not (pkCdclHasVars cdcl nVars) || clauseLimit > nCl || arenaTop < 0 ||
        cdcl.Hdr.[CDCL_HIT_CAP] <> 0 || nCl > pkCdclLiveRows cdcl.ClTbl cdcl.ClStart.Length ||
-       arenaTop > pkCdclLiveRows cdcl.LitTbl cdcl.Lits.Length || assumeClauseIdx < -1 || assumeClauseIdx >= nCl then false
+       arenaTop > pkCdclLiveRows cdcl.LitTbl cdcl.Lits.Length || assumeClauseIdx < -1 || assumeClauseIdx >= nCl then -1
     else
         let vLim = if nVars > 0 && nVars <= CDCL_ADDRESSABLE_VARS then nVars + 1 else 0
         sc.CdclVals <- pkAuditEnsureInt sc.CdclVals vLim
@@ -1337,6 +1464,7 @@ let pkAuditCdclCheckRupClause (sc: PkAuditScratch) (cdcl: CdclStore) (clauseLimi
             vi0 <- vi0 + 1
         let mutable confl = false
         let mutable valid = true
+        let mutable hints = 0
         if assumeClauseIdx >= 0 && assumeClauseIdx < nCl then
             let st0 = cdcl.ClStart.[assumeClauseIdx]
             let ln0 = cdcl.ClLen.[assumeClauseIdx]
@@ -1388,16 +1516,19 @@ let pkAuditCdclCheckRupClause (sc: PkAuditScratch) (cdcl: CdclStore) (clauseLimi
                                 lastUnassCode <- code
                         k <- k + 1
                     if valid && not sat then
-                        if unassCnt = 0 then confl <- true
+                        if unassCnt = 0 then
+                            hints <- hints + 1
+                            confl <- true
                         elif unassCnt = 1 && lastUnassCode >= 0 then
                             let uv = (lastUnassCode >>> 1) + 1
                             let uVal = if (lastUnassCode &&& 1) = 0 then 1 else -1
                             if uv >= 1 && uv <= nVars then
                                 vals.[uv] <- uVal
+                                hints <- hints + 1
                                 progressed <- true
                 ci <- ci + 1
             rounds <- rounds + 1
-        valid && confl
+        if valid && confl then hints else -1
 
 /// Compute exact LRAT unit-propagation hint clause IDs for deriving `assumeClauseIdx` (or `[]` when `-1`)
 /// over clauses `0 .. clauseLimit - 1`. Records every strictly-unit propagation clause followed by the
@@ -1929,23 +2060,30 @@ let pkAuditCdclRup (sc: PkAuditScratch) (cdcl: CdclStore) (isOrig: int array) : 
         if lratOk then true
         else
             let nCl = cdcl.Hdr.[CDCL_NCL]
-            let arenaTop = cdcl.Hdr.[CDCL_ARENA_TOP]
-            if nCl <= 0 || isOrig.Length < nCl || cdcl.Hdr.[CDCL_REDUCTIONS] <> 0 then false
+            if nCl <= 0 || nCl > PHG_INDEX_MAX - 3 || nCl > cdcl.ClLen.Length ||
+               isOrig.Length < nCl || cdcl.Hdr.[CDCL_REDUCTIONS] <> 0 then false
             else
+                // Size each hint block from the independent scan. The bridge
+                // then regenerates its clause IDs and the kernel replays them.
+                let mutable words = 3 + nCl
                 let mutable ok = true
                 let mutable ci = 0
                 while ci < nCl && ok do
                     invariant (0 <= ci && ci <= nCl)
                     decreases (nCl - ci)
-                    if isOrig.[ci] = 0 then
-                        if not (pkAuditCdclCheckRupClause sc cdcl ci ci) then ok <- false
+                    let len = cdcl.ClLen.[ci]
+                    if len < 0 || len > PHG_INDEX_MAX - words then ok <- false
+                    else
+                        words <- words + len
+                        if isOrig.[ci] = 0 then
+                            let hints = pkAuditCdclCheckRupClause sc cdcl ci ci
+                            if hints < 0 || hints >= PHG_INDEX_MAX - words then ok <- false
+                            else words <- words + 1 + hints
                     ci <- ci + 1
-                if not (ok && pkAuditCdclCheckRupClause sc cdcl nCl (-1)) then false
+                let last = if ok then pkAuditCdclCheckRupClause sc cdcl nCl (-1) else -1
+                if last < 0 || last >= PHG_INDEX_MAX - words then false
                 else
-                    let hintBudget = if nCl <= 4096 && nVars <= 2048 then (nCl + 1) * (nVars + 3) else 65536
-                    let rawNeed = 3 + nCl + (if arenaTop > 0 then arenaTop else 0) + hintBudget
-                    let i32Need = if rawNeed < 16 then 16 else rawNeed
-                    let cb = pkAuditScratchEnsureBuf sc 1 i32Need 1 nCl
+                    let cb = pkAuditScratchEnsureBuf sc 1 (words + 1 + last) 1 nCl
                     let cIdx = pkBridgeCdclRupToCertBuf sc cb 0 0 cdcl isOrig
                     cIdx >= 0 && certCheckOne cb cIdx = CERT_VERDICT_ACCEPTED
 
@@ -2094,7 +2232,7 @@ let sdDescribeBound (ast: AstSoA) (ex: int array) (row: int) (site: int) (revisi
           Slice = slice; Direct = direct }
 
 /// @spec-rule: rule.saturation.evidence@0239, rule.saturation.identity@0239
-let sdReplayBound (ast: AstSoA) (ex: int array) (bound: SdBoundEvidence) (aux: int) (owner: int) (proof: CertBoundProof)
+let sdProposeBound (ast: AstSoA) (ex: int array) (bound: SdBoundEvidence) (aux: int) (owner: int) (proof: CertBoundProof)
                   (facts: int array) (premises: int array) (pOff: int) (pLen: int) : int =
     if bound.Owner <> owner || bound.Receiver < 0 || bound.Receiver >= ast.Kind.Length ||
        bound.First <> aux || bound.First < (if bound.Slice then -1 else 0) || bound.First >= ast.Kind.Length ||
@@ -2106,9 +2244,17 @@ let sdReplayBound (ast: AstSoA) (ex: int array) (bound: SdBoundEvidence) (aux: i
        premises.[pOff + 5] <> certIndexStorage ast bound.First ||
        premises.[pOff + 6] <> certIndexStorage ast bound.Last then 0
     else
-        let mode = certSourceMode ast ex bound.Row bound.Site facts proof
+        let mode = certProposedMode ast ex bound.Row bound.Site facts proof
         if mode < 0 then 0
         else certIndexGoal bound.Row bound.Site owner bound.Revision bound.Receiver bound.First bound.Last mode
+
+/// A standalone goal query has no following certificate check.
+let sdReplayBound (ast: AstSoA) (ex: int array) (bound: SdBoundEvidence) (aux: int) (owner: int) (proof: CertBoundProof)
+                  (facts: int array) (premises: int array) (pOff: int) (pLen: int) : int =
+    let goal = sdProposeBound ast ex bound aux owner proof facts premises pOff pLen
+    if goal = 0 || proof.Inputs.Length = 0 then goal
+    elif certBoundInputsCurrent ast ex (bound.Site - 1) bound.Revision proof then goal
+    else 0
 
 /// @spec-rule: rule.saturation.identity@0239, rule.index.required@0062
 let pkLiveObligationGoal (ast: AstSoA) (ex: int array) (rev: int) (cb: CertBufSoA) (cIdx: int)
@@ -2274,6 +2420,12 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                           (form: FormSoA) (hasForm: bool) (ledger: LiveCertLedger) (outStats: int array) (summaries: SdFnSummaryTable) : bool =
     require (phgHdr.Length >= 32 && form.Counts.Length = FC_COUNTS_LEN && outStats.Length >= 16)
     let cb = ledger.Buf
+    // The shadow transaction binds its own live syntax. A wire record
+    // cannot supply a replacement AST or an argument array.
+    let liveBounds =
+        match cb.SourceAst with
+        | None -> cb
+        | Some _ -> { cb with SourceAst = Some ast; SourceArgs = ex }
     let replayEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
     let replayRel = relEnvStoreCreate REL_LIA_ALLOC_LEN
     let replayMeta : int array = Array.zeroCreate FMETA_LEN
@@ -2313,6 +2465,7 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
     let mutable cntPending = 0
     let mutable cntSolver = 0
     let mutable cntViolated = 0
+    certClearReplay cb
     let mutable oi = 0
     while oi < obLim do
         invariant (0 <= oi && oi <= obLim)
@@ -2340,8 +2493,17 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                     // Independently recompute canonical obligation goal hash from `phgObs` (never blindly trust ledger cache!).
                     let pOff = if oi < ledger.ObsPremOff.Length then ledger.ObsPremOff.[oi].Idx else 0
                     let pLen = if oi < ledger.ObsPremLen.Length then ledger.ObsPremLen.[oi].Idx else 0
-                    let expectGoalH = pkLiveObligationGoal ast ex phgHdr.[phgHdrSlot PhgHdrSlot.RevId] cb cIdx oi site k phgObs.Aux.[oi].Idx ledger.SitePremPool pOff pLen
-                    let v = certVerifyBoundOne cb cb.Scratch cIdx oi site premH expectGoalH ledger.SitePremPool pOff pLen
+                    let index = k = ObligationKind.ArrBounds && cb.CertFamily.[cIdx].Val = CFAM_SEQ &&
+                                cb.CertFlags.[cIdx].Bits = CSEQ_SYMBOLIC_SIZED
+                    let rev = phgHdr.[phgHdrSlot PhgHdrSlot.RevId]
+                    // Reconstruct the candidate from the current obligation.
+                    // Overlapping slices replay each live dependency once per store.
+                    let expectGoalH =
+                        if index then
+                            let bound = sdDescribeBound ast ex oi site rev
+                            sdProposeBound ast ex bound phgObs.Aux.[oi].Idx cb.CertOwner.[cIdx].Idx cb.BoundProofs.[cIdx] cb.SourceFacts.[cIdx] ledger.SitePremPool pOff pLen
+                        else pkLiveObligationGoal ast ex rev cb cIdx oi site k phgObs.Aux.[oi].Idx ledger.SitePremPool pOff pLen
+                    let v = certVerifyBoundIndexed index (if index then liveBounds else cb) cb.Scratch cIdx oi site premH expectGoalH ledger.SitePremPool pOff pLen
                     if v = CERT_VERDICT_ACCEPTED then
                         boundAccepted <- boundAccepted + 1
                         let fam = cb.CertFamily.[cIdx].Val
@@ -2356,6 +2518,7 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                             outStats.[18] <- site
                         rejectedCerts <- rejectedCerts + 1
         oi <- oi + 1
+    certClearReplay cb
     if obLim > 0 && (cntStatic <> phgHdr.[phgHdrSlot PhgHdrSlot.ObStatic] ||
                      cntPending <> phgHdr.[phgHdrSlot PhgHdrSlot.ObPending] ||
                      cntSolver <> phgHdr.[phgHdrSlot PhgHdrSlot.ObSolver] ||

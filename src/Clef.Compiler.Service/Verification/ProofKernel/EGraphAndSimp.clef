@@ -669,8 +669,6 @@ let makeEgUseColumns (t: VmSoaTable) : EgUseSoA =
         let empty1 = View.slice 0 (-1) egEmptyColumn
         { EgUseNode = empty0; EgUseNext = empty1 }
 
-// Owned by the checker, shared by its branch frames. No evaluated
-// caller facts survive a distillation request.
 type SdSafety =
     | Unsupported = 0
     | Safe = 1
@@ -712,8 +710,42 @@ type SdQueryPool =
 let sdQueryPool () : SdQueryPool =
     { Slots = Array.create 1 { QueryBuffer = egEmptyColumn }; Depth = 0 }
 
+/// Slots are dense row numbers. Clearing the index touches only this function's keys.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.unbounded@0239
+type SdNodeMemoSoA =
+    { Index: PkVisitTable
+      mutable Clock: SdClock
+      mutable Enabled: bool
+      mutable StateEpoch: int array
+      mutable ValueId: int array
+      mutable Safety: int array
+      mutable PureImmutable: int array
+      mutable Lower: int array
+      mutable Upper: int array
+      mutable Queries: int
+      mutable Hits: int
+      mutable PureHits: int }
+
+let sdNodeMemo () : SdNodeMemoSoA =
+    let empty = egEmptyColumn
+    { Index = pkNewVisits (); Clock = { EnvEpoch = 0 }; Enabled = false
+      StateEpoch = empty; ValueId = empty; Safety = empty; PureImmutable = empty
+      Lower = empty; Upper = empty; Queries = 0; Hits = 0; PureHits = 0 }
+
+let sdResetMemo (memo: SdNodeMemoSoA) : unit =
+    pkClearVisits memo.Index
+    sdAdvance memo.Clock
+
 type SdFnSummaryTable =
-    { mutable Measure: int array
+    { Memo: SdNodeMemoSoA
+      DifferenceMeta: int array
+      mutable Components: PhgComponents
+      mutable LiaMissEpoch: int
+      LiaVars: int array
+      FrontierCount: int array
+      mutable ForwardParams: int array
+      mutable ForwardActuals: int array
+      mutable Measure: int array
       mutable Loops: int array
       mutable SeenLoops: int array
       mutable Risk: int array
@@ -937,7 +969,10 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       WakingClauses = false
       Unfolding = pkNewVisits ()
       Assuming = pkNewVisits ()
-      Summaries = { Measure = Array.zeroCreate 0; Loops = Array.zeroCreate 0; SeenLoops = egEmptyColumn; Risk = Array.zeroCreate 0; Pattern = Array.zeroCreate 0; Decl = Array.zeroCreate 0; Body = Array.zeroCreate 0
+      Summaries = { Memo = sdNodeMemo (); DifferenceMeta = Array.zeroCreate 4
+                    Components = phgComponents 1; LiaMissEpoch = -1; LiaVars = Array.zeroCreate 8; FrontierCount = Array.zeroCreate 2
+                    ForwardParams = egEmptyColumn; ForwardActuals = egEmptyColumn
+                    Measure = Array.zeroCreate 0; Loops = Array.zeroCreate 0; SeenLoops = egEmptyColumn; Risk = Array.zeroCreate 0; Pattern = Array.zeroCreate 0; Decl = Array.zeroCreate 0; Body = Array.zeroCreate 0
                     Work = Array.zeroCreate 0; Args = Array.zeroCreate 0; Bind = Array.zeroCreate 0
                     Keys = Array.zeroCreate 0; Coeff = Array.zeroCreate 0; Safety = SdSafety.Unsupported
                     PredicateWork = sdNewPredicateWork ()
@@ -1384,6 +1419,7 @@ let egRestoreResetSnapshot (eg: RelEnvStore) (snapIdx: int) : bool =
 
 let egReset (eg: RelEnvStore) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
+    sdAdvance eg.Summaries.Memo.Clock
     if egDomActive eg then
         egCaptureResetSnapshot eg
         eg.EgEpochs.[1] <- eg.EgEpochs.[1] + 1
@@ -1392,7 +1428,8 @@ let egReset (eg: RelEnvStore) : unit =
     while w < words && w < feTblCap eg.EgDirtyTbl && w < eg.EgDirty.Length do
         eg.EgDirty.[w] <- 0
         w <- w + 1
-    if feTblEnsure eg.EgHashTbl 4096 && eg.EgHash.HashKey.Length >= 4096 && eg.EgHash.HashNode.Length >= 4096 then
+    if words = 0 && eg.Raw.[egHdrIdx EgHeaderSlot.HashDirty] = 0 && eg.Raw.[egHdrIdx EgHeaderSlot.HashCap] = 4096 then ()
+    elif feTblEnsure eg.EgHashTbl 4096 && eg.EgHash.HashKey.Length >= 4096 && eg.EgHash.HashNode.Length >= 4096 then
         egClearHash eg 4096
     else
         eg.Raw.[(egHdrIdx EgHeaderSlot.HashCap)] <- 0
@@ -1771,6 +1808,7 @@ let egGetVarGen (eg: RelEnvStore) (vh: int) : int =
 /// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.identity@0239
 let egBumpVarGen (eg: RelEnvStore) (vh: int) : bool =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
+    sdAdvance eg.Summaries.Memo.Clock
     if vh = 0 then true
     elif eg.Raw.[egHdrIdx EgHeaderSlot.VarGenSeq] = 9223372036854775807 || not (egTrailRoom eg 2) then false
     else

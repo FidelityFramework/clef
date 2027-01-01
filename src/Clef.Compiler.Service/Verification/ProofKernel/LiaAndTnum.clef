@@ -616,9 +616,17 @@ let feTblCap (t: VmSoaTable) : int =
 let feTblEnsure (t: VmSoaTable) (needElems: int) : bool =
     needElems >= 0 && t.Meta.Length >= VM_META_LEN && vmTableEnsure t needElems
 
-/// Scratch shared across queries. A stamp is valid only within one tnum evaluation.
+type SdClock =
+    { mutable EnvEpoch: int }
+
+/// Branch snapshots never copy this clock back into the worker.
+/// @spec-rule: rule.saturation.revision@0239
+let sdAdvance (clock: SdClock) : unit =
+    if clock.EnvEpoch < PK_I64_MAX then clock.EnvEpoch <- clock.EnvEpoch + 1
+
 type PkEvalScratch =
-    { mutable LengthLimit: int
+    { Clock: SdClock
+      mutable LengthLimit: int
       LeftOperand: int array
       RightOperand: int array
       Projection: ProjectionWork
@@ -730,7 +738,7 @@ let fEnvStoreCreate (values: PhgValueTable array) (cap: int) : FEnvStore =
           ArithStk = Array.zeroCreate 320
           DefH = Array.zeroCreate FE_DEF_SCRATCH
           DefN = Array.zeroCreate FE_DEF_SCRATCH
-          Eval = { LengthLimit = 0; LeftOperand = Array.zeroCreate 8; RightOperand = Array.zeroCreate 8
+          Eval = { Clock = { EnvEpoch = 0 }; LengthLimit = 0; LeftOperand = Array.zeroCreate 8; RightOperand = Array.zeroCreate 8
                    Projection = { Pending = Array.zeroCreate PK_INITIAL_TERMS }
                    FloatFrames = Array.zeroCreate 16; FloatLeft = Array.zeroCreate 9; FloatRight = Array.zeroCreate 9
                    FloatResult = Array.zeroCreate 9; FloatGrid = Array.zeroCreate 4; FloatRatio = Array.zeroCreate 2; FloatValue = Array.zeroCreate 1

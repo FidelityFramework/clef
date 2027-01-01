@@ -1060,7 +1060,21 @@ let ccCutSatComponents (seeds: int array) (seedCnt: int) (fEnv: FEnvStore) (relE
     let lCnt = fMeta.[fmSlot FMetaSlot.LinCnt]
     let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
     let nCnt = relEnv.Raw.[relSlot RelRegion.NeqCnt]
-    let graph = phgComponents (seedCnt + 8 * lCnt + 2 * rCnt + 2 * nCnt)
+    let size = seedCnt + 8 * lCnt + 2 * rCnt + 2 * nCnt
+    let state = relEnv.Summaries
+    let previous = state.Components
+    if size > previous.Keys.Length then state.Components <- phgComponents (max size (2 * previous.Keys.Length))
+    else
+        // Component extraction reuses the head and link columns. Clear
+        // those heads and the ranks of the previously interned vertices.
+        let mutable i = 0
+        while i < previous.First.Length do
+            decreases (previous.First.Length - i)
+            previous.First.[i] <- -1
+            if i < previous.Count && i < previous.Rank.Length then previous.Rank.[i] <- 0
+            i <- i + 1
+        previous.Count <- 0
+    let graph = state.Components
     let mutable valid = true
     let mutable i = 0
     while i < seedCnt do
@@ -1110,10 +1124,10 @@ let ccLoadComponent (requireLinTouch: bool) (cs: CutSatStore) (vars: int array) 
     let lCnt = fMeta.[fmSlot FMetaSlot.LinCnt]
     let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
     let nCnt = relEnv.Raw.[relSlot RelRegion.NeqCnt]
-    if vCnt < 1 || vCnt > vars.Length || not (pkCutSatInit cs vCnt) then 0
+    let vBuf = cs.Scratch.Variables
+    let cBuf = cs.Scratch.Coefficients
+    if vCnt < 1 || vCnt > vars.Length || vBuf.Length < 8 || cBuf.Length < 8 || not (pkCutSatInit cs vCnt) then 0
     else
-        let vBuf : int array = Array.zeroCreate 8
-        let cBuf : int array = Array.zeroCreate 8
         // 1. Unary bounds from `fEnv.Var`
         let mutable vi = 0
         while vi < vCnt do
@@ -1218,7 +1232,8 @@ let ccPopulateCutSat (requireLinTouch: bool) (cs: CutSatStore) (seeds: int array
 
 let ccCutSatSolveUnsatDispatch (cs: CutSatStore) (vCnt: int) (coreMask: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) : int =
     require (cs.Hdr.Length = PK_CS_HDR_LEN && coreMask.Length >= 1 && vCnt >= 0)
-    let csBudget : int array = Array.zeroCreate 2
+    let csBudget = sdGrow cs.Scratch.Budget 2
+    csBudget.[1] <- 0
     let res =
         if fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 &&
            relEnv.CutSatSplit0.Hdr.Length = PK_CS_HDR_LEN && relEnv.CutSatSplit1.Hdr.Length = PK_CS_HDR_LEN then
@@ -1455,7 +1470,7 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
 /// @spec-rule: rule.premise.only-what-holds@0033, rule.saturation.evidence@0239
 let pkLiaCheckUnsatAudited (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (_scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= _scratch.Length)
-    if inCnt > 0 && inCnt <= 64 && varCnt > 0 && varCnt <= 8 && inRowsOff <= inRows.Length && inRhsOff <= inRhs.Length && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length then
+    if inCnt > 0 && varCnt > 0 && pkAuditLiaShape inRows inRowsOff inRhs inRhsOff inCnt varCnt then
         if pkAuditLiaUnsatCertificate sc inRows inRowsOff inRhs inRhsOff inCnt varCnt then
             if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[1] <- auditOut.[1] + 1
             true
@@ -1466,7 +1481,7 @@ let pkLiaCheckUnsatAudited (sc: PkAuditScratch) (inRows: int array) (inRowsOff: 
 /// the verified `CFAM_LINEAR_CUT` certificate directly into `ledger` -> `certVerifyBoundOne`!
 let pkLiaCheckUnsatAuditedLive (needId: int) (site: int) (owner: int) (targetGoal: int) (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (_scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= _scratch.Length)
-    if inCnt > 0 && inCnt <= 64 && varCnt > 0 && varCnt <= 8 && inRowsOff <= inRows.Length && inRhsOff <= inRhs.Length && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length then
+    if inCnt > 0 && varCnt > 0 && pkAuditLiaShape inRows inRowsOff inRhs inRhsOff inCnt varCnt then
         if pkAuditLiaUnsatToLedger needId site owner targetGoal sc ledger inRows inRowsOff inRhs inRhsOff inCnt varCnt then
             if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[1] <- auditOut.[1] + 1
             true
@@ -1975,7 +1990,10 @@ let ccReduceRecFieldExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
     elif nid < 0 || depth > ast.Kind.Length then nid
     else
         let path = sdPathEdge ast nid
-        if not path.Projects || path.MemberName < 0 || path.Receiver < 0 then nid
+        // A stored field can have changed since construction, even through an alias.
+        // @spec-rule: rule.mutable-storage.reads-same-value@0040
+        if not path.Projects || path.MemberName < 0 || path.Receiver < 0 ||
+           nid >= ast.StorageEffects.Length || ast.StorageEffects.[nid] <> 0 then nid
         else
             let hit = sdSubstitution path.Receiver src tok ast subParamH subArgNode subCnt
             let start = if hit >= 0 then hit else path.Receiver
@@ -3157,6 +3175,7 @@ let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: Toke
                     feDropKeyRelations fEnv relEnv fMeta eKey
                     let eFi = feFind fEnv fMeta eKey
                     if eFi >= 0 then
+                        sdAdvance fEnv.Eval.Clock
                         feSetHasLo fv (eFi) (0)
                         feSetHasHi fv (eFi) (0)
                         feSetNeq0 fv (eFi) (0)
@@ -4373,7 +4392,7 @@ let ccKnownPredicate (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
              ast.Ty.[plan.First].Idx <> int PrimType.Bool && ast.Ty.[plan.Second].Idx <> int PrimType.Bool then
             let lN = plan.First
             let rN = plan.Second
-            if ccIsFloatExpr lN src tok ast subParamH subArgNode sc 0 || ccIsFloatExpr rN src tok ast subParamH subArgNode sc 0 then int ProofOutcome.Unsettled
+            if sdUsesRoundedDomain lN src tok ast subParamH subArgNode sc || sdUsesRoundedDomain rN src tok ast subParamH subArgNode sc then int ProofOutcome.Unsettled
             else
                 let lB : int array = Array.zeroCreate 8
                 let rB : int array = Array.zeroCreate 8
@@ -4426,7 +4445,7 @@ let rec ccExtractOrVarBounds (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                 if b1.[5] <> 0 && b2.[5] <> 0 then outB.[obSlot OrBoundSlot.Neq0] <- 1
         elif (op = (int TokenKind.Eq) || op = (int TokenKind.Ge) || op = (int TokenKind.Gt) || op = (int TokenKind.Le) || op = (int TokenKind.Lt) || op = (int TokenKind.Neq)) &&
              lN >= 0 && rN >= 0 && lN < ast.Kind.Length && rN < ast.Kind.Length &&
-             not (ccIsFloatExpr lN src tok ast subParamH subArgNode subCnt 0 || ccIsFloatExpr rN src tok ast subParamH subArgNode subCnt 0) then
+             not (sdUsesRoundedDomain lN src tok ast subParamH subArgNode subCnt || sdUsesRoundedDomain rN src tok ast subParamH subArgNode subCnt) then
             let lB : int array = Array.zeroCreate 8
             let rB : int array = Array.zeroCreate 8
             let safeOk =
@@ -6376,8 +6395,8 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
                 let op = sdSignedComparison rawOp truth
                 let isFltCmp =
                     op <> 0 &&
-                    (ccIsFloatExpr lN src tok ast subParamH subArgNode subCnt 0 ||
-                     ccIsFloatExpr rN src tok ast subParamH subArgNode subCnt 0)
+                    (sdUsesRoundedDomain lN src tok ast subParamH subArgNode subCnt ||
+                     sdUsesRoundedDomain rN src tok ast subParamH subArgNode subCnt)
                 let lB : int array = Array.zeroCreate 8
                 let rB : int array = Array.zeroCreate 8
                 if isFltCmp then

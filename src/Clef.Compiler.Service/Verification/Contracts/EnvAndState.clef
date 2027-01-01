@@ -1998,6 +1998,7 @@ let ccSnapshotPublish (sameStore: bool) (meta: View<int>) (fe: View<int>) (rel: 
 /// trackers force subsequent havoc to drop facts conservatively.
 let ccSnapshotDiscard (f: FEnvStore) (r: RelEnvStore) (m: int array) : unit =
     require (m.Length >= FMETA_LEN && f.Raw.Length >= CC_POOL_FENV_LEN && r.Raw.Length >= REL_ENV_LEN)
+    sdAdvance f.Eval.Clock
     let mutable i = 0
     while i < FMETA_LEN do
         invariant (0 <= i && i <= FMETA_LEN)
@@ -2039,6 +2040,7 @@ let ccPoolRewindTop (ccPool: CcPoolStore) (sp: int) : unit =
 /// Commit-rewind frame `sp` on `ccPool` AND merge/release its `DomTrailSoA` frame on `relEnv`.
 let ccPoolCommitRewind (ccPool: CcPoolStore) (sp: int) (relEnv: RelEnvStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && relEnv.Raw.Length >= REL_ENV_LEN)
+    sdAdvance relEnv.Summaries.Memo.Clock
     if sp >= 0 then
         let off = ccPoolFrameOffAt ccPool sp
         if off >= 0 && off + CC_FRAME_HDR_LEN <= ccPool.Slab.Length then
@@ -2049,6 +2051,7 @@ let ccPoolCommitRewind (ccPool: CcPoolStore) (sp: int) (relEnv: RelEnvStore) : u
 let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     ensure fun r -> r >= -1
+    sdAdvance fEnv.Eval.Clock
     ccFlushSat ccPool fEnv relEnv
     let sp = ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop]
     let cur = ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop]
@@ -2084,6 +2087,7 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
 let ccPoolPushSnapshot (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     ensure fun r -> r >= -1
+    sdAdvance fEnv.Eval.Clock
     ccFlushSat ccPool fEnv relEnv
     let sp = ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop]
     let cur = ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop]
@@ -2112,6 +2116,7 @@ let ccPoolPushSnapshot (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvSt
 
 let ccPoolRestoreCore (ccPool: CcPoolStore) (sp: int) (popFrame: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (sp >= -1 && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     ccFlushSat ccPool fEnv relEnv
     if sp >= 0 then
         // Publish only a complete frame. Every failure discards through the same path.
@@ -2158,6 +2163,7 @@ let ccPoolPop (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: RelEnvS
 /// Copy all authoritative live rows. Derived indexes retain their local storage and are rebuilt from those rows.
 let ccCopyEnvSparse (srcFEnv: FEnvStore) (srcRelEnv: RelEnvStore) (srcFMeta: int array) (dstFEnv: FEnvStore) (dstRelEnv: RelEnvStore) (dstFMeta: int array) : unit =
     require (srcFEnv.Raw.Length >= CC_POOL_FENV_LEN && dstFEnv.Raw.Length >= CC_POOL_FENV_LEN && srcRelEnv.Raw.Length >= REL_ENV_LEN && dstRelEnv.Raw.Length >= REL_ENV_LEN && srcFMeta.Length >= FMETA_LEN && dstFMeta.Length >= FMETA_LEN)
+    sdAdvance dstFEnv.Eval.Clock
     let header : int array = Array.zeroCreate CC_FRAME_HDR_LEN
     let meta = View.slice 0 (FMETA_LEN - 1) header
     let fe = View.slice FMETA_LEN (FMETA_LEN + CC_POOL_FENV_LEN - 1) header
@@ -2330,6 +2336,7 @@ let feFindOrAdd (fEnv: FEnvStore) (fMeta: int array) (h: int) : int =
                 fv.EqBase.[cnt] <- 0
                 fv.EqOff.[cnt] <- 0
                 fv.Version.[cnt] <- 0
+                sdAdvance fEnv.Eval.Clock
                 fMeta.[fmSlot FMetaSlot.VarCnt] <- cnt + 1
                 fEnv.VarHint.[slot] <- cnt
                 cnt
@@ -2356,6 +2363,7 @@ let feFind (fEnv: FEnvStore) (fMeta: int array) (h: int) : int =
 /// @spec-rule: rule.saturation.identity@0239, rule.saturation.revision@0239
 let feRecordModulo (fEnv: FEnvStore) (fMeta: int array) (baseKey: int) (modulus: int) (tag: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    sdAdvance fEnv.Eval.Clock
     let fv = fEnv.Var
     let cnt = fMeta.[fmSlot FMetaSlot.VarCnt]
     let old = pkDivFact fv.Hash fv.Flags fv.EqBase fv.EqOff cnt baseKey modulus
@@ -2376,6 +2384,7 @@ let feRecordModulo (fEnv: FEnvStore) (fMeta: int array) (baseKey: int) (modulus:
 /// @spec-rule: rule.saturation.delta@0239, rule.saturation.revision@0239
 let feBoundChanged (fEnv: FEnvStore) (idx: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && idx >= 0)
+    sdAdvance fEnv.Eval.Clock
     let next = fEnv.Raw.[feSlot FeRegion.BoundSeq] + 1
     fEnv.Raw.[feSlot FeRegion.BoundSeq] <- next
     fEnv.Var.Version.[idx] <- next
@@ -2390,7 +2399,9 @@ let feAddLo (fEnv: FEnvStore) (fMeta: int array) (h: int) (lo: int) : unit =
                 feSetHasLo fv (idx) (1)
                 fv.Lo.[idx] <- lo
                 feBoundChanged fEnv idx
-            if lo > 0 then feSetNeq0 fv (idx) (1)
+            if lo > 0 && feNeq0 fv idx <> 1 then
+                feSetNeq0 fv idx 1
+                sdAdvance fEnv.Eval.Clock
 
 let feAddHi (fEnv: FEnvStore) (fMeta: int array) (h: int) (hi: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -2402,7 +2413,9 @@ let feAddHi (fEnv: FEnvStore) (fMeta: int array) (h: int) (hi: int) : unit =
                 feSetHasHi fv (idx) (1)
                 fv.Hi.[idx] <- hi
                 feBoundChanged fEnv idx
-            if hi < 0 then feSetNeq0 fv (idx) (1)
+            if hi < 0 && feNeq0 fv idx <> 1 then
+                feSetNeq0 fv idx 1
+                sdAdvance fEnv.Eval.Clock
 
 let feAddFloatLo (fEnv: FEnvStore) (fMeta: int array) (h: int) (lo: int) (isStrict: bool) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -2416,7 +2429,9 @@ let feAddFloatLo (fEnv: FEnvStore) (fMeta: int array) (h: int) (lo: int) (isStri
                 feSetHasLo fv (idx) (newTag)
                 fv.Lo.[idx] <- lo
                 feBoundChanged fEnv idx
-            if lo > 0 || (lo = 0 && isStrict) then feSetNeq0 fv (idx) (1)
+            if (lo > 0 || (lo = 0 && isStrict)) && feNeq0 fv idx <> 1 then
+                feSetNeq0 fv idx 1
+                sdAdvance fEnv.Eval.Clock
 
 let feAddFloatHi (fEnv: FEnvStore) (fMeta: int array) (h: int) (hi: int) (isStrict: bool) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -2430,7 +2445,9 @@ let feAddFloatHi (fEnv: FEnvStore) (fMeta: int array) (h: int) (hi: int) (isStri
                 feSetHasHi fv (idx) (newTag)
                 fv.Hi.[idx] <- hi
                 feBoundChanged fEnv idx
-            if hi < 0 || (hi = 0 && isStrict) then feSetNeq0 fv (idx) (1)
+            if (hi < 0 || (hi = 0 && isStrict)) && feNeq0 fv idx <> 1 then
+                feSetNeq0 fv idx 1
+                sdAdvance fEnv.Eval.Clock
 
 let lraDivFloor (p: int) : int =
     ensure fun r -> (p < 0 || r >= 0) && (p >= 0 || r <= 0)
@@ -2456,8 +2473,9 @@ let ccFloatLiteral (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (grid
     require (grid.Length >= 4 && ratio.Length >= 2 && tmp.Length >= 1)
     ratio.[0] <- 0
     ratio.[1] <- -1
-    let t = sdDecimalToken ast o
-    if t < 0 then false
+    let value = sdRealConstant ast o
+    let t = value.Token
+    if t < 0 && not value.Grid then false
     else
         if t >= 0 && t < tok.Start.Length && t < tok.Len.Length then
             let s = tokStart tok t
@@ -2492,13 +2510,12 @@ let ccFloatLiteral (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (grid
                         value <- value * 0.5
                         e <- e + 1
                     rcGridBounds (if bits < 0 then 0.0 - value else value) grid
-        elif t <= -2 && (ast.F4.[o].Idx &&& 1) <> 0 then
-            let flags = ast.F4.[o].Idx
-            grid.[0] <- ast.F2.[o].Idx
-            grid.[1] <- ast.F3.[o].Idx
-            grid.[2] <- if (flags &&& 2) <> 0 then 1 else 0
-            grid.[3] <- if (flags &&& 4) <> 0 then 1 else 0
-            if (flags &&& 64) <> 0 && grid.[0] = grid.[1] then
+        elif value.Grid then
+            grid.[0] <- value.Lower
+            grid.[1] <- value.Upper
+            grid.[2] <- if value.LowerStrict then 1 else 0
+            grid.[3] <- if value.UpperStrict then 1 else 0
+            if value.HasScaled && grid.[0] = grid.[1] then
                 let g = ratGcd64 grid.[0] LRA_SCALE
                 ratio.[0] <- grid.[0] / g
                 ratio.[1] <- LRA_SCALE / g
@@ -2550,11 +2567,6 @@ let ccWrittenLocalFreshAlloc (nid: int) (fi: int) (ast: AstSoA) : bool =
         else
             ast.F2.[decl].Idx = 0 && ast.Owner.[decl] = fi && ccIsFreshAllocRhs ast.F4.[decl].Idx ast
 
-/// @spec-rule: rule.index.required@0062
-let ccIsFloatExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
-    require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0)
-    sdDemandsReal nid src tok ast subParamH subArgNode subCnt depth
-
 let feAddNeq0 (fEnv: FEnvStore) (fMeta: int array) (h: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     let fv = fEnv.Var
@@ -2576,6 +2588,7 @@ let feAddEq (fEnv: FEnvStore) (fMeta: int array) (h: int) (baseH: int) (off: int
 
 let feAddRelLeTag (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: int) (delta: int) (tag: RelEdgeKind) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance relEnv.Summaries.Memo.Clock
     let rEdge = relEnv.Edge
     if lhsH <> 0 && rhsH <> 0 && lhsH <> rhsH then
         let cnt = fMeta.[fmSlot FMetaSlot.RelCnt]
@@ -2632,6 +2645,7 @@ let feIsTrivialConstExpr (nid: int) (ast: AstSoA) : bool =
 
 let feAddDef (fEnv: FEnvStore) (fMeta: int array) (h: int) (exprN: int) (ast: AstSoA) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     let fDef = fEnv.Def
     if h <> 0 && exprN >= 0 && exprN < ast.StorageEffects.Length then
         // Soundness gate: never record a Def whose RHS reads array elements, mutable record fields, or performs writes.
@@ -2652,6 +2666,7 @@ let feAddDef (fEnv: FEnvStore) (fMeta: int array) (h: int) (exprN: int) (ast: As
 /// so an immediate `if ok then` can assume its transparent immutable conjuncts (`n >= 0 && n < ast.Kind.Length`).
 let feAddBoolConjDef (fEnv: FEnvStore) (fMeta: int array) (h: int) (exprN: int) (ast: AstSoA) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     let fDef = fEnv.Def
     if h <> 0 && exprN >= 0 && exprN < ast.Kind.Length && ast.Ty.[exprN].Idx = (int PrimType.Bool) then
         let dc = fMeta.[fmSlot FMetaSlot.DefCnt]
@@ -2750,6 +2765,7 @@ let rec feExprUsesVarHash (nid: int) (varH: int) (src: int array) (tok: TokenSoA
 /// `varH` (transitively across chained `let` definitions) when `varH` is shadowed by a new `let` binding.
 let feDropDefsDependingOn (fEnv: FEnvStore) (fMeta: int array) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     if varH <> 0 then
         let fDef = fEnv.Def
         let dcRaw = fMeta.[fmSlot FMetaSlot.DefCnt]
@@ -2813,6 +2829,7 @@ let feFindDef (fEnv: FEnvStore) (fMeta: int array) (h: int) : int =
 
 let feAddSubterm (relEnv: RelEnvStore) (fMeta: int array) (childH: int) (parentH: int) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
+    sdAdvance relEnv.Summaries.Memo.Clock
     let rSub = relEnv.Sub
     if childH <> 0 && parentH <> 0 && childH <> parentH then
         let sc = fMeta.[fmSlot FMetaSlot.SubCnt]
@@ -3483,6 +3500,7 @@ let feFillDefScratch (fEnv: FEnvStore) (dc: int) : bool =
 /// @spec-rule: rule.saturation.identity@0239, rule.remainder.integer-value@0044
 let feAddLinearRow (relEnv: RelEnvStore) (fMeta: int array) (vH: int array) (vC: int array) (vCnt: int) (rhs: int) (kind: int) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
+    sdAdvance relEnv.Summaries.Memo.Clock
     if kind >= 1 && vCnt >= 1 && vCnt <= 8 then
         let cnt = fMeta.[fmSlot FMetaSlot.LinCnt]
         if cnt >= 0 && cnt < relEnv.Lin.Length / LIN_STRIDE && feTblEnsure relEnv.LinTbl ((cnt + 1) * LIN_STRIDE) then
@@ -3537,6 +3555,7 @@ let feAddLinearRow (relEnv: RelEnvStore) (fMeta: int array) (vH: int array) (vC:
 /// @spec-rule: rule.saturation.unbounded@0239, rule.premise.only-what-holds@0033
 let feAddLinearFact (ast: AstSoA) (relEnv: RelEnvStore) (fMeta: int array) (keys: int array) (coeffs: int array) (count: int) (rhs: int) (kind: int) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
+    sdAdvance relEnv.Summaries.Memo.Clock
     if count > 0 && count <= keys.Length && count <= coeffs.Length then
         if count <= 8 then feAddLinearRow relEnv fMeta keys coeffs count rhs kind
         else
@@ -3577,6 +3596,7 @@ let feAddLinLe (relEnv: RelEnvStore) (fMeta: int array) (vH: int array) (vC: int
 /// Record a fresh, unaliased local array hash into `FE_FRESH_BASE` using 4-wide SIMD deduplication.
 let feAddFreshArr (fEnv: FEnvStore) (h: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    sdAdvance fEnv.Eval.Clock
     if h <> 0 then
         let fr = fEnv.Fresh
         let cnt = fEnv.Raw.[(feSlot FeRegion.FreshCnt)]
@@ -3598,6 +3618,7 @@ let feAddFreshArr (fEnv: FEnvStore) (h: int) : unit =
 /// Remove an array hash from `FE_FRESH_BASE` (when aliased via `let b = a` or passed to a call that may retain/alias it).
 let feClearFreshArr (fEnv: FEnvStore) (h: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    sdAdvance fEnv.Eval.Clock
     if h <> 0 then
         let fr = fEnv.Fresh
         let cnt = fEnv.Raw.[(feSlot FeRegion.FreshCnt)]
@@ -3627,6 +3648,7 @@ let ccArraysDisjoint (fEnv: FEnvStore) (arr1H: int) (arr2H: int) : bool =
 let feRecordIdxMeta (fEnv: FEnvStore) (elemKeyH: int) (arrH: int) (idxKind: int) (idxVal: int) (idxOff: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (idxKind >= 0 && idxKind <= 2)
+    sdAdvance fEnv.Eval.Clock
     let fIdx = fEnv.Idx
     if elemKeyH <> 0 && arrH <> 0 then
         let cnt = fEnv.Raw.[(feSlot FeRegion.IdxCnt)]
@@ -3674,6 +3696,7 @@ let ccQBindingOffset (i: int) : int =
 let feAddQFactBnd (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (qKind: QFactKind) (varH: int) (arrH: int) (loN: int) (hiN: int) (predN: int) (subP: int array) (subA: int array) (subCnt: int) (loKind: int) (loVal: int) (loOff: int) (hiKind: int) (hiVal: int) (hiOff: int) (arr2H: int) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    sdAdvance fEnv.Eval.Clock
     let fQb = fEnv.QBnd
     let qc = fMeta.[fmSlot FMetaSlot.QFactCnt]
     let rows = if subCnt > 0 then 1 + (subCnt - 1) / 4 else 1
@@ -3720,6 +3743,7 @@ let feAddQFact (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (qKind
 
 let feInvalidateAllQFacts (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
+    sdAdvance relEnv.Summaries.Memo.Clock
     let qc = fMeta.[fmSlot FMetaSlot.QFactCnt]
     let mutable i = 0
     while i < qc do
@@ -3735,6 +3759,7 @@ let feInvalidateAllQFacts (relEnv: RelEnvStore) (fMeta: int array) : unit =
 /// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
 let feDropKeyRelations (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    sdAdvance fEnv.Eval.Clock
     let rEdge = relEnv.Edge
     let rSub = relEnv.Sub
     let rNeq = relEnv.Neq
@@ -3839,6 +3864,7 @@ let feRetireClausesUsing (varH: int) (src: int array) (tok: TokenSoA) (ast: AstS
 
 let feDropIndexedEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     feRetireMutableClauses true fEnv
     let fIdx = fEnv.Idx
     let fAeg = fEnv.ArrEg
@@ -3908,6 +3934,7 @@ let feRewriteQAndIdxVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int arra
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     let fIdx = fEnv.Idx
     let fQb = fEnv.QBnd
     let fv = fEnv.Var
@@ -3971,6 +3998,7 @@ let feRewriteQAndIdxVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int arra
 let feAddBmEq (fEnv: FEnvStore) (pKey: int) (mask: int) (wKey: int) (pVarH: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (mask >= 0)
+    sdAdvance fEnv.Eval.Clock
     let fBm = fEnv.BmEq
     if pKey <> 0 && wKey <> 0 then
         let cnt = fEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
@@ -3985,6 +4013,7 @@ let feAddBmEq (fEnv: FEnvStore) (pKey: int) (mask: int) (wKey: int) (pVarH: int)
 
 let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     let rEdge = relEnv.Edge
     let rSub = relEnv.Sub
     let rNeq = relEnv.Neq
@@ -4168,6 +4197,7 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
 /// Fail-closed lattice top `⊤`: conservatively drop ALL scalar, field, relational, linear, disequality, and e-graph facts.
 let feDropAllEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     let fv = fEnv.Var
     let fCnt = fMeta.[fmSlot FMetaSlot.VarCnt]
     let mutable j = 0
@@ -4355,6 +4385,7 @@ let rec feScalarClause (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
 /// @spec-rule: rule.saturation.delta@0239
 let feAddClause (fEnv: FEnvStore) (orNid: int) (stability: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && orNid >= 0)
+    sdAdvance fEnv.Eval.Clock
     let orCol = fEnv.Or
     let rawCnt = fEnv.Raw.[(feSlot FeRegion.OrCnt)]
     let orCap = feTblCap fEnv.OrTbl
@@ -4383,6 +4414,7 @@ let feAddOrPred (fEnv: FEnvStore) (orNid: int) : unit =
 /// @spec-rule: rule.saturation.revision@0239
 let feRemoveClause (fEnv: FEnvStore) (row: int) (last: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    sdAdvance fEnv.Eval.Clock
     if row >= 0 && row <= last && last < feTblCap fEnv.OrTbl then
         if row <> last then feMoveClause fEnv row last
         fEnv.Raw.[feSlot FeRegion.OrCnt] <- last
@@ -4394,6 +4426,7 @@ let feRemoveClause (fEnv: FEnvStore) (row: int) (last: int) : unit =
 /// On genuine VM exhaustion of `fEnv.MutTbl`, sets fail-closed sticky bit `FeOvfBit.Mut` in `FeRegion.Ovf`.
 let feAddMut (fEnv: FEnvStore) (fMeta: int array) (h: int) (captured: bool) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     if h <> 0 then
         let mutCol = fEnv.Mut
         let mCnt = fMeta.[fmSlot FMetaSlot.MutCnt]
@@ -4424,6 +4457,7 @@ let feLoopSnapshot (values: PhgValueTable array) (loop: int) (vh: int) : int =
 /// (copying unary bounds, relational edges, and linear inequalities) so loop body updates retain exact relational deltas.
 let feSnapshotMutVars (loop: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     let rEdge = relEnv.Edge
     let fv = fEnv.Var
     let mutCol = fEnv.Mut
@@ -4488,6 +4522,7 @@ let feSnapshotMutVars (loop: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta
 /// @spec-rule: rule.mutable-storage.reads-same-value@0040
 let feDropAllMut (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     if (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Mut)) <> 0 then
         feDropAllEntries fEnv relEnv fMeta
     else
@@ -4504,6 +4539,7 @@ let feDropAllMut (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : un
 /// @spec-rule: rule.mutable-storage.reads-same-value@0040
 let feDropCapturedMut (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     if (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Mut)) <> 0 then
         feDropAllEntries fEnv relEnv fMeta
     else
@@ -4531,6 +4567,7 @@ let feAddFld (fEnv: FEnvStore) (keyH: int) (nameH: int) : unit =
             if ft.Keys.[i] = keyH && ft.Names.[i] = nameH then found <- true
             i <- i + 1
         if not found then
+            sdAdvance fEnv.Eval.Clock
             if fldCnt >= 0 && feTblEnsure fEnv.FldTbl (fldCnt + 1) then
                 ft.Keys.[fldCnt] <- keyH
                 ft.Names.[fldCnt] <- nameH
@@ -4574,6 +4611,7 @@ prove field_track_soa_columns_disjoint =
 /// Fails closed (`feDropAllEntries`) if `FE_OVF_FLD_BIT` was set on capacity overflow.
 let feDropAllFlds (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     feRetireMutableClauses true fEnv
     if (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Fld)) <> 0 then
         feDropAllEntries fEnv relEnv fMeta
@@ -4704,6 +4742,11 @@ let ccFirstDependency (seen: SymIntMap) (node: int) (subCnt: int) : bool =
 /// Every PHG rebind starts a new lifetime, even for equal-sized document edits.
 /// @spec-rule: rule.saturation.revision@0239
 let ccBindProofRevision (fEnv: FEnvStore) (relEnv: RelEnvStore) (st: int array) : unit =
+    let memo = relEnv.Summaries.Memo
+    relEnv.Summaries.LiaMissEpoch <- -1
+    memo.Clock <- fEnv.Eval.Clock
+    memo.Enabled <- true
+    sdResetMemo memo
     fEnv.Eval.LengthLimit <- pkContiguousLengthLimit st.[stSlotIdx StateSlot.WordSize]
     relEnv.EnsureCacheRev <- relEnv.EnsureCacheRev + 1
 
@@ -4863,6 +4906,7 @@ let ccFnBodyNode (fi: int) (ast: AstSoA) (sym: SymStore) : int =
 
 let feAddNeqTag (relEnv: RelEnvStore) (lhsH: int) (rhsH: int) (constOff: int) (tag: int) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
+    sdAdvance relEnv.Summaries.Memo.Clock
     let rNeq = relEnv.Neq
     if lhsH <> 0 then
         let cnt = relEnv.Raw.[(relSlot RelRegion.NeqCnt)]
@@ -5088,6 +5132,7 @@ let ccEgBuildSub (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA
 /// without depending on base-variable registration; fails closed if `FE_OVF_FLD_BIT` is set.
 let ccHavocFieldNameHash (nameH: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance fEnv.Eval.Clock
     feRetireMutableClauses true fEnv
     if nameH <> 0 then
         if (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Fld)) <> 0 then
@@ -5449,6 +5494,7 @@ let ccHavocWrittenFields (summary: PhgFunctionEffects) (fi: int) (fEnv: FEnvStor
 /// Missing or unknown PHG summaries conservatively invalidate all heap facts.
 let ccHavocCalleeByEff (sym: SymStore) (fi: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    sdAdvance fEnv.Eval.Clock
     if fi >= 0 && fi < sym.Writes.Summary.Bits.Length && (sym.Writes.Summary.Bits.[fi] &&& 512) <> 0 then
         let eff = sym.Writes.Summary.Bits.[fi]
         if (eff &&& 7) <> 0 then
@@ -5473,6 +5519,7 @@ let ccHavocCalleeByEff (sym: SymStore) (fi: int) (fEnv: FEnvStore) (relEnv: RelE
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.closure@0239
 let ccHavocReachableCells (sym: SymStore) (fi: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    sdAdvance fEnv.Eval.Clock
     let eff = if fi >= 0 && fi < sym.Writes.Summary.Bits.Length then sym.Writes.Summary.Bits.[fi] else 0
     if (eff &&& 512) = 0 || (eff &&& 132) <> 0 then
         if (fEnv.Raw.[feSlot FeRegion.Ovf] &&& int FeOvfBit.Mut) <> 0 then
@@ -5588,6 +5635,7 @@ let ccIsParametricQPred (predN: int) (ast: AstSoA) (ex: int array) : bool =
 /// @spec-rule: rule.mutable-storage.reads-same-value@0040
 let feDropNonParametricQFacts (relEnv: RelEnvStore) (fMeta: int array) (ast: AstSoA) (ex: int array) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    sdAdvance relEnv.Summaries.Memo.Clock
     let qc = fMeta.[fmSlot FMetaSlot.QFactCnt]
     let mutable dropped = false
     let mutable i = 0

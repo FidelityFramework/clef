@@ -17,6 +17,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticObservations
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
@@ -169,7 +170,7 @@ let ccParseFloatAtto (src: int array) (tok: TokenSoA) (t: int) (outA: int array)
                     outA.[3] <- lraV
                     true
 
-/// Parse a `NodeKind.Float` AST node (either source token `F1 >= 0` or folded real constant `F1 <= -2`)
+/// Project source and folded constants
 /// into atto-units (`10^-18`) and exact-dyadic/LRA metadata.
 let ccParseFloatAttoNode (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (outA: int array) : bool =
     require (outA.Length >= 4)
@@ -177,23 +178,15 @@ let ccParseFloatAttoNode (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     outA.[1] <- -1
     outA.[2] <- 0
     outA.[3] <- 0
-    if o < 0 || o >= ast.Kind.Length then false
-    else
-        let ft = ast.F1.[o].Idx
-        if ft >= 0 then
-            ccParseFloatAtto src tok ft outA
-        elif ft <= -2 then
-            let flags = ast.F4.[o].Idx
-            let hasAtto = (flags &&& 16) <> 0
-            let hasLra = (flags &&& 64) <> 0
-            if not hasAtto && not hasLra then false
-            else
-                outA.[0] <- if hasLra then 1 else 0
-                outA.[1] <- if hasAtto then ast.F5.[o] else -1
-                outA.[2] <- if (flags &&& 8) <> 0 then 1 else 0
-                outA.[3] <- if hasLra then ast.F2.[o].Idx else 0
-                true
-        else false
+    let value = sdRealConstant ast o
+    if value.Token >= 0 then ccParseFloatAtto src tok value.Token outA
+    elif value.HasScaled || value.HasAtto then
+        outA.[0] <- if value.HasScaled then 1 else 0
+        outA.[1] <- value.Atto
+        outA.[2] <- if value.Dyadic then 1 else 0
+        outA.[3] <- if value.HasScaled then value.Lower else 0
+        true
+    else false
 
 /// Sound upper bound on ½ ulp(v) in 10^-18 atto-units for |v| <= maxMagLra / 10^6.
 /// Returns -1 (fail-closed) if magnitude exceeds normal binary64 scaling cap (`2^20`).

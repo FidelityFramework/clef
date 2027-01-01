@@ -1771,6 +1771,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
     ccComputeFnWriteEffects src tok ast ex sym st
     let mutable fi = 0
     while fi < fnCnt do
+        sdResetMemo relEnv.Summaries.Memo
         let fo = fi
         let flags = _sFn.Flags.[fo]
         let dn = _sFn.DeclNode.[fo]

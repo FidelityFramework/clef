@@ -17,6 +17,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticObservations
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
@@ -84,10 +85,9 @@ let ccAllDivisorsNonZero (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                             top <- top + 1
                 else
                     if demand.Divisor >= 0 then
-                        let op = demand.Division
                         let rN = demand.Divisor
                         ok <-
-                            if op = (int TokenKind.Slash) && ccIsFloatExpr rN src tok ast subParamH subArgNode subCnt 0 then
+                            if demand.Division = SdBinaryDuty.Divide && sdUsesRoundedDomain rN src tok ast subParamH subArgNode subCnt then
                                 let rB = egGrowWork relEnv.Summaries.DivisorBounds 8
                                 ccEvalFloat rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rB 0
                                 rB.[abSlot ArithBoundSlot.Neq0] <> 0 ||

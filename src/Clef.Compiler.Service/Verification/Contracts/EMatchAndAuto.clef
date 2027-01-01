@@ -17,6 +17,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticObservations
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticQueries
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
@@ -1510,8 +1511,8 @@ and ccEvalPredLeaf (local: CcPredScratch) (nid: int) (src: int array) (tok: Toke
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH lDci rDci pOut
                             ()
                         (int ProofOutcome.Proved)
-            elif ccIsFloatExpr lN src tok ast subParamH subArgNode subCnt 0 ||
-                 ccIsFloatExpr rN src tok ast subParamH subArgNode subCnt 0 then
+            elif sdUsesRoundedDomain lN src tok ast subParamH subArgNode subCnt ||
+                 sdUsesRoundedDomain rN src tok ast subParamH subArgNode subCnt then
                 let lN2 = ccReduceRecFieldExpr lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt 0
                 let rN2 = ccReduceRecFieldExpr rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt 0
                 // Wave 3 (T1-C): Scoped directed-rounding IEEE-754 error-envelope check for `abs(a - b) <= eps` / `eps >= abs(a - b)`!
@@ -3404,7 +3405,7 @@ let ccSearchFrame (node: int) (sp: int array) (sa: int array) (sc: int) (depth: 
 /// Each suspended tactic owns its branch frame and its next alternative.
 /// A premise stays active until its continuation consumes the result.
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.unbounded@0239
-let ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+let ccEvalPredSearch (coreResult: int) (memo: AutoSearchMemo) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (memo.Counts.Length >= 2 && subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let aLem = ccPool.Auto.[0]
     let mutable stack = Array.create 1 (ccSearchFrame nid subParamH subArgNode subCnt depth)
@@ -3451,7 +3452,10 @@ let ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok: To
                 frame.Phase <- CcSearchPhase.Conjunct
                 child <- flatC.[0]
             else
-                res <- ccEvalPredCore nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+                // A candidate replay just ran this exact root. Child frames and
+                // retries after assumptions still need their own evaluation.
+                if top = 1 && coreResult >= 0 then res <- coreResult
+                else res <- ccEvalPredCore nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
                 frame.Phase <- CcSearchPhase.Theory
         elif frame.Phase = CcSearchPhase.Conjunct || frame.Phase = CcSearchPhase.Retry then
             let ci = frame.Index
@@ -3499,7 +3503,9 @@ let ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok: To
                 let orCap = feTblCap fEnv.OrTbl
                 let orCnt = if rawOrCnt > orCap then orCap else rawOrCnt
                 let keys = ccPool.Frontier
-                let gCntArr : int array = Array.zeroCreate 2
+                let gCntArr = sdGrow relEnv.Summaries.FrontierCount 2
+                gCntArr.[0] <- 0
+                gCntArr.[1] <- 0
                 ccCollectGoalVars nid src tok ast ex subParamH subArgNode subCnt keys gCntArr 0
                 let complete = gCntArr.[1] = 0 && ccThmCollectRelComponent keys gCntArr fEnv relEnv fMeta
                 let gVars = keys.[0].Keys
@@ -3707,17 +3713,17 @@ let ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok: To
 let ccEmptyAutoMemo : AutoSearchMemo =
     { Rows = Array.create 1 (ccSearchRows 0 0); Width = 0; Counts = Array.zeroCreate 2 }
 
-let ccEvalPredTactics (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+let ccEvalPredTactics (coreResult: int) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let count = ccClampCnt ccPool.Raw.[ccPoolSlot CcPoolRegion.AutoCnt] ccPool.Auto.[0].FnIdx.Length
     let empty = ccEmptyAutoMemo
     if count = 0 && empty.Counts.Length >= 2 && empty.Rows.Length >= 1 then
-        ccEvalPredSearch empty nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+        ccEvalPredSearch coreResult empty nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
     else
         let width = (count + 63) >>> 6
         let memo : AutoSearchMemo =
             { Rows = Array.create 1 (ccSearchRows (if count > 0 then 8 else 0) width); Width = width; Counts = Array.zeroCreate 2 }
-        ccEvalPredSearch memo nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+        ccEvalPredSearch coreResult memo nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
 
 /// A theorem fingerprint is an index into possible proofs. Replay the
 /// candidate against current operands, substitutions and storage facts.
@@ -3730,7 +3736,7 @@ let ccEvalPred (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
     elif ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || ccHasOctagonNegCycleAudited relEnv fMeta sym st then
         (int ProofOutcome.Proved)
     elif depth <> 0 then
-        ccEvalPredTactics nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+        ccEvalPredTactics (-1) nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
     else
         let plan = sdNumericPlan ast nid
         let isTrivLeafOrder =
@@ -3767,6 +3773,7 @@ let ccEvalPred (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
                 let page = hitFlags.[0] >>> 12
                 let slot = hitFlags.[0] &&& (THM_PAGE_SIZE - 1)
                 let mutable replay = int ProofOutcome.Unsettled
+                let mutable coreResult = -1
                 if hitV >= 0 && page >= 0 && page < ccPool.Thm.Pages.Length && slot >= 0 && slot < ccPool.Thm.Pages.[page].Id.Length then
                     // A cache key is only a candidate. Re-establish the current
                     // relation and bind a new witness before accepting a hit.
@@ -3784,6 +3791,7 @@ let ccEvalPred (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
                             replay <- int ProofOutcome.Proved
                     if replay <> hitV || replay = int ProofOutcome.Unsettled then
                         replay <- ccEvalPredCore nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt 0
+                        coreResult <- replay
                     if not live && replay = int ProofOutcome.Unsettled && safe && relational then
                         replay <- int ProofOutcome.Proved
                 if replay = hitV && replay <> int ProofOutcome.Unsettled then
@@ -3794,7 +3802,7 @@ let ccEvalPred (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
                     replay
                 else
                     let prevT4 = st.[(stSlotIdx StateSlot.T4Flags)]
-                    let v = ccEvalPredTactics nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt 0
+                    let v = ccEvalPredTactics coreResult nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt 0
                     let deltaT4 = st.[(stSlotIdx StateSlot.T4Flags)] &&& (~~~prevT4)
                     match toProofOutcome v with
                     | ProofOutcome.Proved ->
@@ -3809,9 +3817,9 @@ let ccEvalPred (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
                     | _ -> ()
                     v
             else
-                ccEvalPredTactics nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt 0
+                ccEvalPredTactics (-1) nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt 0
         else
-            ccEvalPredTactics nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt 0
+            ccEvalPredTactics (-1) nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt 0
 
 let ccReportDiag (code: string) (st: int array) : unit =
     st.[(stSlotIdx StateSlot.ContractErr)] <- st.[(stSlotIdx StateSlot.ContractErr)] + 1
@@ -4413,58 +4421,17 @@ let ccReadIndexFact (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
     require (env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && sc >= 0)
     ccProjectIndexFact true n src tok ast ex sym env rel meta sp sa sc outB
 
-/// Re-evaluate the source operands in the checked path environment. The
-/// resulting interval or difference sequent is local to this verification
-/// run and never reconstructed from the certificate's arithmetic words.
+/// Capture the checked endpoint facts before serialization. Keep this
+/// proof separate from the wire words, even when their values agree.
 /// @spec-rule: rule.saturation.identity@0239, rule.saturation.evidence@0239
-let ccBoundSequent (ledger: LiveCertLedger) (bound: SdBoundEvidence)
-                   (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
-                   (sp: int array) (sa: int array) (sc: int)
-                   (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : CertBoundProof =
-    require (sc >= 0 && env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && meta.Length >= FMETA_LEN)
-    let receiver = bound.Receiver
-    let first = bound.First
-    let last = bound.Last
-    let lo = ledger.IndexLo
-    let hi = if first = last then lo else ledger.IndexHi
-    let key = ccKeyHash receiver src tok ast sp sa sc 0
-    let extent = if key = 0 then 0 else pkProjection ast.Values key ".Length"
-    let generation = certMix64 env.Raw.[feSlot FeRegion.BoundSeq] meta.[fmSlot FMetaSlot.RelCnt]
-    if receiver < 0 || receiver >= ast.Kind.Length || extent = 0 || lo.Length < 8 || hi.Length < 8 then certNoBoundProof
-    else
-        let observed =
-            sc = 0 && (if bound.Slice then ast.StorageEffects.[receiver] = 0 && ccScaledSlice first last extent src tok ast env rel meta
-                       else bound.Direct && sdObservedIndex first extent tok ast env rel meta)
-        let current = observed || (ccReadIndexFact first src tok ast ex sym env rel meta sp sa sc lo &&
-                                    (first = last || ccReadIndexFact last src tok ast ex sym env rel meta sp sa sc hi))
-        let minimum =
-            if not current then PHG_NO_COMPONENT
-            elif first < 0 || observed then 0
-            elif lo.[abSlot ArithBoundSlot.HasLo] <> 0 && lo.[abSlot ArithBoundSlot.Lo] >= 0 then lo.[abSlot ArithBoundSlot.Lo]
-            elif ccIndexLinear ast lo.[SD_BOUND_VALUE] 0 env rel meta ||
-                 (st.Length > 0 && ccCheckGe0Helper first false src tok ast ex sym st env rel meta sp sa sc) then 0
-            else PHG_NO_COMPONENT
-        let e = feFind env meta extent
-        let floor = if e >= 0 && feHasLo env.Var e <> 0 then env.Var.Lo.[e] else -1
-        let absolute = not observed && last >= 0 && hi.[abSlot ArithBoundSlot.HasHi] <> 0 &&
-                       hi.[abSlot ArithBoundSlot.Hi] < floor && floor >= 0
-        let atom = if last < 0 then extent else hi.[abSlot ArithBoundSlot.BaseH]
-        let delta = if last < 0 then -1 else hi.[abSlot ArithBoundSlot.BaseOff]
-        let relation = not observed && atom <> 0 && delta >= -9223372036854775807 &&
-                       (if atom = extent then delta < 0 else feCheckRelLe rel meta atom extent (-1 - delta))
-        let linear = not absolute && not observed && not relation && last >= 0 && ccIndexLinear ast hi.[SD_BOUND_VALUE] extent env rel meta
-        let derived = observed || (not absolute && not relation && not linear && sc = 0 && st.Length > 0 && last >= 0 &&
-                                   ccArrIdxLtLen last extent hi src tok ast ex sym st env rel meta)
-        if minimum < 0 || not (absolute || relation || linear || derived) then certNoBoundProof
-        else
-            let inputs = certBoundScope ledger.Buf ast (bound.Site - 1) bound.Revision sa sc
-            let basis = if absolute then 0 elif linear then hi.[SD_BOUND_VALUE] elif derived && last >= 0 then pkSkolemKey last else atom
-            let offset = if absolute || linear || derived then 0 else delta
-            { Inputs = inputs; Store = ledger.Buf.BoundScopes; Row = bound.Row; Site = bound.Site; Revision = bound.Revision; Generation = generation
-              First = first; Last = last; Receiver = receiver; Minimum = minimum
-              Maximum = if absolute then hi.[abSlot ArithBoundSlot.Hi] elif basis = extent then 0 else -1 - offset
-              LengthFloor = if absolute then floor else 0
-              Extent = extent; Base = basis; Offset = offset }
+let ccBoundSequent (ledger: LiveCertLedger) (bound: SdBoundEvidence) (ast: AstSoA)
+                   (sa: int array) (sc: int) (generation: int) (extent: int) (lower: int)
+                   (basis: int) (offset: int) (upper: int) (floor: int) : CertBoundProof =
+    let inputs = certBoundScope ledger.Buf ast (bound.Site - 1) bound.Revision sa sc
+    { Inputs = inputs; Store = ledger.Buf.BoundScopes; Row = bound.Row; Site = bound.Site
+      Revision = bound.Revision; Generation = generation; First = bound.First; Last = bound.Last
+      Receiver = bound.Receiver; Minimum = lower; Maximum = upper; LengthFloor = floor
+      Extent = extent; Base = basis; Offset = offset }
 
 /// Replay both sides before publishing. A path without a transportable
 /// interval or difference proof remains pending under certificate audit.
@@ -4490,7 +4457,7 @@ let ccCommitBoundProof (ledger: LiveCertLedger) (hdr: int array) (obs: PhgObsSoA
                 let safe =
                     if sc = 0 then true
                     else
-                        let endpoint : int array = Array.zeroCreate 8
+                        let endpoint = ledger.IndexLo
                         ccReadIndexFact first src tok ast ex sym fEnv relEnv fMeta sp sa sc endpoint &&
                         (first = last || ccReadIndexFact last src tok ast ex sym fEnv relEnv fMeta sp sa sc endpoint)
                 if safe then phgSetObligationStatus hdr obs row site ObligationKind.ArrBounds ObligationStatus.Static
@@ -4560,9 +4527,11 @@ let ccCommitBoundProof (ledger: LiveCertLedger) (hdr: int array) (obs: PhgObsSoA
                         certBoundChildren ast nid first last source
                         certSetSyntax ledger.Buf ast ex
                         let proof =
-                            if certSourceMode ast ex row site source certNoBoundProof = mode || reversed then certNoBoundProof
-                            else ccBoundSequent ledger bound src tok ast ex sym st sp sa sc fEnv relEnv fMeta
-                        if certSourceMode ast ex row site source proof = mode &&
+                            if reversed || certProposedMode ast ex row site source certNoBoundProof = mode then certNoBoundProof
+                            elif absolute && floor < 0 then certNoBoundProof
+                            else ccBoundSequent ledger bound ast sa sc generation extent lower
+                                      (if absolute then 0 else baseKey) (if absolute then 0 else offset) upper floor
+                        if certProposedMode ast ex row site source proof = mode &&
                            liveCertEnsureBuf ledger 1 0 (CSEQ_BOUND_WORDS + 2) 0 then
                             let next = ledger.Buf.Hdr.[CH_CERT_CNT]
                             if next >= 0 && next < ledger.Buf.BoundProofs.Length then ledger.Buf.BoundProofs.[next] <- proof

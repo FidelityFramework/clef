@@ -618,8 +618,10 @@ let sdForwardedValue (owner: int) (call: int) (d: SdReturn) (src: int array) (to
             let goal = sdQuantifiedDefinition d ex ex 0 src tok ast ex rel
             if goal = 0 || exit.Use < 0 then 0
             else
-                let params : int array = Array.zeroCreate count
-                let actuals : int array = Array.zeroCreate count
+                let params = sdGrow rel.Summaries.ForwardParams count
+                let actuals = sdGrow rel.Summaries.ForwardActuals count
+                rel.Summaries.ForwardParams <- params
+                rel.Summaries.ForwardActuals <- actuals
                 let mutable i = 0
                 let mutable valid = true
                 while i < count && valid do

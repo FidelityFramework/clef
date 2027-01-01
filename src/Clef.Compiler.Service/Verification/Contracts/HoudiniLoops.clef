@@ -131,6 +131,7 @@ let ccApplyLoopFrame (saved: int array) (savedLen: int) (site: int) (witness: in
             let fi = feFind fEnv fMeta key
             if fi >= 0 then
                 if data.[row] = -23 then
+                    sdAdvance fEnv.Eval.Clock
                     fEnv.Var.EqBase.[fi] <- -2
                     feRecordIdxMeta fEnv key data.[row + 2] (int IdxKeyKind.Const) data.[row + 3] 0
                 phgRecord sym.Journal PhgInference.LoopFrame site (witness - 1) key saved.[i + 1]

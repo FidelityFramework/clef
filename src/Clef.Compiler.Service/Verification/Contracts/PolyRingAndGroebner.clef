@@ -17,6 +17,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticObservations
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticPredicates
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
@@ -644,7 +645,7 @@ let ccRoundedUnitBound (term: int) (lower: bool) (ast: AstSoA) (src: int array) 
         if binder <= 0 || factor < 0 || variable < 0 || variable >= ast.Ty.Length then false
         else
             let same = not lower && sdRoundedBinder ast factor = binder
-            let idx = feFind fEnv fMeta (pkTokenKey src tok (sdOperands ast variable).Operation)
+            let idx = feFind fEnv fMeta (pkTokenKey src tok (sdUse ast variable).Name)
             let fv = fEnv.Var
             idx >= 0 && feHasLo fv idx <> 0 && feHasHi fv idx <> 0 &&
             fv.Lo.[idx] >= 0 && fv.Hi.[idx] <= LRA_SCALE &&
@@ -2423,9 +2424,12 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
     let rEdge = relEnv.Edge
     let fv = fEnv.Var
     let lCnt = fMeta.[fmSlot FMetaSlot.LinCnt]
-    if lCnt <= 0 || relEnv.Raw.Length < REL_LIA_ALLOC_LEN then false
+    let t = relEnv.Summaries
+    let vars = t.LiaVars
+    let epoch = t.Memo.Clock.EnvEpoch
+    if lCnt <= 0 || relEnv.Raw.Length < REL_LIA_ALLOC_LEN || vars.Length < 8 then false
+    elif t.Memo.Enabled && epoch < PK_I64_MAX && t.LiaMissEpoch = epoch then false
     else
-        let vars : int array = Array.zeroCreate 8
         let mutable vCnt = 0
         let mutable vMask = 0
         let mutable li = 0
@@ -2520,7 +2524,11 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
                  (vCnt >= 5 || relEnv.Raw.[(relSlot RelRegion.NeqCnt)] > 0 || bCnt >= 44 || rCnt > 44 || lCnt > 44) then
                 let csArr = relEnv.CutSatBase
                 if csArr.Hdr.Length = PK_CS_HDR_LEN then
-                    ccCutSatRefutesSnapshot csArr fEnv relEnv fMeta
+                    // Reuse only a miss. A refutation must supply fresh evidence.
+                    // @spec-rule: rule.saturation.revision@0239, rule.saturation.evidence@0239
+                    let proved = ccCutSatRefutesSnapshot csArr fEnv relEnv fMeta
+                    if t.Memo.Enabled && not proved && t.Memo.Clock.EnvEpoch = epoch then t.LiaMissEpoch <- epoch
+                    proved
                 else false
             else false
 
@@ -2622,7 +2630,7 @@ let ccThmOrderPath (work: ThmFrontier) (relEnv: RelEnvStore) (count: int) (op: i
 /// Compute sound, alpha-normalized `(thmId, premiseFp, bodyFp)` into `outKey.[0..2]` + `outKey.[3] = termCnt`
 /// + `Proved`-only core fingerprints `outKey.[4] = relCoreFp`, `outKey.[5] = ivCoreFp`, `outKey.[6] = hasRelOnly`, `outKey.[7] = hasIvOnly`.
 /// Returns `false` if predicate should bypass cache.
-/// Opt 7a + 7b-core: Connected-component slicing over `relEnv` + bridge-vertex interval hashing + upfront disconnected `ex falso` guard!
+/// Opt 7a + 7b-core: Connected-component slicing over `relEnv` + bridge-vertex interval hashing + disconnected `ex falso` guard!
 let ccThmComputeKey (predicate: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (outKey: int array) : bool =
     require (ccPool.Raw.Length >= CC_POOL_LEN && outKey.Length >= 8)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -2639,10 +2647,10 @@ let ccThmComputeKey (predicate: int) (src: int array) (tok: TokenSoA) (ast: AstS
     elif fMeta.[fmSlot FMetaSlot.QFactCnt] <> 0 && (work.Indexed || work.Calls) then false
     elif relEnv.Raw.[egHdrIdx EgHeaderSlot.Cnt] <> 0 && (work.Equality || work.Calls) then false
     elif feHasIntervalContradiction fEnv fMeta || feHasNeqContradiction fEnv relEnv fMeta || feHasOctagonNegCycle relEnv fMeta then false
-    elif fMeta.[fmSlot FMetaSlot.LinCnt] >= 1 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta then false
     else
         let keys = ccPool.Frontier
-        let kCnt : int array = Array.zeroCreate 2
+        let kCnt = sdGrow relEnv.Summaries.FrontierCount 2
+        kCnt.[1] <- 0
         let digest = sdPredicateKey relEnv.Summaries ast predicate
         let nKeys = work.Reads.Count
         if not digest.Valid || nKeys < 0 || nKeys > work.Reads.Keys.Length || not (ccThmReserve keys 0 nKeys) then false
@@ -2701,6 +2709,8 @@ let ccThmComputeKey (predicate: int) (src: int array) (tok: TokenSoA) (ast: AstS
                             elif not hasIdx then relationalOnly <- true
                         eci <- eci + 1
                 if hasKeyDef then false
+                // Only a cacheable component needs the disconnected contradiction check.
+                elif fMeta.[fmSlot FMetaSlot.LinCnt] >= 1 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta then false
                 else
                     let mutable pfp = 1469598103934665603
                     pfp <- (pfp ^^^ (cCnt * 17 + nKeys)) * 1099511628211
@@ -2866,8 +2876,8 @@ let ccTryProveByContra (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
         let skipRedundantOrder =
             plan.Signs <> 0 && plan.Signs <> 2 && plan.Signs <> 5 &&
             fMeta.[fmSlot FMetaSlot.LinCnt] = 0 && relEnv.Raw.[relSlot RelRegion.NeqCnt] = 0 && relEnv.Raw.[egHdrIdx EgHeaderSlot.Cnt] = 0 &&
-            not (ccIsFloatExpr plan.First src tok ast subParamH subArgNode subCnt 0) &&
-            not (ccIsFloatExpr plan.Second src tok ast subParamH subArgNode subCnt 0)
+            not (sdUsesRoundedDomain plan.First src tok ast subParamH subArgNode subCnt) &&
+            not (sdUsesRoundedDomain plan.Second src tok ast subParamH subArgNode subCnt)
         if skipRedundantOrder then false
         else
             let prevRelCnt = fMeta.[fmSlot FMetaSlot.RelCnt]

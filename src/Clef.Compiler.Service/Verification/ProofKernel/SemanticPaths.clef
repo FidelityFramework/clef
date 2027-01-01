@@ -257,7 +257,8 @@ type SdIndexRule =
     | Transfer = 2
     | Binding = 3
 
-let sdExtentIndexRule (parts: SdOperands) : SdIndexRule =
+let sdExtentIndexRule (ast: AstSoA) (node: int) : SdIndexRule =
+    let parts = sdOperands ast node
     if parts.Kind = NodeKind.Var then SdIndexRule.Binding
     elif parts.Kind = NodeKind.If then SdIndexRule.Join
     elif parts.Kind = NodeKind.Binop && parts.Ordered &&
@@ -269,11 +270,12 @@ let sdExtentIndexRule (parts: SdOperands) : SdIndexRule =
 /// For arithmetic, pass both intervals and their distinct occurrence keys
 /// through the normal machine transfer, retaining every intermediate check.
 /// @spec-rule: rule.index.required@0062, rule.width-inference.no-silent-overflow@0234
-let sdExtentIndexUpper (q: SdExtentContext) (ast: AstSoA) (parts: SdOperands)
+let sdExtentIndexUpper (q: SdExtentContext) (ast: AstSoA) (node: int)
                        (left: int) (leftExact: bool) (right: int) (rightExact: bool) : int =
+    let parts = sdOperands ast node
     if left < 0 || right < 0 || not parts.Ordered || parts.First < 0 || parts.Second < 0 then -1
-    elif sdExtentIndexRule parts = SdIndexRule.Join then max left right
-    elif sdExtentIndexRule parts <> SdIndexRule.Transfer then -1
+    elif sdExtentIndexRule ast node = SdIndexRule.Join then max left right
+    elif sdExtentIndexRule ast node <> SdIndexRule.Transfer then -1
     else
         let t = q.Relations.Summaries
         let a = if leftExact then sdConstant ast left else sdAtom ast (pkSkolemKey parts.First)

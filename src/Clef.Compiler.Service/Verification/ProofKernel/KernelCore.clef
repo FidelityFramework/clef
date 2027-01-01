@@ -563,7 +563,7 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                 let idxH = pkTokenKey src tok it
                 pkIndexSym ast.Values arrH idxH
             else
-                let cOut : int array = Array.zeroCreate 1
+                let cOut = sdGrow ast.Values.[0].Scratch.Point 1
                 if sdClosedInteger idxN src tok ast true subParamH subArgNode subCnt cOut then
                     pkIndexConst ast.Values arrH cOut.[0]
                 elif index.Role = SdTermRole.Binary && (index.Symbol = int TokenKind.Plus || index.Symbol = int TokenKind.Minus) then
@@ -575,14 +575,16 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                     let mutable offV = 0
                     let mutable okOff = false
                     if brN >= 0 && sdClosedInteger brN src tok ast true subParamH subArgNode subCnt cOut then
+                        let constant = cOut.[0]
                         baseH <- pkKeyHash blN src tok ast subParamH subArgNode subCnt (depth + 1)
                         if baseH <> 0 then
-                            offV <- if bop = (int TokenKind.Plus) then cOut.[0] else 0 - cOut.[0]
+                            offV <- if bop = (int TokenKind.Plus) then constant else 0 - constant
                             okOff <- true
                     elif bop = (int TokenKind.Plus) && blN >= 0 && sdClosedInteger blN src tok ast true subParamH subArgNode subCnt cOut then
+                        let constant = cOut.[0]
                         baseH <- pkKeyHash brN src tok ast subParamH subArgNode subCnt (depth + 1)
                         if baseH <> 0 then
-                            offV <- cOut.[0]
+                            offV <- constant
                             okOff <- true
                     if not okOff then
                         if subCnt = 0 && ast.StorageEffects.[idxN] = 0 then
