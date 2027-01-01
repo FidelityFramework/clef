@@ -343,6 +343,7 @@ let sdBoolEqual (t: SdFnSummaryTable) (ast: AstSoA) (a: int) (b: int) (eq: bool)
         let reverse = sdSpine t ast SD_OR (sdNegate t ast rhs) a
         sdSpine t ast SD_AND forward reverse
 
+/// @spec-rule: rule.shortcut.and@0030, rule.shortcut.or@0030, rule.premise.only-what-holds@0033
 let sdCompare (t: SdFnSummaryTable) (ast: AstSoA) (op: int) (a: int) (b: int) : int =
     if a = 0 || b = 0 then 0
     elif op = int TokenKind.And || op = int TokenKind.Or then
@@ -352,6 +353,10 @@ let sdCompare (t: SdFnSummaryTable) (ast: AstSoA) (op: int) (a: int) (b: int) : 
         if sdPart ast a 0 = SD_BOOL then (if sdPart ast a 2 = identity then b else a)
         elif sdPart ast b 0 = SD_BOOL then (if sdPart ast b 2 = identity then a else b)
         else sdSpine t ast (if op = int TokenKind.And then SD_AND else SD_OR) a b
+    elif (op = int TokenKind.Eq || op = int TokenKind.Neq) && (sdPart ast a 0 = SD_OP || sdPart ast b 0 = SD_OP) then
+        // The operands passed path-local safety checks. Keep the comparison
+        // opaque so a non-affine suffix cannot discard the guard's facts.
+        phgInternValue ast.Values SD_OP op a b
     elif op = int TokenKind.Eq || op = int TokenKind.Neq then
         let leftMin = sdPart ast a 0 = SD_VALUE && sdPart ast a 3 = 0 && sdPart ast a 2 < -PK_I64_MAX
         let rightMin = sdPart ast b 0 = SD_VALUE && sdPart ast b 3 = 0 && sdPart ast b 2 < -PK_I64_MAX

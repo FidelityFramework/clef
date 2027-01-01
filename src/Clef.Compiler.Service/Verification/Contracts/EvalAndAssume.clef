@@ -2499,7 +2499,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 elif pos > 0 && pos <= phases.Length && pos < PK_I64_MAX / 16 && depth <= PK_I64_MAX - pos then
                     let target = (pos - 1) * 16 + (if phases.[pos - 1] = 1 then 0 else 8)
                     let childDepth = depth + pos
-                    if childDepth >= 0 && target >= 0 && target <= PK_I64_MAX - 8 && target + 8 <= values.Length then
+                    if childDepth >= 0 && target >= 0 && target <= values.Length - 8 then
                         ccEvalArithOne node src tok ast fEnv fMeta subParamH subArgNode subCnt values target childDepth (phase = 2) values baseOff
                         top <- pos
                     else top <- -1
@@ -7935,7 +7935,7 @@ let ccObservedSumKey (n: int) (tok: TokenSoA) (ast: AstSoA) : int =
             else phgInternValue ast.Values (-147) (int PrimType.Int) tok.Binder.[ta] tok.Binder.[tb]
 
 /// @spec-rule: rule.shortcut.and@0030, rule.index.required@0062, rule.saturation.dependencies@0239
-let ccObserveSumGuard (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
+let ccObserveSumGuard (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore)
                       (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : unit =
     require (env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && meta.Length >= FMETA_LEN)
     let cmp = ast.F1.[n].Idx
@@ -7950,10 +7950,12 @@ let ccObserveSumGuard (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     feAddLo env meta key 0
                 elif cmp = int TokenKind.Lt && ast.Kind.[rhs] = NodeKind.ArrLength then
                     let arr = ast.F1.[rhs].Idx
-                    if arr >= 0 && arr < ast.Kind.Length && ast.Kind.[arr] = NodeKind.Var &&
-                       ast.F4.[arr].Idx = int VarKind.Local && ast.Definition.[arr].Idx > 0 then
-                        let h = ccKeyHash arr src tok ast meta meta 0 0
-                        if h <> 0 then feAddRelLe rel meta key (pkProjection ast.Values h ".Length") (-1)
+                    if arr >= 0 && arr < ast.Kind.Length then
+                        let local = ast.Kind.[arr] = NodeKind.Var && ast.F4.[arr].Idx = int VarKind.Local && ast.Definition.[arr].Idx > 0
+                        let fixedField = ccStableField arr ast sym && sdFixedReceiver rel.Summaries ast tok ast.F1.[arr].Idx (-1) 0
+                        if local || fixedField then
+                            let h = ccKeyHash arr src tok ast meta meta 0 0
+                            if h <> 0 then feAddRelLe rel meta key (pkProjection ast.Values h ".Length") (-1)
 
 let ccObservedIndex (n: int) (extent: int) (tok: TokenSoA) (ast: AstSoA) (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : bool =
     require (env.Raw.Length >= CC_POOL_FENV_LEN && rel.Raw.Length >= REL_ENV_LEN && meta.Length >= FMETA_LEN)
@@ -7971,7 +7973,7 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
     let valid = nid >= 0 && nid < ast.Kind.Length && depth <= ast.Kind.Length && subCnt <= subParamH.Length && subCnt <= subArgNode.Length
     let plain = valid && (not (phgMayWrite ast nid) || ccIsObsPurePredNode nid ast ex sym st 0)
     if plain && truth && not erased && subCnt = 0 && ast.Kind.[nid] = NodeKind.Binop then
-        ccObserveSumGuard nid src tok ast fEnv relEnv fMeta
+        ccObserveSumGuard nid src tok ast sym fEnv relEnv fMeta
     let distilled =
         if plain && not inherited && ast.Ty.[nid].Idx = int PrimType.Bool then
             sdDistillPred subParamH subArgNode subCnt nid truth erased src tok ast ex sym fEnv relEnv fMeta
