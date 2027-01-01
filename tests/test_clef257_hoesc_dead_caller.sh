@@ -14,7 +14,7 @@ set -euo pipefail
 
 CLEF_BIN="${1:-${CLEF_BIN:-clef}}"
 MODE="${2:-fixed}"
-FARSCAPE_BIN="${FARSCAPE_BIN:-/home/hhh/repos/Farscape/clef/build/Farscape}"
+FARSCAPE_BIN="${FARSCAPE_BIN:-/home/hhh/repos/Farscape/src/build/Farscape}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
