@@ -315,8 +315,7 @@ let ccCondSynthesizeLeaf (fi: int) (siteNid: int) (arrN: int) (arrH: int) (idxN:
             let arrN0 = sdImmutableAlias arrN fi ast
             let arrH0 = if arrN0 = arrN then arrH else ccKeyHash arrN0 src tok ast fMeta fMeta 0 0
             let arrP =
-                if arrN0 >= 0 && arrN0 < ast.Kind.Length && (int ast.Kind.[arrN0]) = (int NodeKind.Var) &&
-                   not (isByRefTy ast.Ty.[arrN0].Idx || isOutRefTy ast.Ty.[arrN0].Idx) && arrH0 <> 0 && not (feIsMutHash fEnv fMeta arrH0) then
+                if sdValueParameter ast arrN0 arrH0 fEnv fMeta then
                     ccCondFindParamIdx fi arrH0 src tok ast ex sym
                 else -1
             let projection = sdProjectionPath ast sym fi arrN0
@@ -1320,9 +1319,7 @@ let ccCondCaptureCallSnap (edgeIdx: int) (callerFi: int) (aStart: int) (aCnt: in
                 if an >= 0 && an < ast.Kind.Length then
                     let anU = sdImmutableAlias an callerFi ast
                     let anH = if anU = an then argKeys.[ai] else ccKeyHash anU src tok ast emptyP emptyP 0 0
-                    if anU >= 0 && anU < ast.Kind.Length && ast.Kind.[anU] = NodeKind.Var &&
-                       not (isByRefTy ast.Ty.[anU].Idx || isOutRefTy ast.Ty.[anU].Idx) &&
-                       anH <> 0 && not (feIsMutHash fEnv fMeta anH) then
+                    if sdValueParameter ast anU anH fEnv fMeta then
                         let sp = ccCondFindParamIdx callerFi anH src tok ast ex sym
                         if sp >= 0 then snaps.SameParam.[dst] <- sp
                     let aty = ast.Ty.[an].Idx
@@ -2478,8 +2475,8 @@ let rec ccIndexUpper (w: ExtentWork) (ast: AstSoA) (node: int) (depth: int) : in
         let rule = sdExtentIndexRule parts
         if rule = SdIndexRule.Join then ccChoiceIndexUpper w ast node
         elif rule = SdIndexRule.Binding then
-            let d = ast.Definition.[node].Idx - 1
-            if d < 0 || d >= w.Need.Length || ast.Kind.[d] <> NodeKind.Let || ast.Owner.[node] <> ast.Owner.[d] then -1
+            let d = sdLocalOwner ast node
+            if d < 0 || d >= w.Need.Length then -1
             elif ast.F2.[d].Idx = 0 && ast.FirstWrite.[d] < 0 then ccChoiceIndexUpper w ast node
             elif w.LoopHi.[d] < 0 then -1
             else
@@ -2573,11 +2570,12 @@ let ccAllocationFloor (w: ExtentWork) (ast: AstSoA) (sym: SymStore) (fnCnt: int)
 let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let fns = sym.Core.Fn
     let fnCnt = st.[stSlotIdx StateSlot.FnCnt]
-    match toNodeKind (int ast.Kind.[node]) with
+    let input = sdOperands ast node
+    match input.Kind with
     | NodeKind.Str ->
         if ast.F1.[node].Idx >= 0 && ast.Extent.[node] > 0 then w.Size.[node] <- ast.Extent.[node] - 1
     | NodeKind.Int ->
-        let n = parseIntVal src tok ast.F1.[node].Idx
+        let n = sdIntegerLiteralValue ast src tok node
         w.Size.[node] <- if n >= 0 then n else -1
     | NodeKind.Float ->
         // The exact decimal parser accepts nonzero magnitudes in this
@@ -2598,9 +2596,7 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
             // The unsigned magnitude has no positive signed point. Seed the
             // value only at its immediate minus and retain the input edge.
             // @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234
-            let ti = if arg >= 0 && arg < node && arg < ast.Kind.Length && arg < ast.F1.Length && ast.Kind.[arg] = NodeKind.Int then ast.F1.[arg].Idx else -1
-            if ti >= 0 && ti < tok.Kind.Length && tok.Kind.[ti] = TokenKind.Int &&
-               phgMagnitudeInput src tok ti true = -2 then
+            if sdMinMagnitude ast src tok node arg then
                 ccExtentInfluence w node arg
                 w.Signed.[node] <- -9223372036854775807 - 1
                 w.Size.[node] <- -3 - node
@@ -2633,10 +2629,7 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
                 w.Signed.[node] <- value
                 w.Size.[node] <- -3 - node
         elif ast.F4.[node].Idx = int VarKind.Local then
-            let d = ast.Definition.[node].Idx - 1
-            if d >= 0 && d < w.Need.Length && ast.Kind.[d] = NodeKind.LetTup then
-                ccExtentLink w node ast.F3.[d].Idx
-            else ccExtentLink w node d
+            ccExtentLink w node (sdStoredInput ast node)
     | NodeKind.Tuple ->
         w.Size.[node] <- -3 - node
         let mutable i = 0
@@ -2752,11 +2745,8 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
         | CallKind.Fst | CallKind.Snd ->
             if count = 1 && a >= 0 && a < ex.Length && isContiguousTy ast.Ty.[node].Idx then
                 let pair = ccExtentOrigin w ast ex.[a]
-                if pair >= 0 && ast.Kind.[pair] = NodeKind.Tuple && ast.F2.[pair].Idx = 2 then
-                    let start = ast.F1.[pair].Idx
-                    if start >= 0 && start <= ex.Length - 2 then
-                        let part = if ast.F4.[node].Idx = int CallKind.Fst then 0 else 1
-                        ccExtentLink w node ex.[start + part]
+                let part = sdPairItem ast ex pair node
+                if part >= 0 then ccExtentLink w node part
         | CallKind.FloatConv ->
             if count = 1 && isFloatTy ast.Ty.[node].Idx && ast.Ty.[ex.[a]].Idx = int PrimType.Int then
                 ccExtentLink w node ex.[a]
@@ -2785,11 +2775,8 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
             // scalar length of an arbitrary string.
             if count = 1 then
                 let arg = ex.[a]
-                if arg >= 0 && arg < w.Size.Length && ast.Kind.[arg] = NodeKind.Str &&
-                   ast.F1.[arg].Idx >= 0 && ast.Extent.[arg] > 0 then
-                    let sid = ast.Aux.[arg]
-                    if sid >= 0 && sid < st.[stSlotIdx StateSlot.StrCnt] && sid < sym.Core.Str.Len.Length then
-                        w.Size.[node] <- sym.Core.Str.Len.[sid]
+                let bytes = sdByteExtent ast sym st.[stSlotIdx StateSlot.StrCnt] arg
+                if bytes >= 0 then w.Size.[node] <- bytes
         | CallKind.ArrCreate | CallKind.ArrZero | CallKind.ArrInit ->
             if count > 0 && a >= 0 && a < ex.Length then
                 let length = ex.[a]
@@ -2819,8 +2806,9 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
                     elif branch < 0 then ccExtentLink w node ex.[a + p]
                     else
                         let actual = ccExtentOrigin w ast ex.[a + p]
-                        if actual >= 0 && ast.Kind.[actual] = NodeKind.Bool then
-                            let chosen = if ast.F1.[actual].Idx <> 0 then ast.F2.[branch].Idx else ast.F3.[branch].Idx
+                        let truth = (sdNumericPlan ast actual).Literal
+                        if truth >= 0 then
+                            let chosen = if truth <> 0 then ast.F2.[branch].Idx else ast.F3.[branch].Idx
                             phgRecord w.Journal PhgInference.ReturnBranch node actual branch chosen
                             ccExtentLink w node chosen
                         else ccExtentLink w node body
@@ -2988,10 +2976,7 @@ let ccExtentMasks (w: ExtentWork) (ast: AstSoA) : unit =
         let mutable edge = w.Head.[node]
         while edge >= 0 && edge < edges.Next.Length do
             let dest = edges.Dest.[edge]
-            let k = ast.Kind.[dest]
-            if edges.Indirect.[edge] = 0 && w.Mask.[dest] < 0 &&
-               (k = NodeKind.TyAnnot || k = NodeKind.Block || k = NodeKind.Var ||
-                (k = NodeKind.Let && ast.F2.[dest].Idx = 0)) then
+            if edges.Indirect.[edge] = 0 && w.Mask.[dest] < 0 && sdMaskForward ast dest then
                 w.Mask.[dest] <- w.Mask.[node]
                 w.Order.[tail] <- dest
                 tail <- tail + 1
@@ -4132,18 +4117,15 @@ let ccCloseExtents (query: SdExtentContext) (rows: PkVisitTable) (src: int array
                 if w.Stable.[node] = 0 then w.Stable.[dest] <- 0
                 if w.FromElement.[node] then w.FromElement.[dest] <- true
                 if w.ParamHi.[dest] >= 0 then
-                    if ast.Kind.[node] <> NodeKind.Int || size < 0 then w.ParamHi.[dest] <- -1
+                    if not (sdLiteralExtent ast node size) then w.ParamHi.[dest] <- -1
                     elif size > w.ParamHi.[dest] then w.ParamHi.[dest] <- size
-                let kind = ast.Kind.[dest]
                 let action = sdExtentAction ast dest node
-                let arrayCell = kind = NodeKind.Let && ast.F2.[dest].Idx <> 0 && isContiguousTy ast.F5.[dest]
-                let join = kind = NodeKind.If || kind = NodeKind.Match || kind = NodeKind.Param
                 if w.Minimum.[node] then w.Minimum.[dest] <- true
                 if phgSliceSite ast dest then
                     if w.Need.[dest] = 1 then w.Size.[dest] <- ccSliceLength w ast ex dest
                 elif w.Minimum.[node] && action = SdExtentAction.ReadLength then
                     w.Size.[dest] <- -1
-                elif (arrayCell || join && (isContiguousTy ast.Ty.[dest].Idx || (kind <> NodeKind.Param && ast.Ty.[dest].Idx = int PrimType.Int))) && size >= 0 && old >= 0 then
+                elif size >= 0 && old >= 0 && sdMinimumJoin ast dest then
                     // Nonnegative alternatives give a lower bound on allocation
                     // length. Never use that bound as a concrete index or mask.
                     if old <> size then w.Minimum.[dest] <- true

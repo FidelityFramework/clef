@@ -652,7 +652,7 @@ let ccSnapshotOldTargets (ensList: int array) (ensCnt: int) (src: int array) (to
 /// @spec-rule: rule.arithmetic.integer-exact@0044
 let ccExprHasArithOp (nid: int) (ast: AstSoA) (depth: int) : bool =
     require (depth >= 0)
-    not (ccIsTrivialSafeLeaf nid ast)
+    not (sdImmediateLeaf nid ast)
 
 /// Check if `relEnv` contains an edge `varH <= someOtherI64 - needGap` (proves `varH + needGap <= Int64.MaxValue`).
 let ccHasRelUpperGap (relEnv: RelEnvStore) (fMeta: int array) (varH: int) (needGap: int) : bool =
@@ -805,8 +805,8 @@ let ccRuntimeOperatorSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
         let k = int operands.Kind
         if k = (int NodeKind.Unary) && operands.Operation = (int TokenKind.Minus) then
             let inn = operands.First
-            if inn >= 0 && inn < ast.Kind.Length && ast.Kind.[inn] = NodeKind.Int then
-                parseIntVal src tok ast.F1.[inn].Idx >= -PK_I64_MAX
+            if sdHasLiteralMagnitude ast inn then
+                sdIntegerLiteralValue ast src tok inn >= -PK_I64_MAX
             else
                 let b = egGrowWork relEnv.Summaries.RuntimeLeft 8
                 ccEvalArith inn src tok ast fEnv fMeta fMeta fMeta 0 b 0
@@ -837,41 +837,43 @@ let ccRuntimeOperatorSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 // Symmetric overflow theorem: `a / y + y` and `y + a / y` never overflow `i64` when `0 <= a <= PK_INTERVAL_LIM` and `y >= 1`
                 // (since `y <= a => floor(a/y) + y <= a + 1 <= 2^62 < INT64_MAX`, and `y > a => floor(a/y) = 0 => 0 + y = y <= INT64_MAX`).
                 // Must bound the numerator `a` directly (not the quotient `a / y`, which can be `<= PK_INTERVAL_LIM` even for `a = INT64_MAX`).
+                let leftOp = sdNumericPlan ast lN
+                let rightOp = sdNumericPlan ast rN
                 let mutable lDivSelf = false
-                if lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Binop) && ast.F1.[lN].Idx = (int TokenKind.Slash) &&
+                if leftOp.Arity = 2 && leftOp.Arithmetic = int TokenKind.Slash &&
                    rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 1 && rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseOff] = 0 &&
-                   ccKeyHash ast.F3.[lN].Idx src tok ast fMeta fMeta 0 0 = rB.[abSlot ArithBoundSlot.BaseH] then
+                   ccKeyHash leftOp.Second src tok ast fMeta fMeta 0 0 = rB.[abSlot ArithBoundSlot.BaseH] then
                     let numB : int array = Array.zeroCreate 8
-                    ccEvalArith ast.F2.[lN].Idx src tok ast fEnv fMeta fMeta fMeta 0 numB 0
+                    ccEvalArith leftOp.First src tok ast fEnv fMeta fMeta fMeta 0 numB 0
                     if numB.[abSlot ArithBoundSlot.HasLo] <> 0 && numB.[abSlot ArithBoundSlot.Lo] >= 0 &&
                        numB.[abSlot ArithBoundSlot.HasHi] <> 0 && numB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM then
                         lDivSelf <- true
                 let mutable rDivSelf = false
-                if rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Binop) && ast.F1.[rN].Idx = (int TokenKind.Slash) &&
+                if rightOp.Arity = 2 && rightOp.Arithmetic = int TokenKind.Slash &&
                    lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 1 && lB.[abSlot ArithBoundSlot.BaseH] <> 0 && lB.[abSlot ArithBoundSlot.BaseOff] = 0 &&
-                   ccKeyHash ast.F3.[rN].Idx src tok ast fMeta fMeta 0 0 = lB.[abSlot ArithBoundSlot.BaseH] then
+                   ccKeyHash rightOp.Second src tok ast fMeta fMeta 0 0 = lB.[abSlot ArithBoundSlot.BaseH] then
                     let numB : int array = Array.zeroCreate 8
-                    ccEvalArith ast.F2.[rN].Idx src tok ast fEnv fMeta fMeta fMeta 0 numB 0
+                    ccEvalArith rightOp.First src tok ast fEnv fMeta fMeta fMeta 0 numB 0
                     if numB.[abSlot ArithBoundSlot.HasLo] <> 0 && numB.[abSlot ArithBoundSlot.Lo] >= 0 &&
                        numB.[abSlot ArithBoundSlot.HasHi] <> 0 && numB.[abSlot ArithBoundSlot.Hi] <= PK_INTERVAL_LIM then
                         rDivSelf <- true
                 // Symmetric overflow theorem: `(a - b) + r` and `r + (a - b)` never overflow `i64` when `a >= 0 && 0 <= r <= b`
                 // (since `-b <= (a - b) + r <= a` and both `a, b` are valid non-negative i64 values).
                 let mutable lSubPlusSafe = false
-                if rNonNeg && rB.[abSlot ArithBoundSlot.HasHi] <> 0 && lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Binop) && ast.F1.[lN].Idx = (int TokenKind.Minus) then
+                if rNonNeg && rB.[abSlot ArithBoundSlot.HasHi] <> 0 && leftOp.Arity = 2 && leftOp.Arithmetic = int TokenKind.Minus then
                     let aB : int array = Array.zeroCreate 8
                     let bB : int array = Array.zeroCreate 8
-                    ccEvalArith ast.F2.[lN].Idx src tok ast fEnv fMeta fMeta fMeta 0 aB 0
-                    ccEvalArith ast.F3.[lN].Idx src tok ast fEnv fMeta fMeta fMeta 0 bB 0
+                    ccEvalArith leftOp.First src tok ast fEnv fMeta fMeta fMeta 0 aB 0
+                    ccEvalArith leftOp.Second src tok ast fEnv fMeta fMeta fMeta 0 bB 0
                     if aB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.Lo] >= 0 &&
                        bB.[abSlot ArithBoundSlot.HasLo] <> 0 && bB.[abSlot ArithBoundSlot.Lo] >= rB.[abSlot ArithBoundSlot.Hi] then
                         lSubPlusSafe <- true
                 let mutable rSubPlusSafe = false
-                if lNonNeg && lB.[abSlot ArithBoundSlot.HasHi] <> 0 && rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Binop) && ast.F1.[rN].Idx = (int TokenKind.Minus) then
+                if lNonNeg && lB.[abSlot ArithBoundSlot.HasHi] <> 0 && rightOp.Arity = 2 && rightOp.Arithmetic = int TokenKind.Minus then
                     let aB : int array = Array.zeroCreate 8
                     let bB : int array = Array.zeroCreate 8
-                    ccEvalArith ast.F2.[rN].Idx src tok ast fEnv fMeta fMeta fMeta 0 aB 0
-                    ccEvalArith ast.F3.[rN].Idx src tok ast fEnv fMeta fMeta fMeta 0 bB 0
+                    ccEvalArith rightOp.First src tok ast fEnv fMeta fMeta fMeta 0 aB 0
+                    ccEvalArith rightOp.Second src tok ast fEnv fMeta fMeta fMeta 0 bB 0
                     if aB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.Lo] >= 0 &&
                        bB.[abSlot ArithBoundSlot.HasLo] <> 0 && bB.[abSlot ArithBoundSlot.Lo] >= lB.[abSlot ArithBoundSlot.Hi] then
                         rSubPlusSafe <- true
@@ -1016,7 +1018,7 @@ let ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                     ccDefPush work CC_DEF_ENTER c 0
                     ccDefPush work CC_DEF_ENTER b 0
                 elif k = NodeKind.Unary && (a = int TokenKind.Minus || a = int TokenKind.Not || a = int TokenKind.Bnot) then
-                    if a <> int TokenKind.Minus || b < 0 || b >= ast.Kind.Length || ast.Kind.[b] <> NodeKind.Int then
+                    if a <> int TokenKind.Minus || not (sdHasLiteralMagnitude ast b) then
                         ccDefPush work CC_DEF_ENTER b 0
                 elif k = NodeKind.If || k = NodeKind.Index then
                     if k = NodeKind.If && c >= 0 then ccDefPush work CC_DEF_ENTER c 0
@@ -1026,7 +1028,7 @@ let ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                 elif k = NodeKind.EnumCast then ccDefPush work CC_DEF_ENTER c 0
                 elif k = NodeKind.TyAnnot || k = NodeKind.ArrLength || k = NodeKind.Field then ccDefPush work CC_DEF_ENTER a 0
                 elif k = NodeKind.Call && ast.F4.[n].Idx = int CallKind.CastInt && ast.F5.[n] >= 0 then ccDefPush work CC_DEF_ENTER ast.F5.[n] 0
-                else valid <- ccIsTrivialSafeLeaf n ast
+                else valid <- sdImmediateLeaf n ast
     relEnv.Summaries.RuntimeWork <- work.Frames
     valid && work.Used = 0
 
@@ -1054,9 +1056,10 @@ let ccOpaqueArgumentBounds (arg: int) (key: int) (src: int array) (tok: TokenSoA
         let mutable result = arg
         let mutable divisor = 1
         let literalValue : int array = Array.zeroCreate 1
-        if ast.Kind.[arg] = NodeKind.Binop && ast.F1.[arg].Idx = int TokenKind.Slash &&
-           ccEvalEnsureConstStrict ast.F3.[arg].Idx src tok ast literalValue && literalValue.[0] > 0 then
-            result <- ast.F2.[arg].Idx
+        let scale = sdScalarPlan ast arg
+        if scale.Arity = 2 && scale.Arithmetic = int TokenKind.Slash &&
+           ccEvalEnsureConstStrict scale.Second src tok ast literalValue && literalValue.[0] > 0 then
+            result <- scale.First
             divisor <- literalValue.[0]
         if result >= 0 && result < ast.Kind.Length && ast.Kind.[result] = NodeKind.Call then
             let row = feFind fEnv fMeta (CC_CALL_RET_TAG ^^^ (result + 1))
@@ -1065,15 +1068,14 @@ let ccOpaqueArgumentBounds (arg: int) (key: int) (src: int array) (tok: TokenSoA
                 if feHasLo fv row <> 0 then feAddLo fEnv fMeta key (fv.Lo.[row] / divisor)
                 if feHasHi fv row <> 0 then feAddHi fEnv fMeta key (fv.Hi.[row] / divisor)
                 if divisor = 1 && feNeq0 fv row <> 0 then feAddNeq0 fEnv fMeta key
-            let call = ast.F4.[result].Idx
-            let start = ast.F2.[result].Idx
-            if divisor > 0 && (call = int CallKind.Min || call = int CallKind.Max) &&
-               start >= 0 && start <= ex.Length - 2 && ast.F3.[result].Idx = 2 then
+            let extrema = sdBranchPlan ast result
+            let start = extrema.Start
+            if divisor > 0 && extrema.Order <> 0 && start >= 0 && start <= ex.Length - 2 then
                 let mutable i = 0
                 while i < 2 do
                     decreases (2 - i)
                     if ccEvalEnsureConstStrict ex.[start + i] src tok ast literalValue then
-                        if call = int CallKind.Max then feAddLo fEnv fMeta key (literalValue.[0] / divisor)
+                        if extrema.Order < 0 then feAddLo fEnv fMeta key (literalValue.[0] / divisor)
                         else feAddHi fEnv fMeta key (literalValue.[0] / divisor)
                     i <- i + 1
 
@@ -2761,24 +2763,6 @@ let ccVerifyRenyiGaussianPair (alphaN: int) (epsN: int) (rawPairN: int) (src: in
                                     else (int ProofOutcome.Unsettled)
                                 else (int ProofOutcome.Unsettled)
 
-/// A nonnegative constant bounds a bitwise conjunction regardless of writes
-/// earlier in the block. Do not reuse a read from before those writes.
-/// @spec-rule: rule.bitwise.and-value@0050, rule.bitwise.demand@0050
-let ccBlockLiteralMask (tail: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
-    let mutable mask = -1
-    if tail >= 0 && tail < ast.Kind.Length && ast.Kind.[tail] = NodeKind.Binop && ast.F1.[tail].Idx = int TokenKind.Band then
-        let mutable side = 0
-        while side < 2 do
-            let operand = if side = 0 then ast.F2.[tail].Idx else ast.F3.[tail].Idx
-            if operand >= 0 && operand < ast.Kind.Length then
-                let value =
-                    if ast.Kind.[operand] = NodeKind.Int then parseIntVal src tok ast.F1.[operand].Idx
-                    elif ast.Kind.[operand] = NodeKind.Var && ast.F4.[operand].Idx = int VarKind.ConstLit && ast.Ty.[operand].Idx = int PrimType.Int then ast.Aux.[operand]
-                    else -1
-                if value >= 0 then mask <- if mask < 0 then value else mask &&& value
-            side <- side + 1
-    mask
-
 /// Evaluate arithmetic interval bounds across arbitrarily deep `if / elif / else` chains with branch narrowing.
 /// Depth is bounded by the finite AST size (`ast.Kind.Length`). Fails closed to `⊤` on malformed ids, pool exhaustion (`spJ < 0`), or 1-armed `if`.
 let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (phgHdr: int array) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (outB: int array) (depth: int) : unit =
@@ -2787,18 +2771,17 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
     let _sDu = sym.Core.Du
     let emptyP = ccPool.Raw
     let emptyA = ccPool.Raw
+    let branch = sdBranchPlan ast nid
     if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then
         ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
-    elif ((int ast.Kind.[nid]) = (int NodeKind.If) && ast.F3.[nid].Idx >= 0) ||
-         ((int ast.Kind.[nid]) = (int NodeKind.Call) && ast.F4.[nid].Idx = (int CallKind.BitsSelect) && ast.F3.[nid].Idx = 3 &&
-          ast.F2.[nid].Idx >= 0 && ast.F2.[nid].Idx + 2 < ex.Length &&
-          ccRuntimeValueSafe ex.[ast.F2.[nid].Idx] src tok ast ex sym fEnv relEnv fMeta &&
-          ccRuntimeValueSafe ex.[ast.F2.[nid].Idx + 1] src tok ast ex sym fEnv relEnv fMeta &&
-          ccRuntimeValueSafe ex.[ast.F2.[nid].Idx + 2] src tok ast ex sym fEnv relEnv fMeta) then
-        let isBitsSel = (int ast.Kind.[nid]) = (int NodeKind.Call)
-        let ifCond = if isBitsSel then ex.[ast.F2.[nid].Idx] else ast.F1.[nid].Idx
-        let ifThen = if isBitsSel then ex.[ast.F2.[nid].Idx + 1] else ast.F2.[nid].Idx
-        let ifElse = if isBitsSel then ex.[ast.F2.[nid].Idx + 2] else ast.F3.[nid].Idx
+    elif branch.Guarded ||
+         (branch.Eager && branch.Start >= 0 && branch.Start <= ex.Length - 3 &&
+          ccRuntimeValueSafe ex.[branch.Start] src tok ast ex sym fEnv relEnv fMeta &&
+          ccRuntimeValueSafe ex.[branch.Start + 1] src tok ast ex sym fEnv relEnv fMeta &&
+          ccRuntimeValueSafe ex.[branch.Start + 2] src tok ast ex sym fEnv relEnv fMeta) then
+        let ifCond = if branch.Eager then ex.[branch.Start] else branch.Guard
+        let ifThen = if branch.Eager then ex.[branch.Start + 1] else branch.First
+        let ifElse = if branch.Eager then ex.[branch.Start + 2] else branch.Second
         let ifWrites = (ast.StorageEffects.[nid] >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL
         let condStale =
             ifCond < 0 || ifCond >= ast.Kind.Length ||
@@ -2853,9 +2836,8 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                     outB.[abSlot ArithBoundSlot.HasHi] <- 1
                     outB.[abSlot ArithBoundSlot.Hi] <- if tB.[abSlot ArithBoundSlot.Hi] > eB.[abSlot ArithBoundSlot.Hi] then tB.[abSlot ArithBoundSlot.Hi] else eB.[abSlot ArithBoundSlot.Hi]
                 if tB.[abSlot ArithBoundSlot.Neq0] <> 0 && eB.[abSlot ArithBoundSlot.Neq0] <> 0 then outB.[abSlot ArithBoundSlot.Neq0] <- 1
-    elif ast.Kind.[nid] = NodeKind.Call && ast.Ty.[nid].Idx = int PrimType.Int && ast.F3.[nid].Idx = 2 &&
-         (ast.F4.[nid].Idx = int CallKind.Min || ast.F4.[nid].Idx = int CallKind.Max) then
-        let start = ast.F2.[nid].Idx
+    elif branch.Order <> 0 then
+        let start = branch.Start
         let a0 = if start >= 0 && start < ex.Length then ex.[start] else -1
         let a1 = if start >= 0 && start + 1 < ex.Length then ex.[start + 1] else -1
         let a1Writes = if a1 >= 0 && a1 < ast.StorageEffects.Length then (ast.StorageEffects.[a1] >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL else STORAGE_ALL
@@ -2874,11 +2856,10 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
             let hasHi = outB.[abSlot ArithBoundSlot.HasHi] <> 0
             let hi = outB.[abSlot ArithBoundSlot.Hi]
             ccEvalArithJoined a1 src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool outB (depth + 1)
-            ccMergeExtrema (ast.F4.[nid].Idx = int CallKind.Max) hasLo lo hasHi hi outB
+            ccMergeExtrema (branch.Order < 0) hasLo lo hasHi hi outB
     // @spec-rule: rule.clamp.required@0082, rule.clamp.value@0082
-    elif ast.Kind.[nid] = NodeKind.Call && ast.Ty.[nid].Idx = int PrimType.Int &&
-         ast.F4.[nid].Idx = int CallKind.Clamp && ast.F3.[nid].Idx = 3 then
-        let cStart = ast.F2.[nid].Idx
+    elif branch.Clamped then
+        let cStart = branch.Start
         if (ast.StorageEffects.[nid] >>> STORAGE_WRITE_SHIFT) <> 0 || cStart < 0 || cStart + 2 >= ex.Length ||
            (not (ccRuntimeValueSafe ex.[cStart] src tok ast ex sym fEnv relEnv fMeta)) ||
            (not (ccRuntimeValueSafe ex.[cStart + 1] src tok ast ex sym fEnv relEnv fMeta)) ||
@@ -2891,7 +2872,7 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 zi <- zi + 1
         else
             ccComparisonRange nid src tok ast ex fEnv fMeta emptyP emptyA 0 outB ast.Kind.Length
-    elif (int ast.Kind.[nid]) = (int NodeKind.Match) then
+    elif branch.Patterns then
         let scrutN = ast.F1.[nid].Idx
         let aStart = ast.F2.[nid].Idx
         let aCnt = ast.F3.[nid].Idx
@@ -2984,15 +2965,15 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 else
                     if spNeg >= 0 then ccPoolPop ccPool spNeg fEnv relEnv fMeta
                     if spM >= 0 then ccPoolPop ccPool spM fEnv relEnv fMeta
-    elif ast.Kind.[nid] = NodeKind.Block && ast.F2.[nid].Idx > 0 then
-        let tail = ex.[ast.F1.[nid].Idx + ast.F2.[nid].Idx - 1]
-        if ast.F2.[nid].Idx = 1 then
+    elif branch.BlockSize > 0 then
+        let tail = ex.[branch.Guard + branch.BlockSize - 1]
+        if branch.BlockSize = 1 then
             ccEvalArithJoined tail src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool outB (depth + 1)
         elif tail >= 0 && ast.Kind.[tail] = NodeKind.Var && ast.F4.[tail].Idx = int VarKind.Local && ast.StorageEffects.[tail] = 0 then
             // Use the resolved immutable binder in the completed block's state.
             ccEvalArith tail src tok ast fEnv fMeta emptyP emptyA 0 outB 0
         else
-            let mask = ccBlockLiteralMask tail src tok ast
+            let mask = sdConstantMask tail src tok ast
             if mask >= 0 then
                 let mutable i = 0
                 while i < 8 do
@@ -3002,7 +2983,7 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 outB.[abSlot ArithBoundSlot.HasHi] <- 1
                 outB.[abSlot ArithBoundSlot.Hi] <- mask
             else ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
-    elif (int ast.Kind.[nid]) = (int NodeKind.Call) && (ast.F4.[nid].Idx = (int CallKind.User) || ast.F4.[nid].Idx = (int CallKind.FnLambda)) then
+    elif branch.Application then
         ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
         if outB.[abSlot ArithBoundSlot.HasLo] = 0 || outB.[abSlot ArithBoundSlot.HasHi] = 0 then
             let cfi = ast.F5.[nid]
@@ -3080,6 +3061,21 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 zi <- zi + 1
         else
             ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
+
+/// A choice needs a path frame. A scalar with no exportable value may
+/// still have an interval from checked exits or evaluated storage.
+/// @spec-rule: rule.saturation.projection@0239, rule.read.evaluated-where-passed@0063
+let ccScalarBinding (erased: bool) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
+                    (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
+                    (phgHdr: int array) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (outB: int array) : int =
+    require (outB.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    let plan = sdBranchPlan ast nid
+    let intervalJoin = (plan.Guarded || plan.Patterns) && ast.Ty.[nid].Idx = int PrimType.Int
+    let value = if intervalJoin then 0 else sdDistillScalar erased nid src tok ast ex sym fEnv relEnv fMeta outB
+    if value = 0 then
+        ccEvalArithJoined nid src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool outB 0
+        outB.[SD_BOUND_VALUE] <- 0
+    value
 
 /// Evaluate floating-point (`float` / `float<'u>`) open/closed interval bounds across `if / elif / else` chains with branch narrowing.
 let rec ccEvalFloatJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (outB: int array) (depth: int) : unit =

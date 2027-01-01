@@ -3775,21 +3775,6 @@ let ccAssumeRelLinSumSafe (aH: int) (bH: int) (aOff: int) (bOff: int) (relEnv: R
             li <- li - 1
         ok
 
-let ccIsTrivialSafeLeaf (nid: int) (ast: AstSoA) : bool =
-    if nid < 0 || nid >= ast.Kind.Length then false
-    else
-        let k = int ast.Kind.[nid]
-        k = (int NodeKind.Int) || (k = int NodeKind.Var && ast.F4.[nid].Idx <> int VarKind.ZeroArgFn) || k = (int NodeKind.Bool) ||
-        k = int NodeKind.Unit || k = int NodeKind.Str || k = int NodeKind.Float || k = int NodeKind.Qname ||
-        (k = int NodeKind.Field && ast.F4.[nid].Idx = int FieldKind.EnumMember)
-
-let ccIsTrivialOrNegIntLeaf (nid: int) (ast: AstSoA) : bool =
-    if ccIsTrivialSafeLeaf nid ast then true
-    elif nid >= 0 && nid < ast.Kind.Length && (int ast.Kind.[nid]) = (int NodeKind.Unary) && ast.F1.[nid].Idx = (int TokenKind.Minus) then
-        let inn = ast.F2.[nid].Idx
-        inn >= 0 && inn < ast.Kind.Length && (int ast.Kind.[inn]) = (int NodeKind.Int)
-    else false
-
 /// Shared binary arithmetic non-overflow check for both the zero-alloc 1-level fast-path and the general
 /// post-order evaluator in `ccEvalArithSafePure`. Tries elementary interval/sign checks first before
 /// invoking `ccCloseBounds`, relational upper bounds, linear sums, or immutable product keys.
@@ -4077,12 +4062,12 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
     outB.[0] <- 0; outB.[1] <- 0; outB.[2] <- 0; outB.[3] <- 0
     outB.[4] <- 0; outB.[5] <- 0; outB.[6] <- 0; outB.[7] <- 0
     if nid < 0 || nid >= ast.Kind.Length then false
-    elif ccIsTrivialOrNegIntLeaf nid ast then
+    elif sdImmediateScalar nid ast then
         ccEvalArith nid src tok ast fEnv fMeta subParamH subArgNode subCnt outB 0
         true
-    elif (int ast.Kind.[nid]) = (int NodeKind.Binop) &&
+    elif (sdNumericPlan ast nid).Arity = 2 &&
          fEnv.Eval.LeftOperand.Length >= 8 && fEnv.Eval.RightOperand.Length >= 8 &&
-         ccIsTrivialOrNegIntLeaf ast.F2.[nid].Idx ast && ccIsTrivialOrNegIntLeaf ast.F3.[nid].Idx ast then
+         sdImmediateScalar ast.F2.[nid].Idx ast && sdImmediateScalar ast.F3.[nid].Idx ast then
         // These leaf evaluations cannot re-enter the safety walker.
         let lB = fEnv.Eval.LeftOperand
         let rB = fEnv.Eval.RightOperand
@@ -4132,7 +4117,7 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 symIntMapSet relEnv.AsSlot curN vOff
                 valBuf.[vOff + 8] <- -1
                 let k = int ast.Kind.[curN]
-                if ccIsTrivialOrNegIntLeaf curN ast then
+                if sdImmediateScalar curN ast then
                     if vOff >= 0 && valBuf.Length >= 8 && vOff <= valBuf.Length - 8 then
                         sdProjectIntervals curN src tok ast fEnv fMeta subParamH subArgNode subCnt valBuf vOff 0
                     valBuf.[vOff + 8] <- 1
@@ -4183,7 +4168,7 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                         while ai < aCnt && allLeaf do
                             invariant (0 <= ai && ai <= aCnt)
                             decreases (aCnt - ai)
-                            if not (ccIsTrivialOrNegIntLeaf (acChildAt curN (skip + ai) ast ex) ast) then allLeaf <- false
+                            if not (sdImmediateScalar (acChildAt curN (skip + ai) ast ex) ast) then allLeaf <- false
                             ai <- ai + 1
                         if allLeaf then
                             if vOff >= 0 && valBuf.Length >= 8 && vOff <= valBuf.Length - 8 then
@@ -4227,7 +4212,7 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                     if ast.F1.[curN].Idx = (int TokenKind.Minus) then
                         let uChild = ast.F2.[curN].Idx
                         let isMinLit =
-                            uChild >= 0 && uChild < ast.Kind.Length && (int ast.Kind.[uChild]) = (int NodeKind.Int) &&
+                            sdHasLiteralMagnitude ast uChild &&
                             valBuf.[lOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[lOff + abSlot ArithBoundSlot.HasHi] <> 0 &&
                             valBuf.[lOff + abSlot ArithBoundSlot.Lo] = i64Min && valBuf.[lOff + abSlot ArithBoundSlot.Hi] = i64Min
                         if isMinLit then
@@ -6598,7 +6583,7 @@ let ccAssumeComparedValue (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
 /// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234
 let ccAssumeCmpRuntimeSafeInto (op: int) (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (lB: int array) (rB: int array) : bool =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && lB.Length >= 8 && rB.Length >= 8)
-    if ccIsTrivialOrNegIntLeaf lN ast && ccIsTrivialOrNegIntLeaf rN ast then
+    if sdImmediateScalar lN ast && sdImmediateScalar rN ast then
         ccEvalArith lN src tok ast fEnv fMeta subParamH subArgNode subCnt lB 0
         ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rB 0
         true

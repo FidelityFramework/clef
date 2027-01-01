@@ -180,6 +180,10 @@ let sdObservedDisplacement (ast: AstSoA) (comparison: int) (site: int) : bool =
     else step.Arithmetic = int TokenKind.Minus && sdReadIdentity ast step.First = original
 
 
+let sdIntegerLiteralValue (ast: AstSoA) (src: int array) (tok: TokenSoA) (n: int) : int =
+    if n >= 0 && n < ast.Kind.Length && ast.Kind.[n] = NodeKind.Int then parseIntVal src tok ast.F1.[n].Idx
+    else -1
+
 /// Closed folds accept resolved literals only. An indexed read may
 /// instantiate a formal once, in the caller's binding frame.
 /// @spec-rule: rule.constant-expression.names-literal-definition@0088, rule.read.evaluated-where-passed@0063
@@ -189,7 +193,7 @@ let sdLiteralInteger (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (in
     else
         let op = sdOperands ast n
         if op.Kind = NodeKind.Int then
-            outV.[0] <- parseIntVal src tok op.Operation
+            outV.[0] <- sdIntegerLiteralValue ast src tok n
             true
         elif op.Kind = NodeKind.Field && ast.F4.[n].Idx = int FieldKind.EnumMember then
             outV.[0] <- ast.F5.[n]
@@ -291,21 +295,29 @@ let sdClosedInteger (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             ok && top = 0
 
 type SdBranchPlan : struct =
-    { Guarded: bool; Guard: int; First: int; Second: int; Start: int; Order: int; Leaf: bool }
+    { Guarded: bool; Guard: int; First: int; Second: int; Start: int; Order: int; Leaf: bool
+      Eager: bool; Clamped: bool; Patterns: bool; Application: bool; BlockSize: int }
 
 /// The sign identifies the comparison that selects the first argument.
 /// Branch consumers keep evaluation order and the original guard occurrence.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.read.evaluated-where-passed@0063
 let sdBranchPlan (ast: AstSoA) (node: int) : SdBranchPlan =
     if node < 0 || node >= ast.Kind.Length then
-        { Guarded = false; Guard = -1; First = -1; Second = -1; Start = -1; Order = 0; Leaf = false }
+        { Guarded = false; Guard = -1; First = -1; Second = -1; Start = -1; Order = 0; Leaf = false
+          Eager = false; Clamped = false; Patterns = false; Application = false; BlockSize = 0 }
     else
         let op = sdOperands ast node
         let conditional = op.Kind = NodeKind.If
-        let fn = if op.Kind = NodeKind.Call && ast.Ty.[node].Idx = int PrimType.Int && op.Second = 2 then ast.F4.[node].Idx else -1
+        let intrinsic = if op.Kind = NodeKind.Call then ast.F4.[node].Idx else -1
+        let fn = if ast.Ty.[node].Idx = int PrimType.Int && op.Second = 2 then intrinsic else -1
         let order = if fn = int CallKind.Min then 1 elif fn = int CallKind.Max then -1 else 0
         { Guarded = conditional && op.Second >= 0; Guard = op.Operation; First = op.First; Second = op.Second
-          Start = op.First; Order = order; Leaf = not conditional && order = 0 }
+          Start = op.First; Order = order; Leaf = not conditional && order = 0
+          Eager = intrinsic = int CallKind.BitsSelect && op.Second = 3
+          Clamped = intrinsic = int CallKind.Clamp && op.Second = 3 && ast.Ty.[node].Idx = int PrimType.Int
+          Patterns = op.Kind = NodeKind.Match
+          Application = intrinsic = int CallKind.User || intrinsic = int CallKind.FnLambda
+          BlockSize = if op.Kind = NodeKind.Block then op.First else 0 }
 
 let sdShortCircuit (ast: AstSoA) (node: int) : int =
     let parts = sdOperands ast node
@@ -327,3 +339,37 @@ let sdAbsoluteArgument (ast: AstSoA) (ex: int array) (node: int) : int =
         if parts.Kind = NodeKind.Call && ast.F4.[node].Idx = int CallKind.Abs &&
            parts.Second >= 1 && parts.First >= 0 && parts.First < ex.Length then ex.[parts.First]
         else -1
+
+/// A literal mask survives an intervening write, but a prior read does not.
+/// @spec-rule: rule.bitwise.and-value@0050, rule.bitwise.demand@0050
+let sdConstantMask (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
+    let plan = sdNumericPlan ast node
+    if not plan.Mask then -1
+    else
+        let point : int array = Array.zeroCreate 1
+        let a = if sdLiteralInteger plan.First src tok ast false point then point.[0] else -1
+        let b = if sdLiteralInteger plan.Second src tok ast false point then point.[0] else -1
+        sdMaskLimit plan a b
+
+let sdMinMagnitude (ast: AstSoA) (src: int array) (tok: TokenSoA) (node: int) (arg: int) : bool =
+    let ti = if arg >= 0 && arg < node && arg < ast.Kind.Length && arg < ast.F1.Length &&
+                ast.Kind.[arg] = NodeKind.Int then ast.F1.[arg].Idx else -1
+    ti >= 0 && ti < tok.Kind.Length && tok.Kind.[ti] = TokenKind.Int && phgMagnitudeInput src tok ti true = -2
+
+let sdHasLiteralMagnitude (ast: AstSoA) (node: int) : bool =
+    node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Int
+
+let sdImmediateLeaf (nid: int) (ast: AstSoA) : bool =
+    if nid < 0 || nid >= ast.Kind.Length then false
+    else
+        let k = int ast.Kind.[nid]
+        k = (int NodeKind.Int) || (k = int NodeKind.Var && ast.F4.[nid].Idx <> int VarKind.ZeroArgFn) || k = (int NodeKind.Bool) ||
+        k = int NodeKind.Unit || k = int NodeKind.Str || k = int NodeKind.Float || k = int NodeKind.Qname ||
+        (k = int NodeKind.Field && ast.F4.[nid].Idx = int FieldKind.EnumMember)
+
+let sdImmediateScalar (nid: int) (ast: AstSoA) : bool =
+    if sdImmediateLeaf nid ast then true
+    elif nid < 0 || nid >= ast.Kind.Length then false
+    else
+        let op = sdOperands ast nid
+        op.Kind = NodeKind.Unary && op.Operation = int TokenKind.Minus && sdHasLiteralMagnitude ast op.First

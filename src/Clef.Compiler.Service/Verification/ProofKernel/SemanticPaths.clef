@@ -712,3 +712,76 @@ let sdAdjacentLength (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
         let op = plan.Arithmetic
         plan.Arity = 2 && (((op = int TokenKind.Plus || op = int TokenKind.Minus) &&
          sdFieldLength a ast ex sym && sdUnitLiteral ast src tok b) || (op = int TokenKind.Plus && sdUnitLiteral ast src tok a && sdFieldLength b ast ex sym))
+
+/// An integer choice between a local value and a checked call can carry
+/// their common interval. Neither alternative is an equality for the join.
+let sdIntervalJoin (n: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let choice = sdBranchPlan ast n
+    if not choice.Guarded || ast.Ty.[n].Idx <> int PrimType.Int ||
+       choice.Guard < 0 || choice.Guard >= ast.Kind.Length ||
+       ((ast.StorageEffects.[choice.Guard] >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL) <> 0 then false
+    else
+        let mutable side = 0
+        let mutable ok = true
+        while side < 2 && ok do
+            let arm = if side = 0 then choice.First else choice.Second
+            ok <- arm >= 0 && arm < ast.Kind.Length && (ast.Kind.[arm] = NodeKind.Var || ast.Kind.[arm] = NodeKind.Int ||
+                  (ast.Kind.[arm] = NodeKind.Call && ast.F4.[arm].Idx = int CallKind.User))
+            if ok && ast.Kind.[arm] = NodeKind.Call then
+                let fn = ast.F5.[arm]
+                let start = phgValueArgs ast arm
+                let argc = ast.F3.[arm].Idx
+                ok <- fn >= 0 && fn < sym.Core.Fn.DeclNode.Length && sdEligibleFn ast sym fn sym.Core.Fn.DeclNode.[fn] &&
+                      ccCallHofArgsObsPure arm ast ex sym st && start >= 0 && argc >= 0 && argc <= ex.Length - start
+                let mutable i = 0
+                while ok && i < argc do
+                    let x = ex.[start + i]
+                    ok <- x >= 0 && x < ast.Kind.Length && ((ast.StorageEffects.[x] >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL) = 0
+                    i <- i + 1
+            side <- side + 1
+        ok
+
+/// @spec-rule: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
+let sdValueParameter (ast: AstSoA) (node: int) (key: int) (env: FEnvStore) (meta: int array) : bool =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && meta.Length >= FMETA_LEN)
+    node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Var &&
+    not (isByRefTy ast.Ty.[node].Idx || isOutRefTy ast.Ty.[node].Idx) && key <> 0 && not (feIsMutHash env meta key)
+
+let sdLocalOwner (ast: AstSoA) (node: int) : int =
+    let d = ast.Definition.[node].Idx - 1
+    if d < 0 || d >= ast.Kind.Length || ast.Kind.[d] <> NodeKind.Let || ast.Owner.[node] <> ast.Owner.[d] then -1
+    else d
+
+let sdStoredInput (ast: AstSoA) (node: int) : int =
+    let decl = ast.Definition.[node].Idx - 1
+    if decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.LetTup then ast.F3.[decl].Idx else decl
+
+let sdPairItem (ast: AstSoA) (ex: int array) (pair: int) (site: int) : int =
+    if pair < 0 || pair >= ast.Kind.Length || ast.Kind.[pair] <> NodeKind.Tuple || ast.F2.[pair].Idx <> 2 then -1
+    else
+        let start = ast.F1.[pair].Idx
+        let part = if ast.F4.[site].Idx = int CallKind.Fst then 0 else 1
+        if start >= 0 && start <= ex.Length - 2 then ex.[start + part] else -1
+
+/// A decoded literal's byte count differs from its scalar extent.
+/// @spec-rule: rule.string.byte-conversions.snapshot@0219
+let sdByteExtent (ast: AstSoA) (sym: SymStore) (count: int) (arg: int) : int =
+    if arg >= 0 && arg < ast.Kind.Length && ast.Kind.[arg] = NodeKind.Str &&
+       ast.F1.[arg].Idx >= 0 && ast.Extent.[arg] > 0 then
+        let sid = ast.Aux.[arg]
+        if sid >= 0 && sid < count && sid < sym.Core.Str.Len.Length then sym.Core.Str.Len.[sid] else -1
+    else -1
+
+let sdMaskForward (ast: AstSoA) (node: int) : bool =
+    let op = sdOperands ast node
+    op.Kind = NodeKind.TyAnnot || op.Kind = NodeKind.Block || op.Kind = NodeKind.Var ||
+    (op.Kind = NodeKind.Let && op.First = 0)
+
+let sdMinimumJoin (ast: AstSoA) (site: int) : bool =
+    let kind = ast.Kind.[site]
+    let cell = kind = NodeKind.Let && ast.F2.[site].Idx <> 0 && isContiguousTy ast.F5.[site]
+    let join = kind = NodeKind.If || kind = NodeKind.Match || kind = NodeKind.Param
+    cell || (join && (isContiguousTy ast.Ty.[site].Idx || (kind <> NodeKind.Param && ast.Ty.[site].Idx = int PrimType.Int)))
+
+let sdLiteralExtent (ast: AstSoA) (node: int) (size: int) : bool =
+    size >= 0 && ast.Kind.[node] = NodeKind.Int

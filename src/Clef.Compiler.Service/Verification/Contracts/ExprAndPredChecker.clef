@@ -27,6 +27,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
 open Clef.Compiler.Service.Verification.Contracts.Tier12Folding
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
 open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
@@ -874,7 +875,7 @@ let ccBindCallInterval (call: int) (key: int) (src: int array) (tok: TokenSoA) (
                        (sym: SymStore) (env: FEnvStore) (meta: int array) : unit =
     require (env.Raw.Length >= CC_POOL_FENV_LEN && meta.Length >= FMETA_LEN)
     if key <> 0 && call >= 0 && call < ast.Kind.Length && ast.Ty.[call].Idx = int PrimType.Int then
-        let split = ast.Kind.[call] = NodeKind.If
+        let split = (sdBranchPlan ast call).Guarded
         if split then ccChoiceFloor call key src tok ast ex env meta
         let left : int array = Array.zeroCreate 8
         let right : int array = Array.zeroCreate 8
@@ -884,8 +885,9 @@ let ccBindCallInterval (call: int) (key: int) (src: int array) (tok: TokenSoA) (
         while valid && more do
             if n < 0 || n >= ast.Kind.Length then valid <- false
             else
-                more <- ast.Kind.[n] = NodeKind.If
-                let leaf = if more then ast.F2.[n].Idx else n
+                let choice = sdBranchPlan ast n
+                more <- choice.Guarded
+                let leaf = if more then choice.First else n
                 valid <- ccClosedResultBounds leaf right src tok ast ex sym
                 if valid then
                     if n = call then Array.blit right 0 left 0 8
@@ -896,39 +898,12 @@ let ccBindCallInterval (call: int) (key: int) (src: int array) (tok: TokenSoA) (
                         if right.[abSlot ArithBoundSlot.HasHi] = 0 then left.[abSlot ArithBoundSlot.HasHi] <- 0
                         else left.[abSlot ArithBoundSlot.Hi] <- max left.[abSlot ArithBoundSlot.Hi] right.[abSlot ArithBoundSlot.Hi]
                     if more then
-                        let other = ast.F3.[n].Idx
+                        let other = choice.Second
                         if other >= n then valid <- false else n <- other
         if valid then
             if left.[abSlot ArithBoundSlot.Neq0] <> 0 then feAddNeq0 env meta key
             if left.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo env meta key left.[abSlot ArithBoundSlot.Lo]
             if left.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi env meta key left.[abSlot ArithBoundSlot.Hi]
-
-/// An integer choice between a local value and a checked call can carry
-/// their common interval. Neither alternative is an equality for the join.
-let ccJoinedIntervalOnly (n: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    if n < 0 || n >= ast.Kind.Length || ast.Kind.[n] <> NodeKind.If || ast.Ty.[n].Idx <> int PrimType.Int ||
-       ast.F1.[n].Idx < 0 || ast.F1.[n].Idx >= ast.Kind.Length ||
-       ((ast.StorageEffects.[ast.F1.[n].Idx] >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL) <> 0 then false
-    else
-        let mutable side = 0
-        let mutable ok = true
-        while side < 2 && ok do
-            let arm = if side = 0 then ast.F2.[n].Idx else ast.F3.[n].Idx
-            ok <- arm >= 0 && arm < ast.Kind.Length && (ast.Kind.[arm] = NodeKind.Var || ast.Kind.[arm] = NodeKind.Int ||
-                  (ast.Kind.[arm] = NodeKind.Call && ast.F4.[arm].Idx = int CallKind.User))
-            if ok && ast.Kind.[arm] = NodeKind.Call then
-                let fn = ast.F5.[arm]
-                let start = phgValueArgs ast arm
-                let argc = ast.F3.[arm].Idx
-                ok <- fn >= 0 && fn < sym.Core.Fn.DeclNode.Length && sdEligibleFn ast sym fn sym.Core.Fn.DeclNode.[fn] &&
-                      ccCallHofArgsObsPure arm ast ex sym st && start >= 0 && argc >= 0 && argc <= ex.Length - start
-                let mutable i = 0
-                while ok && i < argc do
-                    let x = ex.[start + i]
-                    ok <- x >= 0 && x < ast.Kind.Length && ((ast.StorageEffects.[x] >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL) = 0
-                    i <- i + 1
-            side <- side + 1
-        ok
 
 /// Check each arithmetic site in demand order. Only the root is in
 /// return position. Intermediate division, effects and guard obligations
@@ -1605,13 +1580,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         ccEvalFloat application.Body src tok ast ex fEnv fMeta application.Parameters application.Arguments application.Count rB 0
                     else ccEvalFloatJoined rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool rB 0
                     rhsArithOk <- true
-                elif rhsN >= 0 && ast.Ty.[rhsN].Idx = int PrimType.Int && (ast.Kind.[rhsN] = NodeKind.If || ast.Kind.[rhsN] = NodeKind.Match) then
-                    ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB 0
-                    rhsArithOk <- ownerIsProveL || ccRuntimeJoinedSafe rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool
                 else
-                    distilled <- sdDistillScalar ownerIsProveL rhsN src tok ast ex sym fEnv relEnv fMeta rB
-                    if distilled = 0 then
-                        ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB 0
+                    distilled <- ccScalarBinding ownerIsProveL rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB
                     rhsArithOk <- ownerIsProveL || distilled <> 0 || ccRuntimeJoinedSafe rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool
                 if spQLet >= 0 then ccPoolPop ccPool spQLet fEnv relEnv fMeta
                 if rhsArithOk && not isFltLet && rhsN >= 0 && (ast.Kind.[rhsN] = NodeKind.Call || (ast.Kind.[rhsN] = NodeKind.Binop && ast.F1.[rhsN].Idx = int TokenKind.Mod)) then
@@ -2754,11 +2724,11 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 if ast.Ty.[rhsN].Idx < (int TypeRange.DuBase) then ccDropRefTargetFields vh ast.Ty.[rhsN].Idx src sym fEnv relEnv fMeta sym.Core.Rec.FldCnt.Length
             let isFltAsg = ccIsFloatExpr rhsN src tok ast emptyP emptyA 0 0
             let rB : int array = Array.zeroCreate 8
-            let assigned = if isFltAsg || (rhsN >= 0 && (ast.Kind.[rhsN] = NodeKind.If || ast.Kind.[rhsN] = NodeKind.Match)) then 0 else sdDistillArith rhsN src tok ast ex sym fEnv relEnv fMeta rB
-            if isFltAsg then
-                ccEvalFloatJoined rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool rB 0
-            elif assigned = 0 then
-                ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB 0
+            let assigned =
+                if isFltAsg then
+                    ccEvalFloatJoined rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool rB 0
+                    0
+                else ccScalarBinding false rhsN src tok ast ex sym st fEnv relEnv fMeta phgHdr phgCts ccPool rB
             if not isFltAsg && rhsN >= 0 && ast.Kind.[rhsN] = NodeKind.Call then
                 ccRefineAtom rhsN src tok ast ex fEnv fMeta emptyP emptyA 0 rB
             // Substitution of a head value requires the current cell to still equal it.
@@ -2769,7 +2739,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             let rhsKA = if rhsN >= 0 then (int ast.Kind.[rhsN]) else -1
             let rhsIsSimpleLeafA = rhsKA = (int NodeKind.Int) || rhsKA = (int NodeKind.Var) || rhsKA = (int NodeKind.Bool) || rhsKA = (int NodeKind.Str) || rhsKA = (int NodeKind.Float) || rhsKA = (int NodeKind.ArrLength)
             let ownerIsProveA = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
-            let unaryJoin = ccJoinedIntervalOnly rhsN ast ex sym st
+            let unaryJoin = sdIntervalJoin rhsN ast ex sym st
             let rhsArithOkA =
                 ownerIsProveA || isFltAsg || assigned <> 0 || ccRuntimeJoinedSafe rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool
             let needLinEq = rhsArithOkA && not isFltAsg && hasPre && (rB.[abSlot ArithBoundSlot.BaseH] = 0 || (rB.[abSlot ArithBoundSlot.BaseH] = vh && not (pkMagnitudeWithin rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_SUM)))

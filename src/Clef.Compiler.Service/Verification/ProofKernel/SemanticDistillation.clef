@@ -2468,7 +2468,7 @@ let sdEvaluateChecked (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let bounds : SdBounds =
         { HasLo = exact || low > -PK_I64_MAX; Lo = if exact then sdPart ast id 2 else low
           HasHi = exact || high < PK_I64_MAX; Hi = if exact then sdPart ast id 2 else high }
-    { Value = id; Domain = domain; Safety = safety; Bounds = bounds
+    { Value = (if valid then id else 0); Domain = domain; Safety = safety; Bounds = bounds
       Dependencies = if valid then root + 1 else 0
       Origin = if root >= 0 && root < ast.Kind.Length then root + 1 else 0
       Evidence = if valid then id else 0 }
