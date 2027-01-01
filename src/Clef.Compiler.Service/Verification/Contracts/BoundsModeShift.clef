@@ -3270,21 +3270,37 @@ let ccExtentUnsettled (value: int) (ast: AstSoA) : bool =
         let k = ast.Kind.[n]
         k = NodeKind.Index || k = NodeKind.Binop || (k = NodeKind.Call && ast.Ty.[n].Idx = int PrimType.Int)
 
+// Mix both coordinates. The full pair, never its bucket, decides equality.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.delta@0239
+let ccExtentBucket (node: int) (value: int) (count: int) : int =
+    if count <= 0 then -1
+    else
+        let h = ((node &&& 2147483647) * 1000003) ^^^ value ^^^ (value >>> 32)
+        (h &&& 2147483647) % count
+
 /// Each distinct (consumer, possible value) pair enters the frontier once.
 /// Only values already present on the revision can propagate around a cycle.
 let ccExtentEnqueue (ast: AstSoA) (q: ExtentFacts) (w: ExtentWork) (node: int) (value: int) : unit =
-    if value <> -1 && value <> -2 then
+    // A concrete size only propagates unchanged over direct alias edges.
+    // A larger size already queued at this node therefore covers it at every
+    // successor. Symbolic origins still require exact pair identity.
+    if value <= -3 || (value >= 0 && value > w.Change.[node]) then
         let words = q.Words
-        let mutable prev = q.Head.[node]
-        while prev >= 0 && prev < words.Length - 2 && words.[prev + 1] <> value do
+        let bucket = ccExtentBucket node value q.Head.Length
+        let mutable prev = if bucket >= 0 && bucket < q.Head.Length then q.Head.[bucket] else -1
+        while prev >= 0 && prev < words.Length - 2 && (words.[prev] <> node || words.[prev + 1] <> value) do
             prev <- words.[prev + 2]
         if prev < 0 then
             let pos = q.Count.[0]
-            if pos >= 0 && pos < words.Length - 2 && ccVmEnsure q.Tbl (pos + 3) && pos + 2 < words.Length then
+            if bucket >= 0 && bucket < q.Head.Length && pos >= 0 && pos < words.Length - 2 &&
+               ccVmEnsure q.Tbl (pos + 3) && pos + 2 < words.Length then
                 words.[pos] <- node
                 words.[pos + 1] <- value
-                words.[pos + 2] <- q.Head.[node]
-                q.Head.[node] <- pos
+                // Encode the bucket in the negative tail link for one reset
+                // per occupied bucket, without rehashing the whole frontier.
+                let prior = q.Head.[bucket]
+                words.[pos + 2] <- if prior < 0 then -1 - bucket else prior
+                q.Head.[bucket] <- pos
                 q.Count.[0] <- pos + 3
                 if value <= -3 && w.Signed.[-3 - value] < 0 then w.Negative.[node] <- -3 - value
                 elif ccExtentUnsettled value ast then w.Unsettled.[node] <- -3 - value
@@ -3298,7 +3314,7 @@ let ccExtentChanges (w: ExtentWork) (src: int array) (tok: TokenSoA) (ast: AstSo
     let mutable i = 0
     let evTbl = vmTableCreate 1 VM_VSPACE_MAX VM_GROW_MIN_ELEMS
     let evWords = ccVmSoleCol evTbl VM_VSPACE_MAX
-    // Reuse w.Mask (initialized to -1 and not populated until ccExtentMasks) as q.Head, then reset touched nodes to -1.
+    // Reuse the unpopulated mask column as bucket heads until ccExtentMasks.
     let q : ExtentFacts =
         { Head = w.Mask; Tbl = evTbl; Words = evWords; Count = Array.zeroCreate 1 }
     while i < w.Count.[2] do
@@ -3338,13 +3354,15 @@ let ccExtentChanges (w: ExtentWork) (src: int array) (tok: TokenSoA) (ast: AstSo
     while i >= 0 && i < q.Count.[0] && i < evWords.Length - 1 do
         let node = evWords.[i]
         let value = evWords.[i + 1]
-        let mutable edge = w.Head.[node]
+        let unsettled = ccExtentUnsettled value ast
+        let join = value <= -3 && (ast.Kind.[-3 - value] = NodeKind.If || ast.Kind.[-3 - value] = NodeKind.Match)
+        let mutable edge = if value >= 0 && value < w.Change.[node] then -1 else w.Head.[node]
         while edge >= 0 && edge < edges.Next.Length do
             let dest = edges.Dest.[edge]
             let kind = ast.Kind.[dest]
-            if ccExtentUnsettled value ast then
+            if unsettled then
                 if w.Unsettled.[dest] < 0 then ccExtentEnqueue ast q w dest value
-            elif value <= -3 && (ast.Kind.[-3 - value] = NodeKind.If || ast.Kind.[-3 - value] = NodeKind.Match) then
+            elif join then
                 // Arithmetic on distinct alternatives needs a new range proof.
                 if kind <> NodeKind.Binop then ccExtentEnqueue ast q w dest value
                 elif w.Unsettled.[dest] < 0 then ccExtentEnqueue ast q w dest (-3 - dest)
@@ -3357,9 +3375,11 @@ let ccExtentChanges (w: ExtentWork) (src: int array) (tok: TokenSoA) (ast: AstSo
             edge <- edges.Next.[edge]
         i <- i + 3
     let mutable riRst = 0
-    while riRst >= 0 && riRst < q.Count.[0] && riRst < evWords.Length do
-        let rstN = evWords.[riRst]
-        if rstN >= 0 && rstN < w.Mask.Length then w.Mask.[rstN] <- -1
+    while riRst >= 0 && riRst < q.Count.[0] && riRst < evWords.Length - 2 do
+        let link = evWords.[riRst + 2]
+        if link < 0 then
+            let bucket = -1 - link
+            if bucket >= 0 && bucket < w.Mask.Length then w.Mask.[bucket] <- -1
         riRst <- riRst + 3
     if evTbl.Meta.Length >= VM_META_LEN then vmTableRelease evTbl
 

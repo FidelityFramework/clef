@@ -952,8 +952,8 @@ let ccBetaOperator (call: int) (ast: AstSoA) (ex: int array) (tok: TokenSoA) (sy
     let fi = ast.F5.[call]
     let fn = sym.Core.Fn
     let dn = if fi >= 0 && fi < fn.DeclNode.Length then fn.DeclNode.[fi] else -1
-    let n = sdLookupSummary t ast fi dn
-    if n < 0 || n >= ast.Kind.Length || ast.Target.[call] <> fi || phgMayWrite ast call ||
+    let n = if fi >= 0 && fi < t.Body.Length then t.Body.[fi] else -1
+    if n < 0 || n >= ast.Kind.Length || dn < 0 || ast.Target.[call] <> fi || phgMayWrite ast call ||
        ast.Kind.[dn] <> NodeKind.DeclFn || (ast.Kind.[n] <> NodeKind.Unary && ast.Kind.[n] <> NodeKind.Binop) then call
     else
         let binary = ast.Kind.[n] = NodeKind.Binop
@@ -962,7 +962,8 @@ let ccBetaOperator (call: int) (ast: AstSoA) (ex: int array) (tok: TokenSoA) (sy
         let ps = fn.ParamStart.[fi]
         let op = ast.F1.[n].Idx
         let mutable ok = count = fn.ParamCnt.[fi] && count >= 0 && start >= 0 && ps >= 0 && count <= ex.Length - start && count <= ex.Length - ps &&
-                         (isFloatTy ast.Ty.[n].Idx || (binary && op = int TokenKind.Bxor) || (not binary && op = int TokenKind.Bnot))
+                         (isFloatTy ast.Ty.[n].Idx || (binary && op = int TokenKind.Bxor) || (not binary && op = int TokenKind.Bnot)) &&
+                         sdLookupSummary t ast fi dn = n
         let mutable i = 0
         while ok && i < count do
             decreases (count - i)

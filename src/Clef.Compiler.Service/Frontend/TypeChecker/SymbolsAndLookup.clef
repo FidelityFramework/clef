@@ -1375,6 +1375,25 @@ let insertFnHash (src: int array) (sym: SymStore) (fi: int) (ownerTag: int) (ns:
             slot <- (slot + 1) &&& mask
             probes <- probes + 1
 
+/// During body checking the module headers are fixed. Reverse insertion
+/// preserves file order within a bucket. Lookup still compares every byte.
+/// @spec-rule: rule.module.open-across-files@0160, rule.module.open.imports@0160
+let indexModuleContributions (src: int array) (sym: SymStore) (st: int array) : unit =
+    let m = sym.Core.Mod
+    let count = st.[stSlotIdx StateSlot.ModCnt]
+    if count > 0 && count <= m.NameOff.Length then
+        let first : int array = Array.create count (-1)
+        let next : int array = Array.create count (-1)
+        let mutable i = count
+        while i > 0 do
+            decreases i
+            i <- i - 1
+            let h = (hashSlice src m.NameOff.[i] m.NameLen.[i] 0 &&& 9223372036854775807) % count
+            next.[i] <- first.[h]
+            first.[h] <- i
+        sym.Work.ModuleHead <- first
+        sym.Work.ModuleNext <- next
+
 let findFnInMod (src: int array) (sym: SymStore) (st: int array) (modId: int) (ns: int) (nl: int) : int =
     let tbl = sym.Hashes.Fn
     let mask = tbl.Length - 1
@@ -1404,8 +1423,13 @@ let findFnInMod (src: int array) (sym: SymStore) (st: int array) (modId: int) (n
         if modId < sym.Core.Mod.NameOff.Length then
             let mOff0 = sym.Core.Mod.NameOff.[modId]
             let mLen0 = sym.Core.Mod.NameLen.[modId]
-            let mutable m2 = 0
-            while m2 < mCnt && found < 0 do
+            let head = sym.Work.ModuleHead
+            let next = sym.Work.ModuleNext
+            let indexed = mCnt > 0 && head.Length = mCnt && next.Length = mCnt
+            let mutable m2 =
+                if indexed && mCnt > 0 then head.[(hashSlice src mOff0 mLen0 0 &&& 9223372036854775807) % mCnt]
+                else 0
+            while m2 >= 0 && m2 < mCnt && found < 0 do
                 if m2 <> modId && m2 < sym.Core.Mod.NameOff.Length && bytesEq src sym.Core.Mod.NameOff.[m2] sym.Core.Mod.NameLen.[m2] src mOff0 mLen0 then
                     let want2 = m2 + 1
                     let mutable s2 = (hashSlice src ns nl (want2 + 3)) &&& mask
@@ -1423,7 +1447,7 @@ let findFnInMod (src: int array) (sym: SymStore) (st: int array) (modId: int) (n
                             else
                                 s2 <- (s2 + 1) &&& mask
                                 p2 <- p2 + 1
-                m2 <- m2 + 1
+                m2 <- if indexed && m2 < next.Length then next.[m2] else m2 + 1
     found
 
 let findFn (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =

@@ -2453,12 +2453,16 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         (right >= 0 && right < ast.Kind.Length && ast.Kind.[right] = NodeKind.Binop)) then
         // A slot owns two eight-word operand results until its operator
         // consumes both. The parent's phase selects the destination slot.
-        let mutable nodes : int array = Array.zeroCreate 1
-        let mutable phases : int array = Array.zeroCreate 1
-        let mutable values : int array = Array.zeroCreate 16
-        let result : int array = Array.zeroCreate 8
+        // A nested query may still need the outer query's pending operands.
+        let scratch = fEnv.Eval
+        let borrow = not scratch.InUse
+        scratch.InUse <- true
+        let mutable nodes = if borrow then scratch.Nodes else Array.zeroCreate 1
+        let mutable phases = if borrow then scratch.Phases else Array.zeroCreate 1
+        let mutable values = if borrow then scratch.Values else Array.zeroCreate 16
         let mutable top = 1
         nodes.[0] <- nid
+        phases.[0] <- 0
         while top > 0 && top <= nodes.Length && top <= phases.Length do
             let pos = top - 1
             let node = nodes.[pos]
@@ -2485,11 +2489,15 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                     let target = (pos - 1) * 16 + (if phases.[pos - 1] = 1 then 0 else 8)
                     let childDepth = depth + pos
                     if childDepth >= 0 && target >= 0 && target <= PK_I64_MAX - 8 && target + 8 <= values.Length then
-                        ccEvalArithOne node src tok ast fEnv fMeta subParamH subArgNode subCnt result 0 childDepth (phase = 2) values baseOff
-                        Array.blit result 0 values target 8
+                        ccEvalArithOne node src tok ast fEnv fMeta subParamH subArgNode subCnt values target childDepth (phase = 2) values baseOff
                         top <- pos
                     else top <- -1
                 else top <- -1
+        if borrow then
+            scratch.Nodes <- nodes
+            scratch.Phases <- phases
+            scratch.Values <- values
+            scratch.InUse <- false
         if top <> 0 then
             ccEvalArithOne (-1) src tok ast fEnv fMeta subParamH subArgNode subCnt outB outOff depth false outB 0
     else
@@ -2506,6 +2514,7 @@ let rec ccEvalArithOne (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     outB.[outOff + abSlot ArithBoundSlot.Neq0] <- 0
     outB.[outOff + abSlot ArithBoundSlot.BaseH] <- 0
     outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- 0
+    outB.[outOff + SD_BOUND_VALUE] <- 0
     if subCnt >= 0 && subCnt <= subParamH.Length && subCnt <= subArgNode.Length && nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length then
         let useStk = depth < 16 && fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 && fEnv.ArithStk.Length >= 320
         let o = nid
@@ -4630,13 +4639,8 @@ let ccDominatedNonNeg (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 else valid <- false
                 j <- j + 1
             if valid && hasFirst && hasOther && maxKey <> 0 then
-                let suffix = ".Length"
-                let mutable k = suffix.Length
-                while k > 0 && valid do
-                    decreases k
-                    k <- k - 1
-                    valid <- sdPart ast maxKey 0 = -20 && sdPart ast maxKey 3 = int suffix.[k]
-                    maxKey <- sdPart ast maxKey 2
+                maxKey <- sdLengthRoot ast maxKey
+                valid <- maxKey <> 0
                 j <- 0
                 while j < width && valid do
                     decreases (width - j)
@@ -4661,10 +4665,11 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         ccEvalArith nid src tok ast fEnv fMeta subParamH subArgNode subCnt outB 0
         true
     elif (int ast.Kind.[nid]) = (int NodeKind.Binop) &&
+         fEnv.Eval.LeftOperand.Length >= 8 && fEnv.Eval.RightOperand.Length >= 8 &&
          ccIsTrivialOrNegIntLeaf ast.F2.[nid].Idx ast && ccIsTrivialOrNegIntLeaf ast.F3.[nid].Idx ast then
-        // Zero-heap-alloc fast-path for 1-level binary arithmetic (`i + 1`, `a + b`, `x - 1`, `off + len`, `k * 2`).
-        let lB : int array = Array.zeroCreate 8
-        let rB : int array = Array.zeroCreate 8
+        // These leaf evaluations cannot re-enter the safety walker.
+        let lB = fEnv.Eval.LeftOperand
+        let rB = fEnv.Eval.RightOperand
         ccEvalArith ast.F2.[nid].Idx src tok ast fEnv fMeta subParamH subArgNode subCnt lB 0
         ccEvalArith ast.F3.[nid].Idx src tok ast fEnv fMeta subParamH subArgNode subCnt rB 0
         let op = ast.F1.[nid].Idx
@@ -4677,33 +4682,15 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             true
         else false
     else
-        // Reusable growable post-order worklist on `relEnv` (non-reentrant, ZERO per-call heap allocations!):
-        // each frame occupies 1 slot in `stk*` and 9 words in `valBuf`
-        // (`valBuf.[s*9 + 0..7]` = ArithBoundSlot, `valBuf.[s*9 + 8]` = safe flag 0/1).
-        if relEnv.AsStkN.Length < 16 then
-            relEnv.AsStkN <- Array.zeroCreate 16
-            relEnv.AsStkStage <- Array.zeroCreate 16
-            relEnv.AsStkSlot <- Array.zeroCreate 16
-            relEnv.AsStkC0 <- Array.zeroCreate 16
-            relEnv.AsStkC1 <- Array.zeroCreate 16
-            relEnv.AsStkC2 <- Array.zeroCreate 16
-        if relEnv.AsValBuf.Length < 144 then
-            relEnv.AsValBuf <- Array.zeroCreate 144
-        let mutable stkN = relEnv.AsStkN
-        let mutable stkStage = relEnv.AsStkStage
-        let mutable stkSlot = relEnv.AsStkSlot
-        let mutable stkC0 = relEnv.AsStkC0
-        let mutable stkC1 = relEnv.AsStkC1
-        let mutable stkC2 = relEnv.AsStkC2
-        let mutable valBuf = relEnv.AsValBuf
-        let mutable valCnt = 1
-        let mutable top = 1
-        stkN.[0] <- nid
-        stkStage.[0] <- 0
-        stkSlot.[0] <- 0
-        stkC0.[0] <- -1
-        stkC1.[0] <- -1
-        stkC2.[0] <- -1
+        // Frames contain the node, result offset, first child offset and arity.
+        // Zero arity marks descent. All child results occupy consecutive nine-word rows.
+        let mutable frames = sdGrow relEnv.AsFrames 4
+        let mutable valBuf = sdGrow relEnv.AsValBuf 9
+        let mutable used = 9
+        let mutable top = 4
+        frames.[0] <- nid
+        frames.[1] <- 0
+        frames.[3] <- 0
         let mutable aborted = false
         if relEnv.AsQuery = PK_I64_MAX then
             symIntMapClear relEnv.AsSeen
@@ -4711,219 +4698,37 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         relEnv.AsQuery <- relEnv.AsQuery + 1
         let query = relEnv.AsQuery
         let i64Min = -9223372036854775807 - 1
-        while top > 0 && not aborted do
-            let fi = top - 1
-            let curN = stkN.[fi]
-            let stg = stkStage.[fi]
-            let slot = stkSlot.[fi]
-            let vOff = slot * 9
-            if curN < 0 || curN >= ast.Kind.Length || vOff < 0 || vOff + 9 > valBuf.Length then
+        while top >= 4 && top <= frames.Length && not aborted do
+            let fi = top - 4
+            let curN = frames.[fi]
+            let vOff = frames.[fi + 1]
+            let count = frames.[fi + 3]
+            if curN < 0 || curN >= ast.Kind.Length || vOff < 0 || vOff > valBuf.Length - 9 then
                 aborted <- true
-            elif stg = 0 && symIntMapGet relEnv.AsSeen curN = query then
+            elif count = 0 && symIntMapGet relEnv.AsSeen curN = query then
                 let previous = symIntMapGet relEnv.AsSlot curN
                 if previous < 0 || previous > valBuf.Length - 9 || valBuf.[previous + 8] < 0 then aborted <- true
                 else
                     Array.blit valBuf previous valBuf vOff 9
-                    top <- top - 1
-            elif stg = 0 then
+                    top <- fi
+            elif count = 0 then
                 symIntMapSet relEnv.AsSeen curN query
                 symIntMapSet relEnv.AsSlot curN vOff
                 valBuf.[vOff + 8] <- -1
                 let k = int ast.Kind.[curN]
-                if ccIsTrivialSafeLeaf curN ast then
+                if ccIsTrivialOrNegIntLeaf curN ast then
                     if vOff >= 0 && valBuf.Length >= 8 && vOff <= valBuf.Length - 8 then
                         ccEvalArithInto curN src tok ast fEnv fMeta subParamH subArgNode subCnt valBuf vOff 0
                     valBuf.[vOff + 8] <- 1
-                    top <- top - 1
+                    top <- fi
                 elif k = (int NodeKind.EnumCast) then
-                    stkN.[fi] <- ast.F3.[curN].Idx
+                    frames.[fi] <- ast.F3.[curN].Idx
                 elif k = (int NodeKind.TyAnnot) then
-                    stkN.[fi] <- ast.F1.[curN].Idx
+                    frames.[fi] <- ast.F1.[curN].Idx
                 elif k = (int NodeKind.Call) && ast.F4.[curN].Idx = (int CallKind.CastInt) && ast.F5.[curN] >= 0 then
-                    stkN.[fi] <- ast.F5.[curN]
-                elif k = (int NodeKind.Unary) then
-                    let inn = ast.F2.[curN].Idx
-                    if ast.F1.[curN].Idx = (int TokenKind.Minus) && inn >= 0 && inn < ast.Kind.Length && (int ast.Kind.[inn]) = (int NodeKind.Int) then
-                        if vOff >= 0 && valBuf.Length >= 8 && vOff <= valBuf.Length - 8 then
-                            ccEvalArithInto curN src tok ast fEnv fMeta subParamH subArgNode subCnt valBuf vOff 0
-                        valBuf.[vOff + 8] <- 1
-                        top <- top - 1
-                    else
-                        let needTop = top + 1
-                        let needVal = (valCnt + 1) * 9
-                        if needTop > stkN.Length then
-                            if stkN.Length <= 2305843009213693951 then
-                                let nl = max needTop (stkN.Length * 2)
-                                let a0 : int array = Array.zeroCreate nl in Array.blit stkN 0 a0 0 top; stkN <- a0; relEnv.AsStkN <- a0
-                                let a1 : int array = Array.zeroCreate nl in Array.blit stkStage 0 a1 0 top; stkStage <- a1; relEnv.AsStkStage <- a1
-                                let a2 : int array = Array.zeroCreate nl in Array.blit stkSlot 0 a2 0 top; stkSlot <- a2; relEnv.AsStkSlot <- a2
-                                let a3 : int array = Array.zeroCreate nl in Array.blit stkC0 0 a3 0 top; stkC0 <- a3; relEnv.AsStkC0 <- a3
-                                let a4 : int array = Array.zeroCreate nl in Array.blit stkC1 0 a4 0 top; stkC1 <- a4; relEnv.AsStkC1 <- a4
-                                let a5 : int array = Array.zeroCreate nl in Array.blit stkC2 0 a5 0 top; stkC2 <- a5; relEnv.AsStkC2 <- a5
-                            else aborted <- true
-                        if not aborted && needVal > valBuf.Length then
-                            if valBuf.Length <= 2305843009213693951 then
-                                let nl = max needVal (valBuf.Length * 2)
-                                let nb : int array = Array.zeroCreate nl
-                                Array.blit valBuf 0 nb 0 (valCnt * 9)
-                                valBuf <- nb
-                                relEnv.AsValBuf <- nb
-                            else aborted <- true
-                        if not aborted && top < stkN.Length then
-                            let c0 = valCnt
-                            valCnt <- valCnt + 1
-                            stkStage.[fi] <- 1
-                            stkC0.[fi] <- c0
-                            stkN.[top] <- inn
-                            stkStage.[top] <- 0
-                            stkSlot.[top] <- c0
-                            stkC0.[top] <- -1; stkC1.[top] <- -1; stkC2.[top] <- -1
-                            top <- top + 1
-                elif k = (int NodeKind.Binop) then
-                    let lN = ast.F2.[curN].Idx
-                    let rN = ast.F3.[curN].Idx
-                    let needTop = top + 2
-                    let needVal = (valCnt + 2) * 9
-                    if needTop > stkN.Length then
-                        if stkN.Length <= 2305843009213693951 then
-                            let nl = max needTop (stkN.Length * 2)
-                            let a0 : int array = Array.zeroCreate nl in Array.blit stkN 0 a0 0 top; stkN <- a0; relEnv.AsStkN <- a0
-                            let a1 : int array = Array.zeroCreate nl in Array.blit stkStage 0 a1 0 top; stkStage <- a1; relEnv.AsStkStage <- a1
-                            let a2 : int array = Array.zeroCreate nl in Array.blit stkSlot 0 a2 0 top; stkSlot <- a2; relEnv.AsStkSlot <- a2
-                            let a3 : int array = Array.zeroCreate nl in Array.blit stkC0 0 a3 0 top; stkC0 <- a3; relEnv.AsStkC0 <- a3
-                            let a4 : int array = Array.zeroCreate nl in Array.blit stkC1 0 a4 0 top; stkC1 <- a4; relEnv.AsStkC1 <- a4
-                            let a5 : int array = Array.zeroCreate nl in Array.blit stkC2 0 a5 0 top; stkC2 <- a5; relEnv.AsStkC2 <- a5
-                        else aborted <- true
-                    if not aborted && needVal > valBuf.Length then
-                        if valBuf.Length <= 2305843009213693951 then
-                            let nl = max needVal (valBuf.Length * 2)
-                            let nb : int array = Array.zeroCreate nl
-                            Array.blit valBuf 0 nb 0 (valCnt * 9)
-                            valBuf <- nb
-                            relEnv.AsValBuf <- nb
-                        else aborted <- true
-                    if not aborted && top + 1 < stkN.Length then
-                        let c0 = valCnt
-                        let c1 = valCnt + 1
-                        valCnt <- valCnt + 2
-                        stkStage.[fi] <- 1
-                        stkC0.[fi] <- c0
-                        stkC1.[fi] <- c1
-                        stkN.[top] <- rN; stkStage.[top] <- 0; stkSlot.[top] <- c1; stkC0.[top] <- -1; stkC1.[top] <- -1; stkC2.[top] <- -1
-                        stkN.[top + 1] <- lN; stkStage.[top + 1] <- 0; stkSlot.[top + 1] <- c0; stkC0.[top + 1] <- -1; stkC1.[top + 1] <- -1; stkC2.[top + 1] <- -1
-                        top <- top + 2
-                elif k = (int NodeKind.Call) && ast.F4.[curN].Idx = (int CallKind.Abs) && ast.F3.[curN].Idx >= 1 && ast.F2.[curN].Idx >= 0 && ast.F2.[curN].Idx < ex.Length then
-                    let inn = ex.[ast.F2.[curN].Idx]
-                    let needTop = top + 1
-                    let needVal = (valCnt + 1) * 9
-                    if needTop > stkN.Length then
-                        if stkN.Length <= 2305843009213693951 then
-                            let nl = max needTop (stkN.Length * 2)
-                            let a0 : int array = Array.zeroCreate nl in Array.blit stkN 0 a0 0 top; stkN <- a0; relEnv.AsStkN <- a0
-                            let a1 : int array = Array.zeroCreate nl in Array.blit stkStage 0 a1 0 top; stkStage <- a1; relEnv.AsStkStage <- a1
-                            let a2 : int array = Array.zeroCreate nl in Array.blit stkSlot 0 a2 0 top; stkSlot <- a2; relEnv.AsStkSlot <- a2
-                            let a3 : int array = Array.zeroCreate nl in Array.blit stkC0 0 a3 0 top; stkC0 <- a3; relEnv.AsStkC0 <- a3
-                            let a4 : int array = Array.zeroCreate nl in Array.blit stkC1 0 a4 0 top; stkC1 <- a4; relEnv.AsStkC1 <- a4
-                            let a5 : int array = Array.zeroCreate nl in Array.blit stkC2 0 a5 0 top; stkC2 <- a5; relEnv.AsStkC2 <- a5
-                        else aborted <- true
-                    if not aborted && needVal > valBuf.Length then
-                        if valBuf.Length <= 2305843009213693951 then
-                            let nl = max needVal (valBuf.Length * 2)
-                            let nb : int array = Array.zeroCreate nl
-                            Array.blit valBuf 0 nb 0 (valCnt * 9)
-                            valBuf <- nb
-                            relEnv.AsValBuf <- nb
-                        else aborted <- true
-                    if not aborted && top < stkN.Length then
-                        let c0 = valCnt
-                        valCnt <- valCnt + 1
-                        stkStage.[fi] <- 1
-                        stkC0.[fi] <- c0
-                        stkN.[top] <- inn; stkStage.[top] <- 0; stkSlot.[top] <- c0; stkC0.[top] <- -1; stkC1.[top] <- -1; stkC2.[top] <- -1
-                        top <- top + 1
-                elif k = (int NodeKind.Call) && (ast.F4.[curN].Idx = (int CallKind.Min) || ast.F4.[curN].Idx = (int CallKind.Max)) && ast.F3.[curN].Idx = 2 && ast.F2.[curN].Idx >= 0 && ast.F2.[curN].Idx + 1 < ex.Length then
-                    let aS = ast.F2.[curN].Idx
-                    let needTop = top + 2
-                    let needVal = (valCnt + 2) * 9
-                    if needTop > stkN.Length then
-                        if stkN.Length <= 2305843009213693951 then
-                            let nl = max needTop (stkN.Length * 2)
-                            let a0 : int array = Array.zeroCreate nl in Array.blit stkN 0 a0 0 top; stkN <- a0; relEnv.AsStkN <- a0
-                            let a1 : int array = Array.zeroCreate nl in Array.blit stkStage 0 a1 0 top; stkStage <- a1; relEnv.AsStkStage <- a1
-                            let a2 : int array = Array.zeroCreate nl in Array.blit stkSlot 0 a2 0 top; stkSlot <- a2; relEnv.AsStkSlot <- a2
-                            let a3 : int array = Array.zeroCreate nl in Array.blit stkC0 0 a3 0 top; stkC0 <- a3; relEnv.AsStkC0 <- a3
-                            let a4 : int array = Array.zeroCreate nl in Array.blit stkC1 0 a4 0 top; stkC1 <- a4; relEnv.AsStkC1 <- a4
-                            let a5 : int array = Array.zeroCreate nl in Array.blit stkC2 0 a5 0 top; stkC2 <- a5; relEnv.AsStkC2 <- a5
-                        else aborted <- true
-                    if not aborted && needVal > valBuf.Length then
-                        if valBuf.Length <= 2305843009213693951 then
-                            let nl = max needVal (valBuf.Length * 2)
-                            let nb : int array = Array.zeroCreate nl
-                            Array.blit valBuf 0 nb 0 (valCnt * 9)
-                            valBuf <- nb
-                            relEnv.AsValBuf <- nb
-                        else aborted <- true
-                    if not aborted && top + 1 < stkN.Length then
-                        let c0 = valCnt
-                        let c1 = valCnt + 1
-                        valCnt <- valCnt + 2
-                        stkStage.[fi] <- 1
-                        stkC0.[fi] <- c0
-                        stkC1.[fi] <- c1
-                        stkN.[top] <- ex.[aS + 1]; stkStage.[top] <- 0; stkSlot.[top] <- c1; stkC0.[top] <- -1; stkC1.[top] <- -1; stkC2.[top] <- -1
-                        stkN.[top + 1] <- ex.[aS]; stkStage.[top + 1] <- 0; stkSlot.[top + 1] <- c0; stkC0.[top + 1] <- -1; stkC1.[top + 1] <- -1; stkC2.[top + 1] <- -1
-                        top <- top + 2
-                elif (k = (int NodeKind.Call) && ast.F4.[curN].Idx = (int CallKind.Clamp) && ast.F3.[curN].Idx = 3 && ast.F2.[curN].Idx >= 0 && ast.F2.[curN].Idx + 2 < ex.Length) || k = (int NodeKind.If) then
-                    let n0 = if k = (int NodeKind.If) then ast.F1.[curN].Idx else ex.[ast.F2.[curN].Idx]
-                    let n1 = if k = (int NodeKind.If) then ast.F2.[curN].Idx else ex.[ast.F2.[curN].Idx + 1]
-                    let n2 = if k = (int NodeKind.If) then ast.F3.[curN].Idx else ex.[ast.F2.[curN].Idx + 2]
-                    let chCnt = if n2 >= 0 then 3 else 2
-                    let needTop = top + chCnt
-                    let needVal = (valCnt + chCnt) * 9
-                    if needTop > stkN.Length then
-                        if stkN.Length <= 2305843009213693951 then
-                            let nl = max needTop (stkN.Length * 2)
-                            let a0 : int array = Array.zeroCreate nl in Array.blit stkN 0 a0 0 top; stkN <- a0; relEnv.AsStkN <- a0
-                            let a1 : int array = Array.zeroCreate nl in Array.blit stkStage 0 a1 0 top; stkStage <- a1; relEnv.AsStkStage <- a1
-                            let a2 : int array = Array.zeroCreate nl in Array.blit stkSlot 0 a2 0 top; stkSlot <- a2; relEnv.AsStkSlot <- a2
-                            let a3 : int array = Array.zeroCreate nl in Array.blit stkC0 0 a3 0 top; stkC0 <- a3; relEnv.AsStkC0 <- a3
-                            let a4 : int array = Array.zeroCreate nl in Array.blit stkC1 0 a4 0 top; stkC1 <- a4; relEnv.AsStkC1 <- a4
-                            let a5 : int array = Array.zeroCreate nl in Array.blit stkC2 0 a5 0 top; stkC2 <- a5; relEnv.AsStkC2 <- a5
-                        else aborted <- true
-                    if not aborted && needVal > valBuf.Length then
-                        if valBuf.Length <= 2305843009213693951 then
-                            let nl = max needVal (valBuf.Length * 2)
-                            let nb : int array = Array.zeroCreate nl
-                            Array.blit valBuf 0 nb 0 (valCnt * 9)
-                            valBuf <- nb
-                            relEnv.AsValBuf <- nb
-                        else aborted <- true
-                    if not aborted && top + chCnt - 1 < stkN.Length then
-                        let c0 = valCnt
-                        let c1 = valCnt + 1
-                        let c2 = if n2 >= 0 then valCnt + 2 else -1
-                        valCnt <- valCnt + chCnt
-                        stkStage.[fi] <- 1
-                        stkC0.[fi] <- c0
-                        stkC1.[fi] <- c1
-                        stkC2.[fi] <- c2
-                        if n2 >= 0 then
-                            stkN.[top] <- n2; stkStage.[top] <- 0; stkSlot.[top] <- c2; stkC0.[top] <- -1; stkC1.[top] <- -1; stkC2.[top] <- -1
-                            stkN.[top + 1] <- n1; stkStage.[top + 1] <- 0; stkSlot.[top + 1] <- c1; stkC0.[top + 1] <- -1; stkC1.[top + 1] <- -1; stkC2.[top + 1] <- -1
-                            stkN.[top + 2] <- n0; stkStage.[top + 2] <- 0; stkSlot.[top + 2] <- c0; stkC0.[top + 2] <- -1; stkC1.[top + 2] <- -1; stkC2.[top + 2] <- -1
-                        else
-                            stkN.[top] <- n1; stkStage.[top] <- 0; stkSlot.[top] <- c1; stkC0.[top] <- -1; stkC1.[top] <- -1; stkC2.[top] <- -1
-                            stkN.[top + 1] <- n0; stkStage.[top + 1] <- 0; stkSlot.[top + 1] <- c0; stkC0.[top + 1] <- -1; stkC1.[top + 1] <- -1; stkC2.[top + 1] <- -1
-                        top <- top + chCnt
-                elif k = (int NodeKind.Call) && ast.F4.[curN].Idx = (int CallKind.Abs) then
-                    // Malformed abs call -> fail closed
-                    valBuf.[vOff + 8] <- 0
-                    top <- top - 1
-                elif k = int NodeKind.Call && (ast.F4.[curN].Idx = int CallKind.User || ast.F4.[curN].Idx = int CallKind.FnLambda) then
-                    // Only the summary evaluator can check the callee's intermediates.
-                    valBuf.[vOff + 8] <- 0
-                    top <- top - 1
-                elif k = int NodeKind.Call || k = int NodeKind.Field || k = int NodeKind.Index ||
+                    frames.[fi] <- ast.F5.[curN]
+                elif k = int NodeKind.Unary || k = int NodeKind.Binop || k = int NodeKind.If ||
+                     k = int NodeKind.Call || k = int NodeKind.Field || k = int NodeKind.Index ||
                      k = int NodeKind.ArrLength || k = int NodeKind.Record || k = int NodeKind.Tuple ||
                      k = int NodeKind.Let || k = int NodeKind.LetTup || k = int NodeKind.Block ||
                      k = int NodeKind.Match || k = int NodeKind.MatchArm then
@@ -4932,23 +4737,32 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                         if (k = int NodeKind.Record && ast.F1.[curN].Idx < 0) ||
                            (k = int NodeKind.MatchArm && ast.F2.[curN].Idx < 0) ||
                            k = int NodeKind.Call then 1 else 0
-                    let aCnt = acChildCnt curN ast - skip
+                    let aCnt = if k = int NodeKind.If && ast.F3.[curN].Idx < 0 then 2 else acChildCnt curN ast - skip
                     let tag = if k = int NodeKind.Call then ast.F4.[curN].Idx else -1
                     let unaryDomain = tag = int CallKind.BitsCtz || tag = int CallKind.BitsPopcount
                     let binaryDomain = tag = int CallKind.BitsShrU || tag = int CallKind.BitsDivU || tag = int CallKind.BitsRemU
-                    if (unaryDomain && aCnt <> 1) || (binaryDomain && aCnt <> 2) then
+                    let fixedArity =
+                        if tag = int CallKind.Abs || unaryDomain then 1
+                        elif tag = int CallKind.Min || tag = int CallKind.Max || binaryDomain then 2
+                        elif tag = int CallKind.Clamp then 3
+                        else 0
+                    let combine = k = int NodeKind.Unary || k = int NodeKind.Binop || k = int NodeKind.If || fixedArity > 0
+                    // User calls need a summary of all intermediate operations.
+                    if tag = int CallKind.User || tag = int CallKind.FnLambda ||
+                       (fixedArity > 0 && aCnt <> fixedArity) ||
+                       (k = int NodeKind.Call && (ast.F2.[curN].Idx < 0 || ast.F2.[curN].Idx > ex.Length - aCnt)) then
                         valBuf.[vOff + 8] <- 0
-                        top <- top - 1
+                        top <- fi
                     elif aCnt = 0 && (k = int NodeKind.Call || k = int NodeKind.Record || k = int NodeKind.Tuple) then
                         if vOff >= 0 && valBuf.Length >= 8 && vOff <= valBuf.Length - 8 then
                             ccEvalArithInto curN src tok ast fEnv fMeta subParamH subArgNode subCnt valBuf vOff 0
                         valBuf.[vOff + 8] <- 1
-                        top <- top - 1
+                        top <- fi
                     elif aCnt <= 0 then
                         valBuf.[vOff + 8] <- 0
-                        top <- top - 1
+                        top <- fi
                     else
-                        let mutable allLeaf = not unaryDomain && not binaryDomain
+                        let mutable allLeaf = not combine
                         let mutable ai = 0
                         while ai < aCnt && allLeaf do
                             invariant (0 <= ai && ai <= aCnt)
@@ -4959,65 +4773,47 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                             if vOff >= 0 && valBuf.Length >= 8 && vOff <= valBuf.Length - 8 then
                                 ccEvalArithInto curN src tok ast fEnv fMeta subParamH subArgNode subCnt valBuf vOff 0
                             valBuf.[vOff + 8] <- 1
-                            top <- top - 1
+                            top <- fi
+                        elif aCnt > (PK_I64_MAX - used) / 9 || aCnt > (PK_I64_MAX - top) / 4 then
+                            aborted <- true
                         else
-                            let needTop = top + aCnt
-                            let needVal = (valCnt + aCnt) * 9
-                            if needTop > stkN.Length then
-                                if stkN.Length <= 2305843009213693951 && needTop <= 2305843009213693951 then
-                                    let nl = max needTop (stkN.Length * 2)
-                                    let a0 : int array = Array.zeroCreate nl in Array.blit stkN 0 a0 0 top; stkN <- a0; relEnv.AsStkN <- a0
-                                    let a1 : int array = Array.zeroCreate nl in Array.blit stkStage 0 a1 0 top; stkStage <- a1; relEnv.AsStkStage <- a1
-                                    let a2 : int array = Array.zeroCreate nl in Array.blit stkSlot 0 a2 0 top; stkSlot <- a2; relEnv.AsStkSlot <- a2
-                                    let a3 : int array = Array.zeroCreate nl in Array.blit stkC0 0 a3 0 top; stkC0 <- a3; relEnv.AsStkC0 <- a3
-                                    let a4 : int array = Array.zeroCreate nl in Array.blit stkC1 0 a4 0 top; stkC1 <- a4; relEnv.AsStkC1 <- a4
-                                    let a5 : int array = Array.zeroCreate nl in Array.blit stkC2 0 a5 0 top; stkC2 <- a5; relEnv.AsStkC2 <- a5
-                                else aborted <- true
-                            if not aborted && needVal > valBuf.Length then
-                                if valBuf.Length <= 2305843009213693951 && needVal <= 2305843009213693951 then
-                                    let nl = max needVal (valBuf.Length * 2)
-                                    let nb : int array = Array.zeroCreate nl
-                                    Array.blit valBuf 0 nb 0 (valCnt * 9)
-                                    valBuf <- nb
-                                    relEnv.AsValBuf <- nb
-                                else aborted <- true
-                            if not aborted && top + aCnt <= stkN.Length then
-                                let c0 = valCnt
-                                valCnt <- valCnt + aCnt
-                                stkStage.[fi] <- 1
-                                stkC0.[fi] <- c0
-                                stkC1.[fi] <- aCnt
-                                stkC2.[fi] <- -2
-                                let mutable pi = 0
-                                while pi < aCnt do
-                                    invariant (0 <= pi && pi <= aCnt)
-                                    decreases (aCnt - pi)
-                                    let ti = top + pi
-                                    stkN.[ti] <- acChildAt curN (skip + pi) ast ex
-                                    stkStage.[ti] <- 0
-                                    stkSlot.[ti] <- c0 + pi
-                                    stkC0.[ti] <- -1; stkC1.[ti] <- -1; stkC2.[ti] <- -1
-                                    pi <- pi + 1
-                                top <- top + aCnt
+                            let next = top + aCnt * 4
+                            let endVal = used + aCnt * 9
+                            frames <- sdGrow frames next
+                            valBuf <- sdGrow valBuf endVal
+                            frames.[fi + 2] <- used
+                            frames.[fi + 3] <- aCnt
+                            let mutable pi = 0
+                            while pi < aCnt do
+                                invariant (0 <= pi && pi <= aCnt)
+                                decreases (aCnt - pi)
+                                let ti = top + pi * 4
+                                let child = if combine then aCnt - 1 - pi else pi
+                                frames.[ti] <- acChildAt curN (skip + child) ast ex
+                                frames.[ti + 1] <- used + child * 9
+                                frames.[ti + 3] <- 0
+                                pi <- pi + 1
+                            top <- next
+                            used <- endVal
                 else
                     aborted <- true
             else
-                // Stage 1: combine child bounds + safety in one bottom-up step!
                 let k = int ast.Kind.[curN]
-                let c0 = stkC0.[fi]
-                let c1 = stkC1.[fi]
-                let c2 = stkC2.[fi]
+                let lOff = frames.[fi + 2]
+                let rOff = if count >= 2 then lOff + 9 else -1
+                let eOff = if count >= 3 then lOff + 18 else -1
                 valBuf.[vOff + 0] <- 0; valBuf.[vOff + 1] <- 0; valBuf.[vOff + 2] <- 0; valBuf.[vOff + 3] <- 0
                 valBuf.[vOff + 4] <- 0; valBuf.[vOff + 5] <- 0; valBuf.[vOff + 6] <- 0; valBuf.[vOff + 7] <- 0; valBuf.[vOff + 8] <- 0
-                if k = (int NodeKind.Unary) && c0 >= 0 && c0 * 9 + 9 <= valBuf.Length then
-                    let sOff = c0 * 9
-                    let cSafe = valBuf.[sOff + 8] <> 0
+                if lOff < 0 || lOff > valBuf.Length - 9 || count < 1 || count > (valBuf.Length - lOff) / 9 then
+                    aborted <- true
+                elif k = int NodeKind.Unary then
+                    let cSafe = valBuf.[lOff + 8] <> 0
                     if ast.F1.[curN].Idx = (int TokenKind.Minus) then
                         let uChild = ast.F2.[curN].Idx
                         let isMinLit =
                             uChild >= 0 && uChild < ast.Kind.Length && (int ast.Kind.[uChild]) = (int NodeKind.Int) &&
-                            valBuf.[sOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[sOff + abSlot ArithBoundSlot.HasHi] <> 0 &&
-                            valBuf.[sOff + abSlot ArithBoundSlot.Lo] = i64Min && valBuf.[sOff + abSlot ArithBoundSlot.Hi] = i64Min
+                            valBuf.[lOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[lOff + abSlot ArithBoundSlot.HasHi] <> 0 &&
+                            valBuf.[lOff + abSlot ArithBoundSlot.Lo] = i64Min && valBuf.[lOff + abSlot ArithBoundSlot.Hi] = i64Min
                         if isMinLit then
                             valBuf.[vOff + abSlot ArithBoundSlot.HasLo] <- 1
                             valBuf.[vOff + abSlot ArithBoundSlot.Lo] <- i64Min
@@ -5026,27 +4822,25 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                             valBuf.[vOff + abSlot ArithBoundSlot.Neq0] <- 1
                             valBuf.[vOff + 8] <- 1
                         else
-                            if valBuf.[sOff + abSlot ArithBoundSlot.HasHi] <> 0 && valBuf.[sOff + abSlot ArithBoundSlot.Hi] >= -9223372036854775807 then
+                            if valBuf.[lOff + abSlot ArithBoundSlot.HasHi] <> 0 && valBuf.[lOff + abSlot ArithBoundSlot.Hi] >= -9223372036854775807 then
                                 valBuf.[vOff + abSlot ArithBoundSlot.HasLo] <- 1
-                                valBuf.[vOff + abSlot ArithBoundSlot.Lo] <- -(valBuf.[sOff + abSlot ArithBoundSlot.Hi])
-                            if valBuf.[sOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[sOff + abSlot ArithBoundSlot.Lo] >= -9223372036854775807 then
+                                valBuf.[vOff + abSlot ArithBoundSlot.Lo] <- -(valBuf.[lOff + abSlot ArithBoundSlot.Hi])
+                            if valBuf.[lOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[lOff + abSlot ArithBoundSlot.Lo] >= -9223372036854775807 then
                                 valBuf.[vOff + abSlot ArithBoundSlot.HasHi] <- 1
-                                valBuf.[vOff + abSlot ArithBoundSlot.Hi] <- -(valBuf.[sOff + abSlot ArithBoundSlot.Lo])
-                            valBuf.[vOff + abSlot ArithBoundSlot.Neq0] <- valBuf.[sOff + abSlot ArithBoundSlot.Neq0]
-                            if cSafe && valBuf.[sOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[sOff + abSlot ArithBoundSlot.Lo] >= -9223372036854775807 then
+                                valBuf.[vOff + abSlot ArithBoundSlot.Hi] <- -(valBuf.[lOff + abSlot ArithBoundSlot.Lo])
+                            valBuf.[vOff + abSlot ArithBoundSlot.Neq0] <- valBuf.[lOff + abSlot ArithBoundSlot.Neq0]
+                            if cSafe && valBuf.[lOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[lOff + abSlot ArithBoundSlot.Lo] >= -9223372036854775807 then
                                 valBuf.[vOff + 8] <- 1
                     else
-                        if ast.F1.[curN].Idx = (int TokenKind.Bnot) && valBuf.[sOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[sOff + abSlot ArithBoundSlot.HasHi] <> 0 && valBuf.[sOff + abSlot ArithBoundSlot.Lo] = valBuf.[sOff + abSlot ArithBoundSlot.Hi] then
-                            let bv = ~~~(valBuf.[sOff + abSlot ArithBoundSlot.Lo])
+                        if ast.F1.[curN].Idx = (int TokenKind.Bnot) && valBuf.[lOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[lOff + abSlot ArithBoundSlot.HasHi] <> 0 && valBuf.[lOff + abSlot ArithBoundSlot.Lo] = valBuf.[lOff + abSlot ArithBoundSlot.Hi] then
+                            let bv = ~~~(valBuf.[lOff + abSlot ArithBoundSlot.Lo])
                             valBuf.[vOff + abSlot ArithBoundSlot.HasLo] <- 1
                             valBuf.[vOff + abSlot ArithBoundSlot.Lo] <- bv
                             valBuf.[vOff + abSlot ArithBoundSlot.HasHi] <- 1
                             valBuf.[vOff + abSlot ArithBoundSlot.Hi] <- bv
                             valBuf.[vOff + abSlot ArithBoundSlot.Neq0] <- if bv <> 0 then 1 else 0
                         valBuf.[vOff + 8] <- if cSafe then 1 else 0
-                elif k = (int NodeKind.Binop) && c0 >= 0 && c1 >= 0 && c0 * 9 >= 0 && c1 * 9 >= 0 && c0 * 9 + 9 <= valBuf.Length && c1 * 9 + 9 <= valBuf.Length && vOff >= 0 && valBuf.Length >= 8 && vOff <= valBuf.Length - 8 then
-                    let lOff = c0 * 9
-                    let rOff = c1 * 9
+                elif k = int NodeKind.Binop && rOff >= 0 && rOff <= valBuf.Length - 9 && vOff >= 0 && valBuf.Length >= 8 && vOff <= valBuf.Length - 8 then
                     let op = ast.F1.[curN].Idx
                     let childrenSafe = valBuf.[lOff + 8] <> 0 && valBuf.[rOff + 8] <> 0
                     if lOff >= 0 && rOff >= 0 && lOff <= valBuf.Length - 8 && rOff <= valBuf.Length - 8 then
@@ -5058,14 +4852,12 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                                 valBuf.[vOff] <- 1
                                 valBuf.[vOff + 1] <- 0
                             valBuf.[vOff + 8] <- 1
-                elif k = (int NodeKind.Call) && ast.F4.[curN].Idx = (int CallKind.Abs) && c0 >= 0 && c0 * 9 + 9 <= valBuf.Length then
-                    // S2: `abs(e)` is safe ONLY when `e` is arithmetic-safe AND `e <> INT64_MIN` (`lo >= -INT64_MAX`)!
-                    let sOff = c0 * 9
-                    let cSafe = valBuf.[sOff + 8] <> 0
-                    let cHasLo = valBuf.[sOff + abSlot ArithBoundSlot.HasLo] <> 0
-                    let cLo = valBuf.[sOff + abSlot ArithBoundSlot.Lo]
-                    let cHasHi = valBuf.[sOff + abSlot ArithBoundSlot.HasHi] <> 0
-                    let cHi = valBuf.[sOff + abSlot ArithBoundSlot.Hi]
+                elif k = int NodeKind.Call && ast.F4.[curN].Idx = int CallKind.Abs then
+                    let cSafe = valBuf.[lOff + 8] <> 0
+                    let cHasLo = valBuf.[lOff + abSlot ArithBoundSlot.HasLo] <> 0
+                    let cLo = valBuf.[lOff + abSlot ArithBoundSlot.Lo]
+                    let cHasHi = valBuf.[lOff + abSlot ArithBoundSlot.HasHi] <> 0
+                    let cHi = valBuf.[lOff + abSlot ArithBoundSlot.Hi]
                     if cSafe && cHasLo && cLo >= -9223372036854775807 then
                         valBuf.[vOff + 8] <- 1
                         valBuf.[vOff + abSlot ArithBoundSlot.HasLo] <- 1
@@ -5075,9 +4867,7 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                             let a1 = if cHi < 0 then 0 - cHi else cHi
                             valBuf.[vOff + abSlot ArithBoundSlot.HasHi] <- 1
                             valBuf.[vOff + abSlot ArithBoundSlot.Hi] <- if a0 > a1 then a0 else a1
-                elif k = (int NodeKind.Call) && (ast.F4.[curN].Idx = (int CallKind.Min) || ast.F4.[curN].Idx = (int CallKind.Max)) && c0 >= 0 && c1 >= 0 && c0 * 9 + 9 <= valBuf.Length && c1 * 9 + 9 <= valBuf.Length then
-                    let lOff = c0 * 9
-                    let rOff = c1 * 9
+                elif k = int NodeKind.Call && (ast.F4.[curN].Idx = int CallKind.Min || ast.F4.[curN].Idx = int CallKind.Max) && rOff >= 0 && rOff <= valBuf.Length - 9 then
                     if valBuf.[lOff + 8] <> 0 && valBuf.[rOff + 8] <> 0 then
                         valBuf.[vOff + 8] <- 1
                     let isMin = ast.F4.[curN].Idx = (int CallKind.Min)
@@ -5111,52 +4901,54 @@ let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                         if lHasHi && rHasHi then
                             valBuf.[vOff + abSlot ArithBoundSlot.HasHi] <- 1
                             valBuf.[vOff + abSlot ArithBoundSlot.Hi] <- max valBuf.[lOff + abSlot ArithBoundSlot.Hi] valBuf.[rOff + abSlot ArithBoundSlot.Hi]
-                elif k = (int NodeKind.Call) && ast.F4.[curN].Idx = (int CallKind.Clamp) && c0 >= 0 && c1 >= 0 && c2 >= 0 && c2 * 9 + 9 <= valBuf.Length then
-                    if valBuf.[c0 * 9 + 8] <> 0 && valBuf.[c1 * 9 + 8] <> 0 && valBuf.[c2 * 9 + 8] <> 0 then
+                elif k = int NodeKind.Call && ast.F4.[curN].Idx = int CallKind.Clamp && rOff >= 0 && rOff <= valBuf.Length - 9 && eOff >= 0 && eOff <= valBuf.Length - 9 then
+                    if valBuf.[lOff + 8] = 1 && valBuf.[rOff + 8] = 1 && valBuf.[eOff + 8] = 1 then
                         valBuf.[vOff + 8] <- 1
-                elif c2 = -2 && c0 >= 0 && c1 > 0 then
+                elif k = int NodeKind.If && rOff >= 0 && rOff <= valBuf.Length - 9 then
+                    let ok2 = count = 2 || (eOff >= 0 && eOff <= valBuf.Length - 9 && valBuf.[eOff + 8] = 1)
+                    if valBuf.[lOff + 8] = 1 && valBuf.[rOff + 8] = 1 && ok2 then
+                        valBuf.[vOff + 8] <- 1
+                    if eOff >= 0 && eOff <= valBuf.Length - 9 then
+                        if valBuf.[rOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[eOff + abSlot ArithBoundSlot.HasLo] <> 0 then
+                            valBuf.[vOff + abSlot ArithBoundSlot.HasLo] <- 1
+                            valBuf.[vOff + abSlot ArithBoundSlot.Lo] <- min valBuf.[rOff + abSlot ArithBoundSlot.Lo] valBuf.[eOff + abSlot ArithBoundSlot.Lo]
+                        if valBuf.[rOff + abSlot ArithBoundSlot.HasHi] <> 0 && valBuf.[eOff + abSlot ArithBoundSlot.HasHi] <> 0 then
+                            valBuf.[vOff + abSlot ArithBoundSlot.HasHi] <- 1
+                            valBuf.[vOff + abSlot ArithBoundSlot.Hi] <- max valBuf.[rOff + abSlot ArithBoundSlot.Hi] valBuf.[eOff + abSlot ArithBoundSlot.Hi]
+                else
                     let mutable allArgsSafe = true
                     let mutable ai = 0
-                    while ai < c1 && allArgsSafe do
-                        invariant (0 <= ai && ai <= c1)
-                        decreases (c1 - ai)
-                        let aOff = (c0 + ai) * 9
-                        if aOff < 0 || aOff + 9 > valBuf.Length || valBuf.[aOff + 8] = 0 then
+                    while ai < count && allArgsSafe do
+                        invariant (0 <= ai && ai <= count)
+                        decreases (count - ai)
+                        let aOff = lOff + ai * 9
+                        if aOff < 0 || aOff > valBuf.Length - 9 || valBuf.[aOff + 8] <> 1 then
                             allArgsSafe <- false
                         ai <- ai + 1
                     if allArgsSafe && k = int NodeKind.Call then
                         let tag = ast.F4.[curN].Idx
-                        let at = (c0 + c1 - 1) * 9
-                        let lo = valBuf.[at + abSlot ArithBoundSlot.Lo]
-                        let hi = valBuf.[at + abSlot ArithBoundSlot.Hi]
-                        let hasLo = valBuf.[at + abSlot ArithBoundSlot.HasLo] <> 0
-                        let hasHi = valBuf.[at + abSlot ArithBoundSlot.HasHi] <> 0
-                        let key = valBuf.[at + abSlot ArithBoundSlot.BaseH]
-                        let offset = valBuf.[at + abSlot ArithBoundSlot.BaseOff]
-                        if tag = int CallKind.BitsShrU then allArgsSafe <- hasLo && hasHi && lo >= 0 && lo <= hi && hi < 64
-                        elif tag = int CallKind.BitsPopcount then allArgsSafe <- hasLo && lo >= 0
-                        elif tag = int CallKind.BitsCtz || tag = int CallKind.BitsDivU || tag = int CallKind.BitsRemU then
-                            allArgsSafe <- (hasLo && lo > 0) || (hasHi && hi < 0) || valBuf.[at + abSlot ArithBoundSlot.Neq0] <> 0 ||
-                                           (key <> 0 && offset > i64Min && feHasNeq relEnv key 0 (-offset))
+                        let at = lOff + (count - 1) * 9
+                        if at < 0 || at > valBuf.Length - 9 then allArgsSafe <- false
+                        else
+                            let lo = valBuf.[at + abSlot ArithBoundSlot.Lo]
+                            let hi = valBuf.[at + abSlot ArithBoundSlot.Hi]
+                            let hasLo = valBuf.[at + abSlot ArithBoundSlot.HasLo] <> 0
+                            let hasHi = valBuf.[at + abSlot ArithBoundSlot.HasHi] <> 0
+                            let key = valBuf.[at + abSlot ArithBoundSlot.BaseH]
+                            let offset = valBuf.[at + abSlot ArithBoundSlot.BaseOff]
+                            if tag = int CallKind.BitsShrU then allArgsSafe <- hasLo && hasHi && lo >= 0 && lo <= hi && hi < 64
+                            elif tag = int CallKind.BitsPopcount then allArgsSafe <- hasLo && lo >= 0
+                            elif tag = int CallKind.BitsCtz || tag = int CallKind.BitsDivU || tag = int CallKind.BitsRemU then
+                                allArgsSafe <- (hasLo && lo > 0) || (hasHi && hi < 0) || valBuf.[at + abSlot ArithBoundSlot.Neq0] <> 0 ||
+                                               (key <> 0 && offset > i64Min && feHasNeq relEnv key 0 (-offset))
                     if allArgsSafe then
                         if vOff >= 0 && valBuf.Length >= 8 && vOff <= valBuf.Length - 8 then
                             ccEvalArithInto curN src tok ast fEnv fMeta subParamH subArgNode subCnt valBuf vOff 0
                         valBuf.[vOff + 8] <- 1
-                elif k = (int NodeKind.If) && c0 >= 0 && c1 >= 0 && c1 * 9 + 9 <= valBuf.Length then
-                    let ok2 = c2 < 0 || (c2 * 9 + 9 <= valBuf.Length && valBuf.[c2 * 9 + 8] <> 0)
-                    if valBuf.[c0 * 9 + 8] <> 0 && valBuf.[c1 * 9 + 8] <> 0 && ok2 then
-                        valBuf.[vOff + 8] <- 1
-                    if c2 >= 0 && c2 * 9 + 9 <= valBuf.Length then
-                        let tOff = c1 * 9
-                        let eOff = c2 * 9
-                        if valBuf.[tOff + abSlot ArithBoundSlot.HasLo] <> 0 && valBuf.[eOff + abSlot ArithBoundSlot.HasLo] <> 0 then
-                            valBuf.[vOff + abSlot ArithBoundSlot.HasLo] <- 1
-                            valBuf.[vOff + abSlot ArithBoundSlot.Lo] <- min valBuf.[tOff + abSlot ArithBoundSlot.Lo] valBuf.[eOff + abSlot ArithBoundSlot.Lo]
-                        if valBuf.[tOff + abSlot ArithBoundSlot.HasHi] <> 0 && valBuf.[eOff + abSlot ArithBoundSlot.HasHi] <> 0 then
-                            valBuf.[vOff + abSlot ArithBoundSlot.HasHi] <- 1
-                            valBuf.[vOff + abSlot ArithBoundSlot.Hi] <- max valBuf.[tOff + abSlot ArithBoundSlot.Hi] valBuf.[eOff + abSlot ArithBoundSlot.Hi]
-                top <- top - 1
-        if aborted || top <> 0 then false
+                top <- fi
+        relEnv.AsFrames <- frames
+        relEnv.AsValBuf <- valBuf
+        if aborted || top <> 0 || valBuf.Length < 9 then false
         else
             let mutable bi = 0
             while bi < 8 do
@@ -7505,6 +7297,7 @@ let ccEvalEnsureConstStrict (rootN: int) (src: int array) (tok: TokenSoA) (ast: 
             let rawV = parseIntVal src tok ast.F1.[ast.F2.[rootN].Idx].Idx
             outVal.[0] <- phgNegatedLiteral rawV
             true
+        elif rk <> int NodeKind.Binop && rk <> int NodeKind.Unary && rk <> int NodeKind.TyAnnot && rk <> int NodeKind.EnumCast then false
         else
         let mutable stkN : int array = Array.zeroCreate 16
         let mutable stkStg : int array = Array.zeroCreate 16

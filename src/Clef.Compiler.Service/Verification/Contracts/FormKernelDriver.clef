@@ -543,6 +543,133 @@ let fkComputeFormFacts (f: FormSoA) : FormFactsSoA =
 //    solver-pushed `ledger.SitePremPool`!
 // -------------------------------------------------------------------------
 
+let literal FK_REAL_PARAMETER = 4
+let literal FK_REAL_VERIFIED = 5
+
+// Access only earlier children of the frozen, postordered Form. Zero means absent.
+let fkRealChild (f: FormSoA) (row: int) (index: int) : int =
+    ensure fun r -> r = 0 || (r > 0 && r < row)
+    let cr = f.Core
+    if row < 1 || row >= cr.Con.Length || index < 0 || index >= cr.Count.[row].Idx then 0
+    else
+        let at = cr.First.[row].Idx + index
+        if at < 0 || at >= f.Kid.Node.Length then 0
+        else
+            let child = f.Kid.Node.[at].Idx
+            if child > 0 && child < row then child else 0
+
+// A singleton decimal grid point is an exact binary value iff its numerator
+// cancels 5^6 from 10^6. The remaining numerator fits in 16 bits at CERT_SAFE_FAC.
+// Equality to such a value excludes NaN and infinities. Both zeros enclose as 0.
+/// @spec-rule: rule.comparison.real-value@0047, rule.arithmetic.real-rounded@0047
+let fkExactRealLiteral (f: FormSoA) (facts: FormFactsSoA) (r: int) : bool =
+    let cr = f.Core
+    if r <= 0 || r >= cr.Con.Length || r >= facts.Known.Length || cr.Con.[r].Val <> FCON_TCONST then false
+    else
+        let ci = cr.Num.[r].Idx - 1
+        ci >= 0 && ci < f.ConstTbl.Kind.Length && f.ConstTbl.Kind.[ci].Val = FCONST_REAL &&
+        not (formIsRealBigVal0 f.ConstTbl.Val0.[ci]) &&
+        facts.Known.[r].Val = 2 && facts.Lo.[r] = facts.Hi.[r] &&
+        certSafeMag facts.Lo.[r] CERT_SAFE_FAC && facts.Lo.[r] % 15625 = 0
+
+let fkRealFormal (f: FormSoA) (fn: int) : int =
+    ensure fun r -> r = 0 || (r > 0 && r < fn)
+    let cr = f.Core
+    let p = fkRealChild f fn 0
+    if p > 0 && p < cr.Con.Length && cr.Con.[p].Val = FCON_QVAR then
+        let ty = cr.Ty.[p].Idx
+        if ty >= 0 && ty < f.TypeTbl.Kind.Length && f.TypeTbl.Kind.[ty].Val = FTY_NUM_REAL then p else 0
+    else 0
+
+// Only the continuation of a leading require can use its equality. Never assume
+// a prove, a condition in a sibling branch, or a precondition in its own predicate.
+/// @spec-rule: rule.require.premise@0038
+let fkRealPremise (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) (useRow: int) : int =
+    require (f.Counts.Length = FC_COUNTS_LEN)
+    let cr = f.Core
+    let mutable source = 0
+    if useRow >= 1 && useRow < pm.OwnerFn.Length && useRow < cr.Con.Length && cr.Con.[useRow].Val = FCON_TNAME then
+        let fn = pm.OwnerFn.[useRow].Idx
+        if fn > useRow && fn < cr.Con.Length && cr.Con.[fn].Val = FCON_TFN then
+            let param = fkRealFormal f fn
+            let body = fkRealChild f fn 1
+            if param > 0 && cr.Num.[useRow].Idx = param &&
+               body > useRow && body < cr.Con.Length && cr.Con.[body].Val = FCON_TLET_IN_AS then
+                let clause = fkRealChild f body 1
+                let cont = fkRealChild f body 2
+                if fkClauseKindOfNode f clause = FCLAUSE_REQUIRE && cont >= useRow then
+                    let pred = fkRealChild f clause 0
+                    if pred > 0 && pred < cr.Con.Length && cr.Con.[pred].Val = FCON_TPRIM_AS && cr.Num.[pred].Idx - 1 = 133 && cr.Count.[pred].Idx = 2 then
+                        let a = fkRealChild f pred 0
+                        let b = fkRealChild f pred 1
+                        let name = if fkExactRealLiteral f facts a then b else a
+                        let lit = if name = a then b else a
+                        if name > 0 && name < cr.Con.Length && cr.Con.[name].Val = FCON_TNAME && cr.Num.[name].Idx = param && fkExactRealLiteral f facts lit then
+                            let mutable cur = useRow
+                            while cur < cont && cur < pm.DomParent.Length do
+                                invariant (useRow <= cur && cur <= body)
+                                decreases (body - cur)
+                                let par = pm.DomParent.[cur].Idx
+                                cur <- if par > cur && par <= cont then par else body
+                            if cur = cont then source <- lit
+    source
+
+// For a private unary helper, meet all uses of its binder. A zero slot is
+// unseen, -1 is unknown or escaped, and a positive row is a common literal.
+// No fact inferred from a call may justify that call or another caller.
+/// @spec-rule: rule.require.premise@0038, rule.real-selection.unobservable-refused@0171
+let fkSeedRealInputs (entry: EntryMode) (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) : unit =
+    require (f.Counts.Length = FC_COUNTS_LEN)
+    let cr = f.Core
+    let n = formClampLim f.Counts.[FC_FORM] cr.Con.Length
+    if n > 1 && f.TargetInfo.Length = FT_TARGET_LEN && pm.OwnerFn.Length = n && facts.Known.Length = n && f.TargetInfo.[FT_REALS] = CREAL_FMT_IEEE64 && pm.Counts.[FPM_NBANG_CNT] > 0 then
+        // Library and JSIR exports may have additional callers outside the Form.
+        let hosted = entry = EntryMode.Hosted
+        let common : NodeIndex array = Array.zeroCreate (if hosted then pm.FnNodeToForm.Length else 0)
+        let mutable r = 1
+        while r < n && hosted do
+            invariant (1 <= r && r <= n)
+            decreases (n - r)
+            if cr.Con.[r].Val = FCON_TNAME then
+                let binder = cr.Num.[r].Idx
+                if binder > 0 && binder < n && cr.Con.[binder].Val = FCON_QVAR then
+                    let decl = pm.DomParent.[binder].Idx
+                    if decl > binder && decl < n && cr.Con.[decl].Val = FCON_TLET_IN_AS &&
+                       formFlagsBound cr.Flags.[decl].Val = FBOUND_IN_MODULE && fkRealChild f decl 0 = binder then
+                        let fn = fkRealChild f decl 1
+                        let id = if fn > 0 && fn < pm.FormToFnNode.Length then pm.FormToFnNode.[fn].Idx else -1
+                        if fn > 0 && fn < n && cr.Con.[fn].Val = FCON_TFN && id >= 0 && id < common.Length && common.[id].Idx >= 0 then
+                            let app = pm.DomParent.[r].Idx
+                            let mutable lit = 0
+                            if app > r && app < n && cr.From.[app].Idx >= 0 && cr.Con.[app].Val = FCON_TAPP_AS && cr.Count.[app].Idx = 2 && fkRealChild f app 0 = r then
+                                let arg = fkRealChild f app 1
+                                lit <- if fkExactRealLiteral f facts arg then arg else fkRealPremise f pm facts arg
+                            let prev = common.[id].Idx
+                            if lit <= 0 || lit >= n || (prev > 0 && (prev >= n || facts.Lo.[prev] <> facts.Lo.[lit])) then
+                                common.[id] <- nodeIndex (-1)
+                            else common.[id] <- nodeIndex lit
+            r <- r + 1
+        r <- 1
+        while r < n do
+            invariant (1 <= r && r <= n)
+            decreases (n - r)
+            if cr.Con.[r].Val = FCON_TNAME then
+                let parent = pm.DomParent.[r].Idx
+                let fn = pm.OwnerFn.[r].Idx
+                if parent > r && parent < n && (pm.GuardFlags.[parent].Bits &&& NGUARD_REAL_ARITH) <> 0 &&
+                   fn > r && fn < n && cr.Con.[fn].Val = FCON_TFN && cr.Num.[r].Idx > 0 && fkRealFormal f fn = cr.Num.[r].Idx then
+                    let id = pm.FormToFnNode.[fn].Idx
+                    let own = fkRealPremise f pm facts r
+                    let lit = if own > 0 then own elif id >= 0 && id < common.Length then common.[id].Idx else 0
+                    if lit > 0 && lit < n && fkExactRealLiteral f facts lit then
+                        facts.Known.[r] <- byteTag FK_REAL_PARAMETER
+                        facts.Lo.[r] <- facts.Lo.[lit]
+                        facts.Hi.[r] <- facts.Hi.[lit]
+            r <- r + 1
+
+let fkExactRealInput (f: FormSoA) (facts: FormFactsSoA) (r: int) : bool =
+    r > 0 && r < facts.Known.Length && (facts.Known.[r].Val = FK_REAL_PARAMETER || fkExactRealLiteral f facts r)
+
 /// Pure direct site-local `Form` leaf-axiom hash extractor (DivMod, Bits, Float, Match, Clause).
 let fkDirectSitePremise (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) (siteFormRow: int) : int =
     require (f.Counts.Length = FC_COUNTS_LEN)
@@ -558,7 +685,8 @@ let fkDirectSitePremise (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) 
             let op = cr.Num.[siteFormRow].Idx - 1
             let k0 = kd.Node.[fs].Idx
             let k1 = kd.Node.[fs + 1].Idx
-            if k0 >= 1 && k0 < formLim && k1 >= 1 && k1 < formLim then
+            if k0 >= 1 && k0 < formLim && k0 < facts.Known.Length &&
+               k1 >= 1 && k1 < formLim && k1 < facts.Known.Length then
                 if (op = 103 || op = 1 || op = 110) && facts.Known.[k1].Val = 1 && facts.Lo.[k1] = facts.Hi.[k1] && facts.Lo.[k1] <> 0 then
                     let b = facts.Lo.[k1]
                     let a = if facts.Known.[k0].Val = 1 && facts.Lo.[k0] = facts.Hi.[k0] && certSafeMag facts.Lo.[k0] CERT_SAFE_FAC then facts.Lo.[k0] else b
@@ -572,8 +700,9 @@ let fkDirectSitePremise (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) 
                 elif op = 121 && facts.Known.[k1].Val = 1 && facts.Lo.[k1] >= 0 && facts.Lo.[k1] = facts.Hi.[k1] then
                     let m = facts.Lo.[k1]
                     certMix64 (certMix64 (certMix64 CBITS_MASK_AND 0) m) (certMix64 0 (certMix64 m 0))
-                elif (op = 120 || op = 150 || op = 151) && facts.Known.[k0].Val = 2 && facts.Known.[k1].Val = 2 then
-                    let opK = if op = 150 then 1 elif op = 151 then 2 else 3
+                elif (op = 120 && facts.Known.[k0].Val = 2 && facts.Known.[k1].Val = 2) ||
+                     ((op = 150 || op = 151 || op = 152) && kc = 2 && fkExactRealInput f facts k0 && fkExactRealInput f facts k1) then
+                    let opK = if op = 150 then 1 elif op = 151 then 2 elif op = 152 then CFLOAT_MUL_MICRO else 3
                     let lA = facts.Lo.[k0]
                     let hA = facts.Hi.[k0]
                     let lB = facts.Lo.[k1]
@@ -594,7 +723,7 @@ let fkDirectSitePremise (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) 
             let ck = fkClauseKindOfNode f siteFormRow
             if ck >= 0 && kc >= 1 && fs >= 0 && fs < kd.Node.Length then
                 let bodyR = kd.Node.[fs].Idx
-                if bodyR >= 1 && bodyR < formLim && facts.Known.[bodyR].Val = 1 && facts.Lo.[bodyR] = 1 && facts.Hi.[bodyR] = 1 then
+                if bodyR >= 1 && bodyR < formLim && bodyR < facts.Known.Length && facts.Known.[bodyR].Val = 1 && facts.Lo.[bodyR] = 1 && facts.Hi.[bodyR] = 1 then
                     certMix64 (certMix64 53 1) 1
                 else 0
             else 0
@@ -802,6 +931,7 @@ let fkVerifyCertWithFormPremises
         CERT_VERDICT_REJECTED
     else
         let facts = fkComputeFormFacts f
+        fkSeedRealInputs EntryMode.Unspecified f pm facts
         fkVerifyCertWithFormPremisesWithFacts f pm facts cb cIdx expectNeedId siteFormRow expectGoalHash
 
 // -------------------------------------------------------------------------
@@ -1285,7 +1415,7 @@ let fkRunDemandHoudini (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) :
 ///   - Stage 2 & 8: Real `elaborate` -> bound `EmittedSoA` (`ProvenCertIdx`/`CheckCertIdx` audited via
 ///     `emittedVerifyFull` against `formLedger.Buf`), `MonoSummarySoA`, and cross-chunk purity propagation
 ///   - Stage 9-11: Value-cycle guard, non-vacuity, final `YES`/`NO`/`BROKEN` verdict.
-let fkRunWholeKernelWithSiteFilterPreMono
+let fkRunWholeKernelWithSiteFilterPreMonoForEntry (entry: EntryMode)
     (f: FormSoA) (pm: FormPreMonoSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
     (ledger: LiveCertLedger) (userMinSite: int) (skipPendingSite: int array) (outStats: int array) : FormKernelResult =
     require (f.Counts.Length = FC_COUNTS_LEN && f.TargetInfo.Length = FT_TARGET_LEN && f.FrontChecksMask.Length = 1 && f.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 && outStats.Length >= 16)
@@ -1296,6 +1426,7 @@ let fkRunWholeKernelWithSiteFilterPreMono
 
     // Stage 3: Local SCC `DemandHoudiniSoA` + `VersionCheck.form_ok` `form_hint`s
     let dh = fkRunDemandHoudini f pm facts
+    if st01Code = FVER_OK then fkSeedRealInputs entry f pm facts
 
     // Stage 5-7: Form-computed `Needs` + independent `FormSoA`-premise-verified canonical discharges & width certs
     let cr = f.Core
@@ -1367,6 +1498,31 @@ let fkRunWholeKernelWithSiteFilterPreMono
                                     formDischarged <- formDischarged + 1
                                     formPremVerified <- formPremVerified + 1
                                     formBitsVerified <- formBitsVerified + 1
+                elif (op = 150 || op = 151 || op = 152) && kc = 2 then
+                    formNeeds <- formNeeds + 1
+                    let k0 = kd.Node.[fs].Idx
+                    let k1 = kd.Node.[fs + 1].Idx
+                    if f.TargetInfo.[FT_REALS] = CREAL_FMT_IEEE64 && r < facts.Known.Length &&
+                       k0 > 0 && k0 < facts.Known.Length && k1 > 0 && k1 < facts.Known.Length &&
+                       fkExactRealInput f facts k0 && fkExactRealInput f facts k1 then
+                        let a = facts.Lo.[k0]
+                        let b = facts.Lo.[k1]
+                        if certSafeMag a CERT_SAFE_FAC && certSafeMag b CERT_SAFE_FAC then
+                            let kind = if op = 150 then 1 elif op = 151 then 2 else CFLOAT_MUL_MICRO
+                            let ulp = certFloatMinUlp a a b b
+                            let q = if op = 150 then a + b elif op = 151 then a - b else (a * b) / CFLOAT_MICRO_SCALE
+                            let radius = if op = 152 then ulp + 1 else ulp
+                            let goalH = certComputeGoalHash CGOAL_OBLIGATION formNeeds r (int ObligationKind.RealRange) 0
+                            let cIdx = pkEmitBoundFloatEnvelope formLedger formNeeds r 0 CGOAL_OBLIGATION goalH kind a a b b ulp (q - radius) (q + radius) premOut
+                            if cIdx >= 0 then
+                                let fpCnt = fkExtractFormSitePremisesBuf f pm facts r formPremsBuf
+                                if fpCnt > 0 && certVerifyBoundOne formLedger.Buf formLedger.Buf.Scratch cIdx formNeeds r premOut.[0] goalH formPremsBuf.Data 0 fpCnt = CERT_VERDICT_ACCEPTED then
+                                    facts.Known.[r] <- byteTag FK_REAL_VERIFIED
+                                    facts.Lo.[r] <- q - radius
+                                    facts.Hi.[r] <- q + radius
+                                    formDischarged <- formDischarged + 1
+                                    formPremVerified <- formPremVerified + 1
+                                    formRealVerified <- formRealVerified + 1
                 elif op = 120 && kc >= 2 then
                     formNeeds <- formNeeds + 1
                     let k0 = kd.Node.[fs].Idx
@@ -1666,7 +1822,9 @@ let fkRunWholeKernelWithSiteFilterPreMono
         invariant (0 <= gi && gi <= gLim)
         decreases (gLim - gi)
         let gf = pm.GuardFlags.[gi].Bits
-        if gf <> 0 then
+        // Preserve the pre-mono inventory. Only this site's verified real
+        // envelope settles its guard, never another flag or another site.
+        if gf <> 0 && not (gf = NGUARD_REAL_ARITH && gi < facts.Known.Length && facts.Known.[gi].Val = FK_REAL_VERIFIED) then
             nbangCnt <- nbangCnt + 1
             if firstNBangReason = FK_REASON_OTHER_OPS then
                 if (gf &&& NGUARD_USED) <> 0 then firstNBangReason <- FK_REASON_DISPOSAL
@@ -1748,6 +1906,12 @@ let fkRunWholeKernelWithSiteFilterPreMono
       IncompleteMatches = incMatchCnt
       HintsValid = dh.Counts.[DH_VALID_HINTS]
       HintsRejected = dh.Counts.[DH_REJECTED_HINTS] }
+
+let fkRunWholeKernelWithSiteFilterPreMono
+    (f: FormSoA) (pm: FormPreMonoSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
+    (ledger: LiveCertLedger) (userMinSite: int) (skipPendingSite: int array) (outStats: int array) : FormKernelResult =
+    require (f.Counts.Length = FC_COUNTS_LEN && f.TargetInfo.Length = FT_TARGET_LEN && f.FrontChecksMask.Length = 1 && f.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 && outStats.Length >= 16)
+    fkRunWholeKernelWithSiteFilterPreMonoForEntry EntryMode.Unspecified f pm phgHdr phgObs phgCts ledger userMinSite skipPendingSite outStats
 
 let fkRunWholeKernelWithSiteFilter
     (f: FormSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)

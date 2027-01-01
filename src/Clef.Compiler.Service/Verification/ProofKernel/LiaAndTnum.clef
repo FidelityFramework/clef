@@ -619,6 +619,12 @@ let feTblEnsure (t: VmSoaTable) (needElems: int) : bool =
 /// Scratch shared across queries. A stamp is valid only within one tnum evaluation.
 type PkEvalScratch =
     { mutable LengthLimit: int
+      LeftOperand: int array
+      RightOperand: int array
+      mutable InUse: bool
+      mutable Nodes: int array
+      mutable Phases: int array
+      mutable Values: int array
       mutable Query: int
       Stamp: SymIntMap
       Bits: SymIntMap
@@ -716,7 +722,9 @@ let fEnvStoreCreate (values: PhgValueTable array) (cap: int) : FEnvStore =
           ArithStk = Array.zeroCreate 320
           DefH = Array.zeroCreate FE_DEF_SCRATCH
           DefN = Array.zeroCreate FE_DEF_SCRATCH
-          Eval = { LengthLimit = 0; Query = 0; Stamp = symIntMapCreate 32; Bits = symIntMapCreate 32; Unknown = symIntMapCreate 32 }
+          Eval = { LengthLimit = 0; LeftOperand = Array.zeroCreate 8; RightOperand = Array.zeroCreate 8
+                   InUse = false; Nodes = Array.zeroCreate 1; Phases = Array.zeroCreate 1; Values = Array.zeroCreate 16
+                   Query = 0; Stamp = symIntMapCreate 32; Bits = symIntMapCreate 32; Unknown = symIntMapCreate 32 }
           FoldMask = fm
           VarHint = Array.create 2048 (-1) }
     store

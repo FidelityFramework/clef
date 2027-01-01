@@ -777,12 +777,7 @@ type RelEnvStore =
       mutable AsQuery: int
       AsSeen: SymIntMap
       AsSlot: SymIntMap
-      mutable AsStkN: int array
-      mutable AsStkStage: int array
-      mutable AsStkSlot: int array
-      mutable AsStkC0: int array
-      mutable AsStkC1: int array
-      mutable AsStkC2: int array
+      mutable AsFrames: int array
       mutable AsValBuf: int array
       EdgeHint: int array }
     invariant (Raw.Length >= REL_LIA_ALLOC_LEN && EgEpochs.Length = 4 && ExplainBox.Length = 4 && EdgeHint.Length = 2048)
@@ -912,12 +907,7 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       AsQuery = 0
       AsSeen = symIntMapCreate 32
       AsSlot = symIntMapCreate 32
-      AsStkN = Array.zeroCreate 16
-      AsStkStage = Array.zeroCreate 16
-      AsStkSlot = Array.zeroCreate 16
-      AsStkC0 = Array.zeroCreate 16
-      AsStkC1 = Array.zeroCreate 16
-      AsStkC2 = Array.zeroCreate 16
+      AsFrames = Array.zeroCreate 64
       AsValBuf = Array.zeroCreate 144
       EdgeHint = Array.create 2048 (-1) }
 

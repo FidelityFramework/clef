@@ -498,7 +498,8 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
         ast.F1.[no] <- nodeIndex (ast.F1.[o].Idx)
         ast.F2.[no] <- nodeIndex (ast.F2.[o].Idx)
         ast.F3.[no] <- nodeIndex (ast.F3.[o].Idx)
-        ast.F4.[no] <- nodeIndex (0)
+        // Index and AssignIdx reserve F4 for the exact one-based source occurrence.
+        ast.F4.[no] <- nodeIndex (if k = int NodeKind.Index || k = int NodeKind.AssignIdx then o + 1 else 0)
         ast.F5.[no] <- 0
         ast.Ty.[no] <- nodeIndex (0)
         ast.Aux.[no] <- 0
@@ -827,6 +828,25 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
                 ast.F1.[no] <- nodeIndex (newS)
         | _ -> ()
         nn
+
+/// Link only generic body instantiations back to their untyped syntax. F5 names
+/// a representative copy, while each copy keeps its own F4 and proof context.
+/// @spec-rule: rule.index.required@0062, rule.saturation.dependencies@0239
+let tcCloneGenericBody (body: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    let first = st.[stSlotIdx StateSlot.AstCnt]
+    let cloned = tcCloneAstSubtree body ast ex st 0
+    let limit = st.[stSlotIdx StateSlot.AstCnt]
+    let mutable copy = first
+    while copy >= 0 && copy < limit && copy < ast.Kind.Length do
+        decreases (limit - copy)
+        let kind = ast.Kind.[copy]
+        if kind = NodeKind.Index || kind = NodeKind.AssignIdx then
+            let original = ast.F4.[copy].Idx - 1
+            if original >= 0 && original < first && original < ast.Kind.Length &&
+               ast.Kind.[original] = kind && ast.Ty.[original].Idx = int PrimType.Unknown && ast.F5.[original] = 0 then
+                ast.F5.[original] <- copy + 1
+        copy <- copy + 1
+    cloned
 
 /// Lookup discovery/lifecycle/safety attribute bitmask (`DOC_FLAG_*`) for `(itemKind, itemId)`.
 let tcGetDocAttrFlags (itemKind: int) (itemId: int) (sym: SymStore) : int =

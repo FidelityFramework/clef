@@ -32,6 +32,40 @@ open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 
+/// A named member needs its declared implementation at specialization.
+/// Equality and ordering can be checked with distinct nominal witnesses.
+/// @spec-rule: rule.constraint.equality.met@0113, rule.constraint.comparison.met@0113, rule.index.required@0062
+let tcStructuralConstraintsOnly (decl: int) (tpStart: int) (tpCount: int) (traits: int array)
+                                (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    if decl < 0 || decl >= ast.Kind.Length then false
+    else
+        let first = ast.F4.[decl].Idx
+        let count = ast.F5.[decl]
+        let mutable valid = first >= 0 && count > 0 && count <= ex.Length - first
+        let mutable j = 0
+        while j < traits.Length do
+            invariant (j >= 0 && j <= traits.Length)
+            decreases (traits.Length - j)
+            traits.[j] <- 0
+            j <- j + 1
+        let mutable i = 0
+        while valid && i < count do
+            invariant (i >= 0)
+            decreases (count - i)
+            let slot = first + i
+            if slot < 0 || slot >= ex.Length then valid <- false
+            else
+                let c = ex.[slot]
+                valid <- c >= 0 && c < ast.Kind.Length && ast.Kind.[c] = NodeKind.TyMemConstr &&
+                         (ast.F5.[c] = 2 || ast.F5.[c] = 3)
+                if valid && c >= 0 && c < ast.Kind.Length then
+                    let name = ast.F1.[c].Idx
+                    let p = csFindTpIdx tpStart tpCount src sym (tokStart tok name) (tokLen tok name)
+                    if p >= 0 && p < traits.Length then traits.[p] <- max traits.[p] ast.F5.[c]
+                    else valid <- false
+            i <- i + 1
+        valid
+
 let rec tcAstSimpleWitnessOk (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
     if nid < 0 || depth > 20 then false
     else
@@ -664,6 +698,7 @@ let tcMaterializeModuleCells (first: int) (limit: int) (ast: AstSoA) (ex: int ar
 /// @spec-diag: CLEF3049@0183, CLEF3050@0132, CLEF4002@0150, CLEF4018@0163, CLEF5002@0159, CLEF5006@0159, CLEF6012@0162
 let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (pfx.Length >= 10)
+    sym.Work.ModuleHead <- Array.zeroCreate 0
     sym.PurityRequests.Count.[0] <- 0
     symIntMapClear sym.InvariantReach
     let rawDSkip = pfx.[0]
@@ -1376,16 +1411,20 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     // Pass 2: type-check every non-extern, non-lambda, non-template function body (lambdas are checked inline when lifted)
     // Sweep 0 checks unannotated non-entry functions and 0-arg module/top-level bindings in declaration order so both helper
     // return types (e.g. `computeForce` before `let f = computeForce ...`) and cross-module globals (`Config.tbl`) are settled before `main`!
+    indexModuleContributions src sym st
     let origFnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     elaborateReplyContracts fnSkip origFnCnt src tok ast ex sym st
     laInitLiveProgram fnSkip origFnCnt src tok ast ex sym st
     let checkedP2 : int array = Array.zeroCreate (if origFnCnt > 0 then origFnCnt else 1)
+    let mutable maxGenericArity = 0
     let mutable p2Sweep = 0
     while p2Sweep < 2 do
         let mutable fi = fnSkip
         while fi < origFnCnt do
             let fo = fi
             let flags = sym.Core.Fn.Flags.[fo]
+            if p2Sweep = 0 && hasFnFlag flags FnFlag.GenericTmpl then
+                maxGenericArity <- max maxGenericArity (sym.Core.Fn.Aux.[fo] &&& 255)
             let isUnannotNonEntry = sym.Core.Fn.RetTy.[fo] = (int PrimType.Unknown) && fi <> st.[(stSlotIdx StateSlot.EntryFn)]
             let runNow = checkedP2.[fi] = 0 && (if p2Sweep = 0 then isUnannotNonEntry else true)
             if runNow && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) then
@@ -1888,15 +1927,23 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         sei2 <- sei2 + 1
     // Pass 2a-bis: Zero-Bypass Parametric Witness Verification for ALL generic `prove [rec]` AND uninstantiated generic `let` templates!
     // Witness specializations of `NK_DECL_FN` are marked `FN_FLAG_UNREACHABLE` (64) so they emit 0 MLIR/JSIR code while running full TypeChecker + ContractChecker + ProofKernel!
-    let wTys : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+    let witnessWidth = max CS_MAX_TP maxGenericArity
+    let wTys : int array = Array.create witnessWidth (int PrimType.Unknown)
+    let eqTys : int array = Array.zeroCreate witnessWidth
+    let ordTys : int array = Array.zeroCreate witnessWidth
+    let witnessRow : int array = Array.zeroCreate witnessWidth
+    let traits : int array = Array.zeroCreate witnessWidth
     let mutable pfi = fnSkip
     while pfi < origFnCnt do
         let pfo = pfi
         let pflags = sym.Core.Fn.Flags.[pfo]
         let pdn = sym.Core.Fn.DeclNode.[pfo]
-        let isInlineOrPureMemConstr =
-            hasFnFlag pflags FnFlag.Inline
-            || (pfi >= 0 && pfi < sym.Core.Fn.MemConstr.Length && sym.Core.Fn.MemConstr.[pfi] > 0 && not (csHasAnyConstr CsOwnerKind.Fn pfi sym))
+        let constrained = hasFnFlag pflags FnFlag.GenericTmpl && not (hasFnFlag pflags FnFlag.Inline) &&
+                          pfi >= 0 && pfi < sym.Core.Fn.MemConstr.Length && sym.Core.Fn.MemConstr.[pfi] > 0 &&
+                          not (csHasAnyConstr CsOwnerKind.Fn pfi sym)
+        let structural = constrained &&
+                         tcStructuralConstraintsOnly (sym.Core.Fn.MemConstr.[pfi] - 1) (sym.Core.Fn.Aux.[pfo] >>> 8) (sym.Core.Fn.Aux.[pfo] &&& 255) traits src tok ast ex sym
+        let isInlineOrPureMemConstr = hasFnFlag pflags FnFlag.Inline || (constrained && not structural)
         if (pflags &&& (int FnFlag.GenericTmpl)) <> 0 && not isInlineOrPureMemConstr && pdn >= 0 && ((int ast.Kind.[pdn]) = (int NodeKind.DeclProve) || (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) || (int ast.Kind.[pdn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[pdn]) = (int NodeKind.DeclRequireLet) || (int ast.Kind.[pdn]) = (int NodeKind.DeclProveLet)) then
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- (pflags >>> 16) &&& 4095
             openModLoadFn pfi sym
@@ -2107,7 +2154,15 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
                         sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
                         let sortW = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
-                        sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortW tiW wTys sym st
+                        if tiW < witnessRow.Length && tiW >= 0 then
+                            if structural && traits.[tiW] = 3 then
+                                tcEnsureNominalWitnesses ordTys true true sym st
+                                witnessRow.[tiW] <- ordTys.[tiW]
+                            elif structural && traits.[tiW] = 2 then
+                                tcEnsureNominalWitnesses eqTys true false sym st
+                                witnessRow.[tiW] <- eqTys.[tiW]
+                            else witnessRow.[tiW] <- wTys.[tiW]
+                        sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortW tiW witnessRow sym st
                         sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                         tiW <- tiW + 1
                     let prevFnCntW = st.[(stSlotIdx StateSlot.FnCnt)]
@@ -2116,7 +2171,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     else
                         let wCfiU = checkExpr (-1000 - pfi) tiW src tok ast ex sym strBuf st
                         if ast.F4.[pdn].Idx < 0 && (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) && wCfiU >= 0 && wCfiU < st.[(stSlotIdx StateSlot.FnCnt)] then
-                            tcCheckSealedGenericRetConformance pfi wCfiU tpCntW wTys src tok ast ex sym st
+                            tcCheckSealedGenericRetConformance pfi wCfiU tpCntW witnessRow src tok ast ex sym st
                     if (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) then
                         let mutable kfi = prevFnCntW
                         while kfi < st.[(stSlotIdx StateSlot.FnCnt)] do

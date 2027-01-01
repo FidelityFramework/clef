@@ -1698,7 +1698,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             elif (int ast.Kind.[tdn]) = (int NodeKind.DeclProve) then (int PrimType.Unit)
                             elif (int ast.Kind.[tdn]) = (int NodeKind.DeclRequire) then (int PrimType.Bool)
                             else (int PrimType.Unknown)
-                        let cBody = tcCloneAstSubtree tBodyNode ast ex st 0
+                        let cBody = tcCloneGenericBody tBodyNode ast ex st
                         let cdn = allocAst ast st (int ast.Kind.[tdn]) ast.F1.[tdn].Idx cPStart tpCntP tRetTyNode cBody
                         ast.Ty.[cdn] <- nodeIndex (0)
                         ast.Aux.[cdn] <- cFlags

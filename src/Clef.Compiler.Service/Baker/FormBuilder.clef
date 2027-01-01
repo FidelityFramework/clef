@@ -736,8 +736,9 @@ let rec formLowerType (ctx: FormBuildCtx) (tyId: int) (depth: int) : int =
             ctx.TyMemo.[tyId] <- nodeIndex res
         res
 
-let formKernelBinop (opTok: int) (isFloat: bool) : int =
-    ensure fun r -> r >= 0
+/// @spec-rule: rule.power.integer-exponent-value@0098, rule.power.real-exponent-value@0098
+let formKernelBinop (opTok: int) (isFloat: bool) (realExponent: bool) : int =
+    ensure fun r -> r >= 0 && (r <> 150 || opTok = (int TokenKind.Plus))
     if isFloat then
         if opTok = (int TokenKind.Plus) then 150
         elif opTok = (int TokenKind.Minus) then 151
@@ -749,7 +750,10 @@ let formKernelBinop (opTok: int) (isFloat: bool) : int =
         elif opTok = (int TokenKind.Le) then 136
         elif opTok = (int TokenKind.Gt) then 101
         elif opTok = (int TokenKind.Ge) then 108
-        else 150
+        elif opTok = (int TokenKind.Pow) then (if realExponent then 169 else 168)
+        // No real primitive has number zero. An unknown operator leaves its
+        // required mark absent so formVerifyStructure rejects the Form.
+        else 0
     else
         if opTok = (int TokenKind.Plus) then 0
         elif opTok = (int TokenKind.Minus) then 105
@@ -1413,12 +1417,19 @@ let formEmitBinary (ctx: FormBuildCtx) (nid: int) (tyRow: int) (lRow: int) (rRow
     else
         let lTy = if lhsN >= 0 && lhsN < ctx.Ast.Ty.Length then ctx.Ast.Ty.[lhsN].Idx else int PrimType.Int
         let isFlt = lTy = (int PrimType.Float) || (lTy >= (int TypeRange.FloatDimBase) && lTy <= (int TypeRangeMax.FloatDimMax))
-        let kOp = formKernelBinop opT isFlt
+        let rhsN = if nid >= 0 && nid < ctx.Ast.F3.Length then ctx.Ast.F3.[nid].Idx else -1
+        let realExponent =
+            if isFlt && opT = (int TokenKind.Pow) && rhsN >= 0 && rhsN < ctx.Ast.Ty.Length then
+                let rt = ctx.Ast.Ty.[rhsN].Idx
+                rt = (int PrimType.Float) || (rt >= (int TypeRange.FloatDimBase) && rt <= (int TypeRangeMax.FloatDimMax))
+            else false
+        let kOp = formKernelBinop opT isFlt realExponent
         let ks = ctx.Form.Counts.[FC_KID]
         if ks >= 0 then
             let _ = formAppendKid ctx.Form lRow 0
             let _ = formAppendKid ctx.Form rRow 1
-            formEmit ctx FCON_TPRIM_AS 0 tyRow (kOp + 1) ks 2 nid false
+            let mark = if isFlt && kOp = 0 then 0 else kOp + 1
+            formEmit ctx FCON_TPRIM_AS 0 tyRow mark ks 2 nid false
         else lRow
 
 let rec formLowerExpr (ctx: FormBuildCtx) (nid: int) (fnRetTy: int) (depth: int) : int =

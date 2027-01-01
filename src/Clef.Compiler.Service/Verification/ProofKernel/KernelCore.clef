@@ -92,14 +92,17 @@ let pkHashAppendLit (baseH: int) (lit: string) : int =
 /// Roots carry the resolved storage identity. Intern the full projection,
 /// including every byte of a field name and the entire signed index.
 let pkProjection (values: PhgValueTable array) (baseH: int) (lit: string) : int =
-    let mutable key = baseH
-    // Snapshot keys denote a frozen value, independent of later writes.
-    let op = if lit.Length > 0 && lit.[0] = '#' then -26 else -20
-    let mutable i = 0
-    while i < lit.Length && key <> 0 do
-        key <- phgInternValue values op 0 key (int lit.[i])
-        i <- i + 1
-    key
+    if baseH = 0 then 0
+    elif lit = ".Length" then phgInternValue values (-20) 1 baseH 0
+    else
+        let mutable key = baseH
+        // Snapshot keys denote a frozen value, independent of later writes.
+        let op = if lit.Length > 0 && lit.[0] = '#' then -26 else -20
+        let mutable i = 0
+        while i < lit.Length && key <> 0 do
+            key <- phgInternValue values op 0 key (int lit.[i])
+            i <- i + 1
+        key
 
 let pkFieldKey (values: PhgValueTable array) (baseH: int) (src: int array) (off: int) (len: int) : int =
     if baseH = 0 || len <= 0 || off < 0 || off > src.Length - len then 0
@@ -107,8 +110,14 @@ let pkFieldKey (values: PhgValueTable array) (baseH: int) (src: int array) (off:
         let mutable h = baseH
         let mutable i = off
         while i < off + len && i >= 0 && i < src.Length && h <> 0 do
-            h <- phgInternValue values (-21) 0 h src.[i]
-            i <- i + 1
+            // A leading one preserves the width, including zero bytes.
+            // Seven bytes plus the marker fit in a positive signed word.
+            let mutable word = 1
+            while i < off + len && i >= 0 && i < src.Length && word < (1 <<< 56) && word > 0 do
+                let octet = src.[i]
+                word <- if octet >= 0 && octet <= 255 then (word <<< 8) ||| octet else 0
+                i <- i + 1
+            h <- if word = 0 then 0 else phgInternValue values (-21) 0 h word
         if h = 0 then 0 else phgInternValue values (-22) 0 h 0
 
 /// Resolved binder nodes occupy the negative half of the key space.

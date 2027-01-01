@@ -4241,6 +4241,35 @@ let phgNodeRequiresHeapBox (niF: int) (astCnt: int) (fnCnt: int) (ast: AstSoA) (
             ast.F1.[niF].Idx = int TokenKind.Coloncolon
         else false
 
+/// @spec-rule: rule.index.required@0062, rule.element-assignment.partial@0062
+let phgAddIndexBound (src: int array) (tok: TokenSoA) (ast: AstSoA) (hdr: int array) (obs: PhgObsSoA) (id: int) (idxN: int) (count: int) : unit =
+    let mutable status = ObligationStatus.Pending
+    let mutable lo = 1
+    let mutable hi = 0
+    if idxN >= 0 && idxN < count && idxN < ast.Kind.Length && ast.Kind.[idxN] = NodeKind.Int then
+        let iv = parseIntVal src tok ast.F1.[idxN].Idx
+        lo <- iv
+        hi <- iv
+        if iv < 0 then status <- ObligationStatus.Violated
+    let _ = phgAddObligation hdr obs id (int ObligationKind.ArrBounds) (int status) lo hi idxN
+    ()
+
+/// An untyped generic source occurrence is represented by its typed copies.
+/// Require a reciprocal clone edge and an owned instance in this revision.
+/// Every instance, including an erased definition-site witness, gets its own row.
+/// @spec-rule: rule.index.required@0062, rule.saturation.identity@0239, rule.saturation.dependencies@0239
+let phgIndexTemplateRepresented (ast: AstSoA) (hdr: int array) (obs: PhgObsSoA) (site: int) (count: int) (fnCount: int) : bool =
+    if site < 0 || site >= ast.Kind.Length || ast.Owner.[site] <> -1 ||
+       ast.Ty.[site].Idx <> int PrimType.Unknown || ast.F5.[site] <= 0 then false
+    else
+        let copy = ast.F5.[site] - 1
+        if copy <= site || copy >= count || copy >= ast.Kind.Length ||
+           ast.Kind.[copy] <> ast.Kind.[site] || ast.F4.[copy].Idx <> site + 1 ||
+           ast.Ty.[copy].Idx = int PrimType.Unknown || ast.Owner.[copy] < 0 || ast.Owner.[copy] >= fnCount then false
+        else
+            let row = phgUniqueObligation hdr obs (copy + 1) ObligationKind.ArrBounds
+            row >= 0 && row < obs.Aux.Length && obs.Aux.[row].Idx = ast.F2.[copy].Idx
+
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
 /// @spec-rule: rule.placement.general-four-point-lattice@0225
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.borrow.no-escape@0168, rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225, rule.element-assignment.partial@0062, rule.range.step-required@0183
@@ -4533,19 +4562,10 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                 let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArenaCapacity) (int ObligationStatus.Pending) 0 0 arena
                 ()
 
-        // Array indexing, slicing, and contiguous cons/match bounds obligations (`ArrayIndexBounds`)
-        if k = (int NodeKind.Index) || k = (int NodeKind.AssignIdx) then
-            let idxN = ast.F2.[ao].Idx
-            let mutable obSt = (int ObligationStatus.Pending)
-            let mutable lo = 1
-            let mutable hi = 0
-            if idxN >= 0 && idxN < astCnt && (int ast.Kind.[idxN]) = (int NodeKind.Int) then
-                let iv = parseIntVal src tok ast.F1.[idxN].Idx
-                lo <- iv
-                hi <- iv
-                if iv < 0 then obSt <- (int ObligationStatus.Violated)
-            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) obSt lo hi idxN
-            ()
+        // Defer only generic source anchors until phgIndexUses establishes lexical ownership.
+        if k = int NodeKind.Index || k = int NodeKind.AssignIdx then
+            if ast.F5.[ao] <= 0 || ast.Ty.[ao].Idx <> int PrimType.Unknown then
+                phgAddIndexBound src tok ast phgHdr phgObs nid ast.F2.[ao].Idx astCnt
         elif phgSliceSite ast ao then
             let parts = phgSliceParts ast ex ao
             let loN = parts.Lower
@@ -4707,6 +4727,10 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         // Count resolved PHG calls. Transparent bindings retain the target,
         // while partial applications and other value uses open the set.
         let kind = ast.Kind.[site]
+        if site >= firstSite && (kind = NodeKind.Index || kind = NodeKind.AssignIdx) &&
+           ast.F5.[site] > 0 && ast.Ty.[site].Idx = int PrimType.Unknown &&
+           not (phgIndexTemplateRepresented ast phgHdr phgObs site astCnt fnCnt) then
+            phgAddIndexBound src tok ast phgHdr phgObs id ast.F2.[site].Idx astCnt
         // Only selected bodies exclude one another. Never group the
         // condition, the scrutinee or guards that may run in sequence.
         // @spec-rule: rule.match.other-arms-not-evaluated@0030, rule.saturation.dependencies@0239
