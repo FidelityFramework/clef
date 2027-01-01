@@ -3018,6 +3018,34 @@ let sdGuardAllowsStep (root: int) (positive: bool) (key: int) (dir: int) (step: 
     require (env.Raw.Length >= CC_POOL_FENV_LEN && step >= 0)
     sdGuardHeadroom ast (sdGuardRows root positive false src tok ast ex sym env rel meta) key dir step
 
+/// A prefix can be compared to an allocation row only after its children
+/// passed machine checks. Distill the mathematical result of this operation
+/// and require distinct, positive scalar terms with no constant remainder.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.saturation.dependencies@0239
+type SdPrefix : struct =
+    { First: int; Other: int; Factor: int }
+
+let sdNonnegativePrefix (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)
+                        (env: FEnvStore) (rel: RelEnvStore) (meta: int array) : SdPrefix =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN)
+    let plan = sdScalarPlan ast n
+    let row =
+        if plan.Arithmetic = int TokenKind.Plus || plan.Arithmetic = int TokenKind.Star then
+            sdEvaluate n src tok ast ex sym env rel meta true
+        else 0
+    let a = sdPart ast row 3
+    let b = sdPart ast a 3
+    let unitFirst = b <> 0 && sdPart ast a 1 = 1
+    let baseTerm = if unitFirst then a else b
+    let scaled = if unitFirst then b else a
+    let first = sdPart ast baseTerm 2
+    let other = sdPart ast scaled 2
+    if sdPart ast row 0 = SD_VALUE && sdPart ast row 2 = 0 && sdPart ast a 0 = SD_TERM &&
+       (b = 0 || (sdPart ast b 0 = SD_TERM && sdPart ast b 3 = 0 && sdPart ast baseTerm 1 = 1 && first > 0)) &&
+       other > 0 && other <> first && sdPart ast scaled 1 > 0 then
+        { First = first; Other = other; Factor = sdPart ast scaled 1 }
+    else { First = 0; Other = 0; Factor = 0 }
+
 type SdAffinePair : struct =
     { Left: int; Right: int; Sign: int; Offset: int }
 

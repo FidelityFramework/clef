@@ -678,40 +678,26 @@ let sdStableOperand (nid: int) (h: int) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: 
             if not doneRoot && cur >= node then stable <- false
     stable && doneRoot
 
-let sdFieldLength (n: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
-    if n < 0 || n >= ast.Kind.Length then false
+/// Only lengths of this record's immutable contiguous columns have slots
+/// in the lazy invariant table. Compare complete resolved projection keys.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.projection@0239
+let sdColumnRelation (ast: AstSoA) (row: int) (columns: int array) (count: int) : bool =
+    let tag = sdPart ast row 0
+    let a = sdPart ast row 3
+    let b = sdPart ast a 3
+    let x = sdPart ast a 2
+    let y = sdPart ast b 2
+    let coeff = sdPart ast a 1
+    let offset = sdPart ast row 2
+    if count <= 0 || count > columns.Length || (tag <> SD_EQ && tag <> SD_LE) ||
+       sdPart ast a 0 <> SD_TERM || (coeff <> 1 && coeff <> -1) ||
+       x = 0 || Simd.findEq4 columns 0 count x < 0 then false
+    elif b = 0 then
+        if coeff = 1 then offset <= 0 else offset >= 0
     else
-        let recv =
-            if (int ast.Kind.[n]) = (int NodeKind.ArrLength) then ast.F1.[n].Idx
-            elif (int ast.Kind.[n]) = (int NodeKind.Call) && (ast.F4.[n].Idx = (int CallKind.ArrLen) || ast.F4.[n].Idx = (int CallKind.ViewLength)) && ast.F3.[n].Idx >= 1 then
-                let s = ast.F2.[n].Idx
-                if s >= 0 && s < ex.Length then ex.[s] else -1
-            else -1
-        if recv < 0 || recv >= ast.Kind.Length then false
-        else
-            let obj = if (int ast.Kind.[recv]) = (int NodeKind.Field) then ast.F1.[recv].Idx else -1
-            ccStableField recv ast sym && isContiguousTy ast.Ty.[recv].Idx && obj >= 0 && obj < ast.Kind.Length && (int ast.Kind.[obj]) = (int NodeKind.Var)
-
-let sdInvariantConstant (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
-    if n < 0 || n >= ast.Kind.Length then false
-    elif (int ast.Kind.[n]) = (int NodeKind.Int) then
-        ast.F1.[n].Idx >= 0 && parseIntVal src tok ast.F1.[n].Idx >= 0
-    elif (int ast.Kind.[n]) = (int NodeKind.Var) && ast.F4.[n].Idx = (int VarKind.ConstLit) && ast.Ty.[n].Idx = (int PrimType.Int) then
-        ast.Aux.[n] >= 0
-    else false
-
-let sdUnitLiteral (ast: AstSoA) (src: int array) (tok: TokenSoA) (node: int) : bool =
-    node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Int && parseIntVal src tok ast.F1.[node].Idx = 1
-
-let sdAdjacentLength (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
-    if n < 0 || n >= ast.Kind.Length then false
-    else
-        let plan = sdScalarPlan ast n
-        let a = plan.First
-        let b = plan.Second
-        let op = plan.Arithmetic
-        plan.Arity = 2 && (((op = int TokenKind.Plus || op = int TokenKind.Minus) &&
-         sdFieldLength a ast ex sym && sdUnitLiteral ast src tok b) || (op = int TokenKind.Plus && sdUnitLiteral ast src tok a && sdFieldLength b ast ex sym))
+        tag = SD_EQ && sdPart ast b 0 = SD_TERM && sdPart ast b 3 = 0 &&
+        sdPart ast b 1 = -coeff && offset >= -1 && offset <= 1 &&
+        y <> 0 && y <> x && Simd.findEq4 columns 0 count y >= 0
 
 /// An integer choice between a local value and a checked call can carry
 /// their common interval. Neither alternative is an equality for the join.

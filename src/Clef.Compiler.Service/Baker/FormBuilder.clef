@@ -736,9 +736,13 @@ let rec formLowerType (ctx: FormBuildCtx) (tyId: int) (depth: int) : int =
             ctx.TyMemo.[tyId] <- nodeIndex res
         res
 
-/// @spec-rule: rule.power.integer-exponent-value@0098, rule.power.real-exponent-value@0098
+// Form stores primitive numbers plus one. The only nonnegative integer
+// with no representable mark denotes a missing primitive.
+let literal FORM_NO_BINOP = 9223372036854775807
+
+/// @spec-rule: rule.power.integer-exponent-value@0098, rule.power.real-exponent-value@0098, rule.saturation.identity@0239
 let formKernelBinop (opTok: int) (isFloat: bool) (realExponent: bool) : int =
-    ensure fun r -> r >= 0 && (r <> 150 || opTok = (int TokenKind.Plus))
+    ensure fun r -> r >= 0 && (r <> 150 || opTok = (int TokenKind.Plus)) && (r <> 0 || opTok = (int TokenKind.Plus))
     if isFloat then
         if opTok = (int TokenKind.Plus) then 150
         elif opTok = (int TokenKind.Minus) then 151
@@ -751,9 +755,7 @@ let formKernelBinop (opTok: int) (isFloat: bool) (realExponent: bool) : int =
         elif opTok = (int TokenKind.Gt) then 101
         elif opTok = (int TokenKind.Ge) then 108
         elif opTok = (int TokenKind.Pow) then (if realExponent then 169 else 168)
-        // No real primitive has number zero. An unknown operator leaves its
-        // required mark absent so formVerifyStructure rejects the Form.
-        else 0
+        else FORM_NO_BINOP
     else
         if opTok = (int TokenKind.Plus) then 0
         elif opTok = (int TokenKind.Minus) then 105
@@ -771,7 +773,8 @@ let formKernelBinop (opTok: int) (isFloat: bool) (realExponent: bool) : int =
         elif opTok = (int TokenKind.Band) then 121
         elif opTok = (int TokenKind.Bor) then 122
         elif opTok = (int TokenKind.Bxor) then 123
-        else 0
+        elif opTok = (int TokenKind.Pow) then 168
+        else FORM_NO_BINOP
 
 let formEmitUnitConst (ctx: FormBuildCtx) (astNid: int) (forceSynth: bool) : int =
     require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.CurUnit.Length >= 1 && ctx.FallbackSpanOff.Length >= 1 && ctx.FallbackSpanLen.Length >= 1)
@@ -1428,8 +1431,12 @@ let formEmitBinary (ctx: FormBuildCtx) (nid: int) (tyRow: int) (lRow: int) (rRow
         if ks >= 0 then
             let _ = formAppendKid ctx.Form lRow 0
             let _ = formAppendKid ctx.Form rRow 1
-            let mark = if isFlt && kOp = 0 then 0 else kOp + 1
-            formEmit ctx FCON_TPRIM_AS 0 tyRow mark ks 2 nid false
+            if opT = int TokenKind.Coloncolon then
+                let cons = formInternCtorFast ctx.Form ctx.Intern FCTOR_CASE 0 1
+                formEmit ctx FCON_TMAKE_AS 1 tyRow cons ks 2 nid false
+            else
+                let mark = if kOp = FORM_NO_BINOP then 0 else kOp + 1
+                formEmit ctx FCON_TPRIM_AS 0 tyRow mark ks 2 nid false
         else lRow
 
 let rec formLowerExpr (ctx: FormBuildCtx) (nid: int) (fnRetTy: int) (depth: int) : int =

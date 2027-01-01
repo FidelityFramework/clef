@@ -3719,27 +3719,51 @@ let ccWhileProgressStep (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEn
             ccPoolPop ccPool frame fEnv relEnv fMeta
             verified
 
+/// A guard only bounds the net step. Check every intermediate in a
+/// fresh frame, including operations whose terms cancel in the proposal.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239, rule.width-inference.no-silent-overflow@0234
+let ccCheckedWhileStep (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (nonnegative: bool) (loop: int) (d: int) (write: int) (vh: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (step: int array) (ccPool: CcPoolStore) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN && step.Length >= 1)
+    ensure fun r -> r >= 1 && r <= 3
+    let rhs = if write >= 0 && write < ast.F2.Length then ast.F2.[write].Idx else -1
+    let frame = if rhs < 0 || rhs >= ast.Kind.Length || phgMayWrite ast rhs then -1 else ccPoolPush ccPool fEnv relEnv fMeta
+    if frame < 0 then 3
+    else
+        feDropAllEntries fEnv relEnv fMeta
+        let proposal = sdEvaluate rhs src tok ast ex sym fEnv relEnv fMeta true
+        let update = ccClassifyWhileStep vh proposal ast step
+        let amount = step.[0]
+        let mutable verified = false
+        if update <> 3 && amount >= 0 &&
+           (ccWhileStepGuarded ex sym fEnv relEnv fMeta d write vh update amount src tok ast ||
+            (nonnegative && update = 1 && ccWhileProgressStep ex sym fEnv relEnv fMeta loop d write vh amount src tok ast ccPool)) then
+            if update = 1 then feAddHi fEnv fMeta vh (PK_I64_MAX - amount)
+            else feAddLo fEnv fMeta vh ((-PK_I64_MAX - 1) + amount)
+            let actual = sdEvaluateChecked rhs src tok ast ex sym fEnv relEnv fMeta false
+            verified <- actual.Domain = SdDomain.MachineInteger && actual.Safety = SdSafety.Safe && actual.Value = proposal
+        ccPoolPop ccPool frame fEnv relEnv fMeta
+        if verified then update else 3
+
 /// Verify the common direction and overflow safety of every write to
 /// this binder inside the loop, including writes in nested iterations.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.premise.only-what-holds@0033
 let ccWhileMonotoneDir (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (nonnegative: bool) (loop: int) (site: int) (vh: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (step: int array) (ccPool: CcPoolStore) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     require (step.Length >= 1)
-    let d = ast.Definition.[site].Idx - 1
-    if d < 0 || ast.Kind.[d] <> NodeKind.Let || ast.Escapes.[d] || ast.Owner.[d] <> ast.Owner.[site] then 3
+    let d = if site >= 0 && site < ast.Definition.Length then ast.Definition.[site].Idx - 1 else -1
+    if d < 0 || d >= ast.Kind.Length || d >= ast.Escapes.Length || d >= ast.FirstWrite.Length ||
+       d >= ast.Owner.Length || site < 0 || site >= ast.Owner.Length ||
+       ast.Kind.[d] <> NodeKind.Let || ast.Escapes.[d] || ast.Owner.[d] <> ast.Owner.[site] then 3
     else
         let mutable dir = 0
         let mutable write = ast.FirstWrite.[d]
-        while dir <> 3 && write >= 0 do
+        while dir <> 3 && write >= 0 && write < ast.LoopOwner.Length && write < ast.NextWrite.Length do
             let mutable enclosing = ast.LoopOwner.[write]
-            while enclosing >= 0 && enclosing <> loop do
+            while enclosing >= 0 && enclosing < ast.LoopOwner.Length && enclosing <> loop do
                 enclosing <- ast.LoopOwner.[enclosing]
-            if enclosing = loop then
-                let value = sdEvaluate ast.F2.[write].Idx src tok ast ex sym fEnv relEnv fMeta true
-                let update = ccClassifyWhileStep vh value ast step
-                if update = 3 || (dir <> 0 && dir <> update) then dir <- 3
-                elif ccWhileStepGuarded ex sym fEnv relEnv fMeta d write vh update step.[0] src tok ast then dir <- update
-                elif nonnegative && update = 1 && ccWhileProgressStep ex sym fEnv relEnv fMeta loop d write vh step.[0] src tok ast ccPool then dir <- update
-                else dir <- 3
+            if enclosing >= ast.LoopOwner.Length then dir <- 3
+            elif enclosing = loop then
+                let update = ccCheckedWhileStep ex sym fEnv relEnv fMeta nonnegative loop d write vh src tok ast step ccPool
+                dir <- if dir = 0 || dir = update then update else 3
             write <- ast.NextWrite.[write]
-        dir
+        if write >= 0 then 3 else dir

@@ -297,6 +297,7 @@ let pkInspectLoopBodyStmtEx (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int 
 ///   outD.[9] = redNeedleParamIdx (-1 if unused)
 ///   outD.[10] = hasTailLoop (1 iff verified 1-step epilogue loop follows `i + k <= bound`)
 ///   outD.[11] = mainGuardPad (0 for `i < bound`, k for `i + k <= bound`)
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.identity@0239
 let pkExtractLoopDesc (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (dn: int) (pStart: int) (pCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (outD: int array) : unit =
     let mutable zi = 0
     while zi < 16 do
@@ -444,13 +445,15 @@ let pkExtractLoopDesc (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
                             let tailOk =
                                 tailSt.[4] <> 0 && tailSt.[1] = 1 && tailSt.[0] = 1 && tailSt.[3] = 1 &&
                                 tailSt.[5] = outD.[7] && tailSt.[6] = outD.[8] && tailSt.[7] = outD.[9] &&
-                                (tailSt.[5] = 0 || (tailSt.[8] = 1 && tailSt.[9] = 1))
-                            if tailOk then
-                                outD.[10] <- 1
-                            else
-                                outD.[6] <- 0
-                        else
-                            outD.[6] <- 0
+                                (if tailSt.[5] = 0 then
+                                     outD.[5] > 0 && outD.[5] % step = 0 && tailSt.[2] = outD.[5] / step
+                                 else tailSt.[8] = 1 && tailSt.[9] = 1)
+                            if tailOk then outD.[10] <- 1
+                    // An index-only alignment also consumes the step. Withhold
+                    // both judgments unless every loop has been accounted for.
+                    if loopCnt = 2 && outD.[10] <> 1 then
+                        outD.[0] <- 0
+                        outD.[6] <- 0
 
 /// A product loop state has an induction index and an optional reduction.
 /// Recognize only exact field identities belonging to these two binders.
@@ -711,7 +714,7 @@ let pkVerifyTraceObs (fEnv: FEnvStore) (relEnv: RelEnvStore) (phgHdr: int array)
                     elif (dA.[10] = 1 && dB.[0] = 1 && dB.[11] = 0) || (dB.[10] = 1 && dA.[0] = 1 && dA.[11] = 0) then
                         // Verified BiKAT unroll-and-remainder epilogue loop covers ANY bound N >= 0!
                         (int ProofOutcome.Proved)
-                    elif dA.[0] = dB.[0] && dA.[11] = dB.[11] then
+                    elif dA.[0] = dB.[0] && dA.[11] = dB.[11] && dA.[10] = dB.[10] then
                         (int ProofOutcome.Proved)
                     else
                         // Non-lockstep without tail epilogue: bound MUST be divisible by `blockSpan = sA * stepA`!

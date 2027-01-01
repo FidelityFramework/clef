@@ -3548,7 +3548,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             if entryDead then
                 ccCheckExpr condN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
             else
-                // 2. Sound loop abstraction: snapshot overflow-safe monotone counter bounds BEFORE havoc!
+                // Snapshot entry bounds only. Each direction is checked in a cleared frame.
                 let writes = ast.WriteCount.[o]
                 let mVarH : int array = Array.zeroCreate (max 0 writes)
                 let mStep : int array = Array.zeroCreate 1
@@ -3605,6 +3605,33 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let assigned : int array = Array.zeroCreate (ccSynthVariables bodyN ast)
                 let assignedCnt = ccCollectAssignedScalarVars bodyN src tok ast assigned
                 let guardRow = sdGuardRows (ccLoopTest condN ast ex) true true src tok ast ex sym fEnv relEnv fMeta
+                // For a non-repeating body, join the zero-trip and one-trip
+                // bounds. Replay in statement order so a prefix read can
+                // use its entry version only until the first possible write.
+                // @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
+                if headWrites = 0 && writes > 1 && sdPart ast guardRow 0 = SD_EQ && not (phgMayWrite ast condN) then
+                    let first = ccPoolPush ccPool fEnv relEnv fMeta
+                    if first >= 0 then
+                        if ccSynthStepBody bodyN assigned assignedCnt 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0 &&
+                           ccRuntimeValueSafe condN src tok ast ex sym fEnv relEnv fMeta &&
+                           ccIsCondFastRefuted condN src tok ast fEnv relEnv fMeta emptyP 0 then
+                            mi <- 0
+                            while mi < mTot do
+                                let fi = feFind fEnv fMeta mVarH.[mi]
+                                if mHasBnd.[mi] = 0 && fi >= 0 && feHasLo fv fi <> 0 then
+                                    mHasBnd.[mi] <- 3
+                                    mBndVal.[mi] <- fv.Lo.[fi]
+                                mi <- mi + 1
+                        ccPoolPop ccPool first fEnv relEnv fMeta
+                        mi <- 0
+                        while mi < mTot do
+                            if mHasBnd.[mi] = 3 then
+                                let fi = feFind fEnv fMeta mVarH.[mi]
+                                mHasBnd.[mi] <- 0
+                                if fi >= 0 && feHasLo fv fi <> 0 then
+                                    mHasBnd.[mi] <- 1
+                                    mBndVal.[mi] <- min mBndVal.[mi] fv.Lo.[fi]
+                            mi <- mi + 1
                 let capacity = ccSynthCapacity guardRow bodyN assignedCnt ast fMeta.[fmSlot FMetaSlot.RelCnt]
                 let synVarH : int array = Array.zeroCreate capacity
                 let synKind : int array = Array.zeroCreate capacity

@@ -834,7 +834,7 @@ let ccBranchLeaf (prior: BranchRelations) (vh: int) (b: int array) (fEnv: FEnvSt
     { rows with Count = count }
 
 /// Iterative O(1)-stack pairwise inequality assumption over nested `min`/`max` expressions (zero-alloc leaf fast-path).
-let ccAssumePairLe (loN0: int) (hiN0: int) (allowArith: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (_depth: int) : unit =
+let ccAssumePairLe (loN0: int) (hiN0: int) (allowArith: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (_depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if loN0 >= 0 && hiN0 >= 0 && loN0 < ast.Kind.Length && hiN0 < ast.Kind.Length then
         let hiIsMin = (sdBranchPlan ast hiN0).Order = 1
@@ -846,13 +846,13 @@ let ccAssumePairLe (loN0: int) (hiN0: int) (allowArith: bool) (src: int array) (
                 if allowArith then
                     ccEvalArith loN0 src tok ast fEnv fMeta fMeta fMeta 0 loB 0
                     true
-                else ccEvalArithSafePure loN0 src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 loB
+                else ccEvalArithSafePure loN0 src tok ast ex sym fEnv relEnv fMeta fMeta fMeta 0 loB
             let hiOk =
                 if not loOk then false
                 elif allowArith then
                     ccEvalArith hiN0 src tok ast fEnv fMeta fMeta fMeta 0 hiB 0
                     true
-                else ccEvalArithSafePure hiN0 src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 hiB
+                else ccEvalArithSafePure hiN0 src tok ast ex sym fEnv relEnv fMeta fMeta fMeta 0 hiB
             if loOk && hiOk then
                 let loH = loB.[abSlot ArithBoundSlot.BaseH]
                 let hiH = hiB.[abSlot ArithBoundSlot.BaseH]
@@ -915,13 +915,13 @@ let ccAssumePairLe (loN0: int) (hiN0: int) (allowArith: bool) (src: int array) (
                         if allowArith then
                             ccEvalArith loN src tok ast fEnv fMeta fMeta fMeta 0 loB 0
                             true
-                        else ccEvalArithSafePure loN src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 loB
+                        else ccEvalArithSafePure loN src tok ast ex sym fEnv relEnv fMeta fMeta fMeta 0 loB
                     let hiOk =
                         if not loOk then false
                         elif allowArith then
                             ccEvalArith hiN src tok ast fEnv fMeta fMeta fMeta 0 hiB 0
                             true
-                        else ccEvalArithSafePure hiN src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 hiB
+                        else ccEvalArithSafePure hiN src tok ast ex sym fEnv relEnv fMeta fMeta fMeta 0 hiB
                     if loOk && hiOk then
                         let loH = loB.[abSlot ArithBoundSlot.BaseH]
                         let hiH = hiB.[abSlot ArithBoundSlot.BaseH]
@@ -962,13 +962,13 @@ let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (allowAri
             if allowArith then
                 ccEvalArith aN src tok ast fEnv fMeta fMeta fMeta 0 aB 0
                 true
-            else ccEvalArithSafePure aN src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 aB
+            else ccEvalArithSafePure aN src tok ast ex sym fEnv relEnv fMeta fMeta fMeta 0 aB
         let bOk =
             if not aOk then false
             elif allowArith then
                 ccEvalArith bN src tok ast fEnv fMeta fMeta fMeta 0 bB 0
                 true
-            else ccEvalArithSafePure bN src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 bB
+            else ccEvalArithSafePure bN src tok ast ex sym fEnv relEnv fMeta fMeta fMeta 0 bB
         if not bOk then empty
         else
             let aH = aB.[abSlot ArithBoundSlot.BaseH]
@@ -1064,9 +1064,9 @@ let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (allowAri
                     decreases (2 - arm)
                     if arm = 1 then ccPoolRestore ccPool frame fEnv relEnv fMeta
                     if (arm = 0) = isMin then
-                        ccAssumePairLe aN bN allowArith src tok ast ex fEnv relEnv fMeta 0
+                        ccAssumePairLe aN bN allowArith src tok ast ex sym fEnv relEnv fMeta 0
                     else
-                        ccAssumePairLe bN aN allowArith src tok ast ex fEnv relEnv fMeta 0
+                        ccAssumePairLe bN aN allowArith src tok ast ex sym fEnv relEnv fMeta 0
                     ccCloseBounds fEnv relEnv fMeta
                     if not (ccConflictHolds fEnv relEnv fMeta src tok ast ex) && not (feHasIntervalContradiction fEnv fMeta) && not (ccHasOctagonNegCycleAudited relEnv fMeta sym st) then
                         let child = if arm = 0 then aN else bN
@@ -1084,7 +1084,7 @@ let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (allowAri
                 if allowArith then
                     ccEvalArith exprN src tok ast fEnv fMeta fMeta fMeta 0 bounds 0
                     true
-                else ccEvalArithSafePure exprN src tok ast ex fEnv relEnv fMeta fMeta fMeta 0 bounds
+                else ccEvalArithSafePure exprN src tok ast ex sym fEnv relEnv fMeta fMeta fMeta 0 bounds
             if not okLeaf then empty
             else ccBranchLeaf prior vh bounds fEnv relEnv fMeta
 
@@ -1147,7 +1147,7 @@ let ccCondEvalPremiseInCaller (kind: int) (arrArgN: int) (argAN: int) (argBN: in
                 tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1; tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- cOff; tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
                 sdExportAffine fEnv relEnv fMeta argAN 1 src tok ast ex sym emptyP emptyP 0 dH dN dc tTerms tMeta
                 tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Ge) fEnv relEnv fMeta = (int ProofOutcome.Proved)
-    elif kind = (int CondPremKind.ArrMinLen) || (kind = (int CondPremKind.RecFldLtLen) && argAN < 0) then
+    elif kind = (int CondPremKind.ArrMinLen) || (kind = (int CondPremKind.RecFldLtLen) && argAN = -1) then
         if arrArgN < 0 then false
         else
             let lenH =
@@ -1435,7 +1435,7 @@ let ccCondCheckCalleeAtCall (callerFi: int) (calleeFi: int) (callSiteNid: int) (
                 let arrArg = if effArrP >= 0 && effArrP < aCnt then ex.[aStart + effArrP] else -1
                 let argA = if pA >= 0 && pA < aCnt then ex.[aStart + pA] else -1
                 let argB = if pk <> (int CondPremKind.RecFldLtLen) && pB >= 0 && pB < aCnt then ex.[aStart + pB] else -1
-                let okP = ccCondEvalPremiseInCaller pk arrArg argA argB cOff fldPathOpt src tok ast ex sym st fEnv relEnv fMeta failed
+                let okP = (pA = -1 || argA >= 0) && ccCondEvalPremiseInCaller pk arrArg argA argB cOff fldPathOpt src tok ast ex sym st fEnv relEnv fMeta failed
                 premOk.[pi] <- okP
                 premFailed.[pi] <- failed.[0] <> 0
                 if failed.[0] <> 0 then anyContradict <- true
@@ -1593,7 +1593,7 @@ let ccCondEvalSnapPremise (callerFi: int) (calleeFi: int) (pi: int) (sBase: int)
                         if cp >= 0 then
                             outRes.[0] <- 1
                             outRes.[1] <- cp
-        elif pk = (int CondPremKind.RecFldLtLen) && pA < 0 then
+        elif pk = (int CondPremKind.RecFldLtLen) && pA = -1 then
             if effArrP >= 0 && effArrP < aCnt then
                 let idxArr = sBase + effArrP
                 let calleePStart = sym.Core.Fn.ParamStart.[calleeFi]
@@ -1890,7 +1890,7 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                                 if pk = (int CondPremKind.ArrMinLen) && arrP >= 0 && arrP < aCntS then
                                     let sa = snaps.SameParam.[sBase + arrP]
                                     if sa >= 0 then added <- ccCondAddPremise ccPool caller pk sa (-1) (-1) cOff
-                                elif pk = (int CondPremKind.RecFldLtLen) && pA < 0 && arrP >= 0 && arrP < aCntS then
+                                elif pk = (int CondPremKind.RecFldLtLen) && pA = -1 && arrP >= 0 && arrP < aCntS then
                                     let sa = snaps.SameParam.[sBase + arrP]
                                     if sa >= 0 then added <- ccCondAddPremise ccPool caller pk sa (-1) pB cOff
                                 elif pk = (int CondPremKind.GeZero) && pA >= 0 && pA < aCntS then
