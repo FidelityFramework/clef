@@ -1112,33 +1112,6 @@ let ccProveProductOrder (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             ccPoolPop pool mark env rel meta
     proved
 
-type CcPredStep =
-    | Enter = 0
-    | Return = 1
-    | Invert = 2
-    | Left = 3
-    | Right = 4
-    | Retry = 5
-    | Condition = 6
-    | ThenBranch = 7
-    | ElseBranch = 8
-    | Literal = 9
-
-type CcPredFrame =
-    { Node: int
-      Params: int array
-      Args: int array
-      Count: int
-      Depth: int
-      mutable Step: CcPredStep
-      mutable Prior: int
-      mutable Mark: int
-      mutable AstMark: int }
-
-let ccPredFrame (node: int) (sp: int array) (sa: int array) (sc: int) (depth: int) : CcPredFrame =
-    { Node = node; Params = sp; Args = sa; Count = sc; Depth = depth
-      Step = CcPredStep.Enter; Prior = int ProofOutcome.Unsettled; Mark = -1; AstMark = -1 }
-
 /// A guarded equality may select a branch of an evaluated immutable
 /// binding. Its stored definition is invalidated by dependency writes.
 /// @spec-rule: rule.shortcut.or@0030, rule.read.evaluated-where-passed@0063
@@ -1174,7 +1147,20 @@ let ccGuardedEquality (guard: int) (eq: int) (src: int array) (tok: TokenSoA) (a
 let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
-    let mutable stack = Array.create 1 (ccPredFrame nid subParamH subArgNode subCnt depth)
+    let scratch = ccPool.Predicates
+    let base = scratch.Used
+    let initial = ccPredFrame nid subParamH subArgNode subCnt depth
+    let local =
+        if base >= 0 && base < scratch.Frames.Length then scratch.Frames.[base]
+        else
+            let fresh = ccNewPredScratch initial
+            let more = Array.create (scratch.Frames.Length + 1) fresh
+            Array.blit scratch.Frames 0 more 0 scratch.Frames.Length
+            scratch.Frames <- more
+            fresh
+    scratch.Used <- base + 1
+    let mutable stack = local.Stack
+    if stack.Length > 0 then stack.[0] <- initial
     let mutable top = 1
     let mutable res = int ProofOutcome.Unsettled
     while top > 0 && top <= stack.Length do
@@ -1220,7 +1206,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 elif logical && op = int TokenKind.Or && subCnt = 0 && ast.Erased.[o] &&
                      ccGuardedEquality lN rN src tok ast ex sym fEnv relEnv fMeta then res <- int ProofOutcome.Proved
                 elif not (named || logical || literalCmp || negate || k = NodeKind.If || k = NodeKind.Block || sub >= 0) then
-                    res <- ccEvalPredLeaf nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
+                    res <- ccEvalPredLeaf local nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
                     if res = int ProofOutcome.Unsettled && (k = NodeKind.Match ||
                        (k = NodeKind.Binop && lN >= 0 && rN >= 0 && (ast.Kind.[lN] = NodeKind.Call || ast.Kind.[rN] = NodeKind.Call ||
                         ast.Kind.[lN] = NodeKind.Index || ast.Kind.[rN] = NodeKind.Index)) ||
@@ -1338,7 +1324,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 if res = int ProofOutcome.Proved then res <- int ProofOutcome.Refuted
                 elif res = int ProofOutcome.Refuted then
                     if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                        let pOut : int array = Array.zeroCreate 3
+                        let pOut = ccPool.LiveCerts.BindPremOut
                         let gH = certMix64 4302 nid
                         let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 0 pOut
                         ()
@@ -1351,7 +1337,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     if ov = int ProofOutcome.Proved then
                         if wantTrue then
                             if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                let pOut : int array = Array.zeroCreate 3
+                                let pOut = ccPool.LiveCerts.BindPremOut
                                 let gH = certMix64 4344 nid
                                 let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                                 ()
@@ -1361,7 +1347,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         if wantTrue then int ProofOutcome.Refuted
                         else
                             if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                let pOut : int array = Array.zeroCreate 3
+                                let pOut = ccPool.LiveCerts.BindPremOut
                                 let gH = certMix64 4345 nid
                                 let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 0 pOut
                                 ()
@@ -1377,7 +1363,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     if rN >= 0 then child <- rN
                     else
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4304 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                             ()
@@ -1438,7 +1424,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                           (rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Unary) && ast.F1.[rN].Idx = (int TokenKind.Not) && ccExprSame lN ast.F2.[rN].Idx src tok ast ex subParamH subArgNode subCnt)) then
                         // Classical law of excluded middle (`not P || P`, `P || not P`) for well-defined predicates!
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4307 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH lN lN pOut
                             ()
@@ -1469,10 +1455,12 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 stack.[top] <- next
                 top <- top + 1
             else res <- int ProofOutcome.Unsettled
+    local.Stack <- stack
+    scratch.Used <- base
     res
 
 
-and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+and ccEvalPredLeaf (local: CcPredScratch) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
     let fQb = fEnv.QBnd
@@ -1484,7 +1472,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
         | NodeKind.Bool ->
             if ast.F1.[o].Idx <> 0 then
                 if liveCertIsEnabled ccPool.LiveCerts then
-                    let pOut : int array = Array.zeroCreate 3
+                    let pOut = ccPool.LiveCerts.BindPremOut
                     let gH = certMix64 4301 nid
                     let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                     ()
@@ -1497,7 +1485,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                 if row >= 0 && feHasLo fv row <> 0 && feHasHi fv row <> 0 && fv.Lo.[row] = fv.Hi.[row] then
                     if fv.Lo.[row] = 1 then
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4341 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                             ()
@@ -1517,7 +1505,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                     if row >= 0 && feHasLo fv row <> 0 && feHasHi fv row <> 0 && fv.Lo.[row] = fv.Hi.[row] then
                         if fv.Lo.[row] = 1 then
                             if liveCertIsEnabled ccPool.LiveCerts then
-                                let pOut : int array = Array.zeroCreate 3
+                                let pOut = ccPool.LiveCerts.BindPremOut
                                 let gH = certMix64 4342 nid
                                 let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                                 ()
@@ -1529,15 +1517,17 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
         | NodeKind.Unary ->
             if ast.F1.[o].Idx = (int TokenKind.Not) then
                 let inN = ast.F2.[o].Idx
+                let beforeUnroll = sym.Journal.State.[PHG_INC_FORALL_UNROLL]
                 let inner = ccEvalPredCore inN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                 if inner = (int ProofOutcome.Proved) then (int ProofOutcome.Refuted)
                 elif inner = (int ProofOutcome.Refuted) then
                     if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                        let pOut : int array = Array.zeroCreate 3
+                        let pOut = ccPool.LiveCerts.BindPremOut
                         let gH = certMix64 4302 nid
                         let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 0 pOut
                         ()
                     (int ProofOutcome.Proved)
+                elif sym.Journal.State.[PHG_INC_FORALL_UNROLL] <> beforeUnroll then int ProofOutcome.Unsettled
                 elif inN >= 0 && (int ast.Kind.[inN]) = (int NodeKind.Forall) && ast.F3.[inN].Idx >= 0 && ast.F5.[inN] = 0 then
                     // Wave 2 (T1-B): Existential witness discharge for `not (for i in lo .. hi -> P)`!
                     let vTok = ast.F1.[inN].Idx
@@ -1547,8 +1537,8 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                     let vh = if vTok >= 0 then pkTokenKey src tok vTok else 0
                     if vh = 0 || predN < 0 then (int ProofOutcome.Unsettled)
                     else
-                        let loB : int array = Array.zeroCreate 8
-                        let hiB : int array = Array.zeroCreate 8
+                        let loB = egGrowWork local.Left 8
+                        let hiB = egGrowWork local.Right 8
                         ccEvalArith loN src tok ast fEnv fMeta subParamH subArgNode subCnt loB 0
                         ccEvalArith hiN src tok ast fEnv fMeta subParamH subArgNode subCnt hiB 0
                         let mutable exRes = (int ProofOutcome.Unsettled)
@@ -1696,7 +1686,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                             let bv = egGetBoolVal relEnv qId
                             if bv = 1 then
                                 if liveCertIsEnabled ccPool.LiveCerts then
-                                    let pOut : int array = Array.zeroCreate 3
+                                    let pOut = ccPool.LiveCerts.BindPremOut
                                     let gH = certMix64 4306 nid
                                     let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH qId qId pOut
                                     ()
@@ -1709,7 +1699,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                         if row >= 0 && feHasLo fv row <> 0 && feHasHi fv row <> 0 && fv.Lo.[row] = fv.Hi.[row] then
                             if fv.Lo.[row] = 1 then
                                 if liveCertIsEnabled ccPool.LiveCerts then
-                                    let pOut : int array = Array.zeroCreate 3
+                                    let pOut = ccPool.LiveCerts.BindPremOut
                                     let gH = certMix64 4343 nid
                                     let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                                     ()
@@ -1758,7 +1748,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                         elif ev = int ProofOutcome.Refuted then int ProofOutcome.Proved
                                         else int ProofOutcome.Unsettled
                                     if finalEv = int ProofOutcome.Proved && liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                        let pOut : int array = Array.zeroCreate 3
+                                        let pOut = ccPool.LiveCerts.BindPremOut
                                         let gH = certMix64 4349 nid
                                         let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                                         ()
@@ -1813,7 +1803,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                 elif ev = int ProofOutcome.Refuted then int ProofOutcome.Proved
                                 else int ProofOutcome.Unsettled
                             if finalEv = int ProofOutcome.Proved && liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                let pOut : int array = Array.zeroCreate 3
+                                let pOut = ccPool.LiveCerts.BindPremOut
                                 let gH = certMix64 4350 nid
                                 let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                                 ()
@@ -1828,7 +1818,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                 if rowE >= 0 && feHasLo fv rowE <> 0 && feHasHi fv rowE <> 0 && fv.Lo.[rowE] = fv.Hi.[rowE] then
                     if fv.Lo.[rowE] = 1 then
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4351 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                             ()
@@ -1864,7 +1854,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                         outE <- int ProofOutcome.Refuted
                                     elif nfEv = int ProofOutcome.Refuted then
                                         if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                            let pOut : int array = Array.zeroCreate 3
+                                            let pOut = ccPool.LiveCerts.BindPremOut
                                             let gH = certMix64 4352 nid
                                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                                             ()
@@ -1882,7 +1872,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                 if row >= 0 && feHasLo fv row <> 0 && feHasHi fv row <> 0 && fv.Lo.[row] = fv.Hi.[row] then
                     if fv.Lo.[row] = 1 then
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4348 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                             ()
@@ -1908,7 +1898,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                    ccAllDivisorsNonZero lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0 then
                     if wantSame then
                         if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4353 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                             ()
@@ -1922,7 +1912,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                     let same = lv = rv
                     if same = wantSame then
                         if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4353 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                             ()
@@ -1942,7 +1932,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                 ccTryProveBoolImp lN false rN false src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                         if d1 && d2 then
                             if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                let pOut : int array = Array.zeroCreate 3
+                                let pOut = ccPool.LiveCerts.BindPremOut
                                 let gH = certMix64 4354 nid
                                 let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                                 ()
@@ -1960,7 +1950,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                 ccTryProveBoolImp rN false lN true src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                         if d1 && d2 then
                             if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                let pOut : int array = Array.zeroCreate 3
+                                let pOut = ccPool.LiveCerts.BindPremOut
                                 let gH = certMix64 4355 nid
                                 let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 1 pOut
                                 ()
@@ -1975,7 +1965,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                 if op = (int TokenKind.Eq) then
                     if lDci = rDci then
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4308 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH lDci rDci pOut
                             ()
@@ -1985,7 +1975,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                     if lDci = rDci then (int ProofOutcome.Refuted)
                     else
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4309 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH lDci rDci pOut
                             ()
@@ -2060,7 +2050,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                 if fres = (int ProofOutcome.Proved) then
                     st.[(stSlotIdx StateSlot.T4Flags)] <- st.[(stSlotIdx StateSlot.T4Flags)] ||| (int PhgT4Flag.NoFastMath)
                     if liveCertIsEnabled ccPool.LiveCerts then
-                        let pOut : int array = Array.zeroCreate 3
+                        let pOut = ccPool.LiveCerts.BindPremOut
                         let gH = certMix64 4310 nid
                         let loA = if lBFl.[abSlot ArithBoundSlot.HasLo] <> 0 then lBFl.[abSlot ArithBoundSlot.Lo] else 0
                         let hiA = if lBFl.[abSlot ArithBoundSlot.HasHi] <> 0 && lBFl.[abSlot ArithBoundSlot.Hi] >= loA then lBFl.[abSlot ArithBoundSlot.Hi] else loA
@@ -2075,8 +2065,8 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                 let supTyE = ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
                 ccLinkSoaLenInExpr lN src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt supTyE 0
                 ccLinkSoaLenInExpr rN src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt supTyE 0
-                let lB : int array = Array.zeroCreate 8
-                let rB : int array = Array.zeroCreate 8
+                let lB = egGrowWork local.Left 8
+                let rB = egGrowWork local.Right 8
                 ccComparisonRange lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt lB ast.Kind.Length
                 ccComparisonRange rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rB ast.Kind.Length
                 ccRefineAtom lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt lB
@@ -2250,7 +2240,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                             if lvh <> 0 && lvh <> -1 && lvh = rvh then res <- (int ProofOutcome.Proved)
                             elif lvh = -1 && rvh = -1 then res <- (int ProofOutcome.Proved)
                     if res = (int ProofOutcome.Proved) && liveCertIsEnabled ccPool.LiveCerts then
-                        let pOut : int array = Array.zeroCreate 3
+                        let pOut = ccPool.LiveCerts.BindPremOut
                         let gH = certMix64 4312 nid
                         let emitV = if lNonNeg then lT.Val else 0
                         let emitM = if lNonNeg then lT.Mask else 0
@@ -2372,7 +2362,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                     if res = (int ProofOutcome.Unsettled) && not isStrict && ccCheckAlignUpLe lhsE rhsE src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt then
                         res <- (int ProofOutcome.Proved)
                     if res = (int ProofOutcome.Proved) && liveCertIsEnabled ccPool.LiveCerts then
-                        let pOut : int array = Array.zeroCreate 3
+                        let pOut = ccPool.LiveCerts.BindPremOut
                         let gH = certMix64 4313 nid
                         let _ = pkEmitBoundEuclidDivMod ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CEUCLID_DIVMOD 0 1 0 0 pOut
                         ()
@@ -2388,7 +2378,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                        ccCheckExactDivMul rightForm leftForm src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt then
                         res <- (int ProofOutcome.Proved)
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4314 nid
                             let _ = pkEmitBoundEuclidDivMod ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CEUCLID_TRUNC_DIVMOD 0 1 0 0 pOut
                             ()
@@ -2399,7 +2389,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                          ccCheckBvWordEquiv rightForm leftForm src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt then
                         res <- (int ProofOutcome.Proved)
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4315 nid
                             let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_XOR_SELF leftForm leftForm 0 0 pOut
                             ()
@@ -2408,7 +2398,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                          ccCheckGroebnerNonlinear lN rN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt then
                         res <- (int ProofOutcome.Proved)
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4316 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH lN rN pOut
                             ()
@@ -2417,7 +2407,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                        ccCheckOddMod2Neq0 rightForm leftForm src tok ast ex fEnv fMeta subParamH subArgNode subCnt then
                         res <- (int ProofOutcome.Proved)
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4317 nid
                             let _ = pkEmitBoundEuclidDivMod ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CEUCLID_DIVMOD 1 2 0 1 pOut
                             ()
@@ -2531,7 +2521,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                     if qv = (int ProofOutcome.Proved) then
                         res <- (int ProofOutcome.Proved)
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4318 nid
                             let tCnt = sosOut.[9]
                             if tCnt = 1 || tCnt = 2 then
@@ -2545,7 +2535,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                     if bv <> (int ProofOutcome.Unsettled) then
                         res <- bv
                         if bv = (int ProofOutcome.Proved) && liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4319 nid
                             let _ = pkEmitBoundFloatEnvelope ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 1 0 0 0 0 1 (-1) 1 pOut
                             ()
@@ -2558,7 +2548,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                         elif op = (int TokenKind.Ge) && feCheckRelLe relEnv fMeta sR sL 0 then res <- (int ProofOutcome.Proved)
                         elif op = (int TokenKind.Gt) && feCheckRelLe relEnv fMeta sR sL (-1) then res <- (int ProofOutcome.Proved)
                         if res = (int ProofOutcome.Proved) && liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4320 nid
                             let dOct = if op = (int TokenKind.Lt) || op = (int TokenKind.Gt) then -1 else 0
                             let _ = pkEmitBoundOctagonDiff ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH dOct pOut
@@ -2593,7 +2583,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                         if lt >= 0 && rt >= 0 && bytesEq src (tokStart tok lt) (tokLen tok lt) src (tokStart tok rt) (tokLen tok rt) then
                             res <- if op = (int TokenKind.Eq) then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
                             if res = (int ProofOutcome.Proved) && liveCertIsEnabled ccPool.LiveCerts then
-                                let pOut : int array = Array.zeroCreate 3
+                                let pOut = ccPool.LiveCerts.BindPremOut
                                 let gH = certMix64 4321 nid
                                 let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH lt lt pOut
                                 ()
@@ -2607,7 +2597,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                        (sL <> 0 && sR <> 0 && feHasNeq relEnv sL sR 0) then
                         res <- if op = (int TokenKind.Neq) then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)
                         if res = (int ProofOutcome.Proved) && liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4322 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH lN rN pOut
                             ()
@@ -2643,7 +2633,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                             if eqV = (int ProofOutcome.Refuted) then res <- (int ProofOutcome.Proved)
                             elif eqV = (int ProofOutcome.Proved) then res <- (int ProofOutcome.Refuted)
                         if res = (int ProofOutcome.Proved) && liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4323 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH lId rId pOut
                             ()
@@ -2655,7 +2645,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                     if fev = (int ProofOutcome.Proved) then
                         res <- (int ProofOutcome.Proved)
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4324 nid
                             let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH lN rN pOut
                             ()
@@ -2670,7 +2660,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                         if op = (int TokenKind.Eq) then
                             if bv = (int ProofOutcome.Proved) then
                                 if liveCertIsEnabled ccPool.LiveCerts then
-                                    let pOut : int array = Array.zeroCreate 3
+                                    let pOut = ccPool.LiveCerts.BindPremOut
                                     let gH = certMix64 (certMix64 6101 lN) rN
                                     let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_XOR_SELF lN lN 0 0 pOut
                                     ()
@@ -2679,7 +2669,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                         else
                             if bv = (int ProofOutcome.Refuted) then
                                 if liveCertIsEnabled ccPool.LiveCerts then
-                                    let pOut : int array = Array.zeroCreate 3
+                                    let pOut = ccPool.LiveCerts.BindPremOut
                                     let gH = certMix64 (certMix64 6102 lN) rN
                                     let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_XOR_SELF lN lN 0 0 pOut
                                     ()
@@ -2735,7 +2725,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                     if eqV = (int ProofOutcome.Refuted) then res <- (int ProofOutcome.Proved)
                                     elif eqV = (int ProofOutcome.Proved) then res <- (int ProofOutcome.Refuted)
                                 if res = (int ProofOutcome.Proved) && liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                    let pOut : int array = Array.zeroCreate 3
+                                    let pOut = ccPool.LiveCerts.BindPremOut
                                     let gH = certMix64 4326 nid
                                     let _ = pkEmitBoundEquality ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH lIdNo rIdNo pOut
                                     ()
@@ -2763,8 +2753,8 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
             if stride = 0 then int ProofOutcome.Unsettled
             elif hiN >= 0 then
                 let vh = if vTok >= 0 then pkTokenKey src tok vTok else 0
-                let loB : int array = Array.zeroCreate 8
-                let hiB : int array = Array.zeroCreate 8
+                let loB = egGrowWork local.Left 8
+                let hiB = egGrowWork local.Right 8
                 ccEvalArith loN src tok ast fEnv fMeta subParamH subArgNode subCnt loB 0
                 ccEvalArith hiN src tok ast fEnv fMeta subParamH subArgNode subCnt hiB 0
                 // Refuting a universal needs a witness in its domain, including
@@ -2782,6 +2772,9 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                     (loB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && ((loB.[abSlot ArithBoundSlot.BaseH] = hiB.[abSlot ArithBoundSlot.BaseH] && loB.[abSlot ArithBoundSlot.BaseOff] > hiB.[abSlot ArithBoundSlot.BaseOff]) || (validDelta && delta > minInt && feCheckRelLe relEnv fMeta hiB.[abSlot ArithBoundSlot.BaseH] loB.[abSlot ArithBoundSlot.BaseH] (delta - 1))))
                 if isEmpty then
                     (int ProofOutcome.Proved)
+                elif loB.[abSlot ArithBoundSlot.HasLo] <> 0 && hiB.[abSlot ArithBoundSlot.HasHi] <> 0 &&
+                     certResidueCover ast predN vh loB.[abSlot ArithBoundSlot.Lo] hiB.[abSlot ArithBoundSlot.Hi] then
+                    int ProofOutcome.Proved
                 else
                     let spF = ccPoolPush ccPool fEnv relEnv fMeta
                     if spF < 0 then int ProofOutcome.Unsettled
@@ -2838,8 +2831,9 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                         if symRes <> (int ProofOutcome.Unsettled) then
                             symRes
                         elif vh <> 0 && loB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.HasHi] <> 0 && loB.[abSlot ArithBoundSlot.Lo] = loB.[abSlot ArithBoundSlot.Hi] && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && hiB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.Lo] = hiB.[abSlot ArithBoundSlot.Hi] then
-                            let bRes = if stride <> 1 then int ProofOutcome.Unsettled else pkVerifyForAllBounded vh loB.[abSlot ArithBoundSlot.Lo] hiB.[abSlot ArithBoundSlot.Lo] predN src tok ast sym st
-                            if bRes <> (int ProofOutcome.Unsettled) then
+                            let stops = sym.Journal.State.[PHG_INC_FORALL_UNROLL]
+                            let bRes = pkVerifyForAllBounded vh loB.[abSlot ArithBoundSlot.Lo] hiB.[abSlot ArithBoundSlot.Lo] stride predN src tok ast sym st
+                            if bRes <> (int ProofOutcome.Unsettled) || sym.Journal.State.[PHG_INC_FORALL_UNROLL] <> stops then
                                 bRes
                             elif loB.[abSlot ArithBoundSlot.Lo] <= hiB.[abSlot ArithBoundSlot.Lo] && pkMagnitudeWithin loB.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM && pkMagnitudeWithin hiB.[abSlot ArithBoundSlot.Lo] PK_SAFE_SUM then
                                 // Every nonzero stride consumes at least one element of the interval.
@@ -2847,7 +2841,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                 let mutable allRes = (int ProofOutcome.Proved)
                                 let mutable more = true
                                 let width = hiB.[abSlot ArithBoundSlot.Lo] - loB.[abSlot ArithBoundSlot.Lo] + 1
-                                let mutable remaining = width
+                                let mutable remaining = phgForallBudget sym.Journal width
                                 while more && allRes = (int ProofOutcome.Proved) && remaining > 0 do
                                     decreases remaining
                                     let spU = ccPoolPush ccPool fEnv relEnv fMeta
@@ -2941,7 +2935,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                        (domN >= 0 && ast.Kind.[domN] = NodeKind.Var && toVarKind ast.F4.[domN].Idx = VarKind.ListEmpty) then
                         // Vacuously true over provably empty collection (`xs.Length = 0`, e.g. `| [] -> ...`).
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4331 nid
                             let _ = pkEmitBoundSeq ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CSEQ_SYMBOLIC_SIZED 0 0 0 0 pOut
                             ()
@@ -2976,7 +2970,7 @@ and ccEvalPredLeaf (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                 if tRes = int ProofOutcome.Refuted then int ProofOutcome.Refuted
                                 elif hRes = int ProofOutcome.Proved && tRes = int ProofOutcome.Proved then
                                     if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                                        let pOut : int array = Array.zeroCreate 3
+                                        let pOut = ccPool.LiveCerts.BindPremOut
                                         let gH = certMix64 4356 nid
                                         let _ = pkEmitBoundSeq ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CSEQ_SYMBOLIC_SIZED 1 0 0 0 pOut
                                         ()
@@ -3668,7 +3662,7 @@ let ccEvalBoolSatWithBufs (nid: int) (atomH: int array) (atomN: int array) (atom
         let resMask = ccSatEval64 nid src tok ast ex subParamH subArgNode subCnt atomH ac 0
         if resMask = -1 then
             if liveCertIsEnabled ccPool.LiveCerts then
-                let pOut : int array = Array.zeroCreate 3
+                let pOut = ccPool.LiveCerts.BindPremOut
                 let gH = certMix64 (certMix64 6200 nid) ac
                 let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_OR_IDEMP nid nid nid 0 pOut
                 ()
@@ -3687,7 +3681,7 @@ let ccEvalBoolSatWithBufs (nid: int) (atomH: int array) (atomN: int array) (atom
                 ai <- ai + 1
             if validMask = 0 || (validMask &&& resMask) = validMask then
                 if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                    let pOut : int array = Array.zeroCreate 3
+                    let pOut = ccPool.LiveCerts.BindPremOut
                     let gH = certMix64 (certMix64 6201 nid) ac
                     let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_OR_IDEMP nid nid nid 0 pOut
                     ()
@@ -3724,7 +3718,7 @@ let ccEvalBoolSatWithBufs (nid: int) (atomH: int array) (atomN: int array) (atom
                         proveBlocked <- true
                 if badRows = 0 && not proveBlocked then
                     if liveCertIsEnabled ccPool.LiveCerts && ccPool.LiveCerts.LastState.[LCL_LAST_CERT] < 0 then
-                        let pOut : int array = Array.zeroCreate 3
+                        let pOut = ccPool.LiveCerts.BindPremOut
                         let gH = certMix64 (certMix64 6202 nid) ac
                         let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH CBITS_RLAW CBITS_LAW_OR_IDEMP nid nid nid 0 pOut
                         ()
@@ -4464,7 +4458,7 @@ let ccEvalPred (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
                        ccAllDivisorsNonZero nid src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0 &&
                        ccGoalEntailedByRelCoreOnly nid src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt then
                         if liveCertIsEnabled ccPool.LiveCerts then
-                            let pOut : int array = Array.zeroCreate 3
+                            let pOut = ccPool.LiveCerts.BindPremOut
                             let gH = certMix64 4332 nid
                             let _ = pkEmitBoundOctagonDiff ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT gH 0 pOut
                             ()
@@ -5023,9 +5017,9 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
             tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
             let emptyP = fMeta
             if dc = 0 then
-                pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyP 0 emptyP emptyP 0 tTerms tMeta empty0D 0
+                pkAccumLinearPooled fEnv.LinearWork idxN 1 src tok ast ex sym st emptyP emptyP 0 emptyP emptyP 0 tTerms tMeta empty0D 0
             elif feFillDefScratch fEnv dc then
-                pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyP 0 fEnv.DefH fEnv.DefN dc tTerms tMeta empty0D 0
+                pkAccumLinearPooled fEnv.LinearWork idxN 1 src tok ast ex sym st emptyP emptyP 0 fEnv.DefH fEnv.DefN dc tTerms tMeta empty0D 0
             else
                 let dH : int array = Array.zeroCreate dc
                 let dN : int array = Array.zeroCreate dc
@@ -5034,7 +5028,7 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
                     dH.[di] <- fDef.KeyH.[di]
                     dN.[di] <- fDef.AstN.[di]
                     di <- di + 1
-                pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tTerms tMeta empty0D 0
+                pkAccumLinearPooled fEnv.LinearWork idxN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tTerms tMeta empty0D 0
             pkAddTerm tTerms tMeta lenH (-1)
             if tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Lt) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                 ok <- true

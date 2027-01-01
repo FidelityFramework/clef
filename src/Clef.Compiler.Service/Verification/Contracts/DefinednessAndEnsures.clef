@@ -294,7 +294,7 @@ let ccCheckDefinedness (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                             if liveCertIsEnabled ccPool.LiveCerts then
                                 let shLo = if sB.[abSlot ArithBoundSlot.HasLo] <> 0 && sB.[abSlot ArithBoundSlot.Lo] >= 0 && sB.[abSlot ArithBoundSlot.Lo] < 64 then sB.[abSlot ArithBoundSlot.Lo] else 0
                                 let shHi = if sB.[abSlot ArithBoundSlot.HasHi] <> 0 && sB.[abSlot ArithBoundSlot.Hi] >= shLo && sB.[abSlot ArithBoundSlot.Hi] < 64 then sB.[abSlot ArithBoundSlot.Hi] else shLo
-                                let pOut : int array = Array.zeroCreate 3
+                                let pOut = ccPool.LiveCerts.BindPremOut
                                 let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.BitwiseBounds
                                 let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.BitwiseBounds) 0
                                 let _ = pkEmitBoundBits ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal CBITS_SHIFT_SAFE 0 shLo shHi 64 0 pOut
@@ -394,7 +394,7 @@ let ccCheckDefinedness (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                         if stride <> 0 then
                             ccDischargeOblAtSite (nid + 1) (int ObligationKind.DivNonZero) (int ObligationStatus.Static) phgHdr phgObs
                             if liveCertIsEnabled ccPool.LiveCerts then
-                                let pOut : int array = Array.zeroCreate 3
+                                let pOut = ccPool.LiveCerts.BindPremOut
                                 let stC = if certSafeMag stride CERT_SAFE_FAC then stride else 1
                                 let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.DivNonZero
                                 let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.DivNonZero) 0
@@ -472,7 +472,7 @@ let ccCheckDefinedness (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                             if ccBitsDomain ck ex.[aStart] src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt then
                                 ccDischargeOblAtSite (nid + 1) (int ObligationKind.BitsDomain) (int ObligationStatus.Static) phgHdr phgObs
                                 if liveCertIsEnabled ccPool.LiveCerts then
-                                    let pOut : int array = Array.zeroCreate 3
+                                    let pOut = ccPool.LiveCerts.BindPremOut
                                     let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.BitsDomain
                                     let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.BitsDomain) 0
                                     let _ = pkEmitBoundBits ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal CBITS_SHIFT_SAFE 0 0 0 64 0 pOut
@@ -805,7 +805,7 @@ let ccRuntimeOperatorSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
             if inn >= 0 && inn < ast.Kind.Length && ast.Kind.[inn] = NodeKind.Int then
                 parseIntVal src tok ast.F1.[inn].Idx >= -PK_I64_MAX
             else
-                let b : int array = Array.zeroCreate 8
+                let b = egGrowWork relEnv.Summaries.RuntimeLeft 8
                 ccEvalArith inn src tok ast fEnv fMeta fMeta fMeta 0 b 0
                 (b.[0] <> 0 && b.[1] >= -9223372036854775807) || ccLiaVarSafeBound b.[5] b.[6] PK_SAFE_LIM false fEnv relEnv fMeta
         elif k = (int NodeKind.Binop) then
@@ -813,8 +813,8 @@ let ccRuntimeOperatorSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
             let lN = ast.F2.[o].Idx
             let rN = ast.F3.[o].Idx
             if op = (int TokenKind.Plus) then
-                let lB : int array = Array.zeroCreate 8
-                let rB : int array = Array.zeroCreate 8
+                let lB = egGrowWork relEnv.Summaries.RuntimeLeft 8
+                let rB = egGrowWork relEnv.Summaries.RuntimeRight 8
                 ccEvalArith lN src tok ast fEnv fMeta fMeta fMeta 0 lB 0
                 ccEvalArith rN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
                 let lLoFast = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_INTERVAL_LIM)
@@ -895,8 +895,8 @@ let ccRuntimeOperatorSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                     elif lNonPos && lLoSafe && rLoSafe then true
                     else false
             elif op = (int TokenKind.Minus) then
-                let lB : int array = Array.zeroCreate 8
-                let rB : int array = Array.zeroCreate 8
+                let lB = egGrowWork relEnv.Summaries.RuntimeLeft 8
+                let rB = egGrowWork relEnv.Summaries.RuntimeRight 8
                 ccEvalArith lN src tok ast fEnv fMeta fMeta fMeta 0 lB 0
                 ccEvalArith rN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
                 let lLoFast = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_INTERVAL_LIM)
@@ -931,8 +931,8 @@ let ccRuntimeOperatorSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                     elif rNonPos && rLoSafe && lHiSafe then true
                     else false
             elif op = (int TokenKind.Star) then
-                let lB : int array = Array.zeroCreate 8
-                let rB : int array = Array.zeroCreate 8
+                let lB = egGrowWork relEnv.Summaries.RuntimeLeft 8
+                let rB = egGrowWork relEnv.Summaries.RuntimeRight 8
                 ccEvalArith lN src tok ast fEnv fMeta fMeta fMeta 0 lB 0
                 ccEvalArith rN src tok ast fEnv fMeta fMeta fMeta 0 rB 0
                 let lConst01 = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Lo] = lB.[abSlot ArithBoundSlot.Hi] && (lB.[abSlot ArithBoundSlot.Lo] = 0 || lB.[abSlot ArithBoundSlot.Lo] = 1)
@@ -963,8 +963,8 @@ let ccRuntimeOperatorSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                     ((rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= (0 - PK_SAFE_LIM)) || ccLiaVarSafeBound rB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_LIM false fEnv relEnv fMeta) &&
                     ((rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] <= PK_SAFE_LIM) || ccLiaVarSafeBound rB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_LIM true fEnv relEnv fMeta)
             elif op = int TokenKind.Slash || op = int TokenKind.Mod || op = int TokenKind.Shl || op = int TokenKind.Shr then
-                let lhs : int array = Array.zeroCreate 8
-                let rhs : int array = Array.zeroCreate 8
+                let lhs = egGrowWork relEnv.Summaries.RuntimeLeft 8
+                let rhs = egGrowWork relEnv.Summaries.RuntimeRight 8
                 ccEvalArith lN src tok ast fEnv fMeta fMeta fMeta 0 lhs 0
                 ccEvalArith rN src tok ast fEnv fMeta fMeta fMeta 0 rhs 0
                 ccEvalArithBinopSafe nid op lhs 0 rhs 0 lhs 0 ast fEnv relEnv fMeta
@@ -980,8 +980,9 @@ let ccRuntimeOperatorSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
 let ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (depth: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (depth >= 0 && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    let work : CcDefinednessWork = { Frames = Array.zeroCreate 12; Used = 0 }
-    let seen = pkNewVisits ()
+    let work : CcDefinednessWork = { Frames = relEnv.Summaries.RuntimeWork; Used = 0 }
+    let seen = relEnv.Summaries.RuntimeVisits
+    pkClearVisits seen
     let mutable valid = depth <= ast.Kind.Length
     ccDefPush work CC_DEF_ENTER nid 0
     while valid && work.Used >= 3 && work.Used <= work.Frames.Length do
@@ -1022,6 +1023,7 @@ let ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                 elif k = NodeKind.TyAnnot || k = NodeKind.ArrLength || k = NodeKind.Field then ccDefPush work CC_DEF_ENTER a 0
                 elif k = NodeKind.Call && ast.F4.[n].Idx = int CallKind.CastInt && ast.F5.[n] >= 0 then ccDefPush work CC_DEF_ENTER ast.F5.[n] 0
                 else valid <- ccIsTrivialSafeLeaf n ast
+    relEnv.Summaries.RuntimeWork <- work.Frames
     valid && work.Used = 0
 
 /// A user call has no interval-only proof for its hidden intermediates.
@@ -1081,7 +1083,7 @@ let ccRuntimeJoinedSafe (root: int) (src: int array) (tok: TokenSoA) (ast: AstSo
     elif ast.Kind.[root] <> NodeKind.If then ccRuntimeValueSafe root src tok ast ex sym env rel meta
     elif ((ast.StorageEffects.[root] >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL) <> 0 then false
     else
-        let work : CcDefinednessWork = { Frames = Array.zeroCreate 12; Used = 0 }
+        let work : CcDefinednessWork = { Frames = rel.Summaries.JoinedWork; Used = 0 }
         ccDefPush work CC_DEF_ENTER root 0
         let mutable ok = true
         while work.Used >= 3 && work.Used <= work.Frames.Length do
@@ -1111,6 +1113,7 @@ let ccRuntimeJoinedSafe (root: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                             ccDefPush work CC_DEF_RESTORE guard sp
                             ccDefPush work CC_DEF_ENTER ast.F2.[n].Idx 0
                             ccAssumePredRuntime guard true src tok ast ex sym st env rel meta pool.Raw pool.Raw 0 0
+        rel.Summaries.JoinedWork <- work.Frames
         ok && work.Used = 0
 
 /// Keep a runtime argument opaque unless every intermediate has an exact interpretation.

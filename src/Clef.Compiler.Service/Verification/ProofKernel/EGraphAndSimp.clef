@@ -209,6 +209,9 @@ let egPatHeadSlot (s: EgPatHeadSlot) : int =
     require (int s >= 0 && int s <= 6)
     ensure fun r -> r >= 0 && r <= 6
     int s
+
+let egEmptyColumn : int array = Array.zeroCreate 0
+
 type RelEdgeSoA : struct(alignment = CacheLine) = {
     Lhs: View<int>
     Rhs: View<int>
@@ -229,11 +232,11 @@ let makeEdgeColumns (t: VmSoaTable) : RelEdgeSoA =
         let c3 = View.slice (3 * REL_ROW_VSPACE) (4 * REL_ROW_VSPACE - 1) t.Backing
         { Lhs = c0; Rhs = c1; Delta = c2; Tag = c3 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        let e2 : int array = Array.zeroCreate 0
-        let e3 : int array = Array.zeroCreate 0
-        { Lhs = View.ofArray e0; Rhs = View.ofArray e1; Delta = View.ofArray e2; Tag = View.ofArray e3 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        let empty2 = View.slice 0 (-1) egEmptyColumn
+        let empty3 = View.slice 0 (-1) egEmptyColumn
+        { Lhs = empty0; Rhs = empty1; Delta = empty2; Tag = empty3 }
 
 type RelSubSoA : struct(alignment = CacheLine) = {
     KeyH: View<int>
@@ -249,9 +252,9 @@ let makeSubColumns (t: VmSoaTable) : RelSubSoA =
         let c1 = View.slice (1 * REL_ROW_VSPACE) (2 * REL_ROW_VSPACE - 1) t.Backing
         { KeyH = c0; BaseH = c1 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        { KeyH = View.ofArray e0; BaseH = View.ofArray e1 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        { KeyH = empty0; BaseH = empty1 }
 
 type RelNeqSoA : struct(alignment = CacheLine) = {
     Active: View<int>
@@ -273,11 +276,11 @@ let makeNeqColumns (t: VmSoaTable) : RelNeqSoA =
         let c3 = View.slice (3 * REL_ROW_VSPACE) (4 * REL_ROW_VSPACE - 1) t.Backing
         { Active = c0; LhsH = c1; RhsH = c2; ConstOff = c3 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        let e2 : int array = Array.zeroCreate 0
-        let e3 : int array = Array.zeroCreate 0
-        { Active = View.ofArray e0; LhsH = View.ofArray e1; RhsH = View.ofArray e2; ConstOff = View.ofArray e3 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        let empty2 = View.slice 0 (-1) egEmptyColumn
+        let empty3 = View.slice 0 (-1) egEmptyColumn
+        { Active = empty0; LhsH = empty1; RhsH = empty2; ConstOff = empty3 }
 
 type RelDisjSoA : struct(alignment = CacheLine) = {
     H1: View<int>
@@ -293,9 +296,9 @@ let makeDisjColumns (t: VmSoaTable) : RelDisjSoA =
         let c1 = View.slice (1 * REL_SMALL_VSPACE) (2 * REL_SMALL_VSPACE - 1) t.Backing
         { H1 = c0; H2 = c1 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        { H1 = View.ofArray e0; H2 = View.ofArray e1 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        { H1 = empty0; H2 = empty1 }
 
 type RelVProvSoA : struct(alignment = CacheLine) = {
     KeyH: View<int>
@@ -323,13 +326,13 @@ let makeVProvColumns (t: VmSoaTable) : RelVProvSoA =
         let c5 = View.slice (5 * REL_SMALL_VSPACE) (6 * REL_SMALL_VSPACE - 1) t.Backing
         { KeyH = c0; RootId = c1; AllocSeq = c2; SliceBaseH = c3; SliceOffN = c4; SliceLenN = c5 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        let e2 : int array = Array.zeroCreate 0
-        let e3 : int array = Array.zeroCreate 0
-        let e4 : int array = Array.zeroCreate 0
-        let e5 : int array = Array.zeroCreate 0
-        { KeyH = View.ofArray e0; RootId = View.ofArray e1; AllocSeq = View.ofArray e2; SliceBaseH = View.ofArray e3; SliceOffN = View.ofArray e4; SliceLenN = View.ofArray e5 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        let empty2 = View.slice 0 (-1) egEmptyColumn
+        let empty3 = View.slice 0 (-1) egEmptyColumn
+        let empty4 = View.slice 0 (-1) egEmptyColumn
+        let empty5 = View.slice 0 (-1) egEmptyColumn
+        { KeyH = empty0; RootId = empty1; AllocSeq = empty2; SliceBaseH = empty3; SliceOffN = empty4; SliceLenN = empty5 }
 
 /// @spec-rule: rule.saturation.dependencies@0239
 type RelGraphNodeSoA : struct(alignment = CacheLine) = {
@@ -355,12 +358,12 @@ let makeRgNodeColumns (t: VmSoaTable) : RelGraphNodeSoA =
         let c4 = View.slice (4 * REL_ROW_VSPACE) (5 * REL_ROW_VSPACE - 1) t.Backing
         { NodeHash = c0; OutHead = c1; Pi = c2; PiStrict = c3; InHead = c4 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        let e2 : int array = Array.zeroCreate 0
-        let e3 : int array = Array.zeroCreate 0
-        let e4 : int array = Array.zeroCreate 0
-        { NodeHash = View.ofArray e0; OutHead = View.ofArray e1; Pi = View.ofArray e2; PiStrict = View.ofArray e3; InHead = View.ofArray e4 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        let empty2 = View.slice 0 (-1) egEmptyColumn
+        let empty3 = View.slice 0 (-1) egEmptyColumn
+        let empty4 = View.slice 0 (-1) egEmptyColumn
+        { NodeHash = empty0; OutHead = empty1; Pi = empty2; PiStrict = empty3; InHead = empty4 }
 
 type RelGraphWorkSoA : struct(alignment = CacheLine) = {
     Dist: View<int>
@@ -388,13 +391,13 @@ let makeRgWorkColumns (t: VmSoaTable) : RelGraphWorkSoA =
         let c5 = View.slice (5 * REL_ROW_VSPACE) (6 * REL_ROW_VSPACE - 1) t.Backing
         { Dist = c0; DistStrict = c1; Stamp = c2; Queue = c3; InQueue = c4; RelaxCnt = c5 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        let e2 : int array = Array.zeroCreate 0
-        let e3 : int array = Array.zeroCreate 0
-        let e4 : int array = Array.zeroCreate 0
-        let e5 : int array = Array.zeroCreate 0
-        { Dist = View.ofArray e0; DistStrict = View.ofArray e1; Stamp = View.ofArray e2; Queue = View.ofArray e3; InQueue = View.ofArray e4; RelaxCnt = View.ofArray e5 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        let empty2 = View.slice 0 (-1) egEmptyColumn
+        let empty3 = View.slice 0 (-1) egEmptyColumn
+        let empty4 = View.slice 0 (-1) egEmptyColumn
+        let empty5 = View.slice 0 (-1) egEmptyColumn
+        { Dist = empty0; DistStrict = empty1; Stamp = empty2; Queue = empty3; InQueue = empty4; RelaxCnt = empty5 }
 
 type RelGraphEdgeSoA : struct(alignment = CacheLine) = {
     EdgeNext: View<int>
@@ -423,13 +426,13 @@ let makeRgEdgeColumns (t: VmSoaTable) : RelGraphEdgeSoA =
         let c5 = View.slice (5 * REL_LARGE_INDEX_VSPACE) (6 * REL_LARGE_INDEX_VSPACE - 1) t.Backing
         { EdgeNext = c0; EdgeDstV = c1; EdgeW = c2; EdgeTag = c3; EdgePrev = c4; EdgeSrcV = c5 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        let e2 : int array = Array.zeroCreate 0
-        let e3 : int array = Array.zeroCreate 0
-        let e4 : int array = Array.zeroCreate 0
-        let e5 : int array = Array.zeroCreate 0
-        { EdgeNext = View.ofArray e0; EdgeDstV = View.ofArray e1; EdgeW = View.ofArray e2; EdgeTag = View.ofArray e3; EdgePrev = View.ofArray e4; EdgeSrcV = View.ofArray e5 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        let empty2 = View.slice 0 (-1) egEmptyColumn
+        let empty3 = View.slice 0 (-1) egEmptyColumn
+        let empty4 = View.slice 0 (-1) egEmptyColumn
+        let empty5 = View.slice 0 (-1) egEmptyColumn
+        { EdgeNext = empty0; EdgeDstV = empty1; EdgeW = empty2; EdgeTag = empty3; EdgePrev = empty4; EdgeSrcV = empty5 }
 
 type EgNodeCoreSoA : struct(alignment = CacheLine) = {
     Kind: View<int>
@@ -464,15 +467,15 @@ let makeEgCoreColumns (t: VmSoaTable) : EgNodeCoreSoA =
         let c7 = View.slice (7 * v) (8 * v - 1) t.Backing
         { Kind = c0; Sym = c1; Arity = c2; Arg0 = c3; Arg1 = c4; Arg2 = c5; Arg3 = c6; Hash = c7 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        let e2 : int array = Array.zeroCreate 0
-        let e3 : int array = Array.zeroCreate 0
-        let e4 : int array = Array.zeroCreate 0
-        let e5 : int array = Array.zeroCreate 0
-        let e6 : int array = Array.zeroCreate 0
-        let e7 : int array = Array.zeroCreate 0
-        { Kind = View.ofArray e0; Sym = View.ofArray e1; Arity = View.ofArray e2; Arg0 = View.ofArray e3; Arg1 = View.ofArray e4; Arg2 = View.ofArray e5; Arg3 = View.ofArray e6; Hash = View.ofArray e7 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        let empty2 = View.slice 0 (-1) egEmptyColumn
+        let empty3 = View.slice 0 (-1) egEmptyColumn
+        let empty4 = View.slice 0 (-1) egEmptyColumn
+        let empty5 = View.slice 0 (-1) egEmptyColumn
+        let empty6 = View.slice 0 (-1) egEmptyColumn
+        let empty7 = View.slice 0 (-1) egEmptyColumn
+        { Kind = empty0; Sym = empty1; Arity = empty2; Arg0 = empty3; Arg1 = empty4; Arg2 = empty5; Arg3 = empty6; Hash = empty7 }
 
 type EgNodeUnionSoA : struct(alignment = CacheLine) = {
     Parent: View<int>
@@ -507,15 +510,15 @@ let makeEgUColumns (t: VmSoaTable) : EgNodeUnionSoA =
         let c7 = View.slice (7 * v) (8 * v - 1) t.Backing
         { Parent = c0; Rank = c1; CtorTag = c2; CtorNode = c3; BoolVal = c4; IntHas = c5; IntVal = c6; Ast = c7 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        let e2 : int array = Array.zeroCreate 0
-        let e3 : int array = Array.zeroCreate 0
-        let e4 : int array = Array.zeroCreate 0
-        let e5 : int array = Array.zeroCreate 0
-        let e6 : int array = Array.zeroCreate 0
-        let e7 : int array = Array.zeroCreate 0
-        { Parent = View.ofArray e0; Rank = View.ofArray e1; CtorTag = View.ofArray e2; CtorNode = View.ofArray e3; BoolVal = View.ofArray e4; IntHas = View.ofArray e5; IntVal = View.ofArray e6; Ast = View.ofArray e7 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        let empty2 = View.slice 0 (-1) egEmptyColumn
+        let empty3 = View.slice 0 (-1) egEmptyColumn
+        let empty4 = View.slice 0 (-1) egEmptyColumn
+        let empty5 = View.slice 0 (-1) egEmptyColumn
+        let empty6 = View.slice 0 (-1) egEmptyColumn
+        let empty7 = View.slice 0 (-1) egEmptyColumn
+        { Parent = empty0; Rank = empty1; CtorTag = empty2; CtorNode = empty3; BoolVal = empty4; IntHas = empty5; IntVal = empty6; Ast = empty7 }
 
 type EgIdxSoA : struct(alignment = CacheLine) = {
     UseHead: View<int>
@@ -541,12 +544,12 @@ let makeEgIdxColumns (t: VmSoaTable) : EgIdxSoA =
         let c4 = View.slice (4 * v) (5 * v - 1) t.Backing
         { UseHead = c0; ClassNext = c1; ClassSize = c2; DirtySnap = c3; HashSlot = c4 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        let e2 : int array = Array.zeroCreate 0
-        let e3 : int array = Array.zeroCreate 0
-        let e4 : int array = Array.zeroCreate 0
-        { UseHead = View.ofArray e0; ClassNext = View.ofArray e1; ClassSize = View.ofArray e2; DirtySnap = View.ofArray e3; HashSlot = View.ofArray e4 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        let empty2 = View.slice 0 (-1) egEmptyColumn
+        let empty3 = View.slice 0 (-1) egEmptyColumn
+        let empty4 = View.slice 0 (-1) egEmptyColumn
+        { UseHead = empty0; ClassNext = empty1; ClassSize = empty2; DirtySnap = empty3; HashSlot = empty4 }
 
 type EgProofSoA : struct(alignment = CacheLine) = {
     PfSrc: View<int>
@@ -566,10 +569,10 @@ let makeEgPfColumns (t: VmSoaTable) : EgProofSoA =
         let c2 = View.slice (2 * v) (3 * v - 1) t.Backing
         { PfSrc = c0; PfDst = c1; PfKind = c2 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        let e2 : int array = Array.zeroCreate 0
-        { PfSrc = View.ofArray e0; PfDst = View.ofArray e1; PfKind = View.ofArray e2 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        let empty2 = View.slice 0 (-1) egEmptyColumn
+        { PfSrc = empty0; PfDst = empty1; PfKind = empty2 }
 
 type EgTrailSoA : struct(alignment = CacheLine) = {
     Slot: View<int>
@@ -586,9 +589,9 @@ let makeEgTrColumns (t: VmSoaTable) : EgTrailSoA =
         let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
         { Slot = c0; OldVal = c1 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        { Slot = View.ofArray e0; OldVal = View.ofArray e1 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        { Slot = empty0; OldVal = empty1 }
 
 type EgWlSoA : struct(alignment = CacheLine) = {
     U: View<int>
@@ -605,9 +608,9 @@ let makeEgWlColumns (t: VmSoaTable) : EgWlSoA =
         let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
         { U = c0; V = c1 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        { U = View.ofArray e0; V = View.ofArray e1 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        { U = empty0; V = empty1 }
 
 type EgVarGenSoA : struct(alignment = CacheLine) = {
     Key: View<int>
@@ -624,9 +627,9 @@ let makeEgVarGenColumns (t: VmSoaTable) : EgVarGenSoA =
         let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
         { Key = c0; Val = c1 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        { Key = View.ofArray e0; Val = View.ofArray e1 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        { Key = empty0; Val = empty1 }
 
 type EgHashSoA : struct(alignment = CacheLine) = {
     HashKey: View<int>
@@ -643,9 +646,9 @@ let makeEgHashColumns (t: VmSoaTable) : EgHashSoA =
         let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
         { HashKey = c0; HashNode = c1 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        { HashKey = View.ofArray e0; HashNode = View.ofArray e1 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        { HashKey = empty0; HashNode = empty1 }
 
 type EgUseSoA : struct(alignment = CacheLine) = {
     EgUseNode: View<int>
@@ -662,9 +665,9 @@ let makeEgUseColumns (t: VmSoaTable) : EgUseSoA =
         let c1 = View.slice (1 * v) (2 * v - 1) t.Backing
         { EgUseNode = c0; EgUseNext = c1 }
     else
-        let e0 : int array = Array.zeroCreate 0
-        let e1 : int array = Array.zeroCreate 0
-        { EgUseNode = View.ofArray e0; EgUseNext = View.ofArray e1 }
+        let empty0 = View.slice 0 (-1) egEmptyColumn
+        let empty1 = View.slice 0 (-1) egEmptyColumn
+        { EgUseNode = empty0; EgUseNext = empty1 }
 
 // Owned by the checker, shared by its branch frames. No evaluated
 // caller facts survive a distillation request.
@@ -676,6 +679,7 @@ type SdSafety =
 type SdFnSummaryTable =
     { mutable Measure: int array
       mutable Loops: int array
+      mutable SeenLoops: int array
       mutable Risk: int array
       mutable Pattern: int array
       mutable Decl: int array
@@ -687,6 +691,16 @@ type SdFnSummaryTable =
       mutable Coeff: int array
       mutable Safety: SdSafety
       Visits: PkVisitTable
+      LengthVisits: PkVisitTable
+      mutable LengthWork: int array
+      DivisorBounds: int array
+      DivisorVisits: PkVisitTable
+      mutable DivisorWork: int array
+      RuntimeVisits: PkVisitTable
+      mutable RuntimeWork: int array
+      mutable JoinedWork: int array
+      RuntimeLeft: int array
+      RuntimeRight: int array
       mutable DefinednessWork: int array
       mutable AssumptionWork: int array
       mutable Results: int array }
@@ -876,9 +890,14 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       WakingClauses = false
       Unfolding = pkNewVisits ()
       Assuming = pkNewVisits ()
-      Summaries = { Measure = Array.zeroCreate 0; Loops = Array.zeroCreate 0; Risk = Array.zeroCreate 0; Pattern = Array.zeroCreate 0; Decl = Array.zeroCreate 0; Body = Array.zeroCreate 0
+      Summaries = { Measure = Array.zeroCreate 0; Loops = Array.zeroCreate 0; SeenLoops = egEmptyColumn; Risk = Array.zeroCreate 0; Pattern = Array.zeroCreate 0; Decl = Array.zeroCreate 0; Body = Array.zeroCreate 0
                     Work = Array.zeroCreate 0; Args = Array.zeroCreate 0; Bind = Array.zeroCreate 0
                     Keys = Array.zeroCreate 0; Coeff = Array.zeroCreate 0; Safety = SdSafety.Unsupported
+                    LengthVisits = pkNewVisits (); LengthWork = Array.zeroCreate 1
+                    DivisorBounds = Array.zeroCreate 8
+                    DivisorVisits = pkNewVisits (); DivisorWork = Array.zeroCreate 1
+                    RuntimeVisits = pkNewVisits (); RuntimeWork = Array.zeroCreate 12; JoinedWork = Array.zeroCreate 12
+                    RuntimeLeft = Array.zeroCreate 8; RuntimeRight = Array.zeroCreate 8
                     DefinednessWork = Array.zeroCreate 0; AssumptionWork = Array.zeroCreate 0
                     Visits = pkNewVisits (); Results = Array.zeroCreate 0 }
       DomTrail = domTrailCreate ()

@@ -620,7 +620,7 @@ let rgCloseSource (relEnv: RelEnvStore) (srcV: int) (vCnt: int) (edgeLimit: int)
         let canCache = settled && relEnv.Raw.[relSlot RelRegion.RelGraphSat] = 0 && relEnv.Raw.[relSlot RelRegion.RelContradiction] = 0
         let cachedSlots = if cached.Length >= PHG_PATH_HEADER then (cached.Length - PHG_PATH_HEADER) / PHG_PATH_STRIDE else 0
         let reuseCached =
-            canCache && cached.Length >= needLen && cached.Length <= needLen * 4 && cachedSlots > 0 && (cachedSlots &&& (cachedSlots - 1)) = 0 &&
+            canCache && cached.Length >= needLen && cachedSlots > 0 && (cachedSlots &&& (cachedSlots - 1)) = 0 &&
             PHG_PATH_HEADER + PHG_PATH_STRIDE * cachedSlots = cached.Length
         let row : int array =
             if reuseCached then
@@ -1392,9 +1392,9 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
         tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
         let empty0 = relEnv.AuditScratch.EmptyArr0
         if dc = 0 then
-            pkAccumLinear eNode 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta empty0 0
+            pkAccumLinearPooled fEnv.LinearWork eNode 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta empty0 0
         elif feFillDefScratch fEnv dc then
-            pkAccumLinear eNode 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta empty0 0
+            pkAccumLinearPooled fEnv.LinearWork eNode 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta empty0 0
         else
             let dH : int array = Array.zeroCreate dc
             let dN : int array = Array.zeroCreate dc
@@ -1403,7 +1403,7 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
                 dH.[di] <- fDef.KeyH.[di]
                 dN.[di] <- fDef.AstN.[di]
                 di <- di + 1
-            pkAccumLinear eNode 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta empty0 0
+            pkAccumLinearPooled fEnv.LinearWork eNode 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta empty0 0
         let termKeys = tTerms.Keys
         let termCoeffs = tTerms.Coeffs
         let tCnt = tMeta.[ltmSlot LinTermMetaSlot.TermCnt]
@@ -1856,16 +1856,16 @@ let ccCheckLiaEntailsAt (needId: int) (site: int) (owner: int) (targetGoal: int)
         tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
         tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
         if dc = 0 then
-            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta empty0 0
-            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta empty0 0
+            pkAccumLinearPooled fEnv.LinearWork lN 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta empty0 0
+            pkAccumLinearPooled fEnv.LinearWork rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tTerms tMeta empty0 0
         elif fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 && dc <= fEnv.DefH.Length && dc <= fEnv.DefN.Length then
             let mutable di = 0
             while di < dc do
                 fEnv.DefH.[di] <- fDef.KeyH.[di]
                 fEnv.DefN.[di] <- fDef.AstN.[di]
                 di <- di + 1
-            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta empty0 0
-            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta empty0 0
+            pkAccumLinearPooled fEnv.LinearWork lN 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta empty0 0
+            pkAccumLinearPooled fEnv.LinearWork rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc tTerms tMeta empty0 0
         else
             let dH : int array = Array.zeroCreate dc
             let dN : int array = Array.zeroCreate dc
@@ -1874,8 +1874,8 @@ let ccCheckLiaEntailsAt (needId: int) (site: int) (owner: int) (targetGoal: int)
                 dH.[di] <- fDef.KeyH.[di]
                 dN.[di] <- fDef.AstN.[di]
                 di <- di + 1
-            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta empty0 0
-            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta empty0 0
+            pkAccumLinearPooled fEnv.LinearWork lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta empty0 0
+            pkAccumLinearPooled fEnv.LinearWork rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta empty0 0
         let auditOn = sym.Raw.[tcFlagIdx TcFlagSlot.AuditProofs]
         if auditOn = 0 then
             ccCheckLiaTermsCoreAt needId site owner targetGoal tTerms.Keys tTerms.Coeffs tMeta op false true fEnv relEnv fMeta 0 fMeta
@@ -4359,7 +4359,7 @@ let ccCheckedOrderAt (row: int) (site: int) (owner: int) (goal: int) (op: int) (
     let baseResult = pkOrderConclusion op possible
     if possible = 0 || baseResult <> int ProofOutcome.Unsettled || l.Length < 7 || r.Length < 7 then
         if baseResult = int ProofOutcome.Proved && liveCertIsEnabled env.LiveCerts then
-            let pOut : int array = Array.zeroCreate 3
+            let pOut = env.LiveCerts.BindPremOut
             let gH = if site > 0 then goal else certMix64 (certMix64 1201 op) possible
             let mutable cEm = -1
             if l.Length >= 7 && r.Length >= 7 then
@@ -4390,6 +4390,11 @@ let ccCheckedOrderAt (row: int) (site: int) (owner: int) (goal: int) (op: int) (
                 elif hasLL && hasLH && hasRL && hasRH && ll = lh && rl = rh && ll = rl then
                     cEm <- pkEmitBoundEquality env.LiveCerts row site owner CGOAL_CONTRACT gH ll rl pOut
             if cEm < 0 then liveCertResetLast env.LiveCerts
+            elif row = 0 && site = 0 && owner = 0 && cEm < env.LiveCerts.Buf.CertFamily.Length &&
+                 env.LiveCerts.Buf.CertFamily.[cEm].Val = CFAM_EQUALITY_EGRAPH then
+                // A checked local equality returns only its verdict. It cannot
+                // supply a bound witness for the enclosing quantifier.
+                liveCertReclaimTop env.LiveCerts cEm pOut.[1] pOut.[2]
         baseResult
     else
         let lh = l.[abSlot ArithBoundSlot.BaseH]
@@ -4428,7 +4433,7 @@ let ccCheckedOrderAt (row: int) (site: int) (owner: int) (goal: int) (op: int) (
                     evidence <- evidence &&& 4; provedDelta <- a - b - 1; provedDir <- 2
         let finRes = pkOrderConclusion op (possible &&& evidence)
         if finRes = int ProofOutcome.Proved && provedDir <> 0 && certSafeMag provedDelta CERT_SAFE_FAC && liveCertIsEnabled env.LiveCerts then
-            let pOut : int array = Array.zeroCreate 3
+            let pOut = env.LiveCerts.BindPremOut
             let uH = if provedDir = 2 then rh else lh
             let uAbs = if uH < 0 then 0 - uH else uH
             let uNode = if uH <> 0 then (uAbs &&& 1048575) + 1 else 1
@@ -5831,8 +5836,10 @@ let ccLinkSoaLenInExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
            root <> NodeKind.TyAnnot && not (root = NodeKind.Call && (ast.F4.[nid].Idx = int CallKind.Min || ast.F4.[nid].Idx = int CallKind.Max)) then
             ccLinkLengthNode nid src tok ast ex sym fEnv relEnv fMeta subParamH subArgNode subCnt suppressTy depth
         else
-            let marks = pkNewVisits ()
-            let mutable stack : int array = Array.create 1 nid
+            let marks = relEnv.Summaries.LengthVisits
+            pkClearVisits marks
+            let mutable stack = egGrowWork relEnv.Summaries.LengthWork 1
+            stack.[0] <- nid
             let mutable top = 1
             while top > 0 && top <= stack.Length do
                 let cur = stack.[top - 1]
@@ -5874,6 +5881,7 @@ let ccLinkSoaLenInExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                             if a >= 0 && top >= 0 && top < stack.Length then
                                 stack.[top] <- a
                                 top <- top + 1
+            relEnv.Summaries.LengthWork <- stack
 
 /// Clone predicate AST `nid` substituting `subParamH.[i] -> subArgNode.[i]` so callee `ensure` disjunctions
 /// (`A || B`) can be stored permanently in `fEnv.Or` without referencing transient `NodeKind.Let` swaps.
@@ -9191,9 +9199,9 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
                                 mMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
                                 let dcM = fmGetNonNeg fMeta FMetaSlot.DefCnt
                                 if dcM = 0 then
-                                    pkAccumLinear numNode 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 mTerms mMeta empty0M 0
+                                    pkAccumLinearPooled fEnv.LinearWork numNode 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 mTerms mMeta empty0M 0
                                 elif feFillDefScratch fEnv dcM then
-                                    pkAccumLinear numNode 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dcM mTerms mMeta empty0M 0
+                                    pkAccumLinearPooled fEnv.LinearWork numNode 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dcM mTerms mMeta empty0M 0
                                 else
                                     let dHM : int array = Array.zeroCreate dcM
                                     let dNM : int array = Array.zeroCreate dcM
@@ -9202,7 +9210,7 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
                                         dHM.[diM] <- fDef.KeyH.[diM]
                                         dNM.[diM] <- fDef.AstN.[diM]
                                         diM <- diM + 1
-                                    pkAccumLinear numNode 1 src tok ast ex sym st subParamH subArgNode subCnt dHM dNM dcM mTerms mMeta empty0M 0
+                                    pkAccumLinearPooled fEnv.LinearWork numNode 1 src tok ast ex sym st subParamH subArgNode subCnt dHM dNM dcM mTerms mMeta empty0M 0
                                 let mvc = mMeta.[ltmSlot LinTermMetaSlot.TermCnt]
                                 let mc0 = mMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
                                 if mMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && mvc >= 1 && pkMagnitudeWithin mc0 PK_SAFE_SUM then
@@ -9217,11 +9225,11 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
                         lMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
                         let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
                         if dc = 0 then
-                            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 lTerms lMeta empty0L 0
-                            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 lTerms lMeta empty0L 0
+                            pkAccumLinearPooled fEnv.LinearWork lN 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 lTerms lMeta empty0L 0
+                            pkAccumLinearPooled fEnv.LinearWork rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 lTerms lMeta empty0L 0
                         elif feFillDefScratch fEnv dc then
-                            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc lTerms lMeta empty0L 0
-                            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc lTerms lMeta empty0L 0
+                            pkAccumLinearPooled fEnv.LinearWork lN 1 src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc lTerms lMeta empty0L 0
+                            pkAccumLinearPooled fEnv.LinearWork rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc lTerms lMeta empty0L 0
                         else
                             let dH : int array = Array.zeroCreate dc
                             let dN : int array = Array.zeroCreate dc
@@ -9230,8 +9238,8 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
                                 dH.[di] <- fDef.KeyH.[di]
                                 dN.[di] <- fDef.AstN.[di]
                                 di <- di + 1
-                            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc lTerms lMeta empty0L 0
-                            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc lTerms lMeta empty0L 0
+                            pkAccumLinearPooled fEnv.LinearWork lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc lTerms lMeta empty0L 0
+                            pkAccumLinearPooled fEnv.LinearWork rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc lTerms lMeta empty0L 0
                         let linKeys = lTerms.Keys
                         let linCoeffs = lTerms.Coeffs
                         let vc = lMeta.[ltmSlot LinTermMetaSlot.TermCnt]

@@ -68,15 +68,15 @@ let ccSimdProveGe0 (exprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
             tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
             if dc = 0 then
-                pkAccumLinear exprN 1 src tok ast ex sym st fMeta fMeta 0 fMeta fMeta 0 tTerms tMeta empty0S 0
+                pkAccumLinearPooled fEnv.LinearWork exprN 1 src tok ast ex sym st fMeta fMeta 0 fMeta fMeta 0 tTerms tMeta empty0S 0
             elif dc <= fEnv.DefH.Length && dc <= fEnv.DefN.Length then
                 let dUse = ccSimdCollectDefs fEnv fMeta fEnv.DefH fEnv.DefN
-                pkAccumLinear exprN 1 src tok ast ex sym st fMeta fMeta 0 fEnv.DefH fEnv.DefN dUse tTerms tMeta empty0S 0
+                pkAccumLinearPooled fEnv.LinearWork exprN 1 src tok ast ex sym st fMeta fMeta 0 fEnv.DefH fEnv.DefN dUse tTerms tMeta empty0S 0
             else
                 let dH : int array = Array.zeroCreate dc
                 let dN : int array = Array.zeroCreate dc
                 let dUse = ccSimdCollectDefs fEnv fMeta dH dN
-                pkAccumLinear exprN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms tMeta empty0S 0
+                pkAccumLinearPooled fEnv.LinearWork exprN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms tMeta empty0S 0
             tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Ge) fEnv relEnv fMeta = (int ProofOutcome.Proved)
 
 let ccSimdProveRange (exprN: int) (loInc: int) (hiExc: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
@@ -101,14 +101,14 @@ let ccSimdProveRange (exprN: int) (loInc: int) (hiExc: int) (src: int array) (to
                 tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
                 tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- -loInc
                 tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-                pkAccumLinear exprN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms tMeta empty0R 0
+                pkAccumLinearPooled fEnv.LinearWork exprN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms tMeta empty0R 0
                 if tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Ge) fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                     loOk <- true
             if loOk && not hiOk then
                 tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
                 tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- -hiExc
                 tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-                pkAccumLinear exprN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms tMeta empty0R 0
+                pkAccumLinearPooled fEnv.LinearWork exprN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms tMeta empty0R 0
                 if tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Lt) fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                     hiOk <- true
         loOk && hiOk
@@ -149,8 +149,8 @@ let ccSimdProveSliceLeLen (arrN: int) (offN: int) (blocks4N: int) (src: int arra
             tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
             tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
             tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-            pkAccumLinear offN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms tMeta empty0L 0
-            pkAccumLinear blocks4N 4 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms tMeta empty0L 0
+            pkAccumLinearPooled fEnv.LinearWork offN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms tMeta empty0L 0
+            pkAccumLinearPooled fEnv.LinearWork blocks4N 4 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms tMeta empty0L 0
             pkAddTerm tTerms tMeta lenH (-1)
             tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms.Keys tTerms.Coeffs tMeta (int TokenKind.Le) fEnv relEnv fMeta = (int ProofOutcome.Proved)
 
@@ -189,17 +189,17 @@ let ccSimdProveDisjoint (uOffN: int) (vOffN: int) (blocks4N: int) (src: int arra
                 tMeta1.[ltmSlot LinTermMetaSlot.Valid] <- 1
                 tMeta1.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
                 tMeta1.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-                pkAccumLinear uOffN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
-                pkAccumLinear blocks4N 4 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
-                pkAccumLinear vOffN (-1) src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
+                pkAccumLinearPooled fEnv.LinearWork uOffN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
+                pkAccumLinearPooled fEnv.LinearWork blocks4N 4 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
+                pkAccumLinearPooled fEnv.LinearWork vOffN (-1) src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
                 if tMeta1.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms1.Keys tTerms1.Coeffs tMeta1 (int TokenKind.Le) fEnv relEnv fMeta = (int ProofOutcome.Proved) then true
                 else
                     tMeta1.[ltmSlot LinTermMetaSlot.Valid] <- 1
                     tMeta1.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
                     tMeta1.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-                    pkAccumLinear vOffN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
-                    pkAccumLinear blocks4N 4 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
-                    pkAccumLinear uOffN (-1) src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
+                    pkAccumLinearPooled fEnv.LinearWork vOffN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
+                    pkAccumLinearPooled fEnv.LinearWork blocks4N 4 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
+                    pkAccumLinearPooled fEnv.LinearWork uOffN (-1) src tok ast ex sym st fMeta fMeta 0 dH dN dUse tTerms1 tMeta1 empty0D 0
                     tMeta1.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tTerms1.Keys tTerms1.Coeffs tMeta1 (int TokenKind.Le) fEnv relEnv fMeta = (int ProofOutcome.Proved)
 
 let ccSimdInvalidateDst (dstN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
@@ -715,9 +715,9 @@ let ccRecordAllocLenLinear (lh: int) (lenArg: int) (ownerIsProve: bool) (src: in
                 lMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
                 let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
                 if dc = 0 then
-                    pkAccumLinear exprN (-1) src tok ast ex sym st emptyP emptyP 0 emptyP emptyP 0 lTerms lMeta empty0 0
+                    pkAccumLinearPooled fEnv.LinearWork exprN (-1) src tok ast ex sym st emptyP emptyP 0 emptyP emptyP 0 lTerms lMeta empty0 0
                 elif feFillDefScratch fEnv dc then
-                    pkAccumLinear exprN (-1) src tok ast ex sym st emptyP emptyP 0 fEnv.DefH fEnv.DefN dc lTerms lMeta empty0 0
+                    pkAccumLinearPooled fEnv.LinearWork exprN (-1) src tok ast ex sym st emptyP emptyP 0 fEnv.DefH fEnv.DefN dc lTerms lMeta empty0 0
                 else
                     let dH : int array = Array.zeroCreate dc
                     let dN : int array = Array.zeroCreate dc
@@ -728,7 +728,7 @@ let ccRecordAllocLenLinear (lh: int) (lenArg: int) (ownerIsProve: bool) (src: in
                         dH.[di] <- fDef.KeyH.[di]
                         dN.[di] <- fDef.AstN.[di]
                         di <- di + 1
-                    pkAccumLinear exprN (-1) src tok ast ex sym st emptyP emptyP 0 dH dN dc lTerms lMeta empty0 0
+                    pkAccumLinearPooled fEnv.LinearWork exprN (-1) src tok ast ex sym st emptyP emptyP 0 dH dN dc lTerms lMeta empty0 0
                 let vc0 = lMeta.[ltmSlot LinTermMetaSlot.TermCnt]
                 let isUnitSingleVar = vc0 = 1 && lTerms.Coeffs.Length >= 1 && lTerms.Coeffs.[0] = -1
                 if not isUnitSingleVar && lMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && vc0 >= 1 && vc0 <= 7 && vc0 <= lTerms.Keys.Length && vc0 <= lTerms.Coeffs.Length then
@@ -2893,9 +2893,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
                 let empty0A = relEnv.AuditScratch.EmptyArr0
                 if dc = 0 then
-                    pkAccumLinear rhsN 1 src tok ast ex sym st emptyP emptyA 0 emptyP emptyA 0 linTerms linMeta empty0A 0
+                    pkAccumLinearPooled fEnv.LinearWork rhsN 1 src tok ast ex sym st emptyP emptyA 0 emptyP emptyA 0 linTerms linMeta empty0A 0
                 elif feFillDefScratch fEnv dc then
-                    pkAccumLinear rhsN 1 src tok ast ex sym st emptyP emptyA 0 fEnv.DefH fEnv.DefN dc linTerms linMeta empty0A 0
+                    pkAccumLinearPooled fEnv.LinearWork rhsN 1 src tok ast ex sym st emptyP emptyA 0 fEnv.DefH fEnv.DefN dc linTerms linMeta empty0A 0
                 else
                     let dH : int array = Array.zeroCreate dc
                     let dN : int array = Array.zeroCreate dc
@@ -2904,7 +2904,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         dH.[di] <- fDef.KeyH.[di]
                         dN.[di] <- fDef.AstN.[di]
                         di <- di + 1
-                    pkAccumLinear rhsN 1 src tok ast ex sym st emptyP emptyA 0 dH dN dc linTerms linMeta empty0A 0
+                    pkAccumLinearPooled fEnv.LinearWork rhsN 1 src tok ast ex sym st emptyP emptyA 0 dH dN dc linTerms linMeta empty0A 0
                 let vc = linMeta.[ltmSlot LinTermMetaSlot.TermCnt]
                 if linMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && vc > 0 && vc <= 7 && vc <= linTerms.Keys.Length && vc <= linTerms.Coeffs.Length then
                     // Snapshot immediately out of shared `relEnv.LinScratch` / `LinMeta4` BEFORE
@@ -3824,9 +3824,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
                         let empty0D = relEnv.AuditScratch.EmptyArr0
                         if dc = 0 then
-                            pkAccumLinear effPreM 1 src tok ast ex sym st emptyP emptyA 0 emptyP emptyA 0 preDecTerms preDecMeta empty0D 0
+                            pkAccumLinearPooled fEnv.LinearWork effPreM 1 src tok ast ex sym st emptyP emptyA 0 emptyP emptyA 0 preDecTerms preDecMeta empty0D 0
                         elif feFillDefScratch fEnv dc then
-                            pkAccumLinear effPreM 1 src tok ast ex sym st emptyP emptyA 0 fEnv.DefH fEnv.DefN dc preDecTerms preDecMeta empty0D 0
+                            pkAccumLinearPooled fEnv.LinearWork effPreM 1 src tok ast ex sym st emptyP emptyA 0 fEnv.DefH fEnv.DefN dc preDecTerms preDecMeta empty0D 0
                         else
                             let dH : int array = Array.zeroCreate dc
                             let dN : int array = Array.zeroCreate dc
@@ -3835,7 +3835,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                 dH.[di] <- fDef.KeyH.[di]
                                 dN.[di] <- fDef.AstN.[di]
                                 di <- di + 1
-                            pkAccumLinear effPreM 1 src tok ast ex sym st emptyP emptyA 0 dH dN dc preDecTerms preDecMeta empty0D 0
+                            pkAccumLinearPooled fEnv.LinearWork effPreM 1 src tok ast ex sym st emptyP emptyA 0 dH dN dc preDecTerms preDecMeta empty0D 0
                         let mutable ti = 0
                         while ti < preDecMeta.[ltmSlot LinTermMetaSlot.TermCnt] do
                             if feIsMutHash fEnv fMeta preDecTerms.Keys.[ti] then
@@ -4526,7 +4526,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             dHP.[diP] <- fDef.KeyH.[diP]
                             dNP.[diP] <- fDef.AstN.[diP]
                             diP <- diP + 1
-                        pkAccumLinear rN 1 src tok ast ex sym st emptyP emptyA 0 dHP dNP dcP tTermsP tMetaP (Array.zeroCreate 0) 0
+                        pkAccumLinearPooled fEnv.LinearWork rN 1 src tok ast ex sym st emptyP emptyA 0 dHP dNP dcP tTermsP tMetaP (Array.zeroCreate 0) 0
                         if tMetaP.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tTermsP.Keys tTermsP.Coeffs tMetaP (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                             expNonNeg <- true
                     if expNonNeg then
@@ -4609,9 +4609,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 tMetaG.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
                 let empty0G = relEnv.AuditScratch.EmptyArr0
                 if dcG = 0 then
-                    pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 emptyP emptyA 0 tTermsG tMetaG empty0G 0
+                    pkAccumLinearPooled fEnv.LinearWork idxN 1 src tok ast ex sym st emptyP emptyA 0 emptyP emptyA 0 tTermsG tMetaG empty0G 0
                 elif feFillDefScratch fEnv dcG then
-                    pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 fEnv.DefH fEnv.DefN dcG tTermsG tMetaG empty0G 0
+                    pkAccumLinearPooled fEnv.LinearWork idxN 1 src tok ast ex sym st emptyP emptyA 0 fEnv.DefH fEnv.DefN dcG tTermsG tMetaG empty0G 0
                 else
                     let dHG : int array = Array.zeroCreate dcG
                     let dNG : int array = Array.zeroCreate dcG
@@ -4620,7 +4620,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         dHG.[diG] <- fDef.KeyH.[diG]
                         dNG.[diG] <- fDef.AstN.[diG]
                         diG <- diG + 1
-                    pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 dHG dNG dcG tTermsG tMetaG empty0G 0
+                    pkAccumLinearPooled fEnv.LinearWork idxN 1 src tok ast ex sym st emptyP emptyA 0 dHG dNG dcG tTermsG tMetaG empty0G 0
                 if tMetaG.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tTermsG.Keys tTermsG.Coeffs tMetaG (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                     ge0 <- true
             if indexSafe && not ge0 && idxN >= 0 && ast.Kind.[idxN] = NodeKind.Binop && ast.F1.[idxN].Idx = int TokenKind.Minus && ast.StorageEffects.[idxN] = 0 then
@@ -4792,7 +4792,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         dHG.[diG] <- fDef.KeyH.[diG]
                         dNG.[diG] <- fDef.AstN.[diG]
                         diG <- diG + 1
-                    pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 dHG dNG dcG tTermsG tMetaG (Array.zeroCreate 0) 0
+                    pkAccumLinearPooled fEnv.LinearWork idxN 1 src tok ast ex sym st emptyP emptyA 0 dHG dNG dcG tTermsG tMetaG (Array.zeroCreate 0) 0
                     if tMetaG.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tTermsG.Keys tTermsG.Coeffs tMetaG (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                         ge0 <- true
                 let ltLen = if ge0 then ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta else false
@@ -4941,8 +4941,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             dHC.[diC] <- fDef.KeyH.[diC]
                             dNC.[diC] <- fDef.AstN.[diC]
                             diC <- diC + 1
-                        pkAccumLinear hiN 1 src tok ast ex sym st emptyP emptyA 0 dHC dNC dcC tTermsC tMetaC (Array.zeroCreate 0) 0
-                        pkAccumLinear loN (-1) src tok ast ex sym st emptyP emptyA 0 dHC dNC dcC tTermsC tMetaC (Array.zeroCreate 0) 0
+                        pkAccumLinearPooled fEnv.LinearWork hiN 1 src tok ast ex sym st emptyP emptyA 0 dHC dNC dcC tTermsC tMetaC (Array.zeroCreate 0) 0
+                        pkAccumLinearPooled fEnv.LinearWork loN (-1) src tok ast ex sym st emptyP emptyA 0 dHC dNC dcC tTermsC tMetaC (Array.zeroCreate 0) 0
                         if tMetaC.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tTermsC.Keys tTermsC.Coeffs tMetaC (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                             clampOk <- true
                 if clampOk && not (isFloatTy ast.Ty.[loN].Idx) then

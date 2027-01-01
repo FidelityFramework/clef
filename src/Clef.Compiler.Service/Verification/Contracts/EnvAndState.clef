@@ -944,8 +944,48 @@ let ccPoolEnsureCondEdgeCacheCap (buf: CondEdgeCacheBuf) (liveEdges: int) (needE
             buf.Words <- dst
             needW <= buf.Words.Length
 
+type CcPredStep =
+    | Enter = 0
+    | Return = 1
+    | Invert = 2
+    | Left = 3
+    | Right = 4
+    | Retry = 5
+    | Condition = 6
+    | ThenBranch = 7
+    | ElseBranch = 8
+    | Literal = 9
+
+type CcPredFrame =
+    { Node: int
+      Params: int array
+      Args: int array
+      Count: int
+      Depth: int
+      mutable Step: CcPredStep
+      mutable Prior: int
+      mutable Mark: int
+      mutable AstMark: int }
+
+let ccPredFrame (node: int) (sp: int array) (sa: int array) (sc: int) (depth: int) : CcPredFrame =
+    { Node = node; Params = sp; Args = sa; Count = sc; Depth = depth
+      Step = CcPredStep.Enter; Prior = int ProofOutcome.Unsettled; Mark = -1; AstMark = -1 }
+
+type CcPredScratch =
+    { mutable Stack: CcPredFrame array
+      Left: int array
+      Right: int array }
+
+let ccNewPredScratch (initial: CcPredFrame) : CcPredScratch =
+    { Stack = Array.create 1 initial; Left = Array.zeroCreate 8; Right = Array.zeroCreate 8 }
+
+type CcPredPool =
+    { mutable Frames: CcPredScratch array
+      mutable Used: int }
+
 type CcPoolStore : struct =
     { Raw: int array
+      Predicates: CcPredPool
       Thm: ThmStore
       Rw: EgRewriteIndex array
       Auto: AutoLemmaSoA array
@@ -981,6 +1021,7 @@ let ccPoolStoreCreateSized (obsCap: int) (ctCap: int) (certCap: int) : CcPoolSto
     let slabTbl = vmTableCreate 1 VM_VSPACE_LARGE CC_SLAB_WARM
     let store : CcPoolStore =
         { Raw = raw
+          Predicates = { Frames = Array.zeroCreate 0; Used = 0 }
           Thm = { Pages = Array.create 1 (ccThmSoaOfPool raw) }
           Rw = Array.create 1 { Head = (ccRwSoaOfPool raw).Head; Keys = Array.create EG_RW_CAP { Hashes = Array.zeroCreate 0; Decreasing = false } }
           Auto = Array.create 1 (ccAutoSoaOfPool raw)
@@ -3494,9 +3535,9 @@ let ccLinearCompareDifference (lhsN: int) (rhsN: int) (op: int) (src: int array)
     let fDef = fEnv.Def
     let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
     if dc = 0 then
-        pkCompareLinearExactDifference lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 difference
+        pkCompareLinearExactDifference fEnv.LinearWork lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 difference
     elif feFillDefScratch fEnv dc then
-        pkCompareLinearExactDifference lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc difference
+        pkCompareLinearExactDifference fEnv.LinearWork lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc difference
     else
         let dH : int array = Array.zeroCreate dc
         let dN : int array = Array.zeroCreate dc
@@ -3505,7 +3546,7 @@ let ccLinearCompareDifference (lhsN: int) (rhsN: int) (op: int) (src: int array)
             dH.[i] <- fDef.KeyH.[i]
             dN.[i] <- fDef.AstN.[i]
             i <- i + 1
-        pkCompareLinearExactDifference lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt dH dN dc difference
+        pkCompareLinearExactDifference fEnv.LinearWork lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt dH dN dc difference
 
 let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)

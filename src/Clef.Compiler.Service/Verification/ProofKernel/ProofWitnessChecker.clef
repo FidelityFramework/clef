@@ -2188,9 +2188,7 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
     replayRel.Summaries.Body <- summaries.Body
     replayRel.Summaries.Measure <- summaries.Measure
     replayRel.Summaries.Loops <- summaries.Loops
-    let ws = workingScratchCreate 4096 1024
     let slim = searchLimitsUnbounded ()
-    let mark0 = wsMark ws
     let mutable needs = 0
     let mutable certs = 0
     let mutable checkedCnt = 0
@@ -2234,8 +2232,6 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
         if k <> ObligationKind.None then
             needs <- needs + 1
             let site = phgObs.Site.[oi].Idx
-            let wsIdx = oi &&& 4095
-            wbSet ws.FlagsVisited wsIdx
             if stOb = ObligationStatus.Static || stOb = ObligationStatus.Solver then
                 settledObs <- settledObs + 1
                 let cIdx = if oi < ledger.ObsCertIdx.Length then ledger.ObsCertIdx.[oi].Idx else -1
@@ -2258,7 +2254,6 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                         if fam >= 1 && fam <= CFAM_MAX then
                             famMask <- famMask ||| (1 <<< fam)
                             if fam < ledger.FamCounts.Length then ledger.FamCounts.[fam] <- ledger.FamCounts.[fam] + 1
-                        wbSet ws.FlagsDischarged wsIdx
                     else
                         diffs <- diffs + 1
                         if outStats.Length >= 24 then
@@ -2266,12 +2261,7 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                             outStats.[17] <- int k
                             outStats.[18] <- site
                         rejectedCerts <- rejectedCerts + 1
-            elif stOb = ObligationStatus.Violated then
-                wbSet ws.FlagsBoundsConflict wsIdx
-            if (oi &&& 255) = 255 then
-                wsResetFunction ws mark0
         oi <- oi + 1
-    wsResetFunction ws mark0
     if obLim > 0 && (cntStatic <> phgHdr.[phgHdrSlot PhgHdrSlot.ObStatic] ||
                      cntPending <> phgHdr.[phgHdrSlot PhgHdrSlot.ObPending] ||
                      cntSolver <> phgHdr.[phgHdrSlot PhgHdrSlot.ObSolver] ||
@@ -2293,8 +2283,6 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
         needs <- needs + 1
         let cd = phgContractDischarge phgCts ci
         let site = phgContractSite phgCts ci
-        let wsIdx = ci &&& 4095
-        wbSet ws.FlagsVisited wsIdx
         if cd = (int ContractDischarge.Proved) || cd = (int ContractDischarge.Kernel) || cd = (int ContractDischarge.Product) then
             settledCts <- settledCts + 1
             let cIdx = if ci < ledger.CtCertIdx.Length then ledger.CtCertIdx.[ci].Idx else -1
@@ -2367,8 +2355,6 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                     if fam >= 1 && fam <= CFAM_MAX then
                         famMask <- famMask ||| (1 <<< fam)
                         if fam < ledger.FamCounts.Length then ledger.FamCounts.[fam] <- ledger.FamCounts.[fam] + 1
-                    wsSetNodeAux ws wsIdx fam
-                    wbSet ws.FlagsDischarged wsIdx
                 else
                     diffs <- diffs + 1
                     if outStats.Length >= 24 then
@@ -2378,12 +2364,7 @@ let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array
                         outStats.[22] <- cb.CertFamily.[cIdx].Val
                         outStats.[23] <- if not live && arg > 7 then arg elif not live then 1 elif not matchesReturn then 2 elif not current && cover then 3 elif not current then 4 elif not scoped then 5 else 6
                     rejectedCerts <- rejectedCerts + 1
-        elif cd = (int ContractDischarge.Refuted) || cd = (int ContractDischarge.Falsifiable) || cd = (int ContractDischarge.Vacuous) then
-            wbSet ws.FlagsBoundsConflict wsIdx
-        if (ci &&& 255) = 255 then
-            wsResetFunction ws mark0
         ci <- ci + 1
-    wsResetFunction ws mark0
 
     // 3. Verify frozen `FormSoA` invariants, Baker declarations & narrow `EmittedSoA` + bound `ProvenCertIdx` audit
     let mutable emittedRows = 0

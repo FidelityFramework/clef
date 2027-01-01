@@ -101,7 +101,7 @@ let sdInitTable (t: SdFnSummaryTable) (ast: AstSoA) (ex: int array) (sym: SymSto
 /// Measured functions can be registered before the verifier visits the
 /// body. Resolve the evidence at use, after the declaration was checked.
 /// @spec-rule: rule.decreases.not-negative@0038, rule.decreases.smaller@0038
-let sdTerminationEvidence (ast: AstSoA) (dn: int) (term: int) (loops: int) : bool =
+let sdTerminationEvidence (seen: int array) (ast: AstSoA) (dn: int) (term: int) (loops: int) : bool =
     if term < 0 && loops = 0 then true
     else
         let view = ast.Checks.[0]
@@ -111,7 +111,6 @@ let sdTerminationEvidence (ast: AstSoA) (dn: int) (term: int) (loops: int) : boo
         let mutable limit = cts.Support.Length + 1
         let mutable entry = term < 0
         let mutable checkedLoops = 0
-        let seen : int array = Array.zeroCreate (max 0 loops)
         let mutable valid = true
         while edge > 0 && edge < limit && valid do
             decreases limit
@@ -126,7 +125,7 @@ let sdTerminationEvidence (ast: AstSoA) (dn: int) (term: int) (loops: int) : boo
                 if site >= 0 && site < ast.Kind.Length && ast.Kind.[site] = NodeKind.Decreases then
                     let loop = ast.LoopOwner.[site]
                     if loop >= 0 && loop < ast.Kind.Length && ast.Kind.[loop] = NodeKind.While then
-                        if checkedLoops < seen.Length && Simd.findEq4 seen 0 checkedLoops loop < 0 then
+                        if checkedLoops < loops && checkedLoops < seen.Length && Simd.findEq4 seen 0 checkedLoops loop < 0 then
                             seen.[checkedLoops] <- loop
                             checkedLoops <- checkedLoops + 1
                     elif ast.F2.[site].Idx = term then entry <- true
@@ -134,11 +133,15 @@ let sdTerminationEvidence (ast: AstSoA) (dn: int) (term: int) (loops: int) : boo
         entry && valid && edge = 0 && checkedLoops = loops
 
 let sdTerminationCurrent (ast: AstSoA) (dn: int) : bool =
-    sdTerminationEvidence ast dn (phgProofMeasure ast ast.Checks.[0].Contracts dn) 0
+    sdTerminationEvidence egEmptyColumn ast dn (phgProofMeasure ast ast.Checks.[0].Contracts dn) 0
 
 let sdLookupSummary (t: SdFnSummaryTable) (ast: AstSoA) (fi: int) (dn: int) : int =
     if fi >= 0 && fi < t.Decl.Length && fi < t.Body.Length && dn >= 0 && t.Decl.[fi] = dn &&
-       fi < t.Loops.Length && fi < t.Measure.Length && sdTerminationEvidence ast dn t.Measure.[fi] t.Loops.[fi] then t.Body.[fi] else -1
+       fi < t.Loops.Length && fi < t.Measure.Length then
+        let loops = t.Loops.[fi]
+        t.SeenLoops <- sdGrow t.SeenLoops loops
+        if sdTerminationEvidence t.SeenLoops ast dn t.Measure.[fi] loops then t.Body.[fi] else -1
+    else -1
 
 /// Absence of refutation is insufficient. Require a current proved exit
 /// and veto any inconsistent exit or failed precondition at this call.

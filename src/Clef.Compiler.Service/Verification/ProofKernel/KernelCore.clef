@@ -7,6 +7,7 @@ open PHG.PhgSoaLayout
 open PHG.PhgByteHelpers
 open PHG.PhgPhysicalStores
 open PHG.PhgCsrGraph
+open PHG.PhgCertEmitted
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -882,10 +883,11 @@ let pkVisit (table: PkVisitTable) (key: int) : int =
             table.Positions.[i] <- pos
             i <- i + 1
     let slot = pkVisitSlot table key
-    if table.Slots.[slot] <> 0 then table.Slots.[slot] - 1
-    elif table.Count >= table.Keys.Length then -1
+    let row = table.Count
+    if slot < 0 || slot >= table.Slots.Length then -1
+    elif table.Slots.[slot] <> 0 then table.Slots.[slot] - 1
+    elif row < 0 || row >= table.Keys.Length || row >= table.Positions.Length || row >= table.Values.Length then -1
     else
-        let row = table.Count
         table.Slots.[slot] <- row + 1
         table.Positions.[row] <- slot
         table.Keys.[row] <- key
@@ -975,7 +977,15 @@ type PkLinearFrame : struct =
 type PkLinearWork =
     { mutable Frames: PkLinearFrame array
       mutable Top: int
-      mutable Failed: bool }
+      mutable Failed: bool
+      Visits: PkVisitTable
+      Difference: PkLinear
+      Empty: int array }
+
+/// Each solver owns its traversal stack. Only the two operands of one comparison share terms.
+let pkNewLinearWork () : PkLinearWork =
+    { Frames = Array.zeroCreate 0; Top = 0; Failed = false
+      Visits = pkNewVisits (); Difference = pkNewLinear (); Empty = Array.zeroCreate 0 }
 
 let pkLinearPush (work: PkLinearWork) (frame: PkLinearFrame) : unit =
     let top = work.Top
@@ -1002,13 +1012,17 @@ let pkLinearSuspend (work: PkLinearWork) (frame: PkLinearFrame) (row: int) (node
                                       Depth = frame.Depth + 1; Terms = terms; Meta = meta; Resuming = false }
 
 /// @spec-rule: rule.index.required@0062, rule.saturation.unbounded@0239
-let pkAccumLinearIter (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (terms: PkLinear) (meta: int array) (visits: PkVisitTable) (depth: int) : unit =
+let pkAccumLinearIter (work: PkLinearWork) (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (terms: PkLinear) (meta: int array) (depth: int) : unit =
     require (subCnt >= 0 && defCnt >= 0 && depth >= 0)
     let _sFn = sym.Core.Fn
     let initial : PkLinearFrame =
         { Node = nid; Scale = scale; SubCount = subCnt; DefCount = defCnt; Depth = depth
           Terms = terms; Meta = meta; Resuming = false; VisitRow = -1; Child = terms; ChildMeta = meta }
-    let work : PkLinearWork = { Frames = Array.create 1 initial; Top = 1; Failed = false }
+    let visits = work.Visits
+    work.Top <- 0
+    work.Failed <- false
+    if work.Frames.Length = 0 then work.Frames <- Array.create 1 initial
+    pkLinearPush work initial
     while work.Top > 0 && work.Top <= work.Frames.Length && not work.Failed do
         let pos = work.Top - 1
         let frame = work.Frames.[pos]
@@ -1302,9 +1316,10 @@ let pkAccumLinearIter (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                 meta.[0] <- 0
     if (work.Failed || work.Top <> 0) && meta.Length > 0 then meta.[0] <- 0
 
-let pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (terms: PkLinear) (meta: int array) (active: int array) (depth: int) : unit =
+let pkAccumLinearPooled (work: PkLinearWork) (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (terms: PkLinear) (meta: int array) (active: int array) (depth: int) : unit =
     require (subCnt >= 0 && defCnt >= 0 && depth >= 0)
-    let visits = pkNewVisits ()
+    let visits = work.Visits
+    pkClearVisits visits
     let mutable i = 0
     while i < active.Length do
         decreases (active.Length - i)
@@ -1312,7 +1327,11 @@ let pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (ast:
         if row >= 0 && row < visits.Values.Length then visits.Values.[row] <- 1
         elif meta.Length > 0 then meta.[0] <- 0
         i <- i + 1
-    pkAccumLinearIter nid scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta visits depth
+    pkAccumLinearIter work nid scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta depth
+
+let pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (terms: PkLinear) (meta: int array) (active: int array) (depth: int) : unit =
+    require (subCnt >= 0 && defCnt >= 0 && depth >= 0)
+    pkAccumLinearPooled (pkNewLinearWork ()) nid scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta active depth
 
 /// Exact algebraic equality comparison of `lhsN` (under `lSubP`/`lSubA`) vs `rhsN` (under `rSubP`/`rSubA`) over Z.
 /// Used for capture-avoiding alpha-equivalent functional extensionality (`fun x y -> ...` vs `fun y x -> ...`).
@@ -1342,16 +1361,16 @@ let pkCompareLinearSubst2 (lhsN: int) (lSubP: int array) (lSubA: int array) (lSu
 /// Exact algebraic comparison of `lhsN <op> rhsN` over Z via linear normal form cancellation and cycle-checked unfolding.
 /// Returns `PK_PROVED` iff valid for all Z, `PK_REFUTED` iff unsatisfiable for all Z, else `PK_UNSETTLED`.
 /// @spec-rule: rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009
-let pkCompareLinearExactDifference (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (difference: int array) : int =
+let pkCompareLinearExactDifference (work: PkLinearWork) (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (difference: int array) : int =
     require (subCnt >= 0 && defCnt >= 0)
-    let terms = pkNewLinear ()
+    let terms = work.Difference
     let meta : int array = Array.zeroCreate 4
     meta.[0] <- 1
     meta.[1] <- 0
     meta.[2] <- 0
     meta.[3] <- 1
-    pkAccumLinear lhsN 1 src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
-    pkAccumLinear rhsN (-1) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta (Array.zeroCreate 0) 0
+    pkAccumLinearPooled work lhsN 1 src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta work.Empty 0
+    pkAccumLinearPooled work rhsN (-1) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt terms meta work.Empty 0
     if meta.[0] = 0 then
         (int ProofOutcome.Unsettled)
     else
@@ -1376,7 +1395,7 @@ let pkCompareLinearExactDifference (lhsN: int) (rhsN: int) (op: int) (src: int a
 
 let pkCompareLinearExact (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) : int =
     require (subCnt >= 0 && defCnt >= 0)
-    pkCompareLinearExactDifference lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt (Array.zeroCreate 0)
+    pkCompareLinearExactDifference (pkNewLinearWork ()) lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt (Array.zeroCreate 0)
 
 /// A verdict is a proposal. Callers may use it only after the PHG has
 /// accepted the typed participants and linked the premise rows.
@@ -1653,6 +1672,7 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
                     false
                 elif (step > 0 && loV > hiV) || (step < 0 && loV < hiV) then
                     true
+                elif certResidueCover ast ast.F4.[o].Idx (pkTokenKey src tok vt) (min loV hiV) (max loV hiV) then true
                 elif envCnt >= 1152921504606846975 || not (pkMagnitudeWithin loV PK_SAFE_LIM && pkMagnitudeWithin hiV PK_SAFE_LIM && pkMagnitudeWithin step PK_SAFE_LIM) then
                     okOut.[0] <- 0
                     false
@@ -1669,13 +1689,16 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
                     if envCnt >= 0 && envCnt < keys.Length then keys.[envCnt] <- vh else okOut.[0] <- 0
                     let mutable cur = loV
                     let mutable allOk = true
-                    let mutable remaining = if step > 0 then hiV - loV + 1 else loV - hiV + 1
+                    let mutable remaining = phgForallBudget sym.Journal (if step > 0 then hiV - loV + 1 else loV - hiV + 1)
                     while ((step > 0 && cur <= hiV) || (step < 0 && cur >= hiV)) && allOk && okOut.[0] <> 0 && remaining > 0 do
                         decreases remaining
                         if envCnt >= 0 && envCnt < values.Length then values.[envCnt] <- cur else okOut.[0] <- 0
                         allOk <- pkEvalClosedBoolEnv ast.F4.[o].Idx keys values (envCnt + 1) src tok ast sym st okOut (depth + 1)
                         cur <- cur + step
                         remaining <- remaining - 1
+                    if allOk && okOut.[0] <> 0 && ((step > 0 && cur <= hiV) || (step < 0 && cur >= hiV)) then
+                        phgRecordIncompleteStop sym.Journal PHG_INC_FORALL_UNROLL
+                        okOut.[0] <- 0
                     allOk && okOut.[0] <> 0
             else
                 okOut.[0] <- 0
@@ -1723,20 +1746,21 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
 
 /// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.incomplete@0239
 /// @spec-rule: rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009
-let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (stride: int) (predN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     if loVal > hiVal then
         (int ProofOutcome.Proved)
-    elif loVal < -PK_SAFE_LIM || hiVal > PK_SAFE_LIM then
+    elif stride = 0 || loVal < -PK_SAFE_LIM || hiVal > PK_SAFE_LIM then
         (int ProofOutcome.Unsettled)
     else
         let okOut : int array = Array.zeroCreate 1
         let envH : int array = Array.zeroCreate 8
         let envV : int array = Array.zeroCreate 8
         envH.[0] <- varH
-        let mutable cur = loVal
+        let mutable cur = if stride < 0 then hiVal else loVal
+        let mutable more = true
         let mutable verdict = (int ProofOutcome.Proved)
-        let mutable remaining = hiVal - loVal + 1
-        while remaining > 0 && verdict = (int ProofOutcome.Proved) do
+        let mutable remaining = phgForallBudget sym.Journal (hiVal - loVal + 1)
+        while more && remaining > 0 && verdict = (int ProofOutcome.Proved) do
             decreases remaining
             remaining <- remaining - 1
             okOut.[0] <- 1
@@ -1744,6 +1768,10 @@ let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (sr
             let b = pkEvalClosedBoolEnv predN envH envV 1 src tok ast sym st okOut 0
             if okOut.[0] = 0 then verdict <- (int ProofOutcome.Unsettled)
             elif not b then verdict <- (int ProofOutcome.Refuted)
-            cur <- cur + 1
-        verdict
+            more <- if stride < 0 then stride >= loVal - cur else stride <= hiVal - cur
+            if more then cur <- cur + stride
+        if verdict = int ProofOutcome.Proved && more then
+            phgRecordIncompleteStop sym.Journal PHG_INC_FORALL_UNROLL
+            int ProofOutcome.Unsettled
+        else verdict
 
