@@ -16,10 +16,12 @@ open Clef.Compiler.Service.Verification.ProofKernel.CutSat
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 
 // =========================================================================
 // Wave 5 (Opt 7b-audit): Standalone Independent Proof Witness Checker
-//   Zero dependency on `Contracts/*`. Witness checking also runs in ordinary compilation.
+//   Witness checking also runs in ordinary compilation.
 //   Verifies:
 //     1. E-graph congruence proof-forest witnesses (`pkAuditCongruenceWitness`)
 //     2. Octagon / difference-graph closed negative-cycle witnesses (`pkAuditNegCycleWitness`)
@@ -997,7 +999,7 @@ let pkAuditLiaCombinePair (sc: PkAuditScratch) (curRows: int array) (curRhs: int
 /// Runs GCD-tightened Fourier-Motzkin ONCE directly into persistent `sc.LiaDag`, extracts the
 /// minimal core via `proofDagExtractMinimalCore`, and verifies ONCE via `certVerifyBoundOne` / `certCheckOne`.
 /// Eliminates the double-solve and per-call allocation churn of legacy `pkLiaCheckUnsatAudited`!
-let pkAuditLiaSolveSinglePass (sc: PkAuditScratch) (ledger: LiveCertLedger) (emitToLedger: bool)
+let pkAuditLiaSolveSinglePass (needId: int) (site: int) (owner: int) (targetGoal: int) (sc: PkAuditScratch) (ledger: LiveCertLedger) (emitToLedger: bool)
                               (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int)
                               (inCnt: int) (varCnt: int) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
@@ -1169,11 +1171,11 @@ let pkAuditLiaSolveSinglePass (sc: PkAuditScratch) (ledger: LiveCertLedger) (emi
                                 if certPushI64 cb rh < 0 || liveCertPushSitePrem ledger rh < 0 then okP <- false
                                 ri <- ri + 1
                             if okP then
-                                let premH = pkHashPremSlice 0 ledger.SitePremPool sPremOff inCnt
-                                let goalH = certMix64 (certMix64 2002 inCnt) minSteps
-                                if certBindRow cb cIdx 0 0 0 CGOAL_CONTRACT premH goalH cPremOff inCnt &&
-                                   certVerifyBoundOne cb cb.Scratch cIdx 0 0 premH goalH ledger.SitePremPool sPremOff inCnt = CERT_VERDICT_ACCEPTED then
-                                    liveCertSetLast ledger cIdx CFAM_LINEAR_CUT 0 premH sPremOff inCnt
+                                let premH = pkHashPremSlice site ledger.SitePremPool sPremOff inCnt
+                                let goalH = if site > 0 then targetGoal else certMix64 (certMix64 2002 inCnt) minSteps
+                                if certBindRow cb cIdx needId site owner CGOAL_CONTRACT premH goalH cPremOff inCnt &&
+                                   certVerifyBoundOne cb cb.Scratch cIdx needId site premH goalH ledger.SitePremPool sPremOff inCnt = CERT_VERDICT_ACCEPTED then
+                                    liveCertSetLast ledger cIdx CFAM_LINEAR_CUT site premH sPremOff inCnt
                                     true
                                 else false
                             else false
@@ -1189,12 +1191,12 @@ let pkAuditLiaSolveSinglePass (sc: PkAuditScratch) (ledger: LiveCertLedger) (emi
 /// Single-pass LIA UNSAT solver + certificate verifier (`sc.Buf` -> `certCheckOne`).
 let pkAuditLiaUnsatCertificate (sc: PkAuditScratch) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
-    pkAuditLiaSolveSinglePass sc sc.Ledger false inRows inRowsOff inRhs inRhsOff inCnt varCnt
+    pkAuditLiaSolveSinglePass 0 0 0 0 sc sc.Ledger false inRows inRowsOff inRhs inRhsOff inCnt varCnt
 
 /// Single-pass LIA UNSAT solver + bound `CFAM_LINEAR_CUT` certificate emitter (`ledger.Buf` -> `certVerifyBoundOne`).
-let pkAuditLiaUnsatToLedger (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
+let pkAuditLiaUnsatToLedger (needId: int) (site: int) (owner: int) (targetGoal: int) (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
-    pkAuditLiaSolveSinglePass sc ledger true inRows inRowsOff inRhs inRhsOff inCnt varCnt
+    pkAuditLiaSolveSinglePass needId site owner targetGoal sc ledger true inRows inRowsOff inRhs inRhsOff inCnt varCnt
 
 /// Independent binary resolution proof verifier (`Opt 7b-audit`).
 /// `lits`/`offsets`/`lens` hold `origCnt` original CNF clauses, signed 1-based literals.
@@ -2099,15 +2101,64 @@ let pkLiveObligationGoal (ast: AstSoA) (ex: int array) (rev: int) (cb: CertBufSo
                    premises.[pOff + 5] = certIndexStorage ast first &&
                    premises.[pOff + 6] = certIndexStorage ast last &&
                    cb.CertOwner.[cIdx].Idx = ast.Owner.[n] + 1 then
-                    let startB = cb.CertI64Off.[cIdx].Idx
-                    let reversed = slice && startB >= 0 && startB <= cb.I64Pool.Length - CSEQ_BOUND_WORDS &&
-                                   cb.I64Pool.[startB + 9] = CSEQ_EMPTY_SLICE
-                    expectGoalH <- certIndexGoal oi site (ast.Owner.[n] + 1) rev receiver first last (if reversed then CSEQ_EMPTY_SLICE elif slice then CSEQ_INCLUSIVE else CSEQ_INDEX)
+                    let mode = certSourceMode ast ex site cb.SourceFacts.[cIdx]
+                    if mode >= 0 then expectGoalH <- certIndexGoal oi site (ast.Owner.[n] + 1) rev receiver first last mode
         elif k = ObligationKind.ArrBounds &&
              (site <= 0 || site > ast.Kind.Length || ast.Kind.[site - 1] <> NodeKind.PatCons ||
               cb.CertFamily.[cIdx].Val <> CFAM_SEQ || cb.CertFlags.[cIdx].Bits <> CSEQ_SLICE_LEN) then
             expectGoalH <- 0
         expectGoalH
+
+/// Resolve the result binder and normalize the two typed terms independently
+/// of the e-graph edges. No certificate payload participates in evaluation.
+/// @spec-rule: rule.ensure.obligation@0038, rule.saturation.identity@0239
+let pkReturnInputs (ast: AstSoA) (ex: int array) (cts: PhgCtsSoA) (row: int)
+                   (env: FEnvStore) (rel: RelEnvStore) (meta: int array) (facts: int array) : bool =
+    require (env.Raw.Length >= CC_POOL_FENV_LEN && facts.Length >= 11)
+    if row < 0 || row >= cts.Rows.Clause.Length || cts.ProofSym.Length = 0 ||
+       cts.Rows.Packed.[row].Kind <> int ContractKind.Ensure then false
+    else
+        let site = cts.Rows.Clause.[row].Idx - 1
+        let pred = cts.Rows.Pred.[row].Idx - 1
+        let ret = cts.Rows.Aux.[row].Idx - 1
+        let tok = cts.ProofTokens
+        let limit = ast.Kind.Length
+        if site < 0 || site >= limit || pred < 0 || pred >= limit || ret < 0 || ret >= limit ||
+           ast.Kind.[site] <> NodeKind.Ensure || ast.F2.[site].Idx <> pred ||
+           ast.Kind.[pred] <> NodeKind.Binop || ast.F1.[pred].Idx <> int TokenKind.Eq ||
+           ast.Ty.[ret].Idx <> int PrimType.Bool then false
+        else
+            let rt = ast.F3.[site].Idx
+            let key = if rt >= 0 && rt < tok.Binder.Length then tok.Binder.[rt] else 0
+            let mutable side = 0
+            let mutable matched = false
+            while side < 2 && key > 0 && not matched do
+                decreases (2 - side)
+                let useN = if side = 0 then ast.F2.[pred].Idx else ast.F3.[pred].Idx
+                let rhs = if side = 0 then ast.F3.[pred].Idx else ast.F2.[pred].Idx
+                if useN >= 0 && useN < limit && rhs >= 0 && rhs < limit &&
+                   ast.Kind.[useN] = NodeKind.Var && ast.F4.[useN].Idx = int VarKind.Local &&
+                   ast.Ty.[useN].Idx = int PrimType.Bool && ast.Ty.[rhs].Idx = int PrimType.Bool &&
+                   ast.F1.[useN].Idx >= 0 && ast.F1.[useN].Idx < tok.Binder.Length && tok.Binder.[ast.F1.[useN].Idx] = key then
+                    let left = sdEvaluate ret cts.ProofSource tok ast ex cts.ProofSym.[0] env rel meta false
+                    let right = sdEvaluate rhs cts.ProofSource tok ast ex cts.ProofSym.[0] env rel meta true
+                    let a = phgValueRow ast.Values.[0] left
+                    let b = phgValueRow ast.Values.[0] right
+                    if a >= 0 && b >= 0 && left = right then
+                        facts.[0] <- certComputeGoalHash CGOAL_CONTRACT row (site + 1) (int ContractKind.Ensure) (pred + 1)
+                        facts.[1] <- cts.Rows.Owner.[row].Idx
+                        facts.[2] <- cts.Revision
+                        facts.[3] <- site + 1
+                        facts.[4] <- pred + 1
+                        facts.[5] <- ret + 1
+                        facts.[6] <- rhs + 1
+                        facts.[7] <- useN + 1
+                        facts.[8] <- key
+                        facts.[9] <- a + 1
+                        facts.[10] <- b + 1
+                        matched <- true
+                side <- side + 1
+            matched
 
 /// Gate 2 strict honest shadow/diff kernel verification (`--shadow-kernel`):
 ///   - ZERO synthetic witness generation!
@@ -2123,10 +2174,18 @@ let pkLiveObligationGoal (ast: AstSoA) (ex: int array) (rev: int) (cb: CertBufSo
 ///   `[8]=uncoveredObs, [9]=uncoveredCts, [10]=uncoveredDecls, [11]=rejectedCerts, [12]=emittedDiffs,`
 ///   `[13]=settledObs, [14]=settledCts, [15]=famMask`.
 /// @spec-rule: rule.saturation.unbounded@0239, rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009
-let pkShadowVerifyProject (ast: AstSoA) (ex: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
-                          (form: FormSoA) (hasForm: bool) (ledger: LiveCertLedger) (outStats: int array) : bool =
+let pkShadowVerifyWithSummaries (ast: AstSoA) (ex: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
+                          (form: FormSoA) (hasForm: bool) (ledger: LiveCertLedger) (outStats: int array) (summaries: SdFnSummaryTable) : bool =
     require (phgHdr.Length >= 32 && form.Counts.Length = FC_COUNTS_LEN && outStats.Length >= 16)
     let cb = ledger.Buf
+    let replayEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
+    let replayRel = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let replayMeta : int array = Array.zeroCreate FMETA_LEN
+    let replayFacts : int array = Array.zeroCreate 11
+    replayRel.Summaries.Decl <- summaries.Decl
+    replayRel.Summaries.Body <- summaries.Body
+    replayRel.Summaries.Measure <- summaries.Measure
+    replayRel.Summaries.Loops <- summaries.Loops
     let ws = workingScratchCreate 4096 1024
     let slim = searchLimitsUnbounded ()
     let mark0 = wsMark ws
@@ -2219,6 +2278,7 @@ let pkShadowVerifyProject (ast: AstSoA) (ex: int array) (phgHdr: int array) (phg
         emittedDiffs <- emittedDiffs + 1
 
     // 2. Verify every PHG contract (`phgCts.[0 .. ctCnt - 1]`)
+    let consumers = phgConsumerIndex phgCts.Operands
     let rawCt = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
     let ctLim = if rawCt <= 0 then 0 elif rawCt <= phgCts.Rows.Owner.Length && rawCt <= phgCts.Rows.Clause.Length && rawCt <= phgCts.Rows.Pred.Length && rawCt <= phgCts.Rows.Packed.Length then rawCt else 0
     if rawCt > 0 && ctLim <> rawCt then
@@ -2261,22 +2321,21 @@ let pkShadowVerifyProject (ast: AstSoA) (ex: int array) (phgHdr: int array) (phg
                                  b >= 0 && b <= cb.I64Pool.Length - 4 && cb.I64Pool.[b] = expectGoalH &&
                                  cb.I64Pool.[b + 2] = 0 && cb.I64Pool.[b + 3] = 0
                 let returnEq = cb.CertFamily.[cIdx].Val = CFAM_EQUALITY_EGRAPH && cb.CertFlags.[cIdx].Bits = CEQ_RETURN
+                // Value-table row numbers are local to a worker. The source section
+                // checks its own middle vertex. Re-intern both sides here and
+                // compare their exact rows in this revision's value table.
                 let matchesReturn = not returnEq ||
-                                    (ck = int ContractKind.Ensure && a >= 0 && a <= cb.I32Pool.Length - 19 &&
-                                     b >= 0 && b < cb.I64Pool.Length && cb.I64Pool.[b] = phgCts.Revision &&
-                                     cb.CertOwner.[cIdx].Idx = phgContractOwner phgCts ci &&
-                                     cb.I32Pool.[a + 4].Idx = phgCts.Rows.Aux.[ci].Idx &&
-                                     site > 0 && site <= ast.Kind.Length && ast.Kind.[site - 1] = NodeKind.Ensure &&
-                                     ast.F2.[site - 1].Idx + 1 = predNode && predNode > 0 && predNode <= ast.Kind.Length &&
-                                     ast.Kind.[predNode - 1] = NodeKind.Binop && ast.F1.[predNode - 1].Idx = int TokenKind.Eq &&
-                                     (ast.F2.[predNode - 1].Idx + 1 = cb.I32Pool.[a + 10].Idx ||
-                                      ast.F3.[predNode - 1].Idx + 1 = cb.I32Pool.[a + 10].Idx))
+                                    (pkReturnInputs ast ex phgCts ci replayEnv replayRel replayMeta replayFacts &&
+                                     a >= 0 && a <= cb.I32Pool.Length - 19 && b >= 0 && b < cb.I64Pool.Length &&
+                                     cb.I64Pool.[b] = replayFacts.[2] && cb.CertOwner.[cIdx].Idx = replayFacts.[1] &&
+                                     cb.I32Pool.[a + 4].Idx = replayFacts.[5] && cb.I32Pool.[a + 10].Idx = replayFacts.[6] &&
+                                     replayFacts.[9] > 0 && replayFacts.[9] = replayFacts.[10])
                 let instance = cb.CertFamily.[cIdx].Val = CFAM_SEQUENT_DAG && a >= 0 && a <= cb.I32Pool.Length - 6 &&
                                cb.I32Pool.[a + 3].Idx = CDAG_STEP_INSTANCE
                 let facts = cb.SourceFacts.[cIdx]
                 let mutable live = not instance || (facts.Length >= 7 && facts.[1] = phgContractOwner phgCts ci &&
                                    facts.[2] = phgCts.Revision && facts.[3] = site && facts.[4] = ck && facts.[5] = predNode &&
-                                   facts.[6] = certIndexStorage ast (predNode - 1) && phgCurrentJudgment ast phgHdr phgCts ci)
+                                   facts.[6] = certIndexStorage ast (predNode - 1) && phgCurrentJudgmentIndexed consumers ast phgHdr phgCts ci)
                 let mutable arg = 7
                 while instance && live && arg <= facts.Length - 3 do
                     decreases (facts.Length - arg)
@@ -2288,8 +2347,8 @@ let pkShadowVerifyProject (ast: AstSoA) (ex: int array) (phgHdr: int array) (phg
                         else facts.[arg + 2] = certIndexStorage ast (id - 1)
                     arg <- arg + 3
                 let current = live && matchesReturn && (not cover || certCoverMatches cb cIdx ast ex (predNode - 1) (phgContractOwner phgCts ci) phgHdr.[phgHdrSlot PhgHdrSlot.RevId] expectGoalH) &&
-                              (not singleFact || headerFact || (b >= 0 && b <= cb.I64Pool.Length - 4 && phgCurrentJudgment ast phgHdr phgCts ci &&
-                               certCurrentFact ast phgHdr phgCts ci && cb.I64Pool.[b] = certDecidedSupport phgCts ci &&
+                              (not singleFact || headerFact || (b >= 0 && b <= cb.I64Pool.Length - 4 &&
+                               certCurrentFactIndexed consumers ast phgHdr phgCts ci && cb.I64Pool.[b] = certDecidedSupport phgCts ci &&
                                cb.I64Pool.[b + 2] = phgCts.Revision && cb.I64Pool.[b + 3] = phgContractOwner phgCts ci))
                 let scoped = not empty ||
                              (cb.CertOwner.[cIdx].Idx = phgContractOwner phgCts ci &&
@@ -2298,7 +2357,7 @@ let pkShadowVerifyProject (ast: AstSoA) (ex: int array) (phgHdr: int array) (phg
                               predNode > 0 && predNode <= ast.Kind.Length && ast.Kind.[predNode - 1] = NodeKind.Forall &&
                               ast.F2.[predNode - 1].Idx + 1 = cb.I32Pool.[a].Idx && ast.F3.[predNode - 1].Idx < 0 &&
                               cb.I32Pool.[a].Idx > 0 && cb.I32Pool.[a].Idx <= ast.Kind.Length &&
-                              (ast.Kind.[cb.I32Pool.[a].Idx - 1] <> NodeKind.ArrLit || ast.F2.[cb.I32Pool.[a].Idx - 1].Idx = 0))
+                              certDomainLength ast ex (cb.I32Pool.[a].Idx - 1) = 0)
                 let v = if current && scoped then certVerifyBoundOne cb cb.Scratch cIdx ci site premH expectGoalH ledger.SitePremPool pOff pLen else CERT_VERDICT_REJECTED
                 if v = CERT_VERDICT_ACCEPTED then
                     boundAccepted <- boundAccepted + 1
@@ -2474,4 +2533,14 @@ let pkShadowVerifyProject (ast: AstSoA) (ex: int array) (phgHdr: int array) (phg
     outStats.[13] <- settledObs
     outStats.[14] <- settledCts
     outStats.[15] <- famMask
+    fEnvStoreRelease replayEnv
+    relEnvStoreRelease replayRel
     diffs = 0 && rejectedCerts = 0 && checkedCnt = certs && boundAccepted = certs
+
+let pkShadowVerifyProject (ast: AstSoA) (ex: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
+                          (form: FormSoA) (hasForm: bool) (ledger: LiveCertLedger) (outStats: int array) : bool =
+    require (phgHdr.Length >= 32 && form.Counts.Length = FC_COUNTS_LEN && outStats.Length >= 16)
+    let rel = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let ok = pkShadowVerifyWithSummaries ast ex phgHdr phgObs phgCts form hasForm ledger outStats rel.Summaries
+    relEnvStoreRelease rel
+    ok

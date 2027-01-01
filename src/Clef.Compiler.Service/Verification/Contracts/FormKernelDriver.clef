@@ -558,11 +558,8 @@ let fkRealChild (f: FormSoA) (row: int) (index: int) : int =
             let child = f.Kid.Node.[at].Idx
             if child > 0 && child < row then child else 0
 
-// A singleton decimal grid point is an exact binary value iff its numerator
-// cancels 5^6 from 10^6. The remaining numerator fits in 16 bits at CERT_SAFE_FAC.
-// Equality to such a value excludes NaN and infinities. Both zeros enclose as 0.
-/// @spec-rule: rule.comparison.real-value@0047, rule.arithmetic.real-rounded@0047
-let fkExactRealLiteral (f: FormSoA) (facts: FormFactsSoA) (r: int) : bool =
+/// @spec-rule: rule.real-constant.value@0107
+let fkGridLiteral (f: FormSoA) (facts: FormFactsSoA) (r: int) : bool =
     let cr = f.Core
     if r <= 0 || r >= cr.Con.Length || r >= facts.Known.Length || cr.Con.[r].Val <> FCON_TCONST then false
     else
@@ -570,7 +567,14 @@ let fkExactRealLiteral (f: FormSoA) (facts: FormFactsSoA) (r: int) : bool =
         ci >= 0 && ci < f.ConstTbl.Kind.Length && f.ConstTbl.Kind.[ci].Val = FCONST_REAL &&
         not (formIsRealBigVal0 f.ConstTbl.Val0.[ci]) &&
         facts.Known.[r].Val = 2 && facts.Lo.[r] = facts.Hi.[r] &&
-        certSafeMag facts.Lo.[r] CERT_SAFE_FAC && facts.Lo.[r] % 15625 = 0
+        certSafeMag facts.Lo.[r] CERT_SAFE_FAC
+
+// A singleton decimal grid point is an exact binary value iff its numerator
+// cancels 5^6 from 10^6. The remaining numerator fits in 16 bits at CERT_SAFE_FAC.
+// Equality to such a value excludes NaN and infinities. Both zeros enclose as 0.
+/// @spec-rule: rule.comparison.real-value@0047, rule.arithmetic.real-rounded@0107
+let fkExactRealLiteral (f: FormSoA) (facts: FormFactsSoA) (r: int) : bool =
+    fkGridLiteral f facts r && r >= 0 && r < facts.Lo.Length && facts.Lo.[r] % 15625 = 0
 
 let fkRealFormal (f: FormSoA) (fn: int) : int =
     ensure fun r -> r = 0 || (r > 0 && r < fn)
@@ -670,6 +674,14 @@ let fkSeedRealInputs (entry: EntryMode) (f: FormSoA) (pm: FormPreMonoSoA) (facts
 let fkExactRealInput (f: FormSoA) (facts: FormFactsSoA) (r: int) : bool =
     r > 0 && r < facts.Known.Length && (facts.Known.[r].Val = FK_REAL_PARAMETER || fkExactRealLiteral f facts r)
 
+/// Two literal operands of a constant sum or difference denote their exact
+/// decimal values. The envelope accounts for the one rounding of the result.
+/// A runtime parameter still requires an exact binary input.
+/// @spec-rule: rule.real-constant.value@0107, rule.arithmetic.real-rounded@0107
+let fkRealOperands (f: FormSoA) (facts: FormFactsSoA) (op: int) (x: int) (y: int) : bool =
+    (fkExactRealInput f facts x && fkExactRealInput f facts y) ||
+    ((op = 150 || op = 151) && fkGridLiteral f facts x && fkGridLiteral f facts y)
+
 /// Pure direct site-local `Form` leaf-axiom hash extractor (DivMod, Bits, Float, Match, Clause).
 let fkDirectSitePremise (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) (siteFormRow: int) : int =
     require (f.Counts.Length = FC_COUNTS_LEN)
@@ -701,7 +713,7 @@ let fkDirectSitePremise (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormFactsSoA) 
                     let m = facts.Lo.[k1]
                     certMix64 (certMix64 (certMix64 CBITS_MASK_AND 0) m) (certMix64 0 (certMix64 m 0))
                 elif (op = 120 && facts.Known.[k0].Val = 2 && facts.Known.[k1].Val = 2) ||
-                     ((op = 150 || op = 151 || op = 152) && kc = 2 && fkExactRealInput f facts k0 && fkExactRealInput f facts k1) then
+                     ((op = 150 || op = 151 || op = 152) && kc = 2 && fkRealOperands f facts op k0 k1) then
                     let opK = if op = 150 then 1 elif op = 151 then 2 elif op = 152 then CFLOAT_MUL_MICRO else 3
                     let lA = facts.Lo.[k0]
                     let hA = facts.Hi.[k0]
@@ -835,7 +847,18 @@ let fkExtractFormSitePremisesBuf (f: FormSoA) (pm: FormPreMonoSoA) (facts: FormF
     let formLim = formClampLim f.Counts.[FC_FORM] cr.Con.Length
     // (a) Direct site-local `Form` fact
     let hDirect = fkDirectSitePremise f pm facts siteFormRow
-    if hDirect <> 0 then fkIntBufPush outBuf hDirect
+    if hDirect <> 0 then
+        fkIntBufPush outBuf hDirect
+        // The live Form operands are ordered. Their product alone does not identify them.
+        if siteFormRow > 0 && siteFormRow < formLim && cr.Con.[siteFormRow].Val = FCON_TPRIM_AS &&
+           cr.Num.[siteFormRow].Idx - 1 = 152 && cr.Count.[siteFormRow].Idx = 2 then
+            let start = cr.First.[siteFormRow].Idx
+            if start >= 0 && start <= kd.Node.Length - 2 then
+                let left = kd.Node.[start].Idx
+                let right = kd.Node.[start + 1].Idx
+                if left > 0 && left < facts.Lo.Length && right > 0 && right < facts.Lo.Length then
+                    fkIntBufPush outBuf facts.Lo.[left]
+                    fkIntBufPush outBuf facts.Lo.[right]
     // (b) Site-local width-narrowing law (`CBITS_LAW_WIDTH_FITS`)
     let hWidth = fkWidthSitePremise f facts siteFormRow
     if hWidth <> 0 then fkIntBufPush outBuf hWidth
@@ -1504,7 +1527,7 @@ let fkRunWholeKernelWithSiteFilterPreMonoForEntry (entry: EntryMode)
                     let k1 = kd.Node.[fs + 1].Idx
                     if f.TargetInfo.[FT_REALS] = CREAL_FMT_IEEE64 && r < facts.Known.Length &&
                        k0 > 0 && k0 < facts.Known.Length && k1 > 0 && k1 < facts.Known.Length &&
-                       fkExactRealInput f facts k0 && fkExactRealInput f facts k1 then
+                       fkRealOperands f facts op k0 k1 then
                         let a = facts.Lo.[k0]
                         let b = facts.Lo.[k1]
                         if certSafeMag a CERT_SAFE_FAC && certSafeMag b CERT_SAFE_FAC then

@@ -777,6 +777,7 @@ type RelEnvStore =
       mutable AsQuery: int
       AsSeen: SymIntMap
       AsSlot: SymIntMap
+      mutable OrderedReal: int array
       mutable AsFrames: int array
       mutable AsValBuf: int array
       EdgeHint: int array }
@@ -907,6 +908,7 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
       AsQuery = 0
       AsSeen = symIntMapCreate 32
       AsSlot = symIntMapCreate 32
+      OrderedReal = Array.zeroCreate 16
       AsFrames = Array.zeroCreate 64
       AsValBuf = Array.zeroCreate 144
       EdgeHint = Array.create 2048 (-1) }
@@ -2717,6 +2719,79 @@ let egInternBody (path: EgInternPath) (active: PkVisitTable) (row: int) (node: i
         egInternTail path node keys args count true
     else egLeaveCall active row
 
+let egGrowWork (data: int array) (need: int) : int array =
+    require (need >= 0)
+    ensure fun r -> r.Length >= need
+    if data.Length >= need then data
+    else
+        let grown = pkAuditEnsureInt data need
+        Array.blit data 0 grown 0 data.Length
+        grown
+
+/// The signed left slot is -2 while descending and -1 for an unsupported
+/// operand. A nested leaf query starts at its own depth above these frames.
+/// @spec-rule: rule.arithmetic.not-fused@0108, rule.saturation.identity@0239, rule.saturation.unbounded@0239
+let rec egInternRounded (root: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subH: int array) (subEg: int array) (subCnt: int) (unfold: int) (depth: int) (closedScope: bool) : int =
+    require (eg.Raw.Length >= EG_TOTAL_LEN)
+    let mutable level = depth
+    let mutable node = root
+    let mutable result = -1
+    let mutable descend = true
+    let mutable running = depth >= 0
+    while running do
+        if descend then
+            if node < 0 || node >= ast.Kind.Length || level > ast.Kind.Length then
+                result <- -1
+                descend <- false
+            elif (ast.Kind.[node] = NodeKind.Binop || ast.Kind.[node] = NodeKind.Unary) && isFloatTy ast.Ty.[node].Idx then
+                if level < 0 || level >= PK_I64_MAX / 2 then
+                    result <- -1
+                    running <- false
+                else
+                    let pos = level * 2
+                    if pos < 0 || pos > PK_I64_MAX - 2 then
+                        result <- -1
+                        running <- false
+                    else
+                        let frames = egGrowWork eg.OrderedReal (pos + 2)
+                        eg.OrderedReal <- frames
+                        frames.[pos] <- node
+                        frames.[pos + 1] <- -2
+                        node <- ast.F2.[node].Idx
+                        level <- level + 1
+            else
+                result <- egInternExprCore node eg src tok ast ex sym st subH subEg subCnt unfold level closedScope
+                descend <- false
+        elif level <= depth then running <- false
+        else
+            let pos = (level - 1) * 2
+            let frames = eg.OrderedReal
+            if pos < 0 || pos >= frames.Length - 1 then
+                result <- -1
+                running <- false
+            else
+                let parent = frames.[pos]
+                let left = frames.[pos + 1]
+                if parent < 0 || parent >= ast.Kind.Length then
+                    result <- -1
+                    running <- false
+                elif ast.Kind.[parent] = NodeKind.Binop && left = -2 then
+                    frames.[pos + 1] <- if result < 0 then -1 else result
+                    node <- ast.F3.[parent].Idx
+                    descend <- true
+                else
+                    let tag = if subCnt = 0 then parent else -1
+                    let op = ast.F1.[parent].Idx
+                    if result < 0 then result <- -1
+                    elif ast.Kind.[parent] = NodeKind.Unary then
+                        result <- egInternRaw eg (int EgNodeKind.Unary) op 1 result (-1) (-1) (-1) tag
+                    elif left < 0 then result <- -1
+                    else
+                        let symbol = egBinarySymbol ast.Ty.[parent].Idx op
+                        result <- egInternRaw eg (int EgNodeKind.RoundedBinOp) symbol 2 left result (-1) (-1) tag
+                    level <- level - 1
+    result
+
 /// Intern an AST expression into the SoA e-graph with capture-avoiding e-node substitutions and
 /// cycle-checked symbolic ADT beta-reduction.
 /// @spec-rule: rule.index.required@0062
@@ -2813,6 +2888,10 @@ let rec egInternStep (path: EgInternPath) (nid: int) (eg: RelEnvStore) (src: int
                 if hit >= 0 then hit
                 elif closedScope then -1
                 else egInternVar eg vh astTag
+        | NodeKind.Unary when isFloatTy ast.Ty.[o].Idx ->
+            egInternRounded o eg src tok ast ex sym st subH subEg subCnt unfold depth closedScope
+        | NodeKind.Binop when isFloatTy ast.Ty.[o].Idx ->
+            egInternRounded o eg src tok ast ex sym st subH subEg subCnt unfold depth closedScope
         | NodeKind.Unary ->
             let op = ast.F1.[o].Idx
             let subId = egInternExprCore ast.F2.[o].Idx eg src tok ast ex sym st subH subEg subCnt unfold (depth + 1) closedScope
@@ -2909,9 +2988,6 @@ let rec egInternStep (path: EgInternPath) (nid: int) (eg: RelEnvStore) (src: int
                 let lId = egInternExprCore lAst eg src tok ast ex sym st subH subEg subCnt unfold (depth + 1) closedScope
                 let rId = egInternExprCore rAst eg src tok ast ex sym st subH subEg subCnt unfold (depth + 1) closedScope
                 if lId < 0 || rId < 0 then -1
-                elif isFloatTy ast.Ty.[o].Idx then
-                    let symbol = egBinarySymbol ast.Ty.[o].Idx op
-                    egInternRaw eg (int EgNodeKind.RoundedBinOp) symbol 2 lId rId (-1) (-1) astTag
                 else
                     let resId = egInternRaw eg (int EgNodeKind.BinOp) op 2 lId rId (-1) (-1) astTag
                     // Algebraic constant folding & additive identity (`0 + x = x`, `x + 0 = x`) inside e-graph
@@ -3577,15 +3653,6 @@ let literal EG_RW_STRIDE = 10
 
 prove eg_simp_bounds_sanity () =
     ensure (EG_RW_CAP = 32 && EG_RW_STRIDE = 10)
-
-let egGrowWork (data: int array) (need: int) : int array =
-    require (need >= 0)
-    ensure fun r -> r.Length >= need
-    if data.Length >= need then data
-    else
-        let grown = pkAuditEnsureInt data need
-        Array.blit data 0 grown 0 data.Length
-        grown
 
 /// A non-decreasing rule cannot justify generating its own next redex.
 /// Parents are older nodes, so a walk ends at an original query term.

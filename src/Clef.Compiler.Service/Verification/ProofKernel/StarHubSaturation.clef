@@ -143,17 +143,24 @@ let pkCommitAndVerifySinglePrem (ledger: LiveCertLedger) (fam: int) (flags: int)
         let cPremOff = certTopI64 cb
         let okCb = certPushI64 cb leafPremH >= 0
         let sPremOff = liveCertPushSitePrem ledger leafPremH
-        if not okCb || cPremOff < 0 || sPremOff < 0 then -1
+        let product = fam = CFAM_FLOAT_RELATIONAL && flags = CFLOAT_ENVELOPE && i32Len = 2 && i64Len = 7 &&
+                      i32Off < cb.I32Pool.Length && i64Off <= cb.I64Pool.Length - 7 && cb.I32Pool.[i32Off].Idx = CFLOAT_MUL_MICRO
+        let count = if product then 3 else 1
+        if product then
+            let _ = liveCertPushSitePrem ledger cb.I64Pool.[i64Off]
+            let _ = liveCertPushSitePrem ledger cb.I64Pool.[i64Off + 2]
+            ()
+        if not okCb || cPremOff < 0 || sPremOff < 0 || ledger.SitePremTop.[0] <> sPremOff + count then -1
         else
             let premH = certSinglePremiseHash site leafPremH
             let cIdx = certCommitBound cb fam flags needId site owner goalTag premH goalHash cPremOff 1 i32Off i32Len i64Off i64Len bOff bLen
-            if cIdx >= 0 && certVerifyBoundOne cb cb.Scratch cIdx needId site premH goalHash ledger.SitePremPool sPremOff 1 = CERT_VERDICT_ACCEPTED then
+            if cIdx >= 0 && certVerifyBoundOne cb cb.Scratch cIdx needId site premH goalHash ledger.SitePremPool sPremOff count = CERT_VERDICT_ACCEPTED then
                 premOut.[0] <- premH
                 premOut.[1] <- sPremOff
-                premOut.[2] <- 1
+                premOut.[2] <- count
                 if fam = CFAM_EQUALITY_EGRAPH || (fam = CFAM_SEQ && flags >= CSEQ_SYMBOLIC_SIZED) then
                     liveCertResetLast ledger
-                else liveCertSetLast ledger cIdx fam site premH sPremOff 1
+                else liveCertSetLast ledger cIdx fam site premH sPremOff count
                 cIdx
             else -1
 

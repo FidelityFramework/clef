@@ -19,13 +19,13 @@ open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+open Clef.Compiler.Service.Baker.FormBuilder
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
-open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 
 // =========================================================================
 // RFC 0004 Pure-NTU Erasable Contracts Checker & Obligation Discharge Engine
@@ -1026,13 +1026,7 @@ let ccBindLiveCertToObs (ledger: LiveCertLedger) (obIdx: int) (site: int) (kind:
             let fam = cb.CertFamily.[cIdx].Val
             if fam = CFAM_EQUALITY_EGRAPH || (fam = CFAM_SEQ && cb.CertFlags.[cIdx].Bits >= CSEQ_SYMBOLIC_SIZED) then
                 liveCertResetLast ledger
-            elif cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
-                let cPremOff = cb.CertPremiseOff.[cIdx].Idx
-                let cPremLen = cb.CertPremiseLen.[cIdx].Idx
-                let boundPremH = if premOff >= 0 && premLen > 0 then pkHashPremSlice site ledger.SitePremPool premOff premLen else premH
-                if certBindRow cb cIdx obIdx site 0 CGOAL_OBLIGATION boundPremH goalH cPremOff cPremLen &&
-                   certVerifyBoundOne cb cb.Scratch cIdx obIdx site boundPremH goalH ledger.SitePremPool premOff premLen = CERT_VERDICT_ACCEPTED then
-                    liveCertRecordObs ledger obIdx cIdx boundPremH goalH premOff premLen
+            elif cb.CertSite.[cIdx].Idx = 0 then liveCertResetLast ledger
             else
                 let premOut = ledger.BindPremOut
                 if premOut.Length >= 3 then
@@ -1055,13 +1049,7 @@ let ccBindLiveCertToCt (ledger: LiveCertLedger) (ctIdx: int) (site: int) (owner:
             let fam = cb.CertFamily.[cIdx].Val
             if fam = CFAM_EQUALITY_EGRAPH || (fam = CFAM_SEQ && cb.CertFlags.[cIdx].Bits >= CSEQ_SYMBOLIC_SIZED) then
                 liveCertResetLast ledger
-            elif cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
-                let cPremOff = cb.CertPremiseOff.[cIdx].Idx
-                let cPremLen = cb.CertPremiseLen.[cIdx].Idx
-                let boundPremH = if premOff >= 0 && premLen > 0 then pkHashPremSlice site ledger.SitePremPool premOff premLen else premH
-                if certBindRow cb cIdx ctIdx site owner CGOAL_CONTRACT boundPremH goalH cPremOff cPremLen &&
-                   certVerifyBoundOne cb cb.Scratch cIdx ctIdx site boundPremH goalH ledger.SitePremPool premOff premLen = CERT_VERDICT_ACCEPTED then
-                    liveCertRecordCt ledger ctIdx cIdx boundPremH goalH premOff premLen
+            elif cb.CertSite.[cIdx].Idx = 0 then liveCertResetLast ledger
             else
                 let premOut = ledger.BindPremOut
                 if premOut.Length >= 3 then
@@ -1074,7 +1062,9 @@ let ccBindLiveCertToCt (ledger: LiveCertLedger) (ctIdx: int) (site: int) (owner:
 let ccBindDecided (ledger: LiveCertLedger) (ast: AstSoA) (hdr: int array) (cts: PhgCtsSoA) (row: int) : unit =
     liveCertResetLast ledger
     if liveCertIsEnabled ledger && row >= 0 && row < cts.Rows.Owner.Length &&
-       row < cts.Support.Length / PHG_SUPPORT_WORDS && certCurrentFact ast hdr cts row &&
+       row < cts.Support.Length / PHG_SUPPORT_WORDS &&
+       (phgCheckDecided cts row || cts.Rows.Packed.[row].Kind = int ContractKind.TheoremApp ||
+        cts.Rows.Packed.[row].Kind = int ContractKind.Decreases) && certCurrentFact ast hdr cts row &&
        ledger.BindPremOut.Length >= 3 && liveCertEnsureBuf ledger 1 6 5 0 then
         let site = cts.Rows.Clause.[row].Idx
         let owner = cts.Rows.Owner.[row].Idx
@@ -2428,127 +2418,65 @@ let lraDivCeil (p: int) : int =
     else
         p / LRA_SCALE
 
-/// Parse an `NK_FLOAT` token into exact or tight sound scaled `LRA_SCALE` (10^6) bounds:
-/// `outVal.[0]=lo, outVal.[1]=hi, outVal.[2]=loStrict(0/1), outVal.[3]=hiStrict(0/1)`.
-let ccParseFloatScaled (src: int array) (tok: TokenSoA) (t: int) (outVal: int array) : bool =
-    require (outVal.Length >= 4)
-    if t < 0 then false
+/// Keep the exact rational alongside the rounded interval for enclosing
+/// constant operations. A negative denominator means a constant whose
+/// exact fraction does not fit. It cannot participate in a rounded sum.
+/// @spec-rule: rule.literal.float-rounded@0107, rule.real-constant.value@0107
+let ccFloatLiteral (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (grid: int array) (ratio: int array) (tmp: float array) : bool =
+    require (grid.Length >= 4 && ratio.Length >= 2 && tmp.Length >= 1)
+    ratio.[0] <- 0
+    ratio.[1] <- -1
+    if o < 0 || o >= ast.Kind.Length || ast.Kind.[o] <> NodeKind.Float then false
     else
-        let s = tokStart tok t
-        let len = tokLen tok t
-        if len <= 0 then false
-        else
-            let mutable i = 0
-            let mutable neg = false
-            if i < len && src.[s + i] = 45 then
-                neg <- true
-                i <- i + 1
-            elif i < len && src.[s + i] = 43 then
-                i <- i + 1
-            let mutable intPart = 0
-            let mutable overflow = false
-            let mutable sawDigit = false
-            while i < len && src.[s + i] >= 48 && src.[s + i] <= 57 do
-                sawDigit <- true
-                let d = src.[s + i] - 48
-                if intPart > 900000000 then overflow <- true
-                else intPart <- intPart * 10 + d
-                i <- i + 1
-            let mutable fracPart = 0
-            let mutable fracDigits = 0
-            let mutable extraNonZero = false
-            if i < len && src.[s + i] = 46 then
-                i <- i + 1
-                while i < len && src.[s + i] >= 48 && src.[s + i] <= 57 do
-                    sawDigit <- true
-                    let d = src.[s + i] - 48
-                    if fracDigits < 6 then
-                        fracPart <- fracPart * 10 + d
-                        fracDigits <- fracDigits + 1
-                    elif d <> 0 then
-                        extraNonZero <- true
-                    i <- i + 1
-            let mutable expVal = 0
-            let mutable hasExp = false
-            if i < len && (src.[s + i] = 101 || src.[s + i] = 69) then
-                hasExp <- true
-                i <- i + 1
-                let mutable expNeg = false
-                if i < len && src.[s + i] = 45 then
-                    expNeg <- true
-                    i <- i + 1
-                elif i < len && src.[s + i] = 43 then
-                    i <- i + 1
-                let mutable eMag = 0
-                let mutable sawExpD = false
-                while i < len && src.[s + i] >= 48 && src.[s + i] <= 57 do
-                    sawExpD <- true
-                    if eMag < 100 then eMag <- eMag * 10 + (src.[s + i] - 48)
-                    i <- i + 1
-                if not sawExpD then overflow <- true
-                expVal <- if expNeg then -eMag else eMag
-            if not (sawDigit && not overflow && i >= len) then false
+        let t = ast.F1.[o].Idx
+        if t >= 0 && t < tok.Start.Length && t < tok.Len.Length then
+            let s = tokStart tok t
+            let len = tokLen tok t
+            if s < 0 || len <= 0 || s > src.Length - len then false
+            elif parseExactDecimalRat src s len ratio tmp = 1 &&
+                 ratio.[0] >= -200000000000000000 && ratio.[0] <= 200000000000000000 &&
+                 ratio.[1] > 0 && ratio.[1] <= RC_SAFE_LIM then
+                rcGridBounds (rcRoundRatio ratio.[0] ratio.[1]) grid
             else
-                while fracDigits < 6 do
-                    fracPart <- fracPart * 10
-                    fracDigits <- fracDigits + 1
-                let mutable scaled = intPart * LRA_SCALE + fracPart
-                let mutable inexact = extraNonZero
-                if hasExp then
-                    if expVal > 9 || expVal < -12 then
-                        overflow <- true
-                    elif expVal > 0 then
-                        let mutable e = 0
-                        while e < expVal && not overflow do
-                            if scaled > LRA_SAFE_VAL / 10 then overflow <- true
-                            else scaled <- scaled * 10
-                            e <- e + 1
-                    elif expVal < 0 then
-                        let mutable e = 0
-                        let ne = -expVal
-                        while e < ne do
-                            if (scaled % 10) <> 0 then inexact <- true
-                            scaled <- scaled / 10
-                            e <- e + 1
-                if overflow || scaled > LRA_SAFE_VAL then false
-                elif not inexact then
-                    let v = if neg then -scaled else scaled
-                    outVal.[0] <- v
-                    outVal.[1] <- v
-                    outVal.[2] <- 0
-                    outVal.[3] <- 0
+                ratio.[1] <- -1
+                // Form's integer conversion also handles long mantissas,
+                // ties, subnormals and values which round all the way to zero.
+                let bits = formFloatTokRawBits src tok t false
+                let exp = (bits >>> 52) &&& 2047
+                if bits = 0 then rcGridBounds 0.0 grid
+                elif exp > 1052 then false
+                elif exp < 1003 then
+                    grid.[0] <- if bits < 0 then -1 else 0
+                    grid.[1] <- if bits < 0 then 0 else 1
+                    grid.[2] <- 1
+                    grid.[3] <- 1
                     true
                 else
-                    // Sound tight open/closed bracket around non-exact scaled decimal
-                    if neg then
-                        outVal.[0] <- -(scaled + 1)
-                        outVal.[1] <- -scaled
-                        outVal.[2] <- 1
-                        outVal.[3] <- 1
-                    else
-                        outVal.[0] <- scaled
-                        outVal.[1] <- scaled + 1
-                        outVal.[2] <- 1
-                        outVal.[3] <- 1
-                    true
-
-/// Parse a `NodeKind.Float` AST node (either source token `F1 >= 0` or folded real constant `F1 <= -2`)
-/// into sound `LRA_SCALE` (`10^6`) bounds: `outVal.[0]=lo, outVal.[1]=hi, outVal.[2]=loStrict, outVal.[3]=hiStrict`.
-let ccParseFloatScaledNode (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (outVal: int array) : bool =
-    require (outVal.Length >= 4)
-    if o < 0 || o >= ast.Kind.Length then false
-    else
-        let ft = ast.F1.[o].Idx
-        if ft >= 0 then
-            ccParseFloatScaled src tok ft outVal
-        elif ft <= -2 && (ast.F4.[o].Idx &&& 1) <> 0 then
+                    let sig53 = (bits &&& 4503599627370495) + 4503599627370496
+                    let mutable value = float sig53
+                    let mutable e = exp - 52
+                    while e < 1023 do
+                        value <- value * 0.5
+                        e <- e + 1
+                    rcGridBounds (if bits < 0 then 0.0 - value else value) grid
+        elif t <= -2 && (ast.F4.[o].Idx &&& 1) <> 0 then
             let flags = ast.F4.[o].Idx
-            outVal.[0] <- ast.F2.[o].Idx
-            outVal.[1] <- ast.F3.[o].Idx
-            outVal.[2] <- if (flags &&& 2) <> 0 then 1 else 0
-            outVal.[3] <- if (flags &&& 4) <> 0 then 1 else 0
+            grid.[0] <- ast.F2.[o].Idx
+            grid.[1] <- ast.F3.[o].Idx
+            grid.[2] <- if (flags &&& 2) <> 0 then 1 else 0
+            grid.[3] <- if (flags &&& 4) <> 0 then 1 else 0
+            if (flags &&& 64) <> 0 && grid.[0] = grid.[1] then
+                let g = ratGcd64 grid.[0] LRA_SCALE
+                ratio.[0] <- grid.[0] / g
+                ratio.[1] <- LRA_SCALE / g
             true
         else false
+
+let ccParseFloatScaledNode (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (outVal: int array) : bool =
+    require (outVal.Length >= 4)
+    let ratio : int array = Array.zeroCreate 2
+    let tmp : float array = Array.zeroCreate 1
+    ccFloatLiteral o src tok ast outVal ratio tmp
 
 let fePairDirectlyDisjoint (relEnv: RelEnvStore) (h1: int) (h2: int) : bool =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
@@ -2850,7 +2778,7 @@ let feDropDefsDependingOn (fEnv: FEnvStore) (fMeta: int array) (varH: int) (src:
                         let rn = fDef.AstN.[i]
                         let mutable dep =
                             kh = varH ||
-                            pkAddressDepends fEnv.Values.[0] kh varH true fEnv.Values.[0].Rows.Length ||
+                            pkAddressDepends fEnv.Values.[0] kh varH fEnv.Eval.Projection ||
                             feExprUsesVarHash rn varH src tok ast ex 0
                         if not dep then
                             let mutable j = 0
@@ -4148,7 +4076,7 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
             invariant (0 <= dwV && dwV <= drV && drV <= dcV)
             decreases (dcV - drV)
             let khV = fDefV.KeyH.[drV]
-            if fDefV.Pure.[drV] <> 0 && khV <> h && not (pkAddressDepends fEnv.Values.[0] khV h true fEnv.Values.[0].Rows.Length) then
+            if fDefV.Pure.[drV] <> 0 && khV <> h && not (pkAddressDepends fEnv.Values.[0] khV h fEnv.Eval.Projection) then
                 if dwV <> drV then
                     fDefV.KeyH.[dwV] <- khV
                     fDefV.AstN.[dwV] <- fDefV.AstN.[drV]
@@ -4162,7 +4090,7 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
         while ii < ixCnt do
             if fIdx.Active.[ii] <> 0 && (idxOvf || fIdx.ArrH.[ii] = h || (fIdx.IdxKind.[ii] = 2 && fIdx.IdxVal.[ii] = h) ||
                 (fIdx.IdxKind.[ii] = (int IdxKeyKind.Unknown) && fIdx.IdxOff.[ii] <> -1) ||
-                pkAddressDepends fEnv.Values.[0] fIdx.ElemKeyH.[ii] h true fEnv.Values.[0].Rows.Length) then
+                pkAddressDepends fEnv.Values.[0] fIdx.ElemKeyH.[ii] h fEnv.Eval.Projection) then
                 let ek = fIdx.ElemKeyH.[ii]
                 feDropKeyRelations fEnv relEnv fMeta ek
                 let eIdx = feFind fEnv fMeta ek

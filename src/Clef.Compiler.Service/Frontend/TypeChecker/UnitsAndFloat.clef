@@ -884,6 +884,68 @@ let registerMeasureDecls (dStart: int) (dCnt: int) (src: int array) (tok: TokenS
 let literal RC_SAFE_LIM = 100000000000000000
 let literal RC_PI_VAL = 3.14159265358979323846
 
+/// Long division of a positive magnitude normalized to [1, 2). Only the
+/// final 53-bit significand is converted to float. Scaling by powers of
+/// two is exact throughout the signed-word rational range.
+/// @spec-rule: rule.literal.float-rounded@0107, rule.real-constant.value@0107
+let rcRoundRatio (num: int) (den: int) : float =
+    require (-200000000000000000 <= num && num <= 200000000000000000 && den > 0 && den <= RC_SAFE_LIM)
+    if num = 0 then 0.0
+    elif num >= -9007199254740992 && num <= 9007199254740992 && den <= 9007199254740992 then
+        float num / float den
+    else
+        let mutable n = ratAbs64 num
+        let mutable d = den
+        let mutable scale = if num < 0 then -1.0 else 1.0
+        while n < d do
+            n <- n * 2
+            scale <- scale * 0.5
+        while n >= d * 2 do
+            d <- d * 2
+            scale <- scale * 2.0
+        let mutable rem = n - d
+        let mutable q = 1
+        let mutable bit = 0
+        while bit < 52 do
+            invariant (0 <= bit && bit <= 52)
+            decreases (52 - bit)
+            rem <- rem * 2
+            q <- q * 2
+            scale <- scale * 0.5
+            if rem >= d then
+                rem <- rem - d
+                q <- q + 1
+            bit <- bit + 1
+        if rem * 2 > d || (rem * 2 = d && (q &&& 1) <> 0) then q <- q + 1
+        float q * scale
+
+/// Each integer grid point stands for the binary64 rounding of i / 10^6.
+/// A rounded value on either edge is a closed singleton. Open edges need
+/// two actual strict comparisons, even if the decimal had discarded digits.
+/// @spec-rule: rule.comparison.real-value@0047, rule.literal.float-rounded@0107
+let rcGridBounds (v: float) (bounds: int array) : bool =
+    require (bounds.Length >= 4)
+    if not (v >= -1000000000.0 && v <= 1000000000.0) then false
+    else
+        let tick = int (v * 1000000.0)
+        let edge = float tick / 1000000.0
+        let adjacent = if edge > v then tick - 1 elif edge < v then tick + 1 else tick
+        let other = float adjacent / 1000000.0
+        if v = edge || v = other then
+            let exact = if v = edge then tick else adjacent
+            bounds.[0] <- exact
+            bounds.[1] <- exact
+            bounds.[2] <- 0
+            bounds.[3] <- 0
+            true
+        elif (edge < v && v < other) || (other < v && v < edge) then
+            bounds.[0] <- min tick adjacent
+            bounds.[1] <- max tick adjacent
+            bounds.[2] <- 1
+            bounds.[3] <- 1
+            true
+        else false
+
 let rcPow10Float (exp10: int) : float =
     let mutable p = 1.0
     let mutable b = if exp10 >= 0 then 10.0 else 0.1
@@ -930,7 +992,8 @@ let parseExactDecimalRat (src: int array) (off: int) (len: int) (outRat: int arr
             elif ch >= 48 && ch <= 57 then
                 let d = ch - 48
                 if inExp then
-                    if exp10 < 10000 then exp10 <- exp10 * 10 + d
+                    if exp10 <= (RC_SAFE_LIM - d) / 10 then exp10 <- exp10 * 10 + d
+                    else exactOk <- false
                 else
                     mantF <- mantF * 10.0 + float d
                     if seenDot then fracDigits <- fracDigits + 1
@@ -1471,7 +1534,8 @@ let tcCheckMeasuredPowReal (lt: int) (rhsN: int) (eOff: int) (eLen: int) (src: i
 /// Populate sound `LRA_SCALE` (`10^6`) bounds, `atto` (`10^-18`) metadata, and FNV-1a value hash
 /// directly onto a folded `NodeKind.Float` (`ast.F1.[o] = -2 - sid`) so ProofKernel and Analysis
 /// reason identically over folded real constant expressions and source float literals.
-let encodeFoldedFloatMeta (o: int) (sid: int) (sym: SymStore) (strBuf: int array) (ast: AstSoA) : unit =
+let encodeFoldedFloatMeta (o: int) (sid: int) (sym: SymStore) (strBuf: int array) (ast: AstSoA) (info: int array) : unit =
+    require (info.Length >= 5)
     ast.F2.[o] <- nodeIndex 0
     ast.F3.[o] <- nodeIndex 0
     ast.F4.[o] <- nodeIndex 0
@@ -1496,8 +1560,6 @@ let encodeFoldedFloatMeta (o: int) (sid: int) (sym: SymStore) (strBuf: int array
                 i <- i + 1
             elif i < len && strBuf.[s + i] = 43 then
                 i <- i + 1
-            let mutable intPart = 0
-            let mutable overflowS = false
             let mutable sawDigit = false
             let mutable mant = 0
             let mutable mantDigits = 0
@@ -1505,9 +1567,6 @@ let encodeFoldedFloatMeta (o: int) (sid: int) (sym: SymStore) (strBuf: int array
             let mutable sawDot = false
             let mutable overflowA = false
             let mutable extraNonZeroA = false
-            let mutable fracPart = 0
-            let mutable fracDigitsS = 0
-            let mutable extraNonZeroS = false
             while i < len && ((strBuf.[s + i] >= 48 && strBuf.[s + i] <= 57) || (strBuf.[s + i] = 46 && not sawDot)) do
                 let ch = strBuf.[s + i]
                 if ch = 46 then
@@ -1515,15 +1574,6 @@ let encodeFoldedFloatMeta (o: int) (sid: int) (sym: SymStore) (strBuf: int array
                 else
                     sawDigit <- true
                     let d = ch - 48
-                    if not sawDot then
-                        if intPart > 900000000 then overflowS <- true
-                        else intPart <- intPart * 10 + d
-                    else
-                        if fracDigitsS < 6 then
-                            fracPart <- fracPart * 10 + d
-                            fracDigitsS <- fracDigitsS + 1
-                        elif d <> 0 then
-                            extraNonZeroS <- true
                     if mantDigits < 15 then
                         if mant > 0 || d > 0 then mantDigits <- mantDigits + 1
                         mant <- mant * 10 + d
@@ -1549,50 +1599,25 @@ let encodeFoldedFloatMeta (o: int) (sid: int) (sym: SymStore) (strBuf: int array
                     sawExpD <- true
                     if eMag < 100 then eMag <- eMag * 10 + (strBuf.[s + i] - 48)
                     i <- i + 1
-                if not sawExpD then
-                    overflowS <- true
-                    overflowA <- true
+                if not sawExpD then overflowA <- true
                 expVal <- if expNeg then -eMag else eMag
             if sawDigit && i >= len then
                 let mutable flags = if neg then 32 else 0
-                // Scaled LRA_SCALE (10^6) sound bounds
-                if not overflowS then
-                    while fracDigitsS < 6 do
-                        fracPart <- fracPart * 10
-                        fracDigitsS <- fracDigitsS + 1
-                    let mutable scaled = intPart * 1000000 + fracPart
-                    let mutable inexact = extraNonZeroS
-                    if hasExp then
-                        if expVal > 9 || expVal < -12 then
-                            overflowS <- true
-                        elif expVal > 0 then
-                            let mutable e = 0
-                            while e < expVal && not overflowS do
-                                if scaled > 90000000000000 then overflowS <- true
-                                else scaled <- scaled * 10
-                                e <- e + 1
-                        elif expVal < 0 then
-                            let mutable e = 0
-                            let ne = -expVal
-                            while e < ne do
-                                if (scaled % 10) <> 0 then inexact <- true
-                                scaled <- scaled / 10
-                                e <- e + 1
-                    if not overflowS && scaled <= 900000000000000 then
-                        flags <- flags ||| 1
-                        if not inexact then
-                            let v = if neg then -scaled else scaled
-                            ast.F2.[o] <- nodeIndex v
-                            ast.F3.[o] <- nodeIndex v
-                            flags <- flags ||| 64
-                        elif neg then
-                            ast.F2.[o] <- nodeIndex (-(scaled + 1))
-                            ast.F3.[o] <- nodeIndex (-scaled)
-                            flags <- flags ||| 6
-                        else
-                            ast.F2.[o] <- nodeIndex scaled
-                            ast.F3.[o] <- nodeIndex (scaled + 1)
-                            flags <- flags ||| 6
+                // Use the original fraction, before rendering its decimal spelling.
+                let grid : int array = Array.zeroCreate 4
+                let num = info.[2]
+                let den = info.[3]
+                if info.[0] = 1 && num >= -200000000000000000 && num <= 200000000000000000 &&
+                   den > 0 && den <= RC_SAFE_LIM && rcGridBounds (rcRoundRatio num den) grid then
+                    ast.F2.[o] <- nodeIndex grid.[0]
+                    ast.F3.[o] <- nodeIndex grid.[1]
+                    flags <- flags ||| 1
+                    if grid.[2] <> 0 then flags <- flags ||| 6
+                    elif 1000000 % den = 0 then flags <- flags ||| 64
+                elif info.[4] = 1 && (num = 1 || num = -1) && den = 1 then
+                    ast.F2.[o] <- nodeIndex (if num < 0 then -3141593 else 3141592)
+                    ast.F3.[o] <- nodeIndex (if num < 0 then -3141592 else 3141593)
+                    flags <- flags ||| 7
                 // Atto (10^-18) and exact-dyadic metadata
                 if not overflowA then
                     let netExp18 = 18 + expVal - fracDigitsA
@@ -1643,7 +1668,7 @@ let foldOneRealConst (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
         let sid = formatRealConstToStrBuf rcInfo rcF.[0] sym strBuf st
         ast.Kind.[o] <- toNodeKind (int NodeKind.Float)
         ast.F1.[o] <- nodeIndex (-2 - sid)
-        encodeFoldedFloatMeta o sid sym strBuf ast
+        encodeFoldedFloatMeta o sid sym strBuf ast rcInfo
         true
     else false
 

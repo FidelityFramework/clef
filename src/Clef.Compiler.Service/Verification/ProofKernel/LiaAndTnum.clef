@@ -621,6 +621,14 @@ type PkEvalScratch =
     { mutable LengthLimit: int
       LeftOperand: int array
       RightOperand: int array
+      Projection: ProjectionWork
+      mutable FloatFrames: int array
+      FloatLeft: int array
+      FloatRight: int array
+      FloatResult: int array
+      FloatGrid: int array
+      FloatRatio: int array
+      FloatValue: float array
       mutable InUse: bool
       mutable Nodes: int array
       mutable Phases: int array
@@ -723,6 +731,9 @@ let fEnvStoreCreate (values: PhgValueTable array) (cap: int) : FEnvStore =
           DefH = Array.zeroCreate FE_DEF_SCRATCH
           DefN = Array.zeroCreate FE_DEF_SCRATCH
           Eval = { LengthLimit = 0; LeftOperand = Array.zeroCreate 8; RightOperand = Array.zeroCreate 8
+                   Projection = { Pending = Array.zeroCreate PK_INITIAL_TERMS }
+                   FloatFrames = Array.zeroCreate 16; FloatLeft = Array.zeroCreate 9; FloatRight = Array.zeroCreate 9
+                   FloatResult = Array.zeroCreate 9; FloatGrid = Array.zeroCreate 4; FloatRatio = Array.zeroCreate 2; FloatValue = Array.zeroCreate 1
                    InUse = false; Nodes = Array.zeroCreate 1; Phases = Array.zeroCreate 1; Values = Array.zeroCreate 16
                    Query = 0; Stamp = symIntMapCreate 32; Bits = symIntMapCreate 32; Unknown = symIntMapCreate 32 }
           FoldMask = fm

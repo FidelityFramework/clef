@@ -1030,6 +1030,8 @@ let ccDistilledAtom (id: int) (ast: AstSoA) (env: FEnvStore) (rel: RelEnvStore) 
                     result <- int ProofOutcome.Proved
             elif feCheckRelLe rel meta left right (-c) && (tag = SD_LE || feCheckRelLe rel meta right left c) then
                 result <- int ProofOutcome.Proved
+            elif tag = SD_LE && feHasNeq rel left right (1 - c) && feCheckRelLe rel meta left right (1 - c) then
+                result <- int ProofOutcome.Proved
             elif tag = SD_LE && feCheckRelLe rel meta right left (c - 1) then result <- int ProofOutcome.Refuted
         if result = int ProofOutcome.Unsettled && count > 0 && meta.[fmSlot FMetaSlot.LinCnt] > 0 then
             let mutable i = 0
@@ -4678,7 +4680,7 @@ let ccBindEmptyProof (ledger: LiveCertLedger) (ast: AstSoA) (hdr: int array) (ro
     let rev = hdr.[phgHdrSlot PhgHdrSlot.RevId]
     let valid = pred >= 0 && pred < ast.Kind.Length && ast.Kind.[pred] = NodeKind.Forall && ast.F2.[pred].Idx = domain &&
                 ast.F3.[pred].Idx < 0 && domain >= 0 && domain < ast.Kind.Length && upper = 0 &&
-                (ast.Kind.[domain] <> NodeKind.ArrLit || ast.F2.[domain].Idx = 0) && liveCertEnsureBuf ledger 1 2 4 0
+                certDomainLength ast ledger.Buf.SourceArgs domain = 0 && liveCertEnsureBuf ledger 1 2 4 0
     if valid then
         ledger.Buf.SourceAst <- Some ast
         let source : int array = Array.zeroCreate 7
@@ -4688,7 +4690,7 @@ let ccBindEmptyProof (ledger: LiveCertLedger) (ast: AstSoA) (hdr: int array) (ro
         source.[3] <- domain + 1
         source.[4] <- pred + 1
         source.[5] <- key
-        source.[6] <- if ast.Kind.[domain] = NodeKind.ArrLit then ast.F2.[domain].Idx else upper
+        source.[6] <- certDomainLength ast ledger.Buf.SourceArgs domain
         liveCertFreezeInputs ledger source
     let ci = if valid then pkEmitEmptyDomain ledger row site owner kind rev domain pred key upper else -1
     let outP = ledger.BindPremOut
@@ -4713,8 +4715,8 @@ let ccBindPredicateProof (pool: CcPoolStore) (hdr: int array) (row: int) (site: 
             if args >= 0 && args <= ex.Length - 2 then
                 let a = ex.[args]
                 let b = ex.[args + 1]
-                let left = ccKeyHash a src tok ast sp sa sc 0
-                let right = ccKeyHash b src tok ast sp sa sc 0
+                let left = certIndexStorage ast a
+                let right = certIndexStorage ast b
                 let proof = ccEvalViewDisjoint a b src tok ast ex sym st env rel meta sp sa sc pool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
                 if ccCoverFact ledger 0 (certMix64 left right) (proof = int ProofOutcome.Proved) then
                     let _ = ccVerifyCover ledger hdr ast ex row site owner kind pred COVER_DISJOINT 1
@@ -4728,12 +4730,14 @@ let ccBindPredicateProof (pool: CcPoolStore) (hdr: int array) (row: int) (site: 
             let binder = if token >= 0 then pkTokenKey src tok token else 0
             let mutable count = 0
             let mutable empty = false
+            certSetSyntax ledger.Buf ast ex
             if domain >= 0 && domain < ast.Kind.Length && high < 0 then
                 let key = ccKeyHash domain src tok ast sp sa sc 0
                 let li = if key <> 0 then feFind env meta (pkProjection ast.Values key ".Length") else -1
                 let actual = ccLookupDefEarly domain src tok ast env meta
                 if li >= 0 && feHasHi env.Var li <> 0 && env.Var.Hi.[li] = 0 then
-                    empty <- ccBindEmptyProof ledger ast hdr row site owner kind domain pred key env.Var.Hi.[li]
+                    let root = certDomainRoot ast domain
+                    if root >= 0 then empty <- ccBindEmptyProof ledger ast hdr row site owner kind domain pred (pkSkolemKey root) env.Var.Hi.[li]
                 elif actual >= 0 && actual < ast.Kind.Length && ast.Kind.[actual] = NodeKind.ArrLit then
                     let start = ast.F1.[actual].Idx
                     let size = ast.F2.[actual].Idx
@@ -4771,6 +4775,38 @@ let ccBindPredicateProof (pool: CcPoolStore) (hdr: int array) (row: int) (site: 
             liveCertResetLast ledger
         else
             ccBindLiveCertToCt ledger row site owner kind (pred + 1)
+            // Re-read both terms of this exact comparison in the caller's
+            // frame. A proof of a nested or speculative query is not its proof.
+            if (row >= ledger.CtCertIdx.Length || ledger.CtCertIdx.[row].Idx < 0) && site > 0 &&
+               ast.Kind.[pred] = NodeKind.Binop && phgSigns ast.F1.[pred].Idx <> 0 && sc <= sp.Length && sc <= sa.Length then
+                let x = ast.F2.[pred].Idx
+                let y = ast.F3.[pred].Idx
+                let left = ledger.IndexLo
+                let right = ledger.IndexHi
+                if x >= 0 && x < ast.Kind.Length && y >= 0 && y < ast.Kind.Length && left.Length >= 8 && right.Length >= 8 &&
+                   ast.Ty.[x].Idx = int PrimType.Int && ast.Ty.[y].Idx = int PrimType.Int then
+                    let goal = certComputeGoalHash CGOAL_CONTRACT row site kind (pred + 1)
+                    ccEvalArith x src tok ast env meta sp sa sc left 0
+                    ccEvalArith y src tok ast env meta sp sa sc right 0
+                    liveCertResetLast ledger
+                    let op = ast.F1.[pred].Idx
+                    let direct = ccCheckedOrderAt row site owner goal op left right rel meta
+                    // A cut must end in the negation of this instantiated order.
+                    // Rebuild the rows from the live frame, before any postcondition is assumed.
+                    let proof =
+                        if kind = int ContractKind.Ensure && direct = int ProofOutcome.Unsettled &&
+                           meta.[fmSlot FMetaSlot.LinCnt] > 0 &&
+                           (op = int TokenKind.Le || op = int TokenKind.Lt || op = int TokenKind.Ge || op = int TokenKind.Gt) then
+                            liveCertResetLast ledger
+                            ccCheckLiaEntailsAt row site owner goal x y op src tok ast ex sym st env rel meta sp sa sc
+                        else direct
+                    let last = ledger.LastState
+                    let ci = last.[LCL_LAST_CERT]
+                    if proof = int ProofOutcome.Proved && ci >= 0 && ci < ledger.Buf.CertFamily.Length &&
+                       ledger.Buf.CertNeedId.[ci].Idx = row && ledger.Buf.CertSite.[ci].Idx = site &&
+                       ledger.Buf.CertGoalHash.[ci] = goal && ledger.Buf.CertOwner.[ci].Idx = owner then
+                        liveCertRecordCt ledger row ci last.[LCL_LAST_PREM_HASH] goal last.[LCL_LAST_PREM_OFF] last.[LCL_LAST_PREM_LEN]
+                    liveCertResetLast ledger
             if row >= ledger.CtCertIdx.Length || ledger.CtCertIdx.[row].Idx < 0 then
                 ccBindDecided ledger ast hdr ast.Checks.[0].Contracts row
             if (row >= ledger.CtCertIdx.Length || ledger.CtCertIdx.[row].Idx < 0) &&
@@ -5190,7 +5226,7 @@ let ccCommitBoundProof (ledger: LiveCertLedger) (hdr: int array) (obs: PhgObsSoA
                             if absolute then
                                 certIndexUpper scope (last + 1) (receiver + 1) extent 0 0 hi.[abSlot ArithBoundSlot.Hi] floor mode
                             else certIndexUpper scope (last + 1) (receiver + 1) extent baseKey offset upper 0 mode
-                        let source : int array = Array.zeroCreate 12
+                        let source : int array = Array.zeroCreate 15
                         source.[0] <- goal
                         source.[1] <- owner
                         source.[2] <- rev
@@ -5201,8 +5237,13 @@ let ccCommitBoundProof (ledger: LiveCertLedger) (hdr: int array) (obs: PhgObsSoA
                         source.[7] <- if absolute then 0 else offset
                         source.[8] <- if absolute then hi.[abSlot ArithBoundSlot.Hi] else upper
                         source.[9] <- if absolute && not reversed then fEnv.Var.Lo.[e] else 0
-                        source.[10] <- mode
+                        // Freeze the actual endpoint observations. Replay derives the mode.
+                        source.[10] <- if first < 0 then 1 elif replayed then 0 else lo.[abSlot ArithBoundSlot.HasLo]
                         source.[11] <- receiver + 1
+                        source.[12] <- if first < 0 || replayed then 0 else lo.[abSlot ArithBoundSlot.Lo]
+                        source.[13] <- if last < 0 || replayed then 0 else hi.[abSlot ArithBoundSlot.HasHi]
+                        source.[14] <- if last < 0 || replayed then 0 else hi.[abSlot ArithBoundSlot.Hi]
+                        certSetSyntax ledger.Buf ast ex
                         if liveCertEnsureBuf ledger 1 0 (CSEQ_BOUND_WORDS + 2) 0 then liveCertFreezeInputs ledger source
                         if ccPublishIndex ledger hdr ast row nid receiver extent first last lower (if absolute then 0 else baseKey)
                                upper (if absolute then 0 else offset) floor mode generation lowFact highFact then

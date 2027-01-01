@@ -284,7 +284,9 @@ let ccCheckDefinedness (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                                 let shLo = if sB.[abSlot ArithBoundSlot.HasLo] <> 0 && sB.[abSlot ArithBoundSlot.Lo] >= 0 && sB.[abSlot ArithBoundSlot.Lo] < 64 then sB.[abSlot ArithBoundSlot.Lo] else 0
                                 let shHi = if sB.[abSlot ArithBoundSlot.HasHi] <> 0 && sB.[abSlot ArithBoundSlot.Hi] >= shLo && sB.[abSlot ArithBoundSlot.Hi] < 64 then sB.[abSlot ArithBoundSlot.Hi] else shLo
                                 let pOut : int array = Array.zeroCreate 3
-                                let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 6301 nid) CBITS_SHIFT_SAFE 0 shLo shHi 64 0 pOut
+                                let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.BitwiseBounds
+                                let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.BitwiseBounds) 0
+                                let _ = pkEmitBoundBits ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal CBITS_SHIFT_SAFE 0 shLo shHi 64 0 pOut
                                 ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.BitwiseBounds) phgHdr phgObs
                     elif op = (int TokenKind.Slash) || op = (int TokenKind.Mod) then
                         let rB : int array = Array.zeroCreate 8
@@ -383,7 +385,9 @@ let ccCheckDefinedness (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                             if liveCertIsEnabled ccPool.LiveCerts then
                                 let pOut : int array = Array.zeroCreate 3
                                 let stC = if certSafeMag stride CERT_SAFE_FAC then stride else 1
-                                let _ = pkEmitBoundEuclidDivMod ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 1501 nid) CEUCLID_TRUNC_DIVMOD stC stC 1 0 pOut
+                                let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.DivNonZero
+                                let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.DivNonZero) 0
+                                let _ = pkEmitBoundEuclidDivMod ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal CEUCLID_TRUNC_DIVMOD stC stC 1 0 pOut
                                 ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.DivNonZero) phgHdr phgObs
                         else
                             ccReportDiagAtAux "CCS8483 [ProofUnsettled]: nonzero range step required" tok ast nid (int DiagKind.ProofUnsettled) PROOF_DIVISOR_UNSETTLED sym st
@@ -458,7 +462,9 @@ let ccCheckDefinedness (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                                 ccDischargeOblAtSite (nid + 1) (int ObligationKind.BitsDomain) (int ObligationStatus.Static) phgHdr phgObs
                                 if liveCertIsEnabled ccPool.LiveCerts then
                                     let pOut : int array = Array.zeroCreate 3
-                                    let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 6302 nid) CBITS_SHIFT_SAFE 0 0 0 64 0 pOut
+                                    let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.BitsDomain
+                                    let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.BitsDomain) 0
+                                    let _ = pkEmitBoundBits ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal CBITS_SHIFT_SAFE 0 0 0 64 0 pOut
                                     ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.BitsDomain) phgHdr phgObs
                             else
                                 ccReportDiagAt "CCS8481 [ContractUndefinedOperation]: bit operation outside its proved domain" tok ast nid (int DiagKind.ContractUndef) sym st
@@ -2367,8 +2373,12 @@ let ccVerifyEnsuresAt (retNid: int) (returnSite: int) (ownerNid: int) (ensList: 
                 let ledger = ccPool.LiveCerts
                 let goal = certComputeGoalHash CGOAL_CONTRACT accepted (en + 1) (int ContractKind.Ensure) (predN + 1)
                 let p = ledger.BindPremOut
-                let ci = pkEmitReturnEquality ledger accepted (en + 1) ownerNid goal phgCts.Revision returnSides canonicalReturn p
-                if ci >= 0 then liveCertRecordCt ledger accepted ci p.[0] goal p.[1] p.[2]
+                let source : int array = Array.zeroCreate 11
+                if pkReturnInputs ast ex phgCts accepted fEnv relEnv fMeta source && liveCertEnsureBuf ledger 1 19 3 2 then
+                    certSetSyntax ledger.Buf ast ex
+                    liveCertFreezeInputs ledger source
+                    let ci = pkEmitReturnEquality ledger accepted (en + 1) ownerNid goal phgCts.Revision returnSides canonicalReturn p
+                    if ci >= 0 then liveCertRecordCt ledger accepted ci p.[0] goal p.[1] p.[2]
             else
                 let count = if resultInScope then 0 elif premiseFrame >= 0 then 1 else sc
                 ccBindPredicateProof ccPool phgHdr accepted (en + 1) ownerNid (int ContractKind.Ensure) predN src tok ast ex sym st fEnv relEnv fMeta subP subA count

@@ -424,6 +424,7 @@ let sdArithmetic (t: SdFnSummaryTable) (ast: AstSoA) (at: int) (op: int) (erased
     sdWrite t at result lo hi
 
 /// @spec-rule: rule.division.required@0044, rule.arithmetic.integer-exact@0044
+/// @spec-rule: rule.shift.left-value@0050, rule.width-inference.no-silent-overflow@0234
 let sdIntegralOp (t: SdFnSummaryTable) (ast: AstSoA) (at: int) (op: int) : unit =
     let a = sdArgAt t at
     let b = sdArgAt t (at + SD_ARG)
@@ -447,8 +448,11 @@ let sdIntegralOp (t: SdFnSummaryTable) (ast: AstSoA) (at: int) (op: int) : unit 
             lo <- if l >= 0 then 0 else -bound
             hi <- if h <= 0 then 0 else bound
     elif op = int TokenKind.Shl || op = int TokenKind.Shr then
-        ok <- u >= 0 && v < 64
-        if ok && l = h && u = v then
+        // The largest count gives the tightest representable input interval.
+        ok <- u >= 0 && u <= v && v < 64 &&
+              (op = int TokenKind.Shr || v = 0 ||
+               (l >= ((-PK_I64_MAX - 1) >>> v) && h <= (PK_I64_MAX >>> v)))
+        if ok && l = h && u = v && u >= 0 && u < 64 then
             lo <- if op = int TokenKind.Shl then l <<< u else l >>> u
             hi <- lo
     elif op = int TokenKind.Band || op = int TokenKind.Bor || op = int TokenKind.Bxor then
@@ -1855,7 +1859,7 @@ let sdDistillArith (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
     let id = sdEvaluate nid src tok ast ex sym env rel meta false
     if bounds.Length >= 8 then bounds.[SD_BOUND_VALUE] <- 0
     let tag = sdPart ast id 0
-    if (tag = SD_VALUE || tag = SD_OP || tag = SD_IF) && bounds.Length >= 8 then
+    if rel.Summaries.Safety = SdSafety.Safe && (tag = SD_VALUE || tag = SD_OP || tag = SD_IF) && bounds.Length >= 8 then
         if tag = SD_VALUE then bounds.[SD_BOUND_VALUE] <- id
         let a = rel.Summaries.Args
         if a.[1] > -PK_I64_MAX && (bounds.[0] = 0 || a.[1] > bounds.[1]) then

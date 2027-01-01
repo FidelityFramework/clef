@@ -401,7 +401,7 @@ let formFloatTokRawBits (src: int array) (tok: TokenSoA) (ti: int) (negated: boo
                 while ei < l && ((src.[s + ei] >= int '0' && src.[s + ei] <= int '9') || src.[s + ei] = int '_') do
                     invariant (0 <= ei && ei <= l)
                     decreases (l - ei)
-                    if src.[s + ei] <> int '_' && rawE < 10000 then
+                    if src.[s + ei] <> int '_' && rawE <= (9223372036854775807 - l - 9) / 10 then
                         rawE <- rawE * 10 + (src.[s + ei] - int '0')
                     ei <- ei + 1
                 decExp <- decExp + (if expNeg then 0 - rawE else rawE)
@@ -562,7 +562,7 @@ let formInternRealTokExact (ctx: FormBuildCtx) (ti: int) (negated: bool) (tyRow:
                 while ei < l && ((src.[s + ei] >= int '0' && src.[s + ei] <= int '9') || src.[s + ei] = int '_') do
                     invariant (0 <= ei && ei <= l)
                     decreases (l - ei)
-                    if src.[s + ei] <> int '_' && rawE < 10000 then
+                    if src.[s + ei] <> int '_' && rawE <= (9223372036854775807 - l - 9) / 10 then
                         rawE <- rawE * 10 + (src.[s + ei] - int '0')
                     ei <- ei + 1
                 decExp <- decExp + (if expNeg then 0 - rawE else rawE)

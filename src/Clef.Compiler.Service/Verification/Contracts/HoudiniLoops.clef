@@ -1041,8 +1041,8 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (asgnV: int array) (asgnCnt:
                     let lhs = cVarH.[ci]
                     let rhs = cVal.[ci]
                     if not complete || mutCount < 0 || mutCount > fEnv.Mut.Length ||
-                       not (ccSynthHashInSet lhs asgnV asgnCnt || pkStableProjection ast.Values.[0] lhs writes fEnv.Mut mutCount ast.Values.[0].Rows.Length) ||
-                       not (ccSynthHashInSet rhs asgnV asgnCnt || pkStableProjection ast.Values.[0] rhs writes fEnv.Mut mutCount ast.Values.[0].Rows.Length) then
+                       not (ccSynthHashInSet lhs asgnV asgnCnt || pkStableProjection ast.Values.[0] lhs writes fEnv.Mut mutCount fEnv.Eval.Projection) ||
+                       not (ccSynthHashInSet rhs asgnV asgnCnt || pkStableProjection ast.Values.[0] rhs writes fEnv.Mut mutCount fEnv.Eval.Projection) then
                         cAct.[ci] <- 0
                 ci <- ci + 1
             // Houdini fixed-point inductive-step verification.

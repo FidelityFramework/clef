@@ -1712,7 +1712,10 @@ let ccProofPartitions (ast: AstSoA) (ex: int array) (sym: SymStore) (fnCnt: int)
                 let mutable p = 0
                 while p < fns.ParamCnt.[fi] && not linked do
                     let param = ex.[fns.ParamStart.[fi] + p]
-                    if param >= 0 && param < ast.Kind.Length && isContiguousTy ast.Ty.[param].Idx then linked <- true
+                    if param >= 0 && param < ast.Kind.Length then
+                        // Record fields can carry the same lifted length premises as arrays.
+                        let ty = ast.Ty.[param].Idx
+                        linked <- isContiguousTy ty || classifyType ty = TypeKind.Record
                     p <- p + 1
                 if linked then
                     let mutable site = ast.FirstCaller.[d]

@@ -3727,7 +3727,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             if (rEdge.Tag.[riM] = 1 || rEdge.Tag.[riM] = 3) && rEdge.Lhs.[riM] = vh then
                                 let rhsM = rEdge.Rhs.[riM]
                                 if complete && mutCount >= 0 && mutCount <= fEnv.Mut.Length &&
-                                   pkStableProjection ast.Values.[0] rhsM changed fEnv.Mut mutCount ast.Values.[0].Rows.Length then
+                                   pkStableProjection ast.Values.[0] rhsM changed fEnv.Mut mutCount fEnv.Eval.Projection then
                                     mDecRelRhs.[mi] <- rhsM
                                     mDecRelOff.[mi] <- if rEdge.Tag.[riM] = 3 && rEdge.Delta.[riM] > PHG_NO_COMPONENT then rEdge.Delta.[riM] - 1 else rEdge.Delta.[riM]
                                     foundRelM <- true
@@ -4470,7 +4470,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             let pOut : int array = Array.zeroCreate 3
                             let loD = if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then rB.[abSlot ArithBoundSlot.Lo] else 1
                             let hiD = if rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] >= loD then rB.[abSlot ArithBoundSlot.Hi] else loD
-                            let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4415 nid) 3 1 1 loD hiD pOut
+                            let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.DivNonZero
+                            let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.DivNonZero) 0
+                            let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal 3 1 1 loD hiD pOut
                             ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.DivNonZero) phgHdr phgObs
                 else
                     let rB : int array = Array.zeroCreate 8
@@ -4497,7 +4499,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         let shLo = rB.[abSlot ArithBoundSlot.Lo]
                         let shHi = if rB.[abSlot ArithBoundSlot.Hi] >= shLo then rB.[abSlot ArithBoundSlot.Hi] else shLo
                         let pOut : int array = Array.zeroCreate 3
-                        let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4417 nid) CBITS_SHIFT_SAFE 0 shLo shHi 64 0 pOut
+                        let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.BitwiseBounds
+                        let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.BitwiseBounds) 0
+                        let _ = pkEmitBoundBits ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal CBITS_SHIFT_SAFE 0 shLo shHi 64 0 pOut
                         ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.BitwiseBounds) phgHdr phgObs
                 elif (rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] < 0) || (rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 64) then
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.BitwiseBounds) (int ObligationStatus.Violated) phgHdr phgObs
@@ -4549,7 +4553,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             let hiA = if lB.[abSlot ArithBoundSlot.HasHi] <> 0 && lB.[abSlot ArithBoundSlot.Hi] >= loA then lB.[abSlot ArithBoundSlot.Hi] else loA
                             let loB = if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then rB.[abSlot ArithBoundSlot.Lo] else 0
                             let hiB = if rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] >= loB then rB.[abSlot ArithBoundSlot.Hi] else loB
-                            let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4419 nid) 1 loA hiA loB hiB pOut
+                            let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.RealRange
+                            let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.RealRange) 0
+                            let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal 1 loA hiA loB hiB pOut
                             ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.RealRange) phgHdr phgObs
                     else
                         ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
@@ -4804,7 +4810,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         let pOut : int array = Array.zeroCreate 3
                         let loA = aB.[abSlot ArithBoundSlot.Lo]
                         let hiA = if aB.[abSlot ArithBoundSlot.HasHi] <> 0 && aB.[abSlot ArithBoundSlot.Hi] >= loA then aB.[abSlot ArithBoundSlot.Hi] else loA
-                        let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4422 nid) 1 loA hiA 0 0 pOut
+                        let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.RealRange
+                        let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.RealRange) 0
+                        let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal 1 loA hiA 0 0 pOut
                         ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.RealRange) phgHdr phgObs
                 else
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
@@ -4819,7 +4827,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         let pOut : int array = Array.zeroCreate 3
                         let loA = aB.[abSlot ArithBoundSlot.Lo]
                         let hiA = if aB.[abSlot ArithBoundSlot.HasHi] <> 0 && aB.[abSlot ArithBoundSlot.Hi] >= loA then aB.[abSlot ArithBoundSlot.Hi] else loA
-                        let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4423 nid) 1 loA hiA 0 0 pOut
+                        let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.RealRange
+                        let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.RealRange) 0
+                        let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal 1 loA hiA 0 0 pOut
                         ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.RealRange) phgHdr phgObs
                 else
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
@@ -4834,7 +4844,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         let pOut : int array = Array.zeroCreate 3
                         let loA = aB.[abSlot ArithBoundSlot.Lo]
                         let hiA = if aB.[abSlot ArithBoundSlot.Hi] >= loA then aB.[abSlot ArithBoundSlot.Hi] else loA
-                        let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4424 nid) 1 loA hiA 0 0 pOut
+                        let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.RealRange
+                        let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.RealRange) 0
+                        let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal 1 loA hiA 0 0 pOut
                         ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.RealRange) phgHdr phgObs
                 else
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
@@ -4854,7 +4866,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         let hiY = if yB.[abSlot ArithBoundSlot.HasHi] <> 0 && yB.[abSlot ArithBoundSlot.Hi] >= loY then yB.[abSlot ArithBoundSlot.Hi] else loY
                         let loX = if xB.[abSlot ArithBoundSlot.HasLo] <> 0 then xB.[abSlot ArithBoundSlot.Lo] else 0
                         let hiX = if xB.[abSlot ArithBoundSlot.HasHi] <> 0 && xB.[abSlot ArithBoundSlot.Hi] >= loX then xB.[abSlot ArithBoundSlot.Hi] else loX
-                        let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4425 nid) 1 loY hiY loX hiX pOut
+                        let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.RealRange
+                        let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.RealRange) 0
+                        let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal 1 loY hiY loX hiX pOut
                         ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.RealRange) phgHdr phgObs
                 else
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
@@ -4882,7 +4896,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         let pOut : int array = Array.zeroCreate 3
                         let loA = aB.[abSlot ArithBoundSlot.Lo]
                         let hiA = if aB.[abSlot ArithBoundSlot.Hi] >= loA then aB.[abSlot ArithBoundSlot.Hi] else loA
-                        let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4426 nid) 1 loA hiA 0 0 pOut
+                        let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.RealRange
+                        let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.RealRange) 0
+                        let _ = pkEmitBoundFloatFromBounds ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal 1 loA hiA 0 0 pOut
                         ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.RealRange) phgHdr phgObs
                 else
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
@@ -4972,8 +4988,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 if dotLenOk then
                     // Equal lengths entail both oriented inequalities. Keep
                     // the evaluated sources even for direct literal arrays.
-                    let left = if lenAH <> 0 then lenAH else aN + 1
-                    let right = if lenBH <> 0 then lenBH else bN + 1
+                    let left = certIndexStorage ast aN
+                    let right = certIndexStorage ast bN
                     let _ = ccCoverFact ccPool.LiveCerts 0 (certMix64 left right) dotLenOk
                     let _ = ccCoverFact ccPool.LiveCerts 1 (certMix64 right left) dotLenOk
                     ccCommitCoverage ccPool.LiveCerts phgHdr phgObs ast ex nid COVER_DOT 2
@@ -5059,7 +5075,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 ccDischargeOblAtSite (nid + 1) (int ObligationKind.BitsDomain) (int ObligationStatus.Static) phgHdr phgObs
                 if liveCertIsEnabled ccPool.LiveCerts then
                     let pOut : int array = Array.zeroCreate 3
-                    let _ = pkEmitBoundBits ccPool.LiveCerts 0 0 0 CGOAL_OBLIGATION (certMix64 4430 nid) CBITS_SHIFT_SAFE 0 0 0 64 0 pOut
+                    let row = phgUniqueObligation phgHdr phgObs (nid + 1) ObligationKind.BitsDomain
+                    let goal = certComputeGoalHash CGOAL_OBLIGATION row (nid + 1) (int ObligationKind.BitsDomain) 0
+                    let _ = pkEmitBoundBits ccPool.LiveCerts row (nid + 1) 0 CGOAL_OBLIGATION goal CBITS_SHIFT_SAFE 0 0 0 64 0 pOut
                     ccBindOblCertAtSite ccPool.LiveCerts (nid + 1) (int ObligationKind.BitsDomain) phgHdr phgObs
             let countArg = allocationCountOperand ck
             if countArg >= 0 && aCnt > countArg then
@@ -5441,7 +5459,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 if tv = (int ProofOutcome.Proved) then
                     if trCt >= 0 && liveCertIsEnabled ccPool.LiveCerts then
                         let pOut : int array = Array.zeroCreate 3
-                        let _ = pkEmitBoundRelationalCouple ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4434 nid) 0 1 0 0 pOut
+                        let goal = certComputeGoalHash CGOAL_CONTRACT trCt (nid + 1) cKind (pairArgN + 1)
+                        let _ = pkEmitBoundRelationalCouple ccPool.LiveCerts trCt (nid + 1) ownerNid CGOAL_CONTRACT goal 0 1 0 0 pOut
                         ccBindLiveCertToCt ccPool.LiveCerts trCt (nid + 1) ownerNid cKind (pairArgN + 1)
                     if ck = (int CallKind.TraceSameBranches) || ck = (int CallKind.TraceSameMem) then
                         phgSetT4Flag phgHdr (int PhgT4Flag.Branchless)
@@ -5473,7 +5492,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let alCt = phgAddContract ast phgHdr phgCts ownerNid (nid + 1) (invLamN + 1) (-1) (int ContractKind.TraceProp) ds 0 (pairArgN + 1)
                 if av = (int ProofOutcome.Proved) && alCt >= 0 && liveCertIsEnabled ccPool.LiveCerts then
                     let pOut : int array = Array.zeroCreate 3
-                    let _ = pkEmitBoundRelationalCouple ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4435 nid) 0 1 0 0 pOut
+                    let goal = certComputeGoalHash CGOAL_CONTRACT alCt (nid + 1) (int ContractKind.TraceProp) (invLamN + 1)
+                    let _ = pkEmitBoundRelationalCouple ccPool.LiveCerts alCt (nid + 1) ownerNid CGOAL_CONTRACT goal 0 1 0 0 pOut
                     ccBindLiveCertToCt ccPool.LiveCerts alCt (nid + 1) ownerNid (int ContractKind.TraceProp) (invLamN + 1)
                 if av = (int ProofOutcome.Refuted) then
                     ccReportDiag "CCS8482 [ContractRefuted]: non-lockstep loop stride or relational invariant refuted" st
@@ -5494,7 +5514,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 if dv = (int ProofOutcome.Proved) then
                     if dCt >= 0 && liveCertIsEnabled ccPool.LiveCerts then
                         let pOut : int array = Array.zeroCreate 3
-                        let _ = pkEmitBoundRelationalCouple ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4436 nid) 0 1 0 0 pOut
+                        let goal = certComputeGoalHash CGOAL_CONTRACT dCt (nid + 1) (int ContractKind.DistBound) (epsN + 1)
+                        let _ = pkEmitBoundRelationalCouple ccPool.LiveCerts dCt (nid + 1) ownerNid CGOAL_CONTRACT goal 0 1 0 0 pOut
                         ccBindLiveCertToCt ccPool.LiveCerts dCt (nid + 1) ownerNid (int ContractKind.DistBound) (epsN + 1)
                     phgSetT4Flag phgHdr (int PhgT4Flag.NoFastMath)
                     st.[(stSlotIdx StateSlot.T4Flags)] <- st.[(stSlotIdx StateSlot.T4Flags)] ||| (int PhgT4Flag.NoFastMath)
@@ -5513,7 +5534,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 if rv = (int ProofOutcome.Proved) then
                     if rCt >= 0 && liveCertIsEnabled ccPool.LiveCerts then
                         let pOut : int array = Array.zeroCreate 3
-                        let _ = pkEmitBoundRelationalCouple ccPool.LiveCerts 0 0 0 CGOAL_CONTRACT (certMix64 4437 nid) 0 1 0 0 pOut
+                        let goal = certComputeGoalHash CGOAL_CONTRACT rCt (nid + 1) (int ContractKind.DistBound) (epsN + 1)
+                        let _ = pkEmitBoundRelationalCouple ccPool.LiveCerts rCt (nid + 1) ownerNid CGOAL_CONTRACT goal 0 1 0 0 pOut
                         ccBindLiveCertToCt ccPool.LiveCerts rCt (nid + 1) ownerNid (int ContractKind.DistBound) (epsN + 1)
                     phgSetT4Flag phgHdr (int PhgT4Flag.NoFastMath)
                     st.[(stSlotIdx StateSlot.T4Flags)] <- st.[(stSlotIdx StateSlot.T4Flags)] ||| (int PhgT4Flag.NoFastMath)

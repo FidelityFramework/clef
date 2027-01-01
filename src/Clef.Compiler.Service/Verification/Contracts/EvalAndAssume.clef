@@ -1460,10 +1460,10 @@ let pkLiaCheckUnsatAudited (sc: PkAuditScratch) (inRows: int array) (inRowsOff: 
 
 /// Single-pass live-ledger variant: solves ONCE into `sc.LiaDag`, extracts minimal core, and streams
 /// the verified `CFAM_LINEAR_CUT` certificate directly into `ledger` -> `certVerifyBoundOne`!
-let pkLiaCheckUnsatAuditedLive (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (_scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
+let pkLiaCheckUnsatAuditedLive (needId: int) (site: int) (owner: int) (targetGoal: int) (sc: PkAuditScratch) (ledger: LiveCertLedger) (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (_scratch: int array) (scratchOff: int) (auditOn: int) (auditOut: int array) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= _scratch.Length)
     if inCnt > 0 && inCnt <= 64 && varCnt > 0 && varCnt <= 8 && inRowsOff <= inRows.Length && inRhsOff <= inRhs.Length && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length then
-        if pkAuditLiaUnsatToLedger sc ledger inRows inRowsOff inRhs inRhsOff inCnt varCnt then
+        if pkAuditLiaUnsatToLedger needId site owner targetGoal sc ledger inRows inRowsOff inRhs inRhsOff inCnt varCnt then
             if auditOn <> 0 && auditOut.Length >= 2 then auditOut.[1] <- auditOut.[1] + 1
             true
         else false
@@ -1485,7 +1485,7 @@ let ccEmitLinearOrder (ledger: LiveCertLedger) (op: int) (goal: int) (hasLo: boo
             else -1
         if proof < 0 then liveCertResetLast ledger
 
-let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (requireLinTouch: bool) (needRefute: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (auditOn: int) (auditOut: int array) : int =
+let ccCheckLiaTermsCoreAt (needId: int) (site: int) (owner: int) (targetGoal: int) (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (requireLinTouch: bool) (needRefute: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (auditOn: int) (auditOut: int array) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     let tCnt = tMeta.[ltmSlot LinTermMetaSlot.TermCnt]
@@ -1756,7 +1756,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                         Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                         Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt mulNeg rhsNeg
-                        if pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
+                        if pkLiaCheckUnsatAuditedLive needId site owner targetGoal relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
                             (int ProofOutcome.Proved)
                         elif not needRefute then
                             (int ProofOutcome.Unsettled)
@@ -1764,7 +1764,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                             Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                             Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt mulPos rhsPos
-                            if pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
+                            if pkLiaCheckUnsatAuditedLive 0 0 0 0 relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then
                                 (int ProofOutcome.Refuted)
                             else
                                 (int ProofOutcome.Unsettled)
@@ -1772,12 +1772,12 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                         Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                         Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt (-1) (c0 - 1)
-                        let leOk = pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut
+                        let leOk = pkLiaCheckUnsatAuditedLive 0 0 0 0 relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut
                         if leOk then
                             Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                             Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt 1 (0 - c0 - 1)
-                            if pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
+                            if pkLiaCheckUnsatAuditedLive 0 0 0 0 relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 1) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
                             else (int ProofOutcome.Unsettled)
                         elif not needRefute then
                             (int ProofOutcome.Unsettled)
@@ -1786,14 +1786,14 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                             Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt 1 (0 - c0)
                             ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff (bCnt + 1) vCnt vars tVH tVC tCnt (-1) c0
-                            if pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Refuted)
+                            if pkLiaCheckUnsatAuditedLive 0 0 0 0 relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Refuted)
                             else (int ProofOutcome.Unsettled)
                     else
                         Array.blit relEnv.Raw bRowsOff relEnv.Raw qRowsOff (bCnt * 8)
                         Array.blit relEnv.Raw bRhsOff relEnv.Raw qRhsOff bCnt
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff bCnt vCnt vars tVH tVC tCnt 1 (0 - c0)
                         ccAddLiaTargetRowAt relEnv.Raw qRowsOff qRhsOff (bCnt + 1) vCnt vars tVH tVC tCnt (-1) c0
-                        if pkLiaCheckUnsatAuditedLive relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
+                        if pkLiaCheckUnsatAuditedLive 0 0 0 0 relEnv.AuditScratch relEnv.LiveCerts relEnv.Raw qRowsOff relEnv.Raw qRhsOff (bCnt + 2) vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch) auditOn auditOut then (int ProofOutcome.Proved)
                         else (int ProofOutcome.Unsettled)
             if fmRes <> (int ProofOutcome.Unsettled) then fmRes
             elif fMeta.Length >= FMETA_LEN then
@@ -1815,6 +1815,11 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                 else (int ProofOutcome.Unsettled)
             else (int ProofOutcome.Unsettled)
 
+let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (requireLinTouch: bool) (needRefute: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (auditOn: int) (auditOut: int array) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (relEnv.Raw.Length >= REL_ENV_LEN)
+    ccCheckLiaTermsCoreAt 0 0 0 0 tVH tVC tMeta op requireLinTouch needRefute fEnv relEnv fMeta auditOn auditOut
+
 let ccCheckLiaTermsOpt (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (requireLinTouch: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -1832,7 +1837,7 @@ let ccCheckLiaTermsProveOnly (tVH: int array) (tVC: int array) (tMeta: int array
 
 /// Build a bounded working linear system from `(fEnv, relEnv, linEnv)` and check if `lN op rN`
 /// is entailed (`CC_PROVED`), refuted (`CC_REFUTED`), or unsettled (`CC_UNSETTLED`) via `pkLiaCheckUnsat`.
-let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+let ccCheckLiaEntailsAt (needId: int) (site: int) (owner: int) (targetGoal: int) (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
@@ -1873,12 +1878,12 @@ let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: Token
             pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tTerms tMeta empty0 0
         let auditOn = sym.Raw.[tcFlagIdx TcFlagSlot.AuditProofs]
         if auditOn = 0 then
-            ccCheckLiaTermsCore tTerms.Keys tTerms.Coeffs tMeta op false true fEnv relEnv fMeta 0 fMeta
+            ccCheckLiaTermsCoreAt needId site owner targetGoal tTerms.Keys tTerms.Coeffs tMeta op false true fEnv relEnv fMeta 0 fMeta
         else
             let auditOut = sc.AuditOut2
             auditOut.[0] <- 0
             auditOut.[1] <- 0
-            let res = ccCheckLiaTermsCore tTerms.Keys tTerms.Coeffs tMeta op false true fEnv relEnv fMeta 1 auditOut
+            let res = ccCheckLiaTermsCoreAt needId site owner targetGoal tTerms.Keys tTerms.Coeffs tMeta op false true fEnv relEnv fMeta 1 auditOut
             if auditOut.[0] < 0 then
                 let _ = ccRecordAuditVerdict sym st false "lia-cutting-plane"
                 (int ProofOutcome.Unsettled)
@@ -1886,6 +1891,12 @@ let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: Token
                 if auditOut.[1] > 0 then
                     sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed] + auditOut.[1]
                 res
+
+let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (relEnv.Raw.Length >= REL_ENV_LEN)
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (subCnt >= 0)
+    ccCheckLiaEntailsAt 0 0 0 0 lN rN op src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt
 
 /// Find a 1-arg `CallKind.User` trigger `p(boundVar)` inside quantifier body `nid` (Opt 6 general triggers).
 /// Returns callee `fnIdx >= 0` or `-1`.
@@ -3071,14 +3082,77 @@ let ccScaleInterval (bounds: int array) (operand: int array) (factor: int) : uni
         bounds.[abSlot ArithBoundSlot.Hi] <- lraDivCeil (factor * operand.[hi])
         ccRoundEndpoint bounds false (c * (float operand.[hi] / float LRA_SCALE))
 
-/// Evaluate a floating-point expression into scaled open/closed intervals.
-/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.real.one-zero@0095, rule.sqrt.partial@0083, rule.sqrt.value@0083, rule.sqrt.zero-included@0185, rule.elementary.exponential-value@0104, rule.elementary.trigonometric-value@0104, rule.elementary.partial@0104
-/// `outB.[0]=hasLo(0=none,1=>=,2=>)`, `outB.[1]=lo`, `outB.[2]=hasHi(0=none,1=<=,2=<)`, `outB.[3]=hi`, `outB.[4]=neq0`, `outB.[5]=baseH`, `outB.[6]=off`.
+/// The first seven slots hold the usual interval. Only the evaluator sees
+/// the final two slots. Denominator zero marks a runtime value and a negative
+/// denominator a constant outside the exact arithmetic envelope.
+let literal CC_REAL_NUM = 7
+let literal CC_REAL_DEN = 8
+let literal CC_REAL_WORDS = 9
+
+let ccFloatProject (grid: int array) (outB: int array) : unit =
+    require (grid.Length >= 4 && outB.Length >= 8)
+    outB.[abSlot ArithBoundSlot.HasLo] <- if grid.[2] <> 0 then 2 else 1
+    outB.[abSlot ArithBoundSlot.Lo] <- grid.[0]
+    outB.[abSlot ArithBoundSlot.HasHi] <- if grid.[3] <> 0 then 2 else 1
+    outB.[abSlot ArithBoundSlot.Hi] <- grid.[1]
+
+/// Cross-cancel before multiplying. An unrepresentable constant cannot
+/// fall through to runtime interval arithmetic with two rounded operands.
+/// @spec-rule: rule.real-constant.value@0107
+let ccFloatConstantOp (op: int) (lhs: int array) (rhs: int array) (grid: int array) (result: int array) : unit =
+    require (lhs.Length >= CC_REAL_WORDS && rhs.Length >= CC_REAL_WORDS && result.Length >= CC_REAL_WORDS && grid.Length >= 4)
+    let a = lhs.[CC_REAL_NUM]
+    let b = lhs.[CC_REAL_DEN]
+    let c = rhs.[CC_REAL_NUM]
+    let d = rhs.[CC_REAL_DEN]
+    let mutable n = 0
+    let mutable den = 0
+    result.[CC_REAL_DEN] <- -1
+    if b > 0 && b <= RC_SAFE_LIM && d > 0 && d <= RC_SAFE_LIM &&
+       pkMagnitudeWithin a RC_SAFE_LIM && pkMagnitudeWithin c RC_SAFE_LIM then
+        if op = int TokenKind.Plus || op = int TokenKind.Minus then
+            let g = ratGcd64 b d
+            let u = d / g
+            let v = b / g
+            if u > 0 && v > 0 && ratAbs64 a <= RC_SAFE_LIM / u &&
+               ratAbs64 c <= RC_SAFE_LIM / v && b <= RC_SAFE_LIM / u then
+                n <- if op = int TokenKind.Plus then a * u + c * v else a * u - c * v
+                den <- b * u
+        elif op = int TokenKind.Star || (op = int TokenKind.Slash && c <> 0) then
+            let rNum = if op = int TokenKind.Star then c elif c < 0 then -d else d
+            let rDen = if op = int TokenKind.Star then d else ratAbs64 c
+            let g = ratGcd64 a rDen
+            let h = ratGcd64 b rNum
+            let left = a / g
+            let right = rNum / h
+            let factor = ratAbs64 right
+            let div = rDen / g
+            if (factor = 0 || (factor > 0 && ratAbs64 left <= RC_SAFE_LIM / factor)) &&
+               div > 0 && b / h <= RC_SAFE_LIM / div then
+                n <- left * right
+                den <- (b / h) * div
+    if den > 0 then
+        let g = ratGcd64 n den
+        let num = n / g
+        let divisor = den / g
+        if num >= -200000000000000000 && num <= 200000000000000000 && divisor > 0 && divisor <= RC_SAFE_LIM then
+            result.[CC_REAL_NUM] <- num
+            result.[CC_REAL_DEN] <- divisor
+            if rcGridBounds (rcRoundRatio num divisor) grid then ccFloatProject grid result
+
+/// Combine the completed operands of one frame. A nonnegative return
+/// requests a substitution or definition in the caller's environment.
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.real-constant.value@0107, rule.real.one-zero@0095, rule.sqrt.partial@0083, rule.sqrt.value@0083, rule.sqrt.zero-included@0185, rule.elementary.exponential-value@0104, rule.elementary.trigonometric-value@0104, rule.elementary.partial@0104
 /// @spec-rule: rule.index.required@0062
-let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && outB.Length >= 8)
-    decreases (ast.Kind.Length - depth)
+let ccEvalFloatNode (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) (lB: int array) (rB: int array) : int =
+    require (subCnt >= 0 && outB.Length >= CC_REAL_WORDS && lB.Length >= CC_REAL_WORDS && rB.Length >= CC_REAL_WORDS)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    let mutable nextNode = -1
+    let grid = fEnv.Eval.FloatGrid
+    let ratio = fEnv.Eval.FloatRatio
+    let tmp = fEnv.Eval.FloatValue
+    outB.[CC_REAL_NUM] <- 0
+    outB.[CC_REAL_DEN] <- 0
     let fDef = fEnv.Def
     let fv = fEnv.Var
     outB.[abSlot ArithBoundSlot.HasLo] <- 0
@@ -3088,23 +3162,21 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
     outB.[abSlot ArithBoundSlot.Neq0] <- 0
     outB.[abSlot ArithBoundSlot.BaseH] <- 0
     outB.[abSlot ArithBoundSlot.BaseOff] <- 0
-    if subCnt >= 0 && subCnt <= subParamH.Length && subCnt <= subArgNode.Length && nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length then
+    if subCnt >= 0 && subCnt <= subParamH.Length && subCnt <= subArgNode.Length && nid >= 0 && nid < ast.Kind.Length then
         let o = nid
         let k = (int ast.Kind.[o])
         match toNodeKind (k) with
         | NodeKind.Float ->
-            let fv : int array = Array.zeroCreate 4
-            if ccParseFloatScaledNode o src tok ast fv then
-                outB.[abSlot ArithBoundSlot.HasLo] <- if fv.[2] <> 0 then 2 else 1
-                outB.[abSlot ArithBoundSlot.Lo] <- fv.[0]
-                outB.[abSlot ArithBoundSlot.HasHi] <- if fv.[3] <> 0 then 2 else 1
-                outB.[abSlot ArithBoundSlot.Hi] <- fv.[1]
-                if fv.[0] > 0 || (fv.[0] = 0 && fv.[2] <> 0) || fv.[1] < 0 || (fv.[1] = 0 && fv.[3] <> 0) then
-                    outB.[abSlot ArithBoundSlot.Neq0] <- 1
+            outB.[CC_REAL_DEN] <- -1
+            if ratio.Length >= 2 && tmp.Length >= 1 && grid.Length >= 4 then
+                if ccFloatLiteral o src tok ast grid ratio tmp then ccFloatProject grid outB
+                outB.[CC_REAL_NUM] <- ratio.[0]
+                outB.[CC_REAL_DEN] <- ratio.[1]
         | NodeKind.Unary ->
-            if ast.F1.[o].Idx = (int TokenKind.Minus) then
-                let iB : int array = Array.zeroCreate 8
-                ccEvalFloat ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt iB (depth + 1)
+            if ast.F1.[o].Idx = int TokenKind.Minus then
+                let iB = lB
+                outB.[CC_REAL_NUM] <- -iB.[CC_REAL_NUM]
+                outB.[CC_REAL_DEN] <- iB.[CC_REAL_DEN]
                 if iB.[abSlot ArithBoundSlot.HasHi] <> 0 then
                     outB.[abSlot ArithBoundSlot.HasLo] <- iB.[abSlot ArithBoundSlot.HasHi]
                     outB.[abSlot ArithBoundSlot.Lo] <- -iB.[abSlot ArithBoundSlot.Hi]
@@ -3120,6 +3192,7 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                 outB.[abSlot ArithBoundSlot.HasHi] <- (int BoundStrictness.Strict)
                 outB.[abSlot ArithBoundSlot.Hi] <- 3141593
                 outB.[abSlot ArithBoundSlot.Neq0] <- 1
+                outB.[CC_REAL_DEN] <- -1
                 didSubstExpr <- true
             elif k = (int NodeKind.Var) && subCnt > 0 then
                 let nt = ast.F1.[o].Idx
@@ -3130,8 +3203,8 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     while si < subCnt && hit < 0 do
                         if subParamH.[si] = vh then hit <- subArgNode.[si]
                         si <- si + 1
-                    if hit >= 0 && (int ast.Kind.[hit]) <> (int NodeKind.Var) then
-                        ccEvalFloat hit src tok ast ex fEnv fMeta subParamH subArgNode 0 outB (depth + 1)
+                    if hit >= 0 && hit < ast.Kind.Length && (int ast.Kind.[hit]) <> (int NodeKind.Var) then
+                        nextNode <- hit
                         didSubstExpr <- true
             if not didSubstExpr then
                 let kh = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
@@ -3172,16 +3245,14 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         if fDef.KeyH.[di] = kh then defN <- fDef.AstN.[di]
                         di <- di - 1
                     if defN >= 0 && defN <> nid then
-                        ccEvalFloat defN src tok ast ex fEnv fMeta subParamH subArgNode 0 outB (depth + 1)
-                        if outB.[abSlot ArithBoundSlot.BaseH] = 0 then
-                            outB.[abSlot ArithBoundSlot.BaseH] <- kh
-                            outB.[abSlot ArithBoundSlot.BaseOff] <- 0
+                        nextNode <- defN
+                        outB.[abSlot ArithBoundSlot.BaseH] <- kh
+        | NodeKind.Binop when lB.[CC_REAL_DEN] <> 0 && rB.[CC_REAL_DEN] <> 0 &&
+                              (ast.F1.[o].Idx = int TokenKind.Plus || ast.F1.[o].Idx = int TokenKind.Minus ||
+                               ast.F1.[o].Idx = int TokenKind.Star || ast.F1.[o].Idx = int TokenKind.Slash) ->
+            if grid.Length >= 4 then ccFloatConstantOp ast.F1.[o].Idx lB rB grid outB
         | NodeKind.Binop ->
             let op = ast.F1.[o].Idx
-            let lB : int array = Array.zeroCreate 8
-            let rB : int array = Array.zeroCreate 8
-            ccEvalFloat ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lB (depth + 1)
-            ccEvalFloat ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rB (depth + 1)
             let lExact = lB.[abSlot ArithBoundSlot.HasLo] = 1 && lB.[abSlot ArithBoundSlot.HasHi] = 1 && lB.[abSlot ArithBoundSlot.Lo] = lB.[abSlot ArithBoundSlot.Hi]
             let rExact = rB.[abSlot ArithBoundSlot.HasLo] = 1 && rB.[abSlot ArithBoundSlot.HasHi] = 1 && rB.[abSlot ArithBoundSlot.Lo] = rB.[abSlot ArithBoundSlot.Hi]
             match toTokenKind (op) with
@@ -3269,8 +3340,8 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             | TokenKind.Pow ->
                 let rN = ast.F3.[o].Idx
                 if not (isFloatTy ast.Ty.[rN].Idx) then
-                    let rI : int array = Array.zeroCreate 8
-                    ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rI (depth + 1)
+                    let rI = rB
+                    ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rI 0
                     if rI.[abSlot ArithBoundSlot.HasLo] <> 0 && rI.[abSlot ArithBoundSlot.HasHi] <> 0 && rI.[abSlot ArithBoundSlot.Lo] = rI.[abSlot ArithBoundSlot.Hi] then
                         let eVal = rI.[abSlot ArithBoundSlot.Lo]
                         if eVal = 0 then
@@ -3347,7 +3418,7 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                 if ast.F3.[o].Idx = 1 then
                     let arg = ex.[ast.F2.[o].Idx]
                     if arg >= 0 && ast.Ty.[arg].Idx = int PrimType.Int then
-                        let aB : int array = Array.zeroCreate 8
+                        let aB = lB
                         ccEvalArith arg src tok ast fEnv fMeta subParamH subArgNode subCnt aB 0
                         if aB.[abSlot ArithBoundSlot.Neq0] <> 0 ||
                            (aB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.Lo] > 0) ||
@@ -3355,8 +3426,7 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                             outB.[abSlot ArithBoundSlot.Neq0] <- 1
             | CallKind.Abs ->
                 if ast.F3.[o].Idx >= 1 then
-                    let aB : int array = Array.zeroCreate 8
-                    ccEvalFloat ex.[ast.F2.[o].Idx] src tok ast ex fEnv fMeta subParamH subArgNode subCnt aB (depth + 1)
+                    let aB = lB
                     outB.[abSlot ArithBoundSlot.HasLo] <- 1
                     outB.[abSlot ArithBoundSlot.Lo] <- 0
                     if aB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.HasHi] <> 0 then
@@ -3367,10 +3437,8 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         outB.[abSlot ArithBoundSlot.Hi] <- hiM
             | CallKind.Min | CallKind.Max ->
                 if ast.F3.[o].Idx >= 2 then
-                    let aB : int array = Array.zeroCreate 8
-                    let bB : int array = Array.zeroCreate 8
-                    ccEvalFloat ex.[ast.F2.[o].Idx] src tok ast ex fEnv fMeta subParamH subArgNode subCnt aB (depth + 1)
-                    ccEvalFloat ex.[ast.F2.[o].Idx + 1] src tok ast ex fEnv fMeta subParamH subArgNode subCnt bB (depth + 1)
+                    let aB = lB
+                    let bB = rB
                     if tck = (int CallKind.Max) then
                         if aB.[abSlot ArithBoundSlot.HasLo] <> 0 && bB.[abSlot ArithBoundSlot.HasLo] <> 0 then
                             if aB.[abSlot ArithBoundSlot.Lo] > bB.[abSlot ArithBoundSlot.Lo] || (aB.[abSlot ArithBoundSlot.Lo] = bB.[abSlot ArithBoundSlot.Lo] && aB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)) then
@@ -3415,10 +3483,8 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                                 outB.[abSlot ArithBoundSlot.Lo] <- bB.[abSlot ArithBoundSlot.Lo]
             | CallKind.Clamp ->
                 if ast.F3.[o].Idx >= 3 then
-                    let loB : int array = Array.zeroCreate 8
-                    let hiB : int array = Array.zeroCreate 8
-                    ccEvalFloat ex.[ast.F2.[o].Idx] src tok ast ex fEnv fMeta subParamH subArgNode subCnt loB (depth + 1)
-                    ccEvalFloat ex.[ast.F2.[o].Idx + 1] src tok ast ex fEnv fMeta subParamH subArgNode subCnt hiB (depth + 1)
+                    let loB = lB
+                    let hiB = rB
                     if loB.[abSlot ArithBoundSlot.HasLo] <> 0 then
                         outB.[abSlot ArithBoundSlot.HasLo] <- loB.[abSlot ArithBoundSlot.HasLo]
                         outB.[abSlot ArithBoundSlot.Lo] <- loB.[abSlot ArithBoundSlot.Lo]
@@ -3463,8 +3529,7 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Sqrt ->
                 if ast.F3.[o].Idx >= 1 then
                     // Wave 5 (M11): O(1) sound transcendental range & anchor transfer rules (fail-closed on domain violations!)
-                    let aB : int array = Array.zeroCreate 8
-                    ccEvalFloat ex.[ast.F2.[o].Idx] src tok ast ex fEnv fMeta subParamH subArgNode subCnt aB (depth + 1)
+                    let aB = lB
                     let aExact = aB.[abSlot ArithBoundSlot.HasLo] = 1 && aB.[abSlot ArithBoundSlot.HasHi] = 1 && aB.[abSlot ArithBoundSlot.Lo] = aB.[abSlot ArithBoundSlot.Hi]
                     match toCallKind (tck) with
                     | CallKind.Sin ->
@@ -3549,6 +3614,103 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
         | _ -> ()
         if outB.[abSlot ArithBoundSlot.HasLo] <> 0 && (outB.[abSlot ArithBoundSlot.Lo] > 0 || (outB.[abSlot ArithBoundSlot.Lo] = 0 && outB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict))) then outB.[abSlot ArithBoundSlot.Neq0] <- 1
         elif outB.[abSlot ArithBoundSlot.HasHi] <> 0 && (outB.[abSlot ArithBoundSlot.Hi] < 0 || (outB.[abSlot ArithBoundSlot.Hi] = 0 && outB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict))) then outB.[abSlot ArithBoundSlot.Neq0] <- 1
+    nextNode
+
+/// Each suspended frame saves the node, substitution count, continuation,
+/// right operand (or definition key), and a completed left value.
+let literal CC_FLOAT_FRAME = 13
+
+/// Iterative postorder traversal. Substitution and ordinary definitions
+/// are rounding boundaries, even when their RHS was a constant expression.
+/// @spec-rule: rule.real-constant.value@0107, rule.arithmetic.not-fused@0108, rule.saturation.unbounded@0239
+let ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && outB.Length >= 8)
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    let scratch = fEnv.Eval
+    let left = scratch.FloatLeft
+    let right = scratch.FloatRight
+    let result = scratch.FloatResult
+    outB.[0] <- 0; outB.[1] <- 0; outB.[2] <- 0; outB.[3] <- 0
+    outB.[4] <- 0; outB.[5] <- 0; outB.[6] <- 0
+    if left.Length >= CC_REAL_WORDS && right.Length >= CC_REAL_WORDS && result.Length >= CC_REAL_WORDS &&
+       subCnt <= subParamH.Length && subCnt <= subArgNode.Length then
+        let mutable frames = sdGrow scratch.FloatFrames CC_FLOAT_FRAME
+        let mutable top = 0
+        frames.[0] <- nid
+        frames.[1] <- subCnt
+        frames.[2] <- 0
+        let mutable failed = false
+        while top >= 0 && top <= frames.Length - CC_FLOAT_FRAME && not failed do
+            let node = frames.[top]
+            let subs = frames.[top + 1]
+            let phase = frames.[top + 2]
+            let mutable child = -1
+            let mutable childSubs = subs
+            if node < 0 || node >= ast.Kind.Length || subs < 0 then failed <- true
+            elif phase = 3 then
+                if result.[abSlot ArithBoundSlot.BaseH] = 0 then
+                    result.[abSlot ArithBoundSlot.BaseH] <- frames.[top + 3]
+                    result.[abSlot ArithBoundSlot.BaseOff] <- 0
+                result.[CC_REAL_NUM] <- 0
+                result.[CC_REAL_DEN] <- 0
+                top <- top - CC_FLOAT_FRAME
+            else
+                if phase = 0 then
+                    let mutable second = -1
+                    match ast.Kind.[node] with
+                    | NodeKind.Binop ->
+                        child <- ast.F2.[node].Idx
+                        second <- ast.F3.[node].Idx
+                        if child < 0 || second < 0 then failed <- true
+                    | NodeKind.Unary when ast.F1.[node].Idx = int TokenKind.Minus ->
+                        child <- ast.F2.[node].Idx
+                        if child < 0 then failed <- true
+                    | NodeKind.Call ->
+                        let start = ast.F2.[node].Idx
+                        let count = ast.F3.[node].Idx
+                        let arity =
+                            match toCallKind ast.F4.[node].Idx with
+                            | CallKind.Min | CallKind.Max | CallKind.Clamp -> 2
+                            | CallKind.Abs | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Sqrt -> 1
+                            | _ -> 0
+                        if arity > 0 && count >= arity then
+                            if start < 0 || start > ex.Length - arity then failed <- true
+                            else
+                                child <- ex.[start]
+                                if arity = 2 then second <- ex.[start + 1]
+                                if child < 0 || (arity = 2 && second < 0) then failed <- true
+                    | _ -> ()
+                    frames.[top + 2] <- 1
+                    frames.[top + 3] <- second
+                elif phase = 1 then
+                    child <- frames.[top + 3]
+                    if child >= 0 then
+                        Array.blit result 0 frames (top + 4) CC_REAL_WORDS
+                        frames.[top + 2] <- 2
+                    else Array.blit result 0 left 0 CC_REAL_WORDS
+                else
+                    Array.blit frames (top + 4) left 0 CC_REAL_WORDS
+                    Array.blit result 0 right 0 CC_REAL_WORDS
+                if child < 0 && not failed then
+                    child <- ccEvalFloatNode node src tok ast ex fEnv fMeta subParamH subArgNode subs result left right
+                    if child >= 0 then
+                        childSubs <- 0
+                        frames.[top + 2] <- 3
+                        frames.[top + 3] <- result.[abSlot ArithBoundSlot.BaseH]
+                        // Definition edges can point back into the active path.
+                        let mutable at = top
+                        while at >= 0 && not failed do
+                            if frames.[at] = child && frames.[at + 1] = 0 then failed <- true
+                            at <- at - CC_FLOAT_FRAME
+                    else top <- top - CC_FLOAT_FRAME
+            if child >= 0 && not failed then
+                top <- top + CC_FLOAT_FRAME
+                frames <- sdGrow frames (top + CC_FLOAT_FRAME)
+                frames.[top] <- child
+                frames.[top + 1] <- childSubs
+                frames.[top + 2] <- 0
+        scratch.FloatFrames <- frames
+        if not failed && top < 0 then Array.blit result 0 outB 0 7
 
 /// Evaluate a floating-point comparison (`op` in `{<=, <, >=, >, =, <>}`) with exact strict/open-interval semantics
 /// and guaranteed operand-order symmetry (Cardinal Sin #9).
@@ -3895,7 +4057,7 @@ let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: Toke
                     prefix || separate ||
                     (eArr <> -1 && allocation >= 0 && feAreAssumedDisjoint relEnv wArrH eArr) ||
                     (eArr = wArrH && eK >= 1 && eK <= 2 && wK >= 1 && wK <= 2 && feProveIdxDistinct fEnv relEnv fMeta eK eV eO wK wV wO)
-                if not preserve || pkAddressDepends fEnv.Values.[0] eKey 0 true fEnv.Values.[0].Rows.Length then
+                if not preserve || pkAddressDepends fEnv.Values.[0] eKey 0 fEnv.Eval.Projection then
                     feDropKeyRelations fEnv relEnv fMeta eKey
                     let eFi = feFind fEnv fMeta eKey
                     if eFi >= 0 then
@@ -4132,14 +4294,14 @@ let ccParametricPredAtomKey (nid: int) (useCanon: bool) (src: int array) (tok: T
 /// Interval facts, common affine bases and checked relational paths all
 /// constrain one order. Apply the operator only after combining premises.
 /// @spec-rule: rule.premise.only-what-holds@0033, rule.arithmetic.integer-exact@0044
-let ccCheckedOrder (op: int) (l: int array) (r: int array) (env: RelEnvStore) (meta: int array) : int =
+let ccCheckedOrderAt (row: int) (site: int) (owner: int) (goal: int) (op: int) (l: int array) (r: int array) (env: RelEnvStore) (meta: int array) : int =
     require (env.Raw.Length >= REL_ENV_LEN && meta.Length >= FMETA_LEN)
     let possible = pkIntegerOrders l r
     let baseResult = pkOrderConclusion op possible
     if possible = 0 || baseResult <> int ProofOutcome.Unsettled || l.Length < 7 || r.Length < 7 then
         if baseResult = int ProofOutcome.Proved && liveCertIsEnabled env.LiveCerts then
             let pOut : int array = Array.zeroCreate 3
-            let gH = certMix64 (certMix64 1201 op) possible
+            let gH = if site > 0 then goal else certMix64 (certMix64 1201 op) possible
             let mutable cEm = -1
             if l.Length >= 7 && r.Length >= 7 then
                 let ll = l.[abSlot ArithBoundSlot.Lo]
@@ -4153,21 +4315,21 @@ let ccCheckedOrder (op: int) (l: int array) (r: int array) (env: RelEnvStore) (m
                 // Emit genuine 2-variable, 3-row Farkas proof directly from actual computed `[ll..lh]` / `[rl..rh]` bounds!
                 if hasLH && hasRL && lh <= rl && (op = int TokenKind.Le || (lh < rl && (op = int TokenKind.Lt || op = int TokenKind.Neq))) then
                     let negR = if op = int TokenKind.Le then -1 else 0
-                    cEm <- pkEmitBoundFarkasInterval env.LiveCerts 0 0 0 CGOAL_CONTRACT gH lh rl negR pOut
+                    cEm <- pkEmitBoundFarkasInterval env.LiveCerts row site owner CGOAL_CONTRACT gH lh rl negR pOut
                 elif hasLL && hasRH && rh <= ll && (op = int TokenKind.Ge || (rh < ll && (op = int TokenKind.Gt || op = int TokenKind.Neq))) then
                     let negR = if op = int TokenKind.Ge then -1 else 0
-                    cEm <- pkEmitBoundFarkasInterval env.LiveCerts 0 0 0 CGOAL_CONTRACT gH rh ll negR pOut
+                    cEm <- pkEmitBoundFarkasInterval env.LiveCerts row site owner CGOAL_CONTRACT gH rh ll negR pOut
                 elif l.[abSlot ArithBoundSlot.BaseH] <> 0 && l.[abSlot ArithBoundSlot.BaseH] = r.[abSlot ArithBoundSlot.BaseH] then
                     let aOff = l.[abSlot ArithBoundSlot.BaseOff]
                     let bOff = r.[abSlot ArithBoundSlot.BaseOff]
                     if aOff = bOff && (op = int TokenKind.Eq || op = int TokenKind.Le || op = int TokenKind.Ge) then
-                        cEm <- pkEmitBoundEquality env.LiveCerts 0 0 0 CGOAL_CONTRACT gH aOff bOff pOut
+                        cEm <- pkEmitBoundEquality env.LiveCerts row site owner CGOAL_CONTRACT gH aOff bOff pOut
                     elif aOff < bOff then
-                        cEm <- pkEmitBoundFarkasInterval env.LiveCerts 0 0 0 CGOAL_CONTRACT gH aOff bOff 0 pOut
+                        cEm <- pkEmitBoundFarkasInterval env.LiveCerts row site owner CGOAL_CONTRACT gH aOff bOff 0 pOut
                     elif bOff < aOff then
-                        cEm <- pkEmitBoundFarkasInterval env.LiveCerts 0 0 0 CGOAL_CONTRACT gH bOff aOff 0 pOut
+                        cEm <- pkEmitBoundFarkasInterval env.LiveCerts row site owner CGOAL_CONTRACT gH bOff aOff 0 pOut
                 elif hasLL && hasLH && hasRL && hasRH && ll = lh && rl = rh && ll = rl then
-                    cEm <- pkEmitBoundEquality env.LiveCerts 0 0 0 CGOAL_CONTRACT gH ll rl pOut
+                    cEm <- pkEmitBoundEquality env.LiveCerts row site owner CGOAL_CONTRACT gH ll rl pOut
             if cEm < 0 then liveCertResetLast env.LiveCerts
         baseResult
     else
@@ -4206,7 +4368,7 @@ let ccCheckedOrder (op: int) (l: int array) (r: int array) (env: RelEnvStore) (m
                 if feCheckRelLe env meta rh lh (a - b - 1) then
                     evidence <- evidence &&& 4; provedDelta <- a - b - 1; provedDir <- 2
         let finRes = pkOrderConclusion op (possible &&& evidence)
-        if finRes = int ProofOutcome.Proved && liveCertIsEnabled env.LiveCerts then
+        if finRes = int ProofOutcome.Proved && provedDir <> 0 && certSafeMag provedDelta CERT_SAFE_FAC && liveCertIsEnabled env.LiveCerts then
             let pOut : int array = Array.zeroCreate 3
             let uH = if provedDir = 2 then rh else lh
             let uAbs = if uH < 0 then 0 - uH else uH
@@ -4215,21 +4377,25 @@ let ccCheckedOrder (op: int) (l: int array) (r: int array) (env: RelEnvStore) (m
             let vAbs = if vH < 0 then 0 - vH else vH
             let vRaw = if vH <> 0 then (vAbs &&& 1048575) + 1 else 2
             let vNode = if vRaw = uNode then uNode + 1 else vRaw
-            let dSafe = if certSafeMag provedDelta CERT_SAFE_FAC then provedDelta else 0
+            let dSafe = provedDelta
             let lhsA : int array = [ uNode; vNode ]
             let rhsA : int array = [ vNode; uNode ]
             let tagA : int array = [ 1; 1 ]
             let wA : int array = [ dSafe; 0 - dSafe - 1 ]
-            let gH = certMix64 (certMix64 3201 op) evidence
-            let _ = pkEmitBoundOctagonCycle env.LiveCerts 0 0 0 CGOAL_CONTRACT gH lhsA rhsA tagA wA 2 pOut
+            let gH = if site > 0 then goal else certMix64 (certMix64 3201 op) evidence
+            let _ = pkEmitBoundOctagonCycle env.LiveCerts row site owner CGOAL_CONTRACT gH lhsA rhsA tagA wA 2 pOut
             ()
         finRes
+
+let ccCheckedOrder (op: int) (l: int array) (r: int array) (env: RelEnvStore) (meta: int array) : int =
+    require (env.Raw.Length >= REL_ENV_LEN && meta.Length >= FMETA_LEN)
+    ccCheckedOrderAt 0 0 0 0 op l r env meta
 
 /// Checked affine lower-bound projection: given `h + baseOff >= rhsLo` (or `> rhsLo` when `isStrict`),
 /// installs `h >= rhsLo + (if isStrict then 1 else 0) - baseOff` WITHOUT signed 64-bit wraparound.
 /// Out-of-range lower bounds `< INT64_MIN` are non-restrictive (no-op); impossible bounds `> INT64_MAX`
 /// remain unsettled rather than wrapping into a false contradiction.
-/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0170
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234
 let ccAddAffineLo (fEnv: FEnvStore) (fMeta: int array) (h: int) (rhsLo: int) (baseOff: int) (isStrict: bool) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
     if h <> 0 then
@@ -4251,7 +4417,7 @@ let ccAddAffineLo (fEnv: FEnvStore) (fMeta: int array) (h: int) (rhsLo: int) (ba
 /// installs `h <= rhsHi - (if isStrict then 1 else 0) - baseOff` WITHOUT signed 64-bit wraparound.
 /// Out-of-range upper bounds `> INT64_MAX` are non-restrictive (no-op); impossible bounds `< INT64_MIN`
 /// remain unsettled rather than wrapping into a false contradiction.
-/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0170
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234
 let ccAddAffineHi (fEnv: FEnvStore) (fMeta: int array) (h: int) (rhsHi: int) (baseOff: int) (isStrict: bool) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
     if h <> 0 then
@@ -4655,7 +4821,7 @@ let ccDominatedNonNeg (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
 /// Side-effect-free, iterative single-pass fused evaluator computing BOTH 8-word arithmetic bounds into `outB`
 /// AND a sound non-overflow verdict (`bool`) in one bottom-up pass (O(1) native stack, zero subtree re-evaluation).
 /// Transparent wrappers share their child slot. A negative safety flag marks an active path.
-/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0170
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234
 let ccEvalArithSafePure (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) : bool =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && outB.Length >= 8)
     outB.[0] <- 0; outB.[1] <- 0; outB.[2] <- 0; outB.[3] <- 0
@@ -7172,7 +7338,7 @@ let ccAssumeArithSafeInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
 
 /// Sound non-overflow guard for runtime branch condition operands in `ccAssumePred`
 /// (prevents assuming `y <= 3` from runtime `if y + 1 < 5` when `y` can be `Int64.MaxValue` and wrap!).
-/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0170
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234
 let ccAssumeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (_depth: int) : bool =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let outB : int array = Array.zeroCreate 8
@@ -7207,7 +7373,7 @@ let ccAssumeComparedValue (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
     else ccAssumeArithSafeInto nid src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt outB
 
 /// Check comparison safety and collect both operand bounds in one pass.
-/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0170
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234
 let ccAssumeCmpRuntimeSafeInto (op: int) (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (lB: int array) (rB: int array) : bool =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && lB.Length >= 8 && rB.Length >= 8)
     if ccIsTrivialOrNegIntLeaf lN ast && ccIsTrivialOrNegIntLeaf rN ast then
@@ -9457,7 +9623,7 @@ let ccNelsonOppenRound (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array
 
 /// Assume a runtime branch/loop predicate (`if`/`while`/`check`) with sound `i64` arithmetic non-overflow gating.
 /// Restores `FeRegion.RuntimeAssume` on exit so mathematical contract assumptions (`require`/`invariant`/`ensure`) are unaffected.
-/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0170
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.width-inference.no-silent-overflow@0234
 let ccAssumePredRuntime (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : unit =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let prev = fEnv.Raw.[feSlot FeRegion.RuntimeAssume]

@@ -4347,10 +4347,10 @@ let ccUnresolvedProjections (w: ExtentWork) (ast: AstSoA) (ex: int array) (sym: 
 /// extent pass, whose generation is the current graph revision.
 /// @spec-rule: rule.saturation.evidence@0239, rule.index.required@0062
 let ccFreezeExtent (ledger: LiveCertLedger) (goal: int) (owner: int) (revision: int) (arr: int)
-                   (key: int) (lower: int) (distance: int) (upper: int) (extent: int) (mode: int) : bool =
+                   (key: int) (lower: int) (distance: int) (upper: int) (extent: int) : bool =
     if not (liveCertEnsureBuf ledger 1 0 (CSEQ_BOUND_WORDS + 2) 0) then false
     else
-        let source : int array = Array.zeroCreate 12
+        let source : int array = Array.zeroCreate 15
         source.[0] <- goal
         source.[1] <- owner
         source.[2] <- revision
@@ -4361,8 +4361,11 @@ let ccFreezeExtent (ledger: LiveCertLedger) (goal: int) (owner: int) (revision: 
         source.[7] <- 0 - distance
         source.[8] <- if distance > 0 then 0 else upper
         source.[9] <- if distance > 0 then 0 else extent
-        source.[10] <- mode
+        source.[10] <- 1
         source.[11] <- arr + 1
+        source.[12] <- lower
+        source.[13] <- if distance > 0 then 0 else 1
+        source.[14] <- if distance > 0 then 0 else upper
         liveCertFreezeInputs ledger source
         true
 
@@ -4396,16 +4399,19 @@ let ccCommitSliceExtent (w: ExtentWork) (floor: int array) (ast: AstSoA) (ex: in
         let lengthKey = pkProjection ast.Values (pkSkolemKey arr) ".Length"
         let rev = hdr.[phgHdrSlot PhgHdrSlot.RevId]
         let owner = ast.Owner.[site] + 1
-        let goal = certIndexGoal row (site + 1) owner rev arr lo hi CSEQ_INCLUSIVE
+        let empty = hi >= 0 && upper < lower
+        let mode = if empty then CSEQ_EMPTY_SLICE else CSEQ_INCLUSIVE
+        let minimum = if empty then 0 else extent
+        let goal = certIndexGoal row (site + 1) owner rev arr lo hi mode
         let scope = certIndexFactScope goal owner rev rev (certIndexStorage ast arr) (certIndexStorage ast lo) (certIndexStorage ast hi)
         let lowFact = certIndexLower scope (lo + 1) lower
         let highFact =
             if hi < 0 then certIndexUpper scope 0 (arr + 1) lengthKey lengthKey (-1) 0 0 CSEQ_INCLUSIVE
-            else certIndexUpper scope (hi + 1) (arr + 1) lengthKey 0 0 upper extent CSEQ_INCLUSIVE
-        if (hi < 0 || upper < extent) &&
-           ccFreezeExtent ledger goal owner rev arr lengthKey lower (if hi < 0 then 1 else 0) upper extent CSEQ_INCLUSIVE &&
+            else certIndexUpper scope (hi + 1) (arr + 1) lengthKey 0 0 upper minimum mode
+        if (hi < 0 || empty || upper < extent) &&
+           ccFreezeExtent ledger goal owner rev arr lengthKey lower (if hi < 0 then 1 else 0) upper minimum &&
            ccPublishIndex ledger hdr ast row site arr lengthKey lo hi lower (if hi < 0 then lengthKey else 0)
-                (if hi < 0 then 0 else upper) (if hi < 0 then -1 else 0) (if hi < 0 then 0 else extent) CSEQ_INCLUSIVE rev lowFact highFact then
+                (if hi < 0 then 0 else upper) (if hi < 0 then -1 else 0) (if hi < 0 then 0 else minimum) mode rev lowFact highFact then
             phgSetObligationStatus hdr obs row (site + 1) ObligationKind.ArrBounds ObligationStatus.Static
 
 /// The extent solver has settled the current receiver. Read the selected
@@ -4440,7 +4446,7 @@ let ccCommitExtentIndex (w: ExtentWork) (floor: int array) (src: int array) (tok
         let highFact =
             if distance then certIndexUpper scope (idx + 1) (arr + 1) key key (0 - bound) 0 0 CSEQ_INDEX
             else certIndexUpper scope (idx + 1) (arr + 1) key 0 0 bound extent CSEQ_INDEX
-        if ccFreezeExtent ledger goal owner rev arr key lower (if distance then bound else 0) bound extent CSEQ_INDEX &&
+        if ccFreezeExtent ledger goal owner rev arr key lower (if distance then bound else 0) bound extent &&
            ccPublishIndex ledger hdr ast row site arr key idx idx lower (if distance then key else 0)
                (if distance then 0 else bound) (if distance then 0 - bound else 0) (if distance then 0 else extent) CSEQ_INDEX rev lowFact highFact then
             phgCommitIndexBound ast hdr obs w.Journal rule row site idx extent bound
@@ -4644,7 +4650,9 @@ let ccCloseExtents (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
     ccUnresolvedProjections w ast ex sym demand floor
     // Verification precedes publication even when the caller discards evidence.
     let indexLedger = if liveCertIsEnabled ledger || cnt <= 0 then ledger else liveCertLedgerCreate cnt 0
-    if cnt > 0 then indexLedger.Enabled.[0] <- 1
+    if cnt > 0 then
+        indexLedger.Enabled.[0] <- 1
+        certSetSyntax indexLedger.Buf ast ex
     oi <- 0
     while oi < cnt do
         let site = phgObs.Site.[oi].Idx - 1

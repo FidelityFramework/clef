@@ -433,31 +433,46 @@ let pkStableBoolAtom (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             j <- j + 1
         if stable then ccSymbolicValue nid src tok ast ex subParamH subArgNode subCnt 0 else 0
 
-/// Follow the recorded projection back to its root. A snapshot owns its value.
-/// A live projection must survive every write to its address and storage.
+type ProjectionWork = { mutable Pending: int array }
+
+/// Projection operands are interned before their users. Descend the receiver
+/// chain directly and save only symbolic index operands for later inspection.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040
-let rec pkStableProjection (table: PhgValueTable) (key: int) (writes: int) (mut: View<int>) (count: int) (remaining: int) : bool =
-    require (remaining >= 0 && count >= 0 && count <= mut.Length)
-    decreases remaining
-    let row = phgValueRow table key
-    if remaining = 0 || key = 0 then false
-    elif row < 0 then key > 0 && Simd.findEq4 mut 0 count key < 0
-    elif row + 3 >= table.Rows.Length then false
-    else
-        let op = table.Rows.[row]
-        let parent = table.Rows.[row + 2]
-        if op = -26 then table.Rows.[row + 1] = 0
-        elif op = -7 then true
-        elif op = -20 || op = -25 then
-            pkStableProjection table parent writes mut count (remaining - 1)
-        elif op = -21 || op = -22 then
-            (writes &&& STORAGE_FIELD) = 0 &&
-            pkStableProjection table parent writes mut count (remaining - 1)
-        elif op = -23 || op = -24 then
-            (writes &&& STORAGE_INDEX) = 0 &&
-            pkStableProjection table parent writes mut count (remaining - 1) &&
-            (op = -23 || pkStableProjection table table.Rows.[row + 3] writes mut count (remaining - 1))
-        else false
+let pkStableProjection (table: PhgValueTable) (key: int) (writes: int) (mut: View<int>) (count: int) (work: ProjectionWork) : bool =
+    require (count >= 0 && count <= mut.Length)
+    let mutable current = key
+    let mutable top = 0
+    let mutable stable = true
+    let mutable more = true
+    while more && stable do
+        let row = phgValueRow table current
+        let mutable leaf = true
+        if row < 0 then stable <- current > 0 && Simd.findEq4 mut 0 count current < 0
+        elif row + 3 >= table.Rows.Length then stable <- false
+        else
+            let op = table.Rows.[row]
+            if op = -26 then stable <- table.Rows.[row + 1] = 0
+            elif op <> -7 then
+                stable <- op = -20 || op = -25 ||
+                          ((op = -21 || op = -22) && (writes &&& STORAGE_FIELD) = 0) ||
+                          ((op = -23 || op = -24) && (writes &&& STORAGE_INDEX) = 0)
+                if stable then
+                    leaf <- false
+                    current <- table.Rows.[row + 2]
+                    stable <- phgValueRow table current < row
+                    if op = -24 then
+                        let index = table.Rows.[row + 3]
+                        if top >= work.Pending.Length then work.Pending <- pkGrowLinear work.Pending
+                        if top >= 0 && top < work.Pending.Length && phgValueRow table index < row then
+                            work.Pending.[top] <- index
+                            top <- top + 1
+                        else stable <- false
+        if leaf then
+            if top > 0 && top <= work.Pending.Length then
+                top <- top - 1
+                current <- work.Pending.[top]
+            else more <- false
+    stable && top = 0
 
 /// Rounding preserves weak order. Strict comparisons can be refuted by a
 /// reversed weak order. Distinct arguments can have the same rounded image.
@@ -474,24 +489,37 @@ let pkRoundedOrder (op: int) (argumentVerdict: int) : int =
 /// change its structural key's meaning. Follow the actual projection operands.
 /// A zero change key asks whether computing the address reads another element.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
-let rec pkAddressDepends (table: PhgValueTable) (key: int) (changed: int) (outer: bool) (remaining: int) : bool =
-    require (remaining >= 0)
-    decreases remaining
-    let row = phgValueRow table key
-    if changed <> 0 && key = changed then true
-    elif row < 0 then false
-    elif remaining = 0 || row + 3 >= table.Rows.Length then true
-    else
-        let op = table.Rows.[row]
-        let lhs = table.Rows.[row + 2]
-        let rhs = table.Rows.[row + 3]
-        if op = -25 then pkAddressDepends table lhs changed outer (remaining - 1)
-        elif op = -23 || op = -24 then
-            (changed = 0 && not outer) ||
-            pkAddressDepends table lhs changed false (remaining - 1) ||
-            (op = -24 && pkAddressDepends table rhs changed false (remaining - 1))
-        elif op = -20 || op = -21 || op = -22 then pkAddressDepends table lhs changed false (remaining - 1)
-        else false
+let pkAddressDepends (table: PhgValueTable) (key: int) (changed: int) (work: ProjectionWork) : bool =
+    let mutable current = key
+    let mutable outer = true
+    let mutable top = 0
+    let mutable depends = false
+    let mutable more = true
+    while more && not depends do
+        let row = phgValueRow table current
+        let mutable leaf = true
+        if changed <> 0 && current = changed then depends <- true
+        elif row >= 0 && row + 3 >= table.Rows.Length then depends <- true
+        elif row >= 0 then
+            let op = table.Rows.[row]
+            if op >= -25 && op <= -20 then
+                leaf <- false
+                current <- table.Rows.[row + 2]
+                depends <- phgValueRow table current >= row || (changed = 0 && not outer && (op = -23 || op = -24))
+                if op <> -25 then outer <- false
+                if op = -24 then
+                    let index = table.Rows.[row + 3]
+                    if top >= work.Pending.Length then work.Pending <- pkGrowLinear work.Pending
+                    if top >= 0 && top < work.Pending.Length && phgValueRow table index < row then
+                        work.Pending.[top] <- index
+                        top <- top + 1
+                    else depends <- true
+        if leaf then
+            if top > 0 && top <= work.Pending.Length then
+                top <- top - 1
+                current <- work.Pending.[top]
+            else more <- false
+    depends || top <> 0
 
 /// Fail-closed check that a relational key does NOT depend on `mutVar` (used before preserving
 /// shifted relational edges across `mutVar <- mutVar + off`). Atomic variables distinct from
