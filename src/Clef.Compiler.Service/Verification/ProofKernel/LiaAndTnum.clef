@@ -1012,7 +1012,10 @@ let rec pkTnumEvalMemo (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 let mu = m1 ||| m2
                 { Val = (v1 ^^^ v2) &&& (~~~mu); Mask = mu }
             | TokenKind.Shl ->
-                if m2 = 0 && v2 >= 0 && v2 < 64 then
+                // An unknown sign spans both halves of the signed domain.
+                // With a fixed sign, setting every unknown bit maximizes the value.
+                if m2 = 0 && v2 >= 0 && v2 < 64 &&
+                   (v2 = 0 || (m1 >= 0 && pkSignedShlFits v1 (v1 ||| m1) v2)) then
                     { Val = v1 <<< v2; Mask = m1 <<< v2 }
                 else { Val = 0; Mask = -1 }
             | TokenKind.Shr ->

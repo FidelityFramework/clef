@@ -2341,7 +2341,7 @@ let ccEvalArithBinopCombine (op: int) (lB: int array) (lOff: int) (rB: int array
                 outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
                 outB.[outOff + abSlot ArithBoundSlot.Hi] <- hiSum
     | TokenKind.Shl ->
-        if lHasLo <> 0 && lHasHi <> 0 && lLo = lHi && rHasLo <> 0 && rHasHi <> 0 && rLo = rHi && rLo >= 0 && rLo < 64 then
+        if lHasLo <> 0 && lHasHi <> 0 && lLo = lHi && rHasLo <> 0 && rHasHi <> 0 && rLo = rHi && rLo >= 0 && rLo < 64 && pkSignedShlFits lLo lHi rLo then
             let bv = lLo <<< rLo
             outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
             outB.[outOff + abSlot ArithBoundSlot.Lo] <- bv
@@ -3096,6 +3096,55 @@ let ccFloatProject (grid: int array) (outB: int array) : unit =
     outB.[abSlot ArithBoundSlot.HasHi] <- if grid.[3] <> 0 then 2 else 1
     outB.[abSlot ArithBoundSlot.Hi] <- grid.[1]
 
+/// @spec-rule: rule.power.integer-exponent-value@0098, rule.real-constant.value@0107
+let ccFloatConstantPower (lhs: int array) (power: int) (grid: int array) (result: int array) : unit =
+    require (lhs.Length >= CC_REAL_WORDS && result.Length >= CC_REAL_WORDS && grid.Length >= 4 && power >= 0)
+    let mutable a = lhs.[CC_REAL_NUM]
+    let mutable b = lhs.[CC_REAL_DEN]
+    let mutable n = 1
+    let mutable d = 1
+    let mutable k = power
+    let mutable exact = k = 0 || (b > 0 && b <= RC_SAFE_LIM && pkMagnitudeWithin a RC_SAFE_LIM)
+    // Each division consumes one of the nonnegative signed word's 63 value bits.
+    let mutable remaining = 63
+    while k > 0 && exact && remaining > 0 do
+        decreases remaining
+        remaining <- remaining - 1
+        if (k &&& 1) <> 0 then
+            exact <- pkMulWithin n a RC_SAFE_LIM && pkMulWithin d b RC_SAFE_LIM
+            if exact then
+                n <- n * a
+                d <- d * b
+        k <- k / 2
+        if k > 0 && exact then
+            exact <- pkMulWithin a a RC_SAFE_LIM && pkMulWithin b b RC_SAFE_LIM
+            if exact then
+                a <- a * a
+                b <- b * b
+    result.[CC_REAL_DEN] <- -1
+    if exact && k = 0 && n >= -RC_SAFE_LIM && n <= RC_SAFE_LIM && d > 0 && d <= RC_SAFE_LIM then
+        result.[CC_REAL_NUM] <- n
+        result.[CC_REAL_DEN] <- d
+        if rcGridBounds (rcRoundRatio n d) grid then ccFloatProject grid result
+    elif power = 1 then Array.blit lhs 0 result 0 CC_REAL_WORDS
+    else
+        // Bound the exact magnitude by 2^-bits. Half a binary64 subnormal
+        // is 2^-1075. A tie rounds to zero, which must not become an exact
+        // operand of a larger constant expression.
+        let den = lhs.[CC_REAL_DEN]
+        let bits =
+            if den >= -1022 && den < -1 then -1 - den
+            elif den > 0 then
+                let mag = ratAbs64 lhs.[CC_REAL_NUM]
+                let mutable shift = 0
+                while mag > 0 && shift < 62 && mag <= (den >>> (shift + 1)) do
+                    invariant (0 <= shift && shift <= 62)
+                    decreases (62 - shift)
+                    shift <- shift + 1
+                shift
+            else 0
+        if bits > 0 && power > 1074 / bits && rcGridBounds 0.0 grid then ccFloatProject grid result
+
 /// Cross-cancel before multiplying. An unrepresentable constant cannot
 /// fall through to runtime interval arithmetic with two rounded operands.
 /// @spec-rule: rule.real-constant.value@0107
@@ -3166,6 +3215,10 @@ let ccEvalFloatNode (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
         let o = nid
         let k = (int ast.Kind.[o])
         match toNodeKind (k) with
+        | NodeKind.Int ->
+            outB.[CC_REAL_DEN] <- -1
+        | NodeKind.Var when ast.F4.[o].Idx = int VarKind.ConstLit && ast.Ty.[o].Idx = int PrimType.Int ->
+            outB.[CC_REAL_DEN] <- -1
         | NodeKind.Float ->
             outB.[CC_REAL_DEN] <- -1
             if ratio.Length >= 2 && tmp.Length >= 1 && grid.Length >= 4 then
@@ -3247,6 +3300,8 @@ let ccEvalFloatNode (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     if defN >= 0 && defN <> nid then
                         nextNode <- defN
                         outB.[abSlot ArithBoundSlot.BaseH] <- kh
+        | NodeKind.Binop when ast.Ty.[o].Idx = int PrimType.Int && lB.[CC_REAL_DEN] <> 0 && rB.[CC_REAL_DEN] <> 0 ->
+            outB.[CC_REAL_DEN] <- -1
         | NodeKind.Binop when lB.[CC_REAL_DEN] <> 0 && rB.[CC_REAL_DEN] <> 0 &&
                               (ast.F1.[o].Idx = int TokenKind.Plus || ast.F1.[o].Idx = int TokenKind.Minus ||
                                ast.F1.[o].Idx = int TokenKind.Star || ast.F1.[o].Idx = int TokenKind.Slash) ->
@@ -3340,11 +3395,15 @@ let ccEvalFloatNode (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             | TokenKind.Pow ->
                 let rN = ast.F3.[o].Idx
                 if not (isFloatTy ast.Ty.[rN].Idx) then
+                    let constantPower = lB.[CC_REAL_DEN] <> 0 && rB.[CC_REAL_DEN] <> 0
+                    if constantPower then outB.[CC_REAL_DEN] <- -1
                     let rI = rB
                     ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rI 0
                     if rI.[abSlot ArithBoundSlot.HasLo] <> 0 && rI.[abSlot ArithBoundSlot.HasHi] <> 0 && rI.[abSlot ArithBoundSlot.Lo] = rI.[abSlot ArithBoundSlot.Hi] then
                         let eVal = rI.[abSlot ArithBoundSlot.Lo]
-                        if eVal = 0 then
+                        if constantPower && eVal >= 0 && grid.Length >= 4 then
+                            ccFloatConstantPower lB eVal grid outB
+                        elif eVal = 0 then
                             outB.[abSlot ArithBoundSlot.HasLo] <- 1
                             outB.[abSlot ArithBoundSlot.Lo] <- LRA_SCALE
                             outB.[abSlot ArithBoundSlot.HasHi] <- 1
@@ -3353,12 +3412,12 @@ let ccEvalFloatNode (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                             outB.[abSlot ArithBoundSlot.HasLo] <- 1
                             outB.[abSlot ArithBoundSlot.Lo] <- 0
                         elif eVal > 0 && lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0 then
-                            outB.[abSlot ArithBoundSlot.HasLo] <- lB.[abSlot ArithBoundSlot.HasLo]
+                            outB.[abSlot ArithBoundSlot.HasLo] <- if lB.[abSlot ArithBoundSlot.Lo] >= LRA_SCALE then 2 else 1
                             outB.[abSlot ArithBoundSlot.Lo] <- 0
                 else
                     let aPos = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && (lB.[abSlot ArithBoundSlot.Lo] > 0 || (lB.[abSlot ArithBoundSlot.Lo] = 0 && lB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)))
                     if aPos then
-                        outB.[abSlot ArithBoundSlot.HasLo] <- (int BoundStrictness.Strict)
+                        outB.[abSlot ArithBoundSlot.HasLo] <- int BoundStrictness.Closed
                         outB.[abSlot ArithBoundSlot.Lo] <- 0
                     elif lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0 && rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 0 then
                         outB.[abSlot ArithBoundSlot.HasLo] <- 1
@@ -4733,7 +4792,7 @@ let ccEvalArithBinopSafe (curN: int) (op: int) (lBuf: int array) (lOff: int) (rB
     elif op = int TokenKind.Shl || op = int TokenKind.Shr then
         rHasLo && rHasHi && rLo >= 0 && rLo <= rHi && rHi < 64 &&
         (op = int TokenKind.Shr || rHi = 0 ||
-         (lHasLo && lHasHi && lLo >= (i64Min >>> rHi) && lHi <= (PK_I64_MAX >>> rHi)))
+         (lHasLo && lHasHi && pkSignedShlFits lLo lHi rHi))
     else
         op = int TokenKind.Band || op = int TokenKind.Bor || op = int TokenKind.Bxor ||
         op = int TokenKind.And || op = int TokenKind.Or || op = int TokenKind.Eq || op = int TokenKind.Neq ||

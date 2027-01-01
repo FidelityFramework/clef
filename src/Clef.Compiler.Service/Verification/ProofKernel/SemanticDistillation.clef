@@ -451,7 +451,7 @@ let sdIntegralOp (t: SdFnSummaryTable) (ast: AstSoA) (at: int) (op: int) : unit 
         // The largest count gives the tightest representable input interval.
         ok <- u >= 0 && u <= v && v < 64 &&
               (op = int TokenKind.Shr || v = 0 ||
-               (l >= ((-PK_I64_MAX - 1) >>> v) && h <= (PK_I64_MAX >>> v)))
+               pkSignedShlFits l h v)
         if ok && l = h && u = v && u >= 0 && u < 64 then
             lo <- if op = int TokenKind.Shl then l <<< u else l >>> u
             hi <- lo

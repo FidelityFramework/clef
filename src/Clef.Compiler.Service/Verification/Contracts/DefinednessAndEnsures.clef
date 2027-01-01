@@ -276,9 +276,20 @@ let ccCheckDefinedness (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                         ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt sB 0
                         let shGe0 = (sB.[abSlot ArithBoundSlot.HasLo] <> 0 && sB.[abSlot ArithBoundSlot.Lo] >= 0) || ccCheckGe0Helper rN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt
                         let shLt64 = sB.[abSlot ArithBoundSlot.HasHi] <> 0 && sB.[abSlot ArithBoundSlot.Hi] < 64
+                        // Count evidence alone cannot certify a wrapped singleton.
+                        let mutable overflow = false
+                        if op = int TokenKind.Shl && shGe0 && shLt64 && sB.[abSlot ArithBoundSlot.HasLo] <> 0 &&
+                           sB.[abSlot ArithBoundSlot.Lo] = sB.[abSlot ArithBoundSlot.Hi] then
+                            let shift = sB.[abSlot ArithBoundSlot.Lo]
+                            let left : int array = Array.zeroCreate 8
+                            ccEvalArith lN src tok ast fEnv fMeta subParamH subArgNode subCnt left 0
+                            let lo = left.[abSlot ArithBoundSlot.Lo]
+                            let hi = left.[abSlot ArithBoundSlot.Hi]
+                            overflow <- left.[abSlot ArithBoundSlot.HasLo] <> 0 && left.[abSlot ArithBoundSlot.HasHi] <> 0 &&
+                                        lo = hi && not (pkSignedShlFits lo hi shift)
                         if not (shGe0 && shLt64) then
                             ccReportDiagAt "CCS8481 [ContractUndefinedOperation]: unguarded shift amount in contract expression (must be statically in 0..63)" tok ast nid (int DiagKind.ContractUndef) sym st
-                        else
+                        elif not overflow then
                             ccDischargeOblAtSite (nid + 1) (int ObligationKind.BitwiseBounds) (int ObligationStatus.Static) phgHdr phgObs
                             if liveCertIsEnabled ccPool.LiveCerts then
                                 let shLo = if sB.[abSlot ArithBoundSlot.HasLo] <> 0 && sB.[abSlot ArithBoundSlot.Lo] >= 0 && sB.[abSlot ArithBoundSlot.Lo] < 64 then sB.[abSlot ArithBoundSlot.Lo] else 0

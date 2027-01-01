@@ -766,6 +766,11 @@ let pkMulWithin (a: int) (b: int) (limit: int) : bool =
         elif b > 0 then a >= low / b
         else false
 
+/// @spec-rule: rule.shift.left-value@0050, rule.width-inference.no-silent-overflow@0234
+let pkSignedShlFits (lo: int) (hi: int) (shift: int) : bool =
+    shift >= 0 && shift < 64 && lo <= hi &&
+    lo >= ((-PK_I64_MAX - 1) >>> shift) && hi <= (PK_I64_MAX >>> shift)
+
 /// Exact overflow-free non-negative left-shift check: returns `true` iff `0 <= v`, `0 <= sh <= 62`,
 /// and `(v <<< sh) <= limit` without touching the 64-bit sign bit.
 /// @spec-rule: rule.arithmetic.integer-exact@0044
@@ -1605,7 +1610,7 @@ let rec pkEvalClosedIntEnv (nid: int) (envH: int array) (envV: int array) (envCn
                 | TokenKind.Bor -> lv ||| rv
                 | TokenKind.Bxor -> lv ^^^ rv
                 | TokenKind.Shl ->
-                    if rv < 0 || rv >= 64 then
+                    if rv < 0 || rv >= 64 || not (pkSignedShlFits lv lv rv) then
                         okOut.[0] <- 0
                         0
                     else lv <<< rv

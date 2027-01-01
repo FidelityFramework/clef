@@ -2039,24 +2039,39 @@ let laIsOpaqueChild (n: int) (i: int) (ast: AstSoA) : bool =
     k = (int NodeKind.Lambda) || (k = (int NodeKind.MatchArm) && i = 0) || (k = (int NodeKind.While) && i = 0)
 
 /// Collects, in evaluation order, the `postAndReply` calls of `n` evaluated unconditionally with `n` itself.
-let rec laDirectPosts (n: int) (out: int array) (cnt: int array) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : unit =
-    require (rem >= 0 && cnt.Length >= 1)
-    decreases rem
-    if n >= 0 && n < ast.Kind.Length && rem > 0 then
-        if laIsPost n src tok ast then
-            let i = cnt.[0]
-            if i >= 0 && i < out.Length then
-                out.[i] <- n
-                cnt.[0] <- i + 1
-        else
-            let cc = acChildCnt n ast
-            let mutable i = 0
-            while i < cc do
-                invariant (0 <= i && i <= cc)
-                decreases (cc - i)
-                if not (laIsListChild n i ast) && not (laIsOpaqueChild n i ast) then
-                    laDirectPosts (acChildAt n i ast ex) out cnt (rem - 1) src tok ast ex
-                i <- i + 1
+/// @spec-rule: rule.saturation.unbounded@0239
+let laDirectPosts (root: int) (out: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    ensure fun r -> r >= 0 && r <= out.Length
+    let seen = symIntMapCreate 32
+    let mutable pending : int array = Array.zeroCreate 32
+    let mutable top = 1
+    let mutable count = 0
+    pending.[0] <- root
+    while top > 0 && top <= pending.Length do
+        invariant (0 <= count && count <= out.Length)
+        top <- top - 1
+        let n = pending.[top]
+        if n >= 0 && n < ast.Kind.Length && symIntMapGet seen n = 0 then
+            symIntMapSet seen n 1
+            if laIsPost n src tok ast then
+                if count < out.Length then
+                    out.[count] <- n
+                    count <- count + 1
+            else
+                // Push in reverse so the next pop visits the first evaluated child.
+                let mutable i = acChildCnt n ast
+                while i > 0 do
+                    decreases i
+                    i <- i - 1
+                    if not (laIsListChild n i ast) && not (laIsOpaqueChild n i ast) then
+                        if top >= pending.Length then
+                            let larger : int array = Array.zeroCreate (pending.Length * 2)
+                            Array.blit pending 0 larger 0 pending.Length
+                            pending <- larger
+                        if top >= 0 && top < pending.Length then
+                            pending.[top] <- acChildAt n i ast ex
+                            top <- top + 1
+    count
 
 /// Copies node `n` into a fresh node.
 let laCopyNode (n: int) (ast: AstSoA) (st: int array) : int =
@@ -2252,9 +2267,7 @@ let laLowerReceive (c: LaCtx) (p: int) (k: int) (stmts: int array) (stmtCnt: int
 let laHoistPosts (c: LaCtx) (n: int) (stmts: int array) (stmtCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (stmtCnt.Length >= 1)
     let posts : int array = Array.create LA_CUT_CAP (-1)
-    let pc : int array = Array.zeroCreate 1
-    laDirectPosts n posts pc LA_DEPTH src tok ast ex
-    let cnt = if pc.[0] > LA_CUT_CAP then LA_CUT_CAP elif pc.[0] < 0 then 0 else pc.[0]
+    let cnt = laDirectPosts n posts src tok ast ex
     let mutable i = 0
     while i < cnt do
         invariant (0 <= i && i <= cnt)

@@ -4019,8 +4019,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                             let acc = phgAddContract ast phgHdr phgCts ownerNid (invN + 1) (predN + 1) (-1) (int ContractKind.Invariant) (int ContractDischarge.Proved) 0 (-1)
                             if acc >= 0 then
                                 inInvCtIdx.[ii] <- acc
-                                if liveCertIsEnabled ccPool.LiveCerts then
-                                    ccBindDecided ccPool.LiveCerts ast phgHdr phgCts acc
+                                // @spec-rule: rule.saturation.evidence@0239, rule.for.enumerable.is-match@0065
+                                ccBindPredicateProof ccPool phgHdr acc (invN + 1) ownerNid (int ContractKind.Invariant) predN src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
                         elif ov = int ProofOutcome.Refuted then
                             entryOk <- false
                             let _ = phgAddContract ast phgHdr phgCts ownerNid (invN + 1) (predN + 1) (-1) (int ContractKind.Invariant) (int ContractDischarge.Refuted) 0 (-1)

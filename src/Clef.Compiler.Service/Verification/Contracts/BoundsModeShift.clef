@@ -4361,11 +4361,7 @@ let ccFreezeExtent (ledger: LiveCertLedger) (goal: int) (owner: int) (revision: 
         source.[7] <- 0 - distance
         source.[8] <- if distance > 0 then 0 else upper
         source.[9] <- if distance > 0 then 0 else extent
-        source.[10] <- 1
         source.[11] <- arr + 1
-        source.[12] <- lower
-        source.[13] <- if distance > 0 then 0 else 1
-        source.[14] <- if distance > 0 then 0 else upper
         liveCertFreezeInputs ledger source
         true
 

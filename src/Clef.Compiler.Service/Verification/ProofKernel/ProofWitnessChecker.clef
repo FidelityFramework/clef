@@ -2101,8 +2101,10 @@ let pkLiveObligationGoal (ast: AstSoA) (ex: int array) (rev: int) (cb: CertBufSo
                    premises.[pOff + 5] = certIndexStorage ast first &&
                    premises.[pOff + 6] = certIndexStorage ast last &&
                    cb.CertOwner.[cIdx].Idx = ast.Owner.[n] + 1 then
-                    let mode = certSourceMode ast ex site cb.SourceFacts.[cIdx]
-                    if mode >= 0 then expectGoalH <- certIndexGoal oi site (ast.Owner.[n] + 1) rev receiver first last mode
+                    let facts = cb.SourceFacts.[cIdx]
+                    let mode = certSourceMode ast ex site facts
+                    if mode >= 0 && facts.Length >= 3 && facts.[1] = ast.Owner.[n] + 1 && facts.[2] = rev then
+                        expectGoalH <- certIndexGoal oi site (ast.Owner.[n] + 1) rev receiver first last mode
         elif k = ObligationKind.ArrBounds &&
              (site <= 0 || site > ast.Kind.Length || ast.Kind.[site - 1] <> NodeKind.PatCons ||
               cb.CertFamily.[cIdx].Val <> CFAM_SEQ || cb.CertFlags.[cIdx].Bits <> CSEQ_SLICE_LEN) then

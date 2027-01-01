@@ -5237,17 +5237,19 @@ let ccCommitBoundProof (ledger: LiveCertLedger) (hdr: int array) (obs: PhgObsSoA
                         source.[7] <- if absolute then 0 else offset
                         source.[8] <- if absolute then hi.[abSlot ArithBoundSlot.Hi] else upper
                         source.[9] <- if absolute && not reversed then fEnv.Var.Lo.[e] else 0
-                        // Freeze the actual endpoint observations. Replay derives the mode.
-                        source.[10] <- if first < 0 then 1 elif replayed then 0 else lo.[abSlot ArithBoundSlot.HasLo]
                         source.[11] <- receiver + 1
-                        source.[12] <- if first < 0 || replayed then 0 else lo.[abSlot ArithBoundSlot.Lo]
-                        source.[13] <- if last < 0 || replayed then 0 else hi.[abSlot ArithBoundSlot.HasHi]
-                        source.[14] <- if last < 0 || replayed then 0 else hi.[abSlot ArithBoundSlot.Hi]
+                        if reversed then
+                            source.[10] <- first + 1
+                            source.[12] <- certSliceChild ast nid first true lower
+                            source.[13] <- last + 1
+                            source.[14] <- certSliceChild ast nid last false upper
                         certSetSyntax ledger.Buf ast ex
-                        if liveCertEnsureBuf ledger 1 0 (CSEQ_BOUND_WORDS + 2) 0 then liveCertFreezeInputs ledger source
-                        if ccPublishIndex ledger hdr ast row nid receiver extent first last lower (if absolute then 0 else baseKey)
-                               upper (if absolute then 0 else offset) floor mode generation lowFact highFact then
-                            phgSetObligationStatus hdr obs row site ObligationKind.ArrBounds ObligationStatus.Static
+                        if (not reversed || certSourceMode ast ex site source = CSEQ_EMPTY_SLICE) &&
+                           liveCertEnsureBuf ledger 1 0 (CSEQ_BOUND_WORDS + 2) 0 then
+                            liveCertFreezeInputs ledger source
+                            if ccPublishIndex ledger hdr ast row nid receiver extent first last lower (if absolute then 0 else baseKey)
+                                   upper (if absolute then 0 else offset) floor mode generation lowFact highFact then
+                                phgSetObligationStatus hdr obs row site ObligationKind.ArrBounds ObligationStatus.Static
 
 /// The number of statements bounds both header lists even in a synthetic block.
 let ccClauseSpace (bodyN: int) (ast: AstSoA) : int =

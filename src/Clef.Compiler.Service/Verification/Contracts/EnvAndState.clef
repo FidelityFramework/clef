@@ -2443,6 +2443,9 @@ let ccFloatLiteral (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (grid
                 // ties, subnormals and values which round all the way to zero.
                 let bits = formFloatTokRawBits src tok t false
                 let exp = (bits >>> 52) &&& 2047
+                // A negative denominator below -1 encodes an upper bound
+                // |exact literal| < 2^(den + 1), including subnormals.
+                if exp < 1022 then ratio.[1] <- max 1 exp - 1023
                 if bits = 0 then rcGridBounds 0.0 grid
                 elif exp > 1052 then false
                 elif exp < 1003 then
@@ -2584,7 +2587,9 @@ let feAddRelLeTag (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: in
     if lhsH <> 0 && rhsH <> 0 && lhsH <> rhsH then
         let cnt = fMeta.[fmSlot FMetaSlot.RelCnt]
         let slot = (lhsH ^^^ (lhsH >>> 11) ^^^ (rhsH >>> 5) ^^^ (rhsH <<< 7)) &&& 2047
-        let hint = relEnv.EdgeHint.[slot]
+        // @spec-rule: rule.index.required@0062
+        // A missing hint falls back to the complete search of the edge store.
+        let hint = if slot >= 0 && slot < relEnv.EdgeHint.Length then relEnv.EdgeHint.[slot] else -1
         let mutable hit = -1
         if hint >= 0 && hint < cnt && rEdge.Tag.[hint] <> 0 && rEdge.Lhs.[hint] = lhsH && rEdge.Rhs.[hint] = rhsH then
             hit <- hint
@@ -2598,7 +2603,7 @@ let feAddRelLeTag (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: in
                     if rEdge.Tag.[pos] <> 0 && rEdge.Rhs.[pos] = rhsH then
                         hit <- pos
                     i <- pos + 1
-            if hit >= 0 then relEnv.EdgeHint.[slot] <- hit
+            if hit >= 0 && slot >= 0 && slot < relEnv.EdgeHint.Length then relEnv.EdgeHint.[slot] <- hit
         if hit >= 0 then
             let curTag = rEdge.Tag.[hit]
             let curDelta = rEdge.Delta.[hit]
@@ -2620,7 +2625,7 @@ let feAddRelLeTag (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: in
                 rEdge.Delta.[cnt] <- delta
                 rEdge.Tag.[cnt] <- int tag
                 fMeta.[fmSlot FMetaSlot.RelCnt] <- cnt + 1
-                relEnv.EdgeHint.[slot] <- cnt
+                if slot >= 0 && slot < relEnv.EdgeHint.Length then relEnv.EdgeHint.[slot] <- cnt
                 relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
             else
                 relRecordSat relEnv (int SatMaskBit.Rel)
