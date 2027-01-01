@@ -47,69 +47,78 @@ let ccExprSame (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         ha <> 0 && ha = hb
 
 /// @spec-rule: rule.contract.partial-proved@0032, rule.division.required@0044, rule.partial.obligation@0032
-let rec ccAllDivisorsNonZero (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
+let ccAllDivisorsNonZero (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0 && depth >= 0)
     if nid < 0 then true
-    elif depth > ast.Kind.Length then false
+    elif nid >= ast.Kind.Length || depth > ast.Kind.Length then false
     else
-        let o = nid
-        match toNodeKind ((int ast.Kind.[o])) with
-        | NodeKind.Binop ->
-            let op = ast.F1.[o].Idx
-            let lN = ast.F2.[o].Idx
-            let rN = ast.F3.[o].Idx
-            let okSub =
-                ccAllDivisorsNonZero lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
-                && ccAllDivisorsNonZero rN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
-            if not okSub then false
-            elif op = (int TokenKind.Slash) || op = (int TokenKind.Mod) then
-                if op = (int TokenKind.Slash) && ccIsFloatExpr rN src tok ast subParamH subArgNode subCnt 0 then
-                    let rB : int array = Array.zeroCreate 8
-                    ccEvalFloat rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rB 0
-                    rB.[abSlot ArithBoundSlot.Neq0] <> 0 ||
-                    (rB.[abSlot ArithBoundSlot.HasLo] <> 0 && (rB.[abSlot ArithBoundSlot.Lo] > 0 || (rB.[abSlot ArithBoundSlot.Lo] = 0 && rB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)))) ||
-                    (rB.[abSlot ArithBoundSlot.HasHi] <> 0 && (rB.[abSlot ArithBoundSlot.Hi] < 0 || (rB.[abSlot ArithBoundSlot.Hi] = 0 && rB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict))))
+        // Each row belongs to this substitution and premise set. A positive
+        // cursor denotes an active parent, -1 a fully checked shared child.
+        let seen = pkNewVisits ()
+        let mutable stack : int array = Array.zeroCreate 1
+        stack.[0] <- nid
+        let mutable top = 1
+        let mutable ok = true
+        while ok && top > 0 && top <= stack.Length do
+            let o = stack.[top - 1]
+            let row = pkVisit seen o
+            if row < 0 || row >= seen.Values.Length || o < 0 || o >= ast.Kind.Length then ok <- false
+            else
+                let k = ast.Kind.[o]
+                let a = ast.F1.[o].Idx
+                let b = ast.F2.[o].Idx
+                let c = ast.F3.[o].Idx
+                let many = k = NodeKind.Block || k = NodeKind.Call
+                let start = if k = NodeKind.Block then a else b
+                let count =
+                    if k = NodeKind.Block then b
+                    elif k = NodeKind.Call then c
+                    elif k = NodeKind.If then 3
+                    elif k = NodeKind.Binop || k = NodeKind.Index then 2
+                    elif k = NodeKind.Unary || k = NodeKind.Field then 1
+                    else 0
+                let i = seen.Values.[row]
+                if many && count <> 0 && (start < 0 || count < 0 || count > ex.Length - start) then ok <- false
+                elif i >= 0 && i < count then
+                    seen.Values.[row] <- i + 1
+                    let child =
+                        if many then ex.[start + i]
+                        elif k = NodeKind.Unary || k = NodeKind.Binop then
+                            if i = 0 then b else c
+                        elif i = 0 then a
+                        elif i = 1 then b
+                        else c
+                    if child >= 0 then
+                        let r = pkVisit seen child
+                        if child >= ast.Kind.Length || r < 0 || r >= seen.Values.Length then ok <- false
+                        elif seen.Values.[r] > 0 then ok <- false
+                        elif seen.Values.[r] = 0 then
+                            stack <- egGrowWork stack (top + 1)
+                            stack.[top] <- child
+                            top <- top + 1
                 else
-                    let rB : int array = Array.zeroCreate 8
-                    ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rB 0
-                    if rB.[abSlot ArithBoundSlot.Neq0] <> 0 || (rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] > 0) || (rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] < 0) then true
-                    elif rB.[abSlot ArithBoundSlot.BaseH] <> 0 && feHasNeq relEnv rB.[abSlot ArithBoundSlot.BaseH] 0 (0 - rB.[abSlot ArithBoundSlot.BaseOff]) then true
-                    else ccCheckLiaEntails rN (-1) (int TokenKind.Gt) src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt = (int ProofOutcome.Proved)
-            else true
-        | NodeKind.Unary ->
-            ccAllDivisorsNonZero ast.F2.[o].Idx src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
-        | NodeKind.Index ->
-            ccAllDivisorsNonZero ast.F1.[o].Idx src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
-            && ccAllDivisorsNonZero ast.F2.[o].Idx src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
-        | NodeKind.Field ->
-            ccAllDivisorsNonZero ast.F1.[o].Idx src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
-        | NodeKind.If ->
-            ccAllDivisorsNonZero ast.F1.[o].Idx src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
-            && ccAllDivisorsNonZero ast.F2.[o].Idx src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
-            && (ast.F3.[o].Idx < 0 || ccAllDivisorsNonZero ast.F3.[o].Idx src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1))
-        | NodeKind.Block ->
-            let bStart = ast.F1.[o].Idx
-            let bCnt = ast.F2.[o].Idx
-            let mutable ok = true
-            let mutable bi = 0
-            while bi < bCnt && ok do
-                if not (ccAllDivisorsNonZero ex.[bStart + bi] src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)) then
-                    ok <- false
-                bi <- bi + 1
-            ok
-        | NodeKind.Call ->
-            let aStart = ast.F2.[o].Idx
-            let aCnt = ast.F3.[o].Idx
-            let mutable ok = true
-            let mutable i = 0
-            while i < aCnt && ok do
-                if not (ccAllDivisorsNonZero ex.[aStart + i] src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)) then
-                    ok <- false
-                i <- i + 1
-            ok
-        | _ -> true
+                    if k = NodeKind.Binop && (a = int TokenKind.Slash || a = int TokenKind.Mod) then
+                        let op = a
+                        let rN = c
+                        ok <-
+                            if op = (int TokenKind.Slash) && ccIsFloatExpr rN src tok ast subParamH subArgNode subCnt 0 then
+                                let rB : int array = Array.zeroCreate 8
+                                ccEvalFloat rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rB 0
+                                rB.[abSlot ArithBoundSlot.Neq0] <> 0 ||
+                                (rB.[abSlot ArithBoundSlot.HasLo] <> 0 && (rB.[abSlot ArithBoundSlot.Lo] > 0 || (rB.[abSlot ArithBoundSlot.Lo] = 0 && rB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)))) ||
+                                (rB.[abSlot ArithBoundSlot.HasHi] <> 0 && (rB.[abSlot ArithBoundSlot.Hi] < 0 || (rB.[abSlot ArithBoundSlot.Hi] = 0 && rB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict))))
+                            else
+                                let rB : int array = Array.zeroCreate 8
+                                ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rB 0
+                                if rB.[abSlot ArithBoundSlot.Neq0] <> 0 || (rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] > 0) || (rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] < 0) then true
+                                elif rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseOff] >= -PK_I64_MAX && feHasNeq relEnv rB.[abSlot ArithBoundSlot.BaseH] 0 (0 - rB.[abSlot ArithBoundSlot.BaseOff]) then true
+                                else ccCheckLiaEntails rN (-1) (int TokenKind.Gt) src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt = (int ProofOutcome.Proved)
+                    if row >= 0 && row < seen.Values.Length then seen.Values.[row] <- -1
+                    else ok <- false
+                    top <- top - 1
+        ok && top = 0
 
 /// Zero pads the left of a monomial. Compare the full signed key for
 /// each actual factor so binders and Skolems remain distinct.
@@ -205,7 +214,7 @@ let ccPolyAddProduct (terms: CcPolynomial) (count: int array) (coeff: int) (lhs:
 let rec ccPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (terms: CcPolynomial) (cntBox: int array) (depth: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0 && depth >= 0)
-    if nid < 0 || depth > ast.Kind.Length then false
+    if nid < 0 || depth > ast.Kind.Length || depth >= 9223372036854775807 then false
     else
         let nid = ccFormulaNode nid src tok ast fEnv fMeta subCnt
         let o = nid

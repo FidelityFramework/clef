@@ -83,6 +83,7 @@ type CutSatStore : struct =
       OrigRowOff: View<int>
       OrigCoeffTbl: VmSoaTable
       OrigCoeffs: View<int> }
+    invariant (Hdr.Length = PK_CS_HDR_LEN)
 
 let pkCutSatStoreCreate () : CutSatStore =
     ensure fun r -> r.Hdr.Length = PK_CS_HDR_LEN
@@ -1132,7 +1133,7 @@ let pkCutSatSubstUnitEqs (cs: CutSatStore) (nVars: int) (outCoreMask: int array)
                                 let okO = cs.RowOff.[rk]
                                 if cs.Active.[rk] <> 0 && cs.Coeffs.[okO + piv] <> 0 then
                                     let a = cs.Coeffs.[okO + piv]
-                                    if not (pkMagnitudeWithin a PK_SAFE_LIM) || (pkAbs a > 0 && not (pkMagnitudeWithin pivRhs (PK_SAFE_SUM / pkAbs a))) then
+                                    if not (pkMagnitudeWithin a PK_SAFE_LIM) || not (pkMulWithin a pivRhs PK_SAFE_SUM) then
                                         safeAll <- false
                                     else
                                         let nr = cs.Rhs.[rk] - a * pivRhs
@@ -1151,7 +1152,7 @@ let pkCutSatSubstUnitEqs (cs: CutSatStore) (nVars: int) (outCoreMask: int array)
                             let nO = cs.NeqRowOff.[nk]
                             if cs.NeqActive.[nk] <> 0 && cs.NeqCoeffs.[nO + piv] <> 0 then
                                 let a = cs.NeqCoeffs.[nO + piv]
-                                if not (pkMagnitudeWithin a PK_SAFE_LIM) || (pkAbs a > 0 && not (pkMagnitudeWithin pivRhs (PK_SAFE_SUM / pkAbs a))) then
+                                if not (pkMagnitudeWithin a PK_SAFE_LIM) || not (pkMulWithin a pivRhs PK_SAFE_SUM) then
                                     safeAll <- false
                                 else
                                     let nr = cs.NeqRhs.[nk] - a * pivRhs
@@ -1474,7 +1475,7 @@ let rec pkCutSatSolveDepthPooled (level: int) (cs: CutSatStore) (numVars: int) (
     require (cs.Hdr.Length = PK_CS_HDR_LEN && numVars >= 0 && outCoreMask.Length >= 1 && splitDepth >= 0 && budget.Length >= 1)
     ensure fun r -> r = 0 || r = 1
     decreases splitDepth
-    if budget.[0] <= 0 then
+    if budget.[0] <= 0 || level >= PK_I64_MAX then
         if budget.Length >= 2 then budget.[1] <- 1
         0
     else
@@ -1483,7 +1484,7 @@ let rec pkCutSatSolveDepthPooled (level: int) (cs: CutSatStore) (numVars: int) (
     let finished : int array = Array.zeroCreate 1
     let r0 = if model then 0 else pkCutSatSolveCore cs numVars outCoreMask finished
     if r0 = 1 then 1
-    elif model || finished.[0] <> 0 || splitDepth = 0 || cs.Hdr.[PK_CS_HDR_NNEQ] <= 0 || budget.[0] <= 0 then
+    elif model || finished.[0] <> 0 || splitDepth <= 0 || cs.Hdr.[PK_CS_HDR_NNEQ] <= 0 || budget.[0] <= 0 then
         if budget.[0] <= 0 && cs.Hdr.[PK_CS_HDR_NNEQ] > 0 && splitDepth > 0 && not model && finished.[0] = 0 && budget.Length >= 2 then
             budget.[1] <- 1
         0
@@ -1500,7 +1501,7 @@ let rec pkCutSatSolveDepthPooled (level: int) (cs: CutSatStore) (numVars: int) (
             let nOff = cs.NeqRowOff.[splitIdx]
             let neqMask = cs.NeqSrcMask.[splitIdx]
             let neqRhs = cs.NeqRhs.[splitIdx]
-            if not (pkMagnitudeWithin neqRhs (PK_SAFE_SUM - 1)) then 0
+            if level < 0 || level >= PK_I64_MAX || neqRhs < -PK_SAFE_SUM + 1 || neqRhs > PK_SAFE_SUM - 1 || not (pkMagnitudeWithin neqRhs (PK_SAFE_SUM - 1)) then 0
             else
                 let vIds : int array = Array.zeroCreate (max 0 nVars)
                 let cPos : int array = Array.zeroCreate (max 0 nVars)

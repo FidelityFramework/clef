@@ -222,7 +222,7 @@ let ccFloatHalfUlpAtto (maxMagLra: int) : int =
 let rec ccFloatPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (terms: CcPolynomial) (cntBox: int array) (depth: int) : bool =
     require (subCnt >= 0 && depth >= 0 && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
-    if nid < 0 || depth = ast.Kind.Length then false
+    if nid < 0 || depth >= ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -340,7 +340,7 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
     outE.[feErrSlot FloatErrSlot.HiLra] <- 0
     outE.[feErrSlot FloatErrSlot.ErrAtto] <- 0
     outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 0
-    if nid < 0 || depth = ast.Kind.Length then false
+    if nid < 0 || depth >= ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -612,7 +612,7 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && subCnt >= 0 && 0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
     outA.Valid <- 0; outA.Lo <- 0; outA.Hi <- 0; outA.Remainder <- 0; outA.Count <- 0; outA.Dyadic <- 0
-    if nid < 0 || nid >= ast.Kind.Length || depth = ast.Kind.Length ||
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length ||
        ast.Ty.[nid].Idx <> int PrimType.Float || phgMayWrite ast nid then false
     else
         let o = nid

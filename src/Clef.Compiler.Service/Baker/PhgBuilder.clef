@@ -3800,7 +3800,7 @@ let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: P
                 if fi2 < sym.Work.FnFlags.Length then
                     sym.Work.FnFlags.[fi2] <- sym.Work.FnFlags.[fi2] ||| (int FnFlag.Unreachable)
                 let dn = sym.Core.Fn.DeclNode.[fi2]
-                if dn >= 0 && dn + 1 < nodes.Ana.Reach.Length then
+                if dn >= 0 && dn < nodes.Ana.Reach.Length - 1 then
                     nodes.Ana.Reach.[dn + 1] <- false
                     phgBitsetClear nodeBits (dn + 1)
             else
@@ -4239,6 +4239,8 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     phgCts.ProofSym <- Array.create 1 sym
     phgCts.ProofTokens <- tok
     phgCts.ProofSource <- src
+    // Every revision has proof inputs, including programs with no check expression.
+    ast.Checks.[0] <- { Header = phgHdr; Obligations = phgObs; Contracts = phgCts }
     phgHdr.[(phgHdrSlot PhgHdrSlot.StrBytes)] <- st.[(stSlotIdx StateSlot.StrBytes)]
     phgHdr.[(phgHdrSlot PhgHdrSlot.EnumCnt)] <- sym.Raw.[(symSlot SymRegion.EnumCnt)]
     let mutable tagDuCnt = 0
@@ -4542,7 +4544,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ast.F1.[ao].Idx)
             ()
         elif k = (int NodeKind.Call) && (ast.F4.[ao].Idx = (int CallKind.AtomicLoadAt) || ast.F4.[ao].Idx = (int CallKind.AtomicStoreAt) || ast.F4.[ao].Idx = (int CallKind.AtomicFetchAddAt) || ast.F4.[ao].Idx = (int CallKind.AtomicExchangeAt) || ast.F4.[ao].Idx = (int CallKind.AtomicCompareExchangeAt) || ast.F4.[ao].Idx = (int CallKind.ViewItemRef)) && ast.F3.[ao].Idx >= 2 then
-            let idxN = ex.[ast.F2.[ao].Idx + 1]
+            let idxN = ex.[phgValueArgs ast ao + 1]
             let mutable obSt = (int ObligationStatus.Pending)
             let mutable lo = 1
             let mutable hi = 0
@@ -4557,7 +4559,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
              (ast.F4.[ao].Idx = (int CallKind.SimdBarrettButterflyFwd4) || ast.F4.[ao].Idx = (int CallKind.SimdBarrettButterflyInv4) ||
               ast.F4.[ao].Idx = (int CallKind.SimdBarrettScale4) || ast.F4.[ao].Idx = (int CallKind.SimdBarrettMac4) ||
               ast.F4.[ao].Idx = (int CallKind.SimdBarrettMulVec4)) && ast.F3.[ao].Idx >= 9 then
-            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ex.[ast.F2.[ao].Idx + 1])
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ex.[phgValueArgs ast ao + 1])
             ()
         elif k = (int NodeKind.Call) &&
              (ast.F4.[ao].Idx = (int CallKind.Sqrt) || ast.F4.[ao].Idx = (int CallKind.Log) || ast.F4.[ao].Idx = (int CallKind.Log10) ||

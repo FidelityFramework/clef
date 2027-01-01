@@ -510,7 +510,7 @@ let ccRwReserve (pages: EgRewriteIndex array) (count: int) : EgRewriteIndex =
         let c5 : View<int> = Arena.alloc ar n
         let head : EgRewriteHeadSoA =
             { LhsN = c0; RhsN = c1; PCnt = c2; WantK = c3; WantS = c4; WantA = c5 }
-        let keys = Array.create n { Hashes = Array.zeroCreate 0 }
+        let keys = Array.create n { Hashes = Array.zeroCreate 0; Decreasing = false }
         let mutable i = 0
         while i < count do
             head.LhsN.[i] <- old.Head.LhsN.[i]
@@ -717,7 +717,7 @@ let condEdgePremPush (buf: CondEdgePremBuf) (edgeIdx: int) (calleePrem: int) (ki
     if c >= 0 && c <= 4611686018427387000 then
         if c >= buf.EdgeIdx.Length then
             let cur = buf.EdgeIdx.Length
-            let nc = if cur > 0 && cur <= 4000000 then cur * 2 else c + 64
+            let nc = if cur > 0 && cur <= PK_MAX_ARR_LEN / 2 then cur * 2 else c + 64
             let n0 : int array = Array.zeroCreate nc
             let n1 : int array = Array.zeroCreate nc
             let n2 : int array = Array.zeroCreate nc
@@ -781,7 +781,7 @@ let condCallSnapReserve (buf: CondCallSnapBuf) (edgeIdx: int) (aCnt: int) : int 
         let sc = buf.SnapCnt
         if sc >= buf.EdgeIdx.Length then
             let cur = buf.EdgeIdx.Length
-            let nc = if cur > 0 && cur <= 4000000 then cur * 2 elif sc >= 0 && sc <= 4611686018427387000 then sc + 32 else 32
+            let nc = if cur > 0 && cur <= PK_MAX_ARR_LEN / 2 then cur * 2 elif sc >= 0 && sc <= 4611686018427387000 then sc + 32 else 32
             let e0 : int array = Array.zeroCreate nc
             let e1 : int array = Array.zeroCreate nc
             let e2 : int array = Array.zeroCreate nc
@@ -882,9 +882,12 @@ let ccCondNewRow (n: int) : CondPremSoA =
 /// Empty rows share a read-only placeholder. Allocate on first insertion.
 let ccCondReserve (index: CondIndex) (fi: int) (count: int) : CondPremSoA =
     let prev = index.Rows.[fi]
-    if count > 0 && (count <> prev.Kind.Length || count >= COND_PREM_MAX_ROWS) then prev
+    if count >= COND_PREM_MAX_ROWS || (count > 0 && count <> prev.Kind.Length) then prev
     else
-        let slots = if count > 0 then min COND_PREM_MAX_ROWS (count * 2) else COND_PREM_PER_FN
+        let slots =
+            if count <= 0 then COND_PREM_PER_FN
+            elif count > COND_PREM_MAX_ROWS / 2 then COND_PREM_MAX_ROWS
+            else count * 2
         let row = ccCondNewRow slots
         let mutable i = 0
         while i < count do
@@ -925,13 +928,13 @@ let condEdgeCacheCreate (initEdges: int) : CondEdgeCacheBuf =
 
 let ccPoolEnsureCondEdgeCacheCap (buf: CondEdgeCacheBuf) (liveEdges: int) (needEdges: int) : bool =
     if needEdges <= 0 then true
-    elif needEdges > 10000000 then false
+    elif needEdges > 2147483647 || liveEdges > buf.Words.Length / COND_EDGE_CACHE_STRIDE then false
     else
         let needW = needEdges * COND_EDGE_CACHE_STRIDE
         if needW <= buf.Words.Length then true
         else
             let curW = buf.Words.Length
-            let dblW = if curW >= COND_EDGE_CACHE_STRIDE && curW <= 15000000 then curW * 2 else needW
+            let dblW = if curW >= COND_EDGE_CACHE_STRIDE && curW <= PK_MAX_ARR_LEN / 2 then curW * 2 else needW
             let newW = if dblW >= needW then dblW else needW
             let dst : int array = Array.zeroCreate newW
             let keepW0 = if liveEdges <= 0 then 0 else liveEdges * COND_EDGE_CACHE_STRIDE
@@ -975,31 +978,33 @@ let ccPoolStoreCreateSized (obsCap: int) (ctCap: int) (certCap: int) : CcPoolSto
     let ownerTbl = vmTableCreate 1 VM_VSPACE_STD CC_FRAME_WARM
     let ifTbl = vmTableCreate 1 VM_VSPACE_STD (CC_IF_WARM_FRAMES * CC_POOL_IF_STRIDE)
     let slabTbl = vmTableCreate 1 VM_VSPACE_LARGE CC_SLAB_WARM
-    { Raw = raw
-      Thm = { Pages = Array.create 1 (ccThmSoaOfPool raw) }
-      Rw = Array.create 1 { Head = (ccRwSoaOfPool raw).Head; Keys = Array.create EG_RW_CAP { Hashes = Array.zeroCreate 0 } }
-      Auto = Array.create 1 (ccAutoSoaOfPool raw)
-      Conditions = Array.create 1 { Meta = ccCondFnMetaSoaOfPool raw; Rows = Array.create COND_FN_INIT (ccCondPremSoaOfPool raw); Edges = ccCondEdgeSoaOfPool raw; Links = Array.zeroCreate COND_OB_INIT; LinkPrem1 = Array.create COND_OB_INIT (-1); LinkPrem2 = Array.create COND_OB_INIT (-1); FnChecked = Array.zeroCreate COND_FN_INIT; EdgePrems = condEdgePremCreate 64; CallSnaps = condCallSnapCreate 32 128 }
-      CondEdgeCache = condEdgeCacheCreate COND_EDGE_CACHE_INIT
-      FrameTbl = frameTbl
-      OwnerTbl = ownerTbl
-      Owners = ccVmSoleCol ownerTbl VM_VSPACE_STD
-      FrameOff = ccVmSoleCol frameTbl VM_VSPACE_STD
-      IfTbl = ifTbl
-      IfBuf = ccVmSoleCol ifTbl VM_VSPACE_STD
-      IfScratch = Array.zeroCreate CC_POOL_IF_STRIDE
-      SlabTbl = slabTbl
-      Slab = ccVmSoleCol slabTbl VM_VSPACE_LARGE
-      Cdcl = pkCdclStoreCreate ()
-      FnScratch = Arena.create 65536
-      ThmKey = Array.zeroCreate 8
-      Frontier = Array.create 1 (ccCreateThmFrontier 16)
-      HitFlags = Array.zeroCreate 1
-      FlatC = Array.zeroCreate 64
-      StkC = Array.zeroCreate 64
-      LiveCerts = liveCertLedgerCreateSized obsCap ctCap certCap
-      WholeFits = wholeFitsCreate 256
-      EmptyCts = phgCtsSoaCreate 1 }
+    let store : CcPoolStore =
+        { Raw = raw
+          Thm = { Pages = Array.create 1 (ccThmSoaOfPool raw) }
+          Rw = Array.create 1 { Head = (ccRwSoaOfPool raw).Head; Keys = Array.create EG_RW_CAP { Hashes = Array.zeroCreate 0; Decreasing = false } }
+          Auto = Array.create 1 (ccAutoSoaOfPool raw)
+          Conditions = Array.create 1 { Meta = ccCondFnMetaSoaOfPool raw; Rows = Array.create COND_FN_INIT (ccCondPremSoaOfPool raw); Edges = ccCondEdgeSoaOfPool raw; Links = Array.zeroCreate COND_OB_INIT; LinkPrem1 = Array.create COND_OB_INIT (-1); LinkPrem2 = Array.create COND_OB_INIT (-1); FnChecked = Array.zeroCreate COND_FN_INIT; EdgePrems = condEdgePremCreate 64; CallSnaps = condCallSnapCreate 32 128 }
+          CondEdgeCache = condEdgeCacheCreate COND_EDGE_CACHE_INIT
+          FrameTbl = frameTbl
+          OwnerTbl = ownerTbl
+          Owners = ccVmSoleCol ownerTbl VM_VSPACE_STD
+          FrameOff = ccVmSoleCol frameTbl VM_VSPACE_STD
+          IfTbl = ifTbl
+          IfBuf = ccVmSoleCol ifTbl VM_VSPACE_STD
+          IfScratch = Array.zeroCreate CC_POOL_IF_STRIDE
+          SlabTbl = slabTbl
+          Slab = ccVmSoleCol slabTbl VM_VSPACE_LARGE
+          Cdcl = pkCdclStoreCreate ()
+          FnScratch = Arena.create 65536
+          ThmKey = Array.zeroCreate 8
+          Frontier = Array.create 1 (ccCreateThmFrontier 16)
+          HitFlags = Array.zeroCreate 1
+          FlatC = Array.zeroCreate 64
+          StkC = Array.zeroCreate 64
+          LiveCerts = liveCertLedgerCreateSized obsCap ctCap certCap
+          WholeFits = wholeFitsCreate 256
+          EmptyCts = phgCtsSoaCreate 1 }
+    store
 
 let ccPoolStoreCreate () : CcPoolStore =
     ensure fun r -> r.Raw.Length >= CC_POOL_LEN && r.IfScratch.Length >= CC_POOL_IF_STRIDE && r.ThmKey.Length >= 8 && r.HitFlags.Length >= 1 && r.FlatC.Length >= 64 && r.StkC.Length >= 64
@@ -1018,7 +1023,9 @@ let ccBindLiveCertToObs (ledger: LiveCertLedger) (obIdx: int) (site: int) (kind:
             let premLen = ledger.LastState.[LCL_LAST_PREM_LEN]
             let goalH = certComputeGoalHash CGOAL_OBLIGATION obIdx site kind 0
             let fam = cb.CertFamily.[cIdx].Val
-            if cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
+            if fam = CFAM_EQUALITY_EGRAPH || (fam = CFAM_SEQ && cb.CertFlags.[cIdx].Bits >= CSEQ_SYMBOLIC_SIZED) then
+                liveCertResetLast ledger
+            elif cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
                 let cPremOff = cb.CertPremiseOff.[cIdx].Idx
                 let cPremLen = cb.CertPremiseLen.[cIdx].Idx
                 let boundPremH = if premOff >= 0 && premLen > 0 then pkHashPremSlice site ledger.SitePremPool premOff premLen else premH
@@ -1045,7 +1052,9 @@ let ccBindLiveCertToCt (ledger: LiveCertLedger) (ctIdx: int) (site: int) (owner:
             let premLen = ledger.LastState.[LCL_LAST_PREM_LEN]
             let goalH = certComputeGoalHash CGOAL_CONTRACT ctIdx site clauseKind predN
             let fam = cb.CertFamily.[cIdx].Val
-            if cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
+            if fam = CFAM_EQUALITY_EGRAPH || (fam = CFAM_SEQ && cb.CertFlags.[cIdx].Bits >= CSEQ_SYMBOLIC_SIZED) then
+                liveCertResetLast ledger
+            elif cb.CertNeedId.[cIdx].Idx = 0 && cb.CertSite.[cIdx].Idx = 0 && fam <> CFAM_SEQUENT_DAG then
                 let cPremOff = cb.CertPremiseOff.[cIdx].Idx
                 let cPremLen = cb.CertPremiseLen.[cIdx].Idx
                 let boundPremH = if premOff >= 0 && premLen > 0 then pkHashPremSlice site ledger.SitePremPool premOff premLen else premH
@@ -1059,6 +1068,31 @@ let ccBindLiveCertToCt (ledger: LiveCertLedger) (ctIdx: int) (site: int) (owner:
                     if wIdx >= 0 then
                         liveCertRecordCt ledger ctIdx wIdx premOut.[0] goalH premOut.[1] premOut.[2]
             liveCertResetLast ledger
+
+/// @spec-rule: rule.saturation.evidence@0239, rule.saturation.revision@0239
+let ccBindDecided (ledger: LiveCertLedger) (ast: AstSoA) (hdr: int array) (cts: PhgCtsSoA) (row: int) : unit =
+    liveCertResetLast ledger
+    if liveCertIsEnabled ledger && row >= 0 && row < cts.Rows.Owner.Length &&
+       row < cts.Support.Length / PHG_SUPPORT_WORDS && certCurrentFact ast hdr cts row &&
+       ledger.BindPremOut.Length >= 3 && liveCertEnsureBuf ledger 1 6 5 0 then
+        let site = cts.Rows.Clause.[row].Idx
+        let owner = cts.Rows.Owner.[row].Idx
+        let goal = certComputeGoalHash CGOAL_CONTRACT row site cts.Rows.Packed.[row].Kind cts.Rows.Pred.[row].Idx
+        let cb = ledger.Buf
+        let a = certPushI32 cb 1
+        let _ = certPushI32 cb 0
+        let _ = certPushI32 cb 0
+        let _ = certPushI32 cb CDAG_STEP_FACT
+        let _ = certPushI32 cb 0
+        let _ = certPushI32 cb 0
+        let b = certPushI64 cb (certDecidedSupport cts row)
+        let _ = certPushI64 cb goal
+        let _ = certPushI64 cb cts.Revision
+        let _ = certPushI64 cb owner
+        let p = ledger.BindPremOut
+        let ci = pkCommitAndVerifySinglePrem ledger CFAM_SEQUENT_DAG CDAG_HDR_PLAIN row site owner CGOAL_CONTRACT goal a 6 b 4 (certTopByte cb) 0 goal p
+        if ci >= 0 then liveCertRecordCt ledger row ci p.[0] goal p.[1] p.[2]
+        liveCertResetLast ledger
 
 /// Spec 5 §3.3: Harvest verified parameter ranges directly from warm `fEnv` (after leading `require` clauses
 /// and strictly BEFORE any `let` can shadow a parameter — preserving N1!) into `ccPool.WholeFits`.
@@ -1417,11 +1451,11 @@ let incCacheCertStoreReset (cs: IncCacheCertStore) : unit =
 
 let incCacheCertStoreEnsureBindCap (cs: IncCacheCertStore) (need: int) : bool =
     if need <= 0 then true
-    elif need > 10000000 then false
+    elif need > 2147483647 then false
     elif need <= cs.Binds.KindTag.Length then true
     else
         let cur = cs.Binds.KindTag.Length
-        let dbl = if cur >= 16 && cur <= 5000000 then cur * 2 else need
+        let dbl = if cur >= 16 && cur <= 2147483647 / 2 then cur * 2 else need
         let nc = if dbl >= need then dbl else need
         let live = if cs.BindCnt.Length >= 1 && cs.BindCnt.[0] >= 0 then cs.BindCnt.[0] else 0
         let b = cs.Binds
@@ -1453,7 +1487,7 @@ let incCacheCertStorePushSitePrems (cs: IncCacheCertStore) (srcPrems: int array)
         let need = top + srcLen
         if need > cs.SitePremPool.Length then
             let cur = cs.SitePremPool.Length
-            let dbl = if cur >= 64 && cur <= 50000000 then cur * 2 else need
+            let dbl = if cur >= 64 && cur <= 2147483647 / 2 then cur * 2 else need
             let nc = if dbl >= need then dbl else need
             cs.SitePremPool <- incGrowInt cs.SitePremPool top nc
         if top + srcLen <= cs.SitePremPool.Length then
@@ -1515,11 +1549,11 @@ type IncCacheMetaSoA = {
 
 let incCacheMetaEnsureCap (m: IncCacheMetaSoA) (live: int) (need: int) : bool =
     let r = m.R
-    if need < 1 || need > 10000000 then need = 0
+    if need < 1 || need > 2147483647 then need = 0
     elif need <= r.FnKey.Length then true
     else
         let cur = r.FnKey.Length
-        let dbl = if cur >= 1 && cur <= 5000000 then cur * 2 else need
+        let dbl = if cur >= 1 && cur <= 2147483647 / 2 then cur * 2 else need
         let nc = if dbl >= need then dbl else need
         let k = if live < 0 then 0 else live
         let nInputs = incGrowInputs r.Inputs k nc
@@ -1558,7 +1592,7 @@ let incCacheMetaEnsureCap (m: IncCacheMetaSoA) (live: int) (need: int) : bool =
         need <= m.R.FnKey.Length
 
 let incCacheMetaSoaCreateWithCap (fnCap: int) : IncCacheMetaSoA =
-    let n = if fnCap >= 16 && fnCap <= 10000000 then fnCap else CC_INC_FN_INIT
+    let n = if fnCap >= 16 && fnCap <= 2147483647 then fnCap else CC_INC_FN_INIT
     let seqNo : int array = Array.zeroCreate 1
     let emptyIn : PhgProofInput array = Array.zeroCreate 0
     let emptyInt : int array = Array.zeroCreate 0
@@ -1616,13 +1650,13 @@ let incCacheObsBufCreate () : IncCacheObsBuf =
 
 let incCacheObsEnsureCap (buf: IncCacheObsBuf) (liveObs: int) (needObs: int) : bool =
     if needObs <= 0 then true
-    elif needObs > 50000000 then false
+    elif needObs > 2147483647 || liveObs > buf.Words.Length / 2 then false
     else
         let needW = 2 * needObs
         if needW <= buf.Words.Length then true
         else
             let curW = buf.Words.Length
-            let dblW = if curW >= 64 && curW <= 50000000 then curW * 2 else needW
+            let dblW = if curW >= 64 && curW <= PK_MAX_ARR_LEN / 2 then curW * 2 else needW
             let newW = if dblW >= needW then dblW else needW
             let keepW = if liveObs <= 0 then 0 else 2 * liveObs
             buf.Words <- incGrowInt buf.Words keepW newW
@@ -1650,11 +1684,11 @@ let incCacheCtsSoaCreate () : IncCacheCtsSoA =
 
 let incCacheCtsEnsureCap (cts: IncCacheCtsSoA) (liveCts: int) (needCts: int) : bool =
     if needCts <= 0 then true
-    elif needCts > 50000000 then false
+    elif needCts > 2147483647 then false
     elif needCts <= cts.R.Packed.Length then true
     else
         let cur = cts.R.Packed.Length
-        let dbl = if cur >= 64 && cur <= 25000000 then cur * 2 else needCts
+        let dbl = if cur >= 64 && cur <= 2147483647 / 2 then cur * 2 else needCts
         let nc = if dbl >= needCts then dbl else needCts
         let k = if liveCts <= 0 then 0 else liveCts
         let r = cts.R
@@ -1722,7 +1756,10 @@ let ccSnapshotHeaders (f: FEnvStore) (r: RelEnvStore) (m: int array) (meta: View
     let coreRows = ccClampCnt nodes (feTblCap r.EgCoreTbl)
     let unionRows = ccClampCnt coreRows (feTblCap r.EgUTbl)
     let proofRows = ccClampCnt unionRows (feTblCap r.EgPfTbl)
-    let nodeRows = ccClampCnt proofRows (64 * feTblCap r.EgDirtyTbl)
+    let dirtyWords = feTblCap r.EgDirtyTbl
+    // Every representable row fits when the bit capacity exceeds the carrier.
+    let dirtyRows = if dirtyWords <= 144115188075855871 then 64 * dirtyWords else PK_I64_MAX
+    let nodeRows = if dirtyRows >= 0 then ccClampCnt proofRows dirtyRows else -1
     nodes = nodeRows &&
     r.Raw.[egHdrIdx EgHeaderSlot.HypCnt] = ccClampCnt r.Raw.[egHdrIdx EgHeaderSlot.HypCnt] (feTblCap r.EgHypTbl) &&
     r.Raw.[egHdrIdx EgHeaderSlot.WlCnt] = ccClampCnt r.Raw.[egHdrIdx EgHeaderSlot.WlCnt] (feTblCap r.EgWlTbl) &&
@@ -3517,15 +3554,15 @@ let feFillDefScratch (fEnv: FEnvStore) (dc: int) : bool =
         true
     else false
 
-let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+let ccLinearCompareDifference (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (difference: int array) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
     let fDef = fEnv.Def
     let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
     if dc = 0 then
-        pkCompareLinearExact lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0
+        pkCompareLinearExactDifference lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 difference
     elif feFillDefScratch fEnv dc then
-        pkCompareLinearExact lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc
+        pkCompareLinearExactDifference lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fEnv.DefH fEnv.DefN dc difference
     else
         let dH : int array = Array.zeroCreate dc
         let dN : int array = Array.zeroCreate dc
@@ -3534,7 +3571,12 @@ let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: Tok
             dH.[i] <- fDef.KeyH.[i]
             dN.[i] <- fDef.AstN.[i]
             i <- i + 1
-        pkCompareLinearExact lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt dH dN dc
+        pkCompareLinearExactDifference lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt dH dN dc difference
+
+let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (subCnt >= 0)
+    ccLinearCompareDifference lhsN rhsN op src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt (Array.zeroCreate 0)
 
 let ccAbsBoundCheck (innerN: int) (boundN: int) (isStrict: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -3603,8 +3645,27 @@ let feAddLinearRow (relEnv: RelEnvStore) (fMeta: int array) (vH: int array) (vC:
                     relEnv.Lin.[lo + 4 + i] <- vH.[i]
                     relEnv.Lin.[lo + 12 + i] <- if g > 1 then vC.[i] / g else vC.[i]
                     i <- i + 1
-                fMeta.[fmSlot FMetaSlot.LinCnt] <- fMeta.[fmSlot FMetaSlot.LinCnt] + 1
-                relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
+                // Replaying a deferred conjunct can present the same normalized
+                // row. Only publish a new row when it adds information.
+                let mutable prior = cnt
+                let mutable redundant = false
+                while prior > 0 && not redundant do
+                    decreases prior
+                    prior <- prior - 1
+                    let old = prior * LIN_STRIDE
+                    if relEnv.Lin.[old] = vCnt && relEnv.Lin.[old + linSlot LinSlot.Kind] = kind &&
+                       relEnv.Lin.[old + linSlot LinSlot.VarMask64] = mask &&
+                       relEnv.Lin.[old + linSlot LinSlot.Rhs] = relEnv.Lin.[lo + linSlot LinSlot.Rhs] then
+                        redundant <- true
+                        let mutable j = 0
+                        while j < vCnt && redundant do
+                            decreases (vCnt - j)
+                            redundant <- relEnv.Lin.[old + 4 + j] = relEnv.Lin.[lo + 4 + j] &&
+                                         relEnv.Lin.[old + 12 + j] = relEnv.Lin.[lo + 12 + j]
+                            j <- j + 1
+                if not redundant then
+                    fMeta.[fmSlot FMetaSlot.LinCnt] <- cnt + 1
+                    relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
         else
             relRecordSat relEnv (int SatMaskBit.Lin)
 
@@ -4322,10 +4383,11 @@ let feDropVarWithClauses (keepScalarClauses: bool) (fEnv: FEnvStore) (relEnv: Re
         feDropVarCore fEnv relEnv fMeta h
         feClearFreshArr fEnv h
         feClearVProvKey relEnv h
+        // A difference or linear row can mention a length without any unary row.
         let lh = pkProjection fEnv.Values h ".Length"
-        if feFind fEnv fMeta lh >= 0 then
-            feDropVarCore fEnv relEnv fMeta lh
-            feAddLo fEnv fMeta lh 0
+        let hadLength = feFind fEnv fMeta lh >= 0
+        feDropVarCore fEnv relEnv fMeta lh
+        if hadLength then feAddLo fEnv fMeta lh 0
         // Field paths registered under root `h` (`feAddFld path h`, for a `let mutable` record literal) describe the value
         // `h` held before this drop: drop each path and its `.Length`. A `(h, h)` row marks `h` as a writable reference
         // local whose target is not tracked (`feIsAnyTargetRef`): a write through it may change any storage, so every
@@ -4353,9 +4415,9 @@ let feDropVarWithClauses (keepScalarClauses: bool) (fEnv: FEnvStore) (relEnv: Re
                     feClearFreshArr fEnv pk
                     feClearVProvKey relEnv pk
                     let plh = pkProjection fEnv.Values pk ".Length"
-                    if feFind fEnv fMeta plh >= 0 then
-                        feDropVarCore fEnv relEnv fMeta plh
-                        feAddLo fEnv fMeta plh 0
+                    let hadLength = feFind fEnv fMeta plh >= 0
+                    feDropVarCore fEnv relEnv fMeta plh
+                    if hadLength then feAddLo fEnv fMeta plh 0
                 fi <- fi + 1
             if anyTarget then feDropAllEntries fEnv relEnv fMeta
 
@@ -5054,7 +5116,7 @@ let ccEgBuildSubWithArr (fEnv: FEnvStore) (eg: RelEnvStore) (src: int array) (to
         let mutable i = 0
         while i < subCnt && ok do
             invariant (0 <= i && i <= subCnt)
-            let id = egInternExpr subArgNode.[i] eg src tok ast ex sym st outH outEg aegCnt 4 0
+            let id = egInternExpr subArgNode.[i] eg src tok ast ex sym st outH outEg aegCnt EG_UNFOLD 0
             if id < 0 then ok <- false
             else
                 outH.[aegCnt + i] <- subParamH.[i]
@@ -5098,9 +5160,9 @@ let ccEgStoreArrayWrite (arrN: int) (arrH: int) (idxN: int) (valN: int) (src: in
         emptyA.[0] <- -1
         let sc = ccEgBuildSubWithArr fEnv relEnv src tok ast ex sym st emptyA emptyA 0 sH sEg
         if sc >= 0 then
-            let oldArrId = egInternExpr arrN relEnv src tok ast ex sym st sH sEg sc 4 0
-            let wIdxId = egInternExpr idxN relEnv src tok ast ex sym st sH sEg sc 4 0
-            let wValId = egInternExpr valN relEnv src tok ast ex sym st sH sEg sc 4 0
+            let oldArrId = egInternExpr arrN relEnv src tok ast ex sym st sH sEg sc EG_UNFOLD 0
+            let wIdxId = egInternExpr idxN relEnv src tok ast ex sym st sH sEg sc EG_UNFOLD 0
+            let wValId = egInternExpr valN relEnv src tok ast ex sym st sH sEg sc EG_UNFOLD 0
             if oldArrId >= 0 && wIdxId >= 0 && wValId >= 0 then
                 let cntBefore = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
                 let storeId = egInternRaw relEnv (int EgNodeKind.Store) 0 3 oldArrId wIdxId wValId (-1) (-1)
@@ -5186,7 +5248,7 @@ let ccEgBuildSub (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA
     let mutable ok = subCnt >= 0 && subCnt <= subParamH.Length && subCnt <= subArgNode.Length && subCnt <= outEg.Length
     let mutable i = 0
     while i < subCnt && i < subArgNode.Length && ok do
-        let id = egInternExpr subArgNode.[i] eg src tok ast ex sym st eArr eArr 0 4 0
+        let id = egInternExpr subArgNode.[i] eg src tok ast ex sym st eArr eArr 0 EG_UNFOLD 0
         if id < 0 then ok <- false
         else outEg.[i] <- id
         i <- i + 1
@@ -5300,7 +5362,7 @@ let ccAssignsRefParam (o: int) (fi: int) (src: int array) (tok: TokenSoA) (ast: 
 let rec ccScanLocalWriteEff (nid: int) (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnEff: int array) (summary: PhgFunctionEffects) (fnLim: int) (depth: int) : unit =
     require (fi >= 0 && fi < fnLim && fnLim <= fnEff.Length && depth >= 0)
     if nid >= 0 && (fnEff.[fi] &&& 4) = 0 then
-        if depth > ast.Kind.Length then
+        if depth > ast.Kind.Length || depth >= 9223372036854775807 then
             fnEff.[fi] <- fnEff.[fi] ||| 4
         else
             let o = nid

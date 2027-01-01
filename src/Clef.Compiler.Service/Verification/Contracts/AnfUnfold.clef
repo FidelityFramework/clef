@@ -766,7 +766,7 @@ let rec ccAnfUnfoldExpr
     decreases (ast.Kind.Length - depth)
     let _sFn = sym.Core.Fn
     if nid < 0 then -1
-    elif depth >= ast.Kind.Length || budget.[0] <= 0 then
+    elif nid >= ast.Kind.Length || depth >= ast.Kind.Length || budget.[0] <= 0 then
         budget.[0] <- -1
         -1
     else
@@ -1721,6 +1721,9 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
     modRelEnv.PhgHdrRef <- phgHdr
     modRelEnv.PhgCtsBound <- true
     modRelEnv.PhgCtsRef <- phgCts
+    sdInitTable relEnv.Summaries ast ex sym st
+    modRelEnv.Summaries.Decl <- relEnv.Summaries.Decl
+    modRelEnv.Summaries.Body <- relEnv.Summaries.Body
     let modFMeta : int array = Array.zeroCreate FMETA_LEN
     let astCntInit = st.[stSlotIdx StateSlot.AstCnt]
     let ccObsInit = if astCntInit >= 32768 then astCntInit / 8 else 4096

@@ -9525,10 +9525,11 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
             let scrHasTok = scrTy > 0 && not scrLit && acTyReaches scrTy AC_TY_REPLY_TOKEN src sym st
             let scrTk = if scrHasTok then classifyType scrTy else TypeKind.Unknown
             let duDi = if scrHasTok && scrTk = TypeKind.Union then scrTy - (int TypeRange.DuBase) else -1
-            let duCaseCnt =
-                if duDi >= 0 && duDi < st.[(stSlotIdx StateSlot.DuCnt)] && duDi < sym.Core.Du.CaseCnt.Length && sym.Core.Du.CaseCnt.[duDi] > 0 then
+            let duCaseCntRaw =
+                if duDi >= 0 && duDi < st.[(stSlotIdx StateSlot.DuCnt)] && duDi < sym.Core.Du.CaseCnt.Length then
                     sym.Core.Du.CaseCnt.[duDi]
                 else 0
+            let duCaseCnt = if duCaseCntRaw > 0 then duCaseCntRaw else 0
             let covLen = if duCaseCnt > 2 then duCaseCnt else 2
             let covered : int array = Array.zeroCreate covLen
             let seenOff : int array = Array.zeroCreate 64

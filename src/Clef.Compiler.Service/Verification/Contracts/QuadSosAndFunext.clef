@@ -47,7 +47,7 @@ prove cc_quad_skolem_nonempty_bounds (lo: int) (hi: int) (sk: int) =
 let rec ccExprHasMul (nid: int) (ast: AstSoA) (depth: int) : bool =
     require (0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
-    if nid < 0 || depth = ast.Kind.Length then false
+    if nid < 0 || depth >= ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -330,7 +330,7 @@ let ccResolvePureCallable (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 bodyN <- pkBodyExprNode (ccFnBodyNode lfi ast sym) ast ex
                 fnIdx <- lfi
                 checkMutCapture <- true
-        if bodyN < 0 || pCnt < 1 || pCnt > 4 || not (pkIsPureExpr bodyN ast) then
+        if bodyN < 0 || pCnt < 1 || pStart < 0 || pCnt > ex.Length - pStart || not (pkIsPureExpr bodyN ast) then
             false
         else
             let mutable impureCapture = false
@@ -411,15 +411,15 @@ let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: TokenSoA) 
     if not (ccResolvePureCallable fN src tok ast ex sym fEnv fMeta fInfo) ||
        not (ccResolvePureCallable gN src tok ast ex sym fEnv fMeta gInfo) then
         (int ProofOutcome.Unsettled)
-    elif fInfo.[2] <> gInfo.[2] || fInfo.[2] < 1 || fInfo.[2] > 4 then
+    elif fInfo.[2] <> gInfo.[2] || fInfo.[2] < 1 then
         (int ProofOutcome.Unsettled)
     else
         let pCnt = fInfo.[2]
         let fBody = fInfo.[0]
         let gBody = gInfo.[0]
-        let fSubP : int array = Array.zeroCreate 4
-        let gSubP : int array = Array.zeroCreate 4
-        let sharedA : int array = Array.zeroCreate 4
+        let fSubP : int array = Array.zeroCreate pCnt
+        let gSubP : int array = Array.zeroCreate pCnt
+        let sharedA : int array = Array.zeroCreate pCnt
         let mutable pi = 0
         let mutable paramsOk = true
         while pi < pCnt && paramsOk do
@@ -456,7 +456,7 @@ let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: TokenSoA) 
             if res = (int ProofOutcome.Unsettled) then
                 let mk : int array = Array.zeroCreate 4
                 egMark relEnv mk
-                let skEg : int array = Array.zeroCreate 4
+                let skEg : int array = Array.zeroCreate pCnt
                 let mutable egOk = true
                 let mutable ei = 0
                 while ei < pCnt && egOk do
@@ -472,8 +472,8 @@ let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: TokenSoA) 
                         else skEg.[ei] <- id
                     ei <- ei + 1
                 if egOk then
-                    let fEgB = egInternExpr fBody relEnv src tok ast ex sym st fSubP skEg pCnt 4 0
-                    let gEgB = egInternExpr gBody relEnv src tok ast ex sym st gSubP skEg pCnt 4 0
+                    let fEgB = egInternExpr fBody relEnv src tok ast ex sym st fSubP skEg pCnt EG_UNFOLD 0
+                    let gEgB = egInternExpr gBody relEnv src tok ast ex sym st gSubP skEg pCnt EG_UNFOLD 0
                     if fEgB >= 0 && gEgB >= 0 then
                         let eqV = egCheckEqual fEgB gEgB relEnv src tok ast ex sym st fEnv fMeta.[fmSlot FMetaSlot.VarCnt] fMeta.[fmSlot FMetaSlot.DefCnt] 0
                         if eqV = (int ProofOutcome.Proved) then res <- (int ProofOutcome.Proved)
@@ -481,8 +481,8 @@ let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: TokenSoA) 
                 egRollback relEnv mk
             if res = (int ProofOutcome.Proved) then
                 let eArr : int array = Array.zeroCreate 1
-                let fEg = egInternExpr fN relEnv src tok ast ex sym st eArr eArr 0 4 0
-                let gEg = egInternExpr gN relEnv src tok ast ex sym st eArr eArr 0 4 0
+                let fEg = egInternExpr fN relEnv src tok ast ex sym st eArr eArr 0 EG_UNFOLD 0
+                let gEg = egInternExpr gN relEnv src tok ast ex sym st eArr eArr 0 EG_UNFOLD 0
                 if fEg >= 0 && gEg >= 0 then
                     egUnion relEnv fEg gEg
             if res = (int ProofOutcome.Proved) then (int ProofOutcome.Proved)

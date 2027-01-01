@@ -1437,7 +1437,7 @@ let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId:
                 decreases (scrutCnt - si)
                 let sTok = ex.[scrutStart + si]
                 let sIdx = if tpCnt > 0 then csFindTpIdx tpStart tpCnt src sym (tokStart tok sTok) (tokLen tok sTok) else -1
-                if sIdx < 0 || (constrainedMask &&& (1 <<< sIdx)) = 0 then
+                if sIdx < 0 || sIdx >= CS_MAX_TP || (constrainedMask &&& (1 <<< sIdx)) = 0 then
                     csRecordDiag (tokStart tok sTok) (tokLen tok sTok) (int DiagKind.CsBadScrutinee) sym st
                     scrutOk <- false
                 elif si = 0 then firstScrutIdx <- sIdx

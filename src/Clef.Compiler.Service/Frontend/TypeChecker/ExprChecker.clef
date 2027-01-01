@@ -999,6 +999,10 @@ let rec tcElabSeqExprNode (nid: int) (src: int array) (ast: AstSoA) (ex: int arr
             else
                 // Tag `F2 = 3`, `F3 = -1` -> `checkExpr` inspects type: unit -> empty seq, non-unit -> implicit yield (`Seq.__singleton`)
                 allocAst ast st (int NodeKind.CeYield) nid 3 (-1) 0 0
+/// @spec-rule: rule.arithmetic.additive-type@0078, rule.concatenation.type@0078
+let tcArithmeticSite (op: int) : bool =
+    op = int TokenKind.Plus || op = int TokenKind.Minus || op = int TokenKind.Star || op = int TokenKind.Slash || op = int TokenKind.Mod
+
 /// Preserve each original operation and its left-hand prefix. Consumers visit
 /// these sites in reverse array order, from the innermost operation outwards.
 /// @spec-rule: rule.shortcut.and@0030, rule.shortcut.or@0030, rule.saturation.unbounded@0239
@@ -1006,7 +1010,7 @@ let tcLogicalSites (nid: int) (op: int) (ast: AstSoA) : int array =
     let mutable sites : int array = Array.zeroCreate 8
     let mutable count = 0
     let mutable node = nid
-    while node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Binop && ast.F1.[node].Idx = op do
+    while node >= 0 && node < ast.Kind.Length && count < ast.Kind.Length && ast.Kind.[node] = NodeKind.Binop && (if op < 0 then tcArithmeticSite ast.F1.[node].Idx else ast.F1.[node].Idx = op) do
         if count >= sites.Length then
             let larger : int array = Array.zeroCreate (sites.Length * 2)
             Array.blit sites 0 larger 0 count
@@ -1164,7 +1168,10 @@ let tcStoreModuleCell (o: int) (fi: int) (src: int array) (tok: TokenSoA) (ast: 
 let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : int =
     // Keep structural recursion out of the large operator and call frame.
     // Both paths share the type settlement and access checks below.
-    if nid < 0 then tcCheckExprCore nid expectedTy src tok ast ex sym strBuf st
+    if nid < 0 then tcCheckExprCore nid expectedTy false src tok ast ex sym strBuf st
+    elif nid >= ast.Kind.Length then
+        st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+        int PrimType.Unknown
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -1382,13 +1389,32 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     ui <- ui + 1
             st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
             ty <- lastTy
+        | NodeKind.Unary ->
+            // Only the innermost not can have a non-Boolean operand. Run
+            // its ordinary type, opacity and foreign-handle diagnostics.
+            // @spec-rule: rule.not.supplied@0080, rule.not.value@0080
+            let mutable inner = o
+            let mutable next = ast.F2.[o].Idx
+            while ast.F1.[inner].Idx = int TokenKind.Not &&
+                  next >= 0 && next < inner && ast.Kind.[next] = NodeKind.Unary && ast.F1.[next].Idx = int TokenKind.Not do
+                decreases inner
+                inner <- next
+                next <- ast.F2.[inner].Idx
+            ty <- tcCheckExprCore inner expectedTy false src tok ast ex sym strBuf st
+            let mutable cur = o
+            while cur > inner do
+                let operand = ast.F2.[cur].Idx
+                if operand >= inner && operand < cur then
+                    ast.Ty.[operand] <- nodeIndex ty
+                    cur <- operand
+                else cur <- inner
         | NodeKind.AssignVar | NodeKind.AssignField ->
             let fi = tcModuleStoreTarget o src tok ast sym st
             if fi >= 0 then
                 tcStoreModuleCell o fi src tok ast ex sym strBuf st
                 ty <- int PrimType.Unit
-            else ty <- tcCheckExprCore nid expectedTy src tok ast ex sym strBuf st
-        | _ -> ty <- tcCheckExprCore nid expectedTy src tok ast ex sym strBuf st
+            else ty <- tcCheckExprCore nid expectedTy false src tok ast ex sym strBuf st
+        | _ -> ty <- tcCheckExprCore nid expectedTy false src tok ast ex sym strBuf st
         if (ast.Kind.[o] = NodeKind.Var && ast.F4.[o].Idx = int VarKind.ZeroArgFn) ||
            (ast.Kind.[o] = NodeKind.Field && ast.F4.[o].Idx = int FieldKind.ModZeroArgFn) then
             tcReadModuleCell o ty ast sym st
@@ -1418,7 +1444,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if expectedTy <> (int PrimType.Unknown) then expectedTy else ty
         else ty
 
-let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : int =
+let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : int =
     if nid <= -1000000 then
         // Set 0091: type-directed implicit-yield wrapper for `ArrCompKind.YieldBlock` statements (`sn = -1000000 - nid`, `expectedTy = depth`)
         let sn = -1000000 - nid
@@ -1748,6 +1774,9 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                         openModLoadSnap sym savedOpenSnap
                         cfi
     elif nid < 0 then (int PrimType.Unit)
+    elif nid >= ast.Kind.Length then
+        st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+        int PrimType.Unknown
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -3303,7 +3332,22 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (src: int array) (tok: Toke
                 let lhsExpB = if isUnresolvedEmptyContainer rt sym then (int PrimType.Unknown) else rt
                 lt <- checkExpr lhsN lhsExpB src tok ast ex sym strBuf st
             else
-                if (op = int TokenKind.And || op = int TokenKind.Or) && lhsN >= 0 && ast.Kind.[lhsN] = NodeKind.Binop && ast.F1.[lhsN].Idx = op then
+                if leftChecked && lhsN >= 0 && lhsN < ast.Kind.Length then
+                    lt <- ast.Ty.[lhsN].Idx
+                elif tcArithmeticSite op && lhsN >= 0 && lhsN < ast.Kind.Length && ast.Kind.[lhsN] = NodeKind.Binop && tcArithmeticSite ast.F1.[lhsN].Idx then
+                    // Check the first operation normally. Each enclosing
+                    // operation still runs its full operator dispatch and
+                    // right-operand checks with the settled left type.
+                    let sites = tcLogicalSites lhsN (-1) ast
+                    let mutable j = sites.Length - 1
+                    lt <- checkExpr (if j >= 0 && j < sites.Length then sites.[j] else lhsN) (int PrimType.Unknown) src tok ast ex sym strBuf st
+                    while j > 0 && j <= sites.Length do
+                        decreases j
+                        let site = sites.[j - 1]
+                        j <- j - 1
+                        lt <- tcCheckExprCore site (int PrimType.Unknown) true src tok ast ex sym strBuf st
+                        ast.Ty.[site] <- nodeIndex lt
+                elif (op = int TokenKind.And || op = int TokenKind.Or) && lhsN >= 0 && ast.Kind.[lhsN] = NodeKind.Binop && ast.F1.[lhsN].Idx = op then
                     let sites = tcLogicalSites lhsN op ast
                     let mutable j = sites.Length - 1
                     lt <- checkExpr (if j >= 0 && j < sites.Length then sites.[j] else lhsN) (int PrimType.Unknown) src tok ast ex sym strBuf st

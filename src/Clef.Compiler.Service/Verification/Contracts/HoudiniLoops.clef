@@ -339,7 +339,7 @@ let rec ccSynthCollectClampCands (nid: int) (asgnV: int array) (asgnCnt: int) (s
     require (0 <= depth && depth <= ast.Kind.Length && asgnCnt >= 0 && asgnCnt <= asgnV.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN && cVarH.Length >= CC_SYNTH_MAX_CANDS && cKind.Length >= CC_SYNTH_MAX_CANDS && cVal.Length >= CC_SYNTH_MAX_CANDS && cOff.Length >= CC_SYNTH_MAX_CANDS && cAct.Length >= CC_SYNTH_MAX_CANDS && cCnt.Length >= 1)
     decreases (ast.Kind.Length - depth)
     let fv = fEnv.Var
-    if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length then
+    if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length && depth < 9223372036854775807 then
         let o = nid
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Block) then
@@ -360,11 +360,13 @@ let rec ccSynthCollectClampCands (nid: int) (asgnV: int array) (asgnCnt: int) (s
                 if spC >= 0 then
                     if tHasAsg then
                         ccAssumePredRuntime condN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
-                        ccSynthCollectClampCands thenN asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool cVarH cKind cVal cOff cAct cCnt (depth + 1)
+                        if depth < ast.Kind.Length then
+                            ccSynthCollectClampCands thenN asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool cVarH cKind cVal cOff cAct cCnt (depth + 1)
                     if eHasAsg then
                         if tHasAsg then ccPoolRestore ccPool spC fEnv relEnv fMeta
                         ccAssumePredRuntime condN false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
-                        ccSynthCollectClampCands elseN asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool cVarH cKind cVal cOff cAct cCnt (depth + 1)
+                        if depth < ast.Kind.Length then
+                            ccSynthCollectClampCands elseN asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool cVarH cKind cVal cOff cAct cCnt (depth + 1)
                     ccPoolPop ccPool spC fEnv relEnv fMeta
         elif k = (int NodeKind.AssignVar) then
             let vt = ast.F1.[o].Idx
@@ -394,7 +396,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
     let rEdge = relEnv.Edge
     let fv = fEnv.Var
     if nid < 0 then true
-    elif nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
+    elif nid >= ast.Kind.Length || depth >= ast.Kind.Length || depth >= 9223372036854775807 then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -549,7 +551,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
               else
                 // Branch 1: `condN = true`
                 if not mayWrite then ccAssumePredRuntime condN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
-                let okT = ccSynthStepBody thenN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
+                let okT = depth < ast.Kind.Length && ccSynthStepBody thenN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
                 if not okT then
                     ccPoolPop ccPool spS fEnv relEnv fMeta
                     false
@@ -561,7 +563,8 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                     let fJoinCnt = if forIdxH <> 0 && asgnCnt > 0 then asgnCnt else 0
                     let tForOk : int array = Array.zeroCreate (if fJoinCnt > 0 then asgnCnt else 1)
                     let tForOff : int array = Array.zeroCreate (if fJoinCnt > 0 then asgnCnt else 1)
-                    let pLim = if asgnCnt >= 2 && asgnCnt <= 2147483647 && fMeta.[fmSlot FMetaSlot.RelCnt] > 0 then asgnCnt else 0
+                    let relationCount = fMeta.[fmSlot FMetaSlot.RelCnt]
+                    let pLim = if asgnCnt >= 2 && asgnCnt <= 2147483647 && relationCount > 0 then asgnCnt else 0
                     let tRelOk : int array = Array.zeroCreate (if pLim > 0 then pLim * pLim else 1)
                     let tRelOff : int array = Array.zeroCreate (if pLim > 0 then pLim * pLim else 1)
                     let dBox : int array = Array.zeroCreate 1
@@ -695,7 +698,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                     ccPoolRestore ccPool spS fEnv relEnv fMeta
                     if not mayWrite then ccAssumePredRuntime condN false src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
                     let okE =
-                        if elseN >= 0 then ccSynthStepBody elseN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
+                        if elseN >= 0 then depth < ast.Kind.Length && ccSynthStepBody elseN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)
                         else true
                     if not okE then
                         ccPoolPop ccPool spS fEnv relEnv fMeta
@@ -852,7 +855,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
                                 let bodyArmN = ast.F3.[armN].Idx
                                 if guardN >= 0 && not (phgMayWrite ast guardN) && (ast.StorageEffects.[guardN] >>> STORAGE_WRITE_SHIFT) = 0 then
                                     ccAssumePredRuntime guardN true src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
-                                if not (ccSynthStepBody bodyArmN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)) then
+                                if depth >= ast.Kind.Length || not (ccSynthStepBody bodyArmN asgnV asgnCnt forIdxH src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)) then
                                     allArmsOk <- false
                                 else
                                     let mutable vi = 0
@@ -1372,60 +1375,63 @@ let ccSynthForLoopInvariants (forIdxH: int) (elementH: int) (stride: int) (loN: 
 /// without touching `st`, `phgHdr`, `phgObs`, or `phgCts`, and returns `true` ONLY when `predN` is `Proved`
 /// (or the path is provably unreachable) on EVERY reachable path!
 /// @spec-rule: rule.invariant.while.obligation-step@0041, rule.premise.only-what-holds@0033, rule.saturation.incomplete@0239
-let rec ccVerifyWhileInvPathSplit (predN: int) (stmts: int array) (sIdx: int) (sEnd: int) (loopLetList: int array) (loopLetCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (budget: int array) : bool =
-    require (0 <= sIdx && sIdx <= sEnd && sEnd <= stmts.Length && 0 <= loopLetCnt && loopLetCnt <= loopLetList.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN && budget.Length >= 1)
-    decreases (sEnd - sIdx)
-    if budget.[0] <= 0 then
-        if budget.[0] = 0 then
-            budget.[0] <- -1
-            phgRecordIncompleteStop sym.Journal PHG_INC_WHILE_PATH
-        false
-    else
-    budget.[0] <- budget.[0] - 1
-    let emptyV = fMeta
-    if sIdx >= sEnd then
-        let mutable okL = true
-        let mutable lli = 0
-        while lli < loopLetCnt && okL do
-            invariant (0 <= lli && lli <= loopLetCnt)
-            decreases (loopLetCnt - lli)
-            if not (ccSynthStepBody loopLetList.[lli] emptyV 0 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then
-                okL <- false
-            lli <- lli + 1
-        if not okL then false
-        else
-            ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyV emptyV 0 0 = (int ProofOutcome.Proved)
-    else
-        let sn = stmts.[sIdx]
-        if sn >= 0 && sn < ast.Kind.Length && (int ast.Kind.[sn]) = (int NodeKind.If) then
-            let cN = ast.F1.[sn].Idx
-            let tN = ast.F2.[sn].Idx
-            let eN = ast.F3.[sn].Idx
-            let spB = ccPoolPush ccPool fEnv relEnv fMeta
-            if spB < 0 then
-                phgRecordIncompleteStop sym.Journal PHG_INC_WHILE_PATH
-                false
+let ccVerifyWhileInvPathSplit (predN: int) (stmts: int array) (sIdx: int) (sEnd: int) (loopLetList: int array) (loopLetCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : bool =
+    require (0 <= sIdx && sIdx <= sEnd && sEnd <= stmts.Length && 0 <= loopLetCnt && loopLetCnt <= loopLetList.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    // An active split owns one distinct statement and one fact snapshot.
+    let parent : int array = Array.zeroCreate sEnd
+    let saved : int array = Array.zeroCreate sEnd
+    let second : bool array = Array.zeroCreate sEnd
+    let mutable top = -1
+    let mutable next = sIdx
+    let mutable ok = true
+    let mutable unwind = false
+    while not unwind || top >= 0 do
+        let mutable branch = -1
+        let mutable positive = false
+        if unwind then
+            let i = top
+            let sp = saved.[i]
+            if sp < 0 then
+                ok <- false
+                top <- parent.[i]
+            elif ok && not second.[i] then
+                second.[i] <- true
+                ccPoolRestore ccPool sp fEnv relEnv fMeta
+                branch <- stmts.[i]
+                next <- i + 1
             else
-                // Branch 1: `cN = true`
-                ccAssumePredRuntime cN true src tok ast ex sym st fEnv relEnv fMeta emptyV emptyV 0 0
-                let tDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
-                let okT =
-                    if tDead then true
-                    elif not (ccSynthStepBody tN emptyV 0 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then false
-                    else ccVerifyWhileInvPathSplit predN stmts (sIdx + 1) sEnd loopLetList loopLetCnt src tok ast ex sym st fEnv relEnv fMeta ccPool budget
-                let mutable okE = false
-                if okT then
-                    // Branch 2: `cN = false`
-                    ccPoolRestore ccPool spB fEnv relEnv fMeta
-                    ccAssumePredRuntime cN false src tok ast ex sym st fEnv relEnv fMeta emptyV emptyV 0 0
-                    let eDead = ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
-                    okE <-
-                        if eDead then true
-                        elif eN >= 0 && not (ccSynthStepBody eN emptyV 0 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then false
-                        else ccVerifyWhileInvPathSplit predN stmts (sIdx + 1) sEnd loopLetList loopLetCnt src tok ast ex sym st fEnv relEnv fMeta ccPool budget
-                ccPoolPop ccPool spB fEnv relEnv fMeta
-                okT && okE
+                ccPoolPop ccPool sp fEnv relEnv fMeta
+                top <- parent.[i]
+        elif next >= sEnd then
+            let mutable lli = 0
+            while lli < loopLetCnt && ok do
+                invariant (0 <= lli && lli <= loopLetCnt)
+                decreases (loopLetCnt - lli)
+                ok <- ccSynthStepBody loopLetList.[lli] fMeta 0 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0
+                lli <- lli + 1
+            if ok then ok <- ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool fMeta fMeta 0 0 = int ProofOutcome.Proved
+            unwind <- true
         else
-            if not (ccSynthStepBody sn emptyV 0 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then false
-            else ccVerifyWhileInvPathSplit predN stmts (sIdx + 1) sEnd loopLetList loopLetCnt src tok ast ex sym st fEnv relEnv fMeta ccPool budget
-
+            let i = next
+            next <- i + 1
+            let sn = stmts.[i]
+            if sn >= 0 && sn < ast.Kind.Length && ast.Kind.[sn] = NodeKind.If then
+                let sp = ccPoolPush ccPool fEnv relEnv fMeta
+                if sp < 0 then
+                    phgRecordIncompleteStop sym.Journal PHG_INC_WHILE_PATH
+                    ok <- false
+                else
+                    parent.[i] <- top
+                    saved.[i] <- sp
+                    second.[i] <- false
+                    top <- i
+                    branch <- sn
+                    positive <- true
+            else ok <- ccSynthStepBody sn fMeta 0 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0
+        if branch >= 0 then
+            ccAssumePredRuntime ast.F1.[branch].Idx positive src tok ast ex sym st fEnv relEnv fMeta fMeta fMeta 0 0
+            unwind <- ccConflictHolds fEnv relEnv fMeta src tok ast ex || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+            let arm = if positive then ast.F2.[branch].Idx else ast.F3.[branch].Idx
+            if not unwind && (positive || arm >= 0) then ok <- ccSynthStepBody arm fMeta 0 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0
+        if not ok then unwind <- true
+    ok

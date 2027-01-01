@@ -682,7 +682,7 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
                 if (info.[MSP_FLAGS] &&& (MSP_FLAG_DEFERRED ||| MSP_FLAG_UNKNOWN)) = 0 then
                     measArr.[mo + 2] <- internDimVec vec sym st
                     g.Meta.[MG_META_ABBREV_PENDING] <- g.Meta.[MG_META_ABBREV_PENDING] - 1
-    elif not (0 <= ns && 0 <= nl && ns <= src.Length && nl <= src.Length && ns + nl <= src.Length) then ()
+    elif ns < 0 || nl < 0 || ns > src.Length || nl > src.Length - ns then ()
     elif phase = MC_PH_G_DIM then
         if isDim then
             let tIds : int array = Array.zeroCreate MC_MAX_TERMS
@@ -1266,8 +1266,9 @@ let rec evalRealConstExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                             let rd = rInfo.[3] / g1
                             let rn = rInfo.[2] / g2
                             let ld = lInfo.[3] / g2
+                            let magnitude = ratAbs64 rn
                             let limOk =
-                                (ratAbs64 rn = 0 || ratAbs64 ln <= RC_SAFE_LIM / ratAbs64 rn) &&
+                                (magnitude = 0 || (magnitude > 0 && ratAbs64 ln <= RC_SAFE_LIM / magnitude)) &&
                                 (rd = 0 || ld <= RC_SAFE_LIM / rd)
                             if limOk then
                                 let nOut = ln * rn
@@ -1300,8 +1301,9 @@ let rec evalRealConstExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                             let rn = rN / g1
                             let rd = rD / g2
                             let ld = lInfo.[3] / g2
+                            let magnitude = ratAbs64 rd
                             let limOk =
-                                (ratAbs64 rd = 0 || ratAbs64 ln <= RC_SAFE_LIM / ratAbs64 rd) &&
+                                (magnitude = 0 || (magnitude > 0 && ratAbs64 ln <= RC_SAFE_LIM / magnitude)) &&
                                 (rn = 0 || ld <= RC_SAFE_LIM / rn)
                             if limOk then
                                 let mutable nOut = ln * rd

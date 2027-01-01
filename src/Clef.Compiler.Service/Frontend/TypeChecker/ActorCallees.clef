@@ -216,7 +216,8 @@ let rec acySettleAt (nid: int) (rem: int) (stray: bool) (fnBody: int) (spawnOf: 
             let c = acPeel (acChildAt nid i ast ex) ast
             if c >= 0 && c < lim && (int ast.Kind.[c]) = (int NodeKind.Lambda) then
                 let named = k = (int NodeKind.Let) && ast.F2.[nid].Idx = 0 && ast.F1.[nid].Idx >= 0
-                let known = runsInPlace || (named && not (acyClosureEscapesAt fnBody lim nid fnBody src tok ast ex sym st))
+                let known = runsInPlace || (named && nid >= 0 && nid < ast.Kind.Length &&
+                                             not (acyClosureEscapesAt fnBody ast.Kind.Length nid fnBody src tok ast ex sym st))
                 acySettleAt ast.F3.[c].Idx (rem - 1) (stray || not known) fnBody spawnOf bodyOf open_ ok src tok ast ex sym st
             else acySettleAt c (rem - 1) stray fnBody spawnOf bodyOf open_ ok src tok ast ex sym st
             i <- i + 1

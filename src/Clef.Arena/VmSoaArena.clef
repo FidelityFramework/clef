@@ -174,7 +174,7 @@ let vmTableGrowCold (t: VmSoaTable) (needElems: int) : bool =
                 invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * VM_VSPACE_MAX)
                 decreases (colCnt - c)
                 let off = colOff + oldCap
-                if off >= 0 && growCnt > 0 && off + growCnt <= t.Backing.Length then
+                if off >= 0 && growCnt > 0 && growCnt <= t.Backing.Length - off then
                     if clef_vm_commit_i64 t.Backing off growCnt <> 1 then ok <- false
                 else
                     ok <- false
@@ -200,8 +200,9 @@ let vmTableTrimToWarm (t: VmSoaTable) : unit =
     let warm = vmTableWarmElems t
     let curCap = t.Meta.[VM_META_CAP]
     let colCnt = t.ColCnt
-    let vspace = t.ColVSpaceElems
-    if t.Meta.[VM_META_RELEASED] = 0 && t.Meta.[VM_META_FAILED] = 0 && colCnt > 0 && colCnt <= 64 && vspace > 0 && vspace <= VM_VSPACE_MAX && curCap > warm && curCap <= vspace then
+    let stride = t.ColVSpaceElems
+    let vspace = if stride > 0 && stride <= VM_VSPACE_MAX then stride else 0
+    if t.Meta.[VM_META_RELEASED] = 0 && t.Meta.[VM_META_FAILED] = 0 && colCnt > 0 && colCnt <= 64 && vspace > 0 && curCap > warm && curCap <= vspace then
         let trimCnt = curCap - warm
         let mutable c = 0
         let mutable colOff = 0
@@ -209,7 +210,7 @@ let vmTableTrimToWarm (t: VmSoaTable) : unit =
             invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * VM_VSPACE_MAX)
             decreases (colCnt - c)
             let off = colOff + warm
-            if off >= 0 && trimCnt > 0 && off + trimCnt <= t.Backing.Length then
+            if off >= 0 && trimCnt > 0 && trimCnt <= t.Backing.Length - off then
                 let _ = clef_vm_decommit_i64 t.Backing off trimCnt
                 ()
             colOff <- colOff + vspace

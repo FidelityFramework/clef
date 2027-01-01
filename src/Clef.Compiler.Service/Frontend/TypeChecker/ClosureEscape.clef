@@ -29,7 +29,9 @@ let rec tcStampCapCellsRec (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym:
         let mo = lamId
         let cStart = sym.Ext.LamMeta.CapStart.[mo]
         let cCnt = sym.Ext.LamMeta.CapCnt.[mo]
-        let lim = if cStart >= 0 && cCnt > 0 && cStart + cCnt <= sym.Ext.Cap.Ty.Length && cStart + cCnt <= sym.Ext.Cap.Flags.Length then cCnt else 0
+        let inRange = cStart >= 0 && cCnt <= sym.Ext.Cap.Ty.Length - cStart && cCnt <= sym.Ext.Cap.Flags.Length - cStart
+        let usable = if inRange then cCnt else 0
+        let lim = if usable > 0 then usable else 0
         let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
         let mutable ci = 0
         while ci < lim do

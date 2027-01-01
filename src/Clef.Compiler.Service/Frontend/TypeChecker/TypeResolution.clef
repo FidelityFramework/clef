@@ -1866,23 +1866,27 @@ let rec tcUnifyTypePatternSt (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: i
             elif tokEqLit src tok nt "Vector" && aCnt = 2 && gfGeoKind sym actTy = GF_KIND_VEC then
                 let fa = ex.[aStart]
                 let ft = if fa >= 0 && (int ast.Kind.[fa]) = (int NodeKind.TyNamed) then ast.F1.[fa].Idx else -1
-                if ft >= 0 && gfTagA sym actTy > 0 then
-                    tcBindTyparTok ft (makeSortTag SORT_TAG_FRAME (gfTagA sym actTy)) tpStart tpCnt inferred src tok sym
+                let payload = gfTagA sym actTy
+                if ft >= 0 && payload > 0 && payload < SORT_TAG_STRIDE then
+                    tcBindTyparTok ft (makeSortTag SORT_TAG_FRAME payload) tpStart tpCnt inferred src tok sym
                 tcUnifyMeasureArgNode ex.[aStart + 1] (gfCompTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st
             elif tokEqLit src tok nt "Transform" && aCnt = 2 && gfGeoKind sym actTy = GF_KIND_XFORM then
                 let fa0 = ex.[aStart]
                 let ft0 = if fa0 >= 0 && (int ast.Kind.[fa0]) = (int NodeKind.TyNamed) then ast.F1.[fa0].Idx else -1
-                if ft0 >= 0 && gfTagA sym actTy > 0 then
-                    tcBindTyparTok ft0 (makeSortTag SORT_TAG_FRAME (gfTagA sym actTy)) tpStart tpCnt inferred src tok sym
+                let payload = gfTagA sym actTy
+                if ft0 >= 0 && payload > 0 && payload < SORT_TAG_STRIDE then
+                    tcBindTyparTok ft0 (makeSortTag SORT_TAG_FRAME payload) tpStart tpCnt inferred src tok sym
                 let fa1 = ex.[aStart + 1]
                 let ft1 = if fa1 >= 0 && (int ast.Kind.[fa1]) = (int NodeKind.TyNamed) then ast.F1.[fa1].Idx else -1
-                if ft1 >= 0 && gfTagB sym actTy > 0 then
-                    tcBindTyparTok ft1 (makeSortTag SORT_TAG_FRAME (gfTagB sym actTy)) tpStart tpCnt inferred src tok sym
+                let targetPayload = gfTagB sym actTy
+                if ft1 >= 0 && targetPayload > 0 && targetPayload < SORT_TAG_STRIDE then
+                    tcBindTyparTok ft1 (makeSortTag SORT_TAG_FRAME targetPayload) tpStart tpCnt inferred src tok sym
             elif tokEqLit src tok nt "Multivector" && aCnt = 2 && gfGeoKind sym actTy = GF_KIND_MV then
                 let aa0 = ex.[aStart]
                 let at0 = if aa0 >= 0 && (int ast.Kind.[aa0]) = (int NodeKind.TyNamed) then ast.F1.[aa0].Idx else -1
-                if at0 >= 0 && gfTagA sym actTy > 0 then
-                    tcBindTyparTok at0 (makeSortTag SORT_TAG_ALGEBRA (gfTagA sym actTy)) tpStart tpCnt inferred src tok sym
+                let payload = gfTagA sym actTy
+                if at0 >= 0 && payload > 0 && payload < SORT_TAG_STRIDE then
+                    tcBindTyparTok at0 (makeSortTag SORT_TAG_ALGEBRA payload) tpStart tpCnt inferred src tok sym
                 tcUnifyMvEffDimArg ex.[aStart + 1] (gfTagB sym actTy) tpStart tpCnt inferred src tok ast ex sym st
             elif sbTensorClsOfName nt aCnt src tok >= 0 && sbIsPackedTy sym actTy then
                 let fa0 = ex.[aStart]
@@ -3167,7 +3171,9 @@ let tcGroupTuplePayload (site: int) (caseId: int) (ast: AstSoA) (ex: int array) 
 /// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.or.matches@0042, rule.pattern.name-is-case@0087, rule.pattern.enumeration-constant@0057, rule.enumeration.constant-qualified@0077, rule.union-case.qualified@0073, rule.union-case.qualified.case-exists@0073, rule.pattern.name-is-literal@0087
 /// @spec-diag: CLEF3049@0183, CLEF4058@0073, CLEF6012@0162, CLEF6013@0169
 let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
-    if pid >= 0 then
+    if pid >= ast.Kind.Length then
+        st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+    elif pid >= 0 then
         let o = pid
         ast.Ty.[o] <- nodeIndex (scrutTy)
         match toNodeKind ((int ast.Kind.[o])) with

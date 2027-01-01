@@ -1008,7 +1008,7 @@ let parseGenericHeader (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                 let boundStart = curTok st
                 let stop = measureSpanEnd tok boundStart true false
                 st.[stSlotIdx StateSlot.Pos] <- stop
-                if stop > boundStart then
+                if boundStart >= 0 && stop > boundStart then
                     pushHeaderTypar stk ex st tpt sort boundStart (stop - boundStart)
                 else
                     let _ = expectAst tok ast st (int TokenKind.Ident)
@@ -1799,6 +1799,47 @@ let rec convertCompForallToFor (ast: AstSoA) (ex: int array) (st: int array) (ni
 // In a parenthesized sequence the enclosing parser consumes the separators.
 // @spec-rule: rule.expression.parenthesized-grouping@0196, rule.loop.offside-ends@0041
 let literal PAREN_SEQUENCE_ITEM = 1
+
+/// A final bare not is a function value. Operand lookahead also respects
+/// the caller's indentation when consuming consecutive prefixes.
+/// @spec-rule: rule.not.supplied@0080, rule.offside.left-of-limit-closes@0022
+let notHasArgument (tok: TokenSoA) (pos: int) (minCol: int) : bool =
+    let np = pos + 1
+    let nk = tokKind tok np
+    (not (tokIsLineStart tok np) || tokCol tok np > minCol) &&
+    (canStartAtom nk || nk = int TokenKind.Minus || nk = int TokenKind.Not || nk = int TokenKind.Bnot ||
+     nk = int TokenKind.Eager || nk = int TokenKind.Lazy ||
+     (nk = int TokenKind.Mutable && tokKind tok (np + 1) = int TokenKind.Lbrack))
+
+/// Skip outer not groups only when each contains just the next application.
+/// A suffix, another operator inside a group or a missing delimiter leaves
+/// precedence, recovery and diagnostics with the ordinary parser.
+/// @spec-rule: rule.expression.parenthesized-grouping@0196, rule.precedence.application@0099, rule.precedence.power@0099
+let nestedNotGroups (tok: TokenSoA) (pos: int) (limit: int) : int =
+    let mutable scan = pos
+    let mutable groups = 0
+    while scan < limit && scan + 1 < limit && tokKind tok scan = int TokenKind.Not && tokKind tok (scan + 1) = int TokenKind.Lparen &&
+          not (tokIsLineStart tok (scan + 1)) && (scan = pos || not (tokIsLineStart tok scan)) do
+        decreases (limit - scan)
+        groups <- groups + 1
+        scan <- scan + 2
+    if groups < 2 then 0
+    else
+        let mutable depth = 1
+        while scan < limit && depth > 0 do
+            decreases (limit - scan)
+            let k = tokKind tok scan
+            if k = int TokenKind.Lparen then depth <- depth + 1
+            elif k = int TokenKind.Rparen then depth <- depth - 1
+            scan <- scan + 1
+        let mutable remaining = groups - 1
+        while remaining > 0 && scan < limit && tokKind tok scan = int TokenKind.Rparen do
+            decreases remaining
+            remaining <- remaining - 1
+            scan <- scan + 1
+        let after = tokKind tok scan
+        if depth = 0 && remaining = 0 && (isBlockTermTok after || opPrec after > 0) then groups - 1
+        else 0
 
 // Unified recursive expression/block/statement parser:
 // mode = 0 : block (minCol)
@@ -2794,14 +2835,29 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
         lhs
     | ParserMode.App ->
         let k = curKind tok st
-        let notHasOperand =
-            if k = (int TokenKind.Not) then
-                let np = curTok st + 1
-                let nk = tokKind tok np
-                let okPos = not (tokIsLineStart tok np) || tokCol tok np > minCol
-                okPos && (canStartAtom nk || nk = (int TokenKind.Minus) || nk = (int TokenKind.Not) || nk = (int TokenKind.Bnot) || nk = (int TokenKind.Eager) || nk = (int TokenKind.Lazy) || (nk = (int TokenKind.Mutable) && tokKind tok (np + 1) = (int TokenKind.Lbrack)))
-            else false
-        if k = (int TokenKind.Minus) || k = (int TokenKind.Plus) || k = (int TokenKind.Bnot) || notHasOperand then
+        if k = int TokenKind.Not && notHasArgument tok (curTok st) minCol then
+            let grouped = nestedNotGroups tok (curTok st) st.[stSlotIdx StateSlot.TokCnt]
+            let mutable pending = 0
+            if grouped > 0 then
+                while pending < grouped do
+                    decreases (grouped - pending)
+                    let _ = advance tok st
+                    let _ = advance tok st
+                    pending <- pending + 1
+            else
+                while curKind tok st = int TokenKind.Not && notHasArgument tok (curTok st) minCol do
+                    let _ = advance tok st
+                    pending <- pending + 1
+            let mutable operand = parseRec ParserMode.App (if grouped > 0 then 0 else minCol) 0 src tok ast ex stk st
+            while pending > 0 do
+                decreases pending
+                if grouped > 0 then
+                    let _ = expectAst tok ast st (int TokenKind.Rparen)
+                    ()
+                operand <- allocAst ast st (int NodeKind.Unary) k operand 0 0 0
+                pending <- pending - 1
+            operand
+        elif k = (int TokenKind.Minus) || k = (int TokenKind.Plus) || k = (int TokenKind.Bnot) then
             let _ = advance tok st
             let opnd = parseRec ParserMode.App minCol 0 src tok ast ex stk st
             allocAst ast st (int NodeKind.Unary) k opnd 0 0 0

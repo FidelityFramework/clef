@@ -390,7 +390,7 @@ let rec tcAstTok (ast: AstSoA) (aid: int) (depth: int) : int =
         let o = aid
         let k = (int ast.Kind.[o])
         match toNodeKind (k) with
-        | NodeKind.Var | NodeKind.Int | NodeKind.Float | NodeKind.Bool | NodeKind.Str | NodeKind.Let | NodeKind.Param | NodeKind.AssignVar | NodeKind.For | NodeKind.Forall | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.PatVar | NodeKind.PatCtor | NodeKind.PatQual | NodeKind.TyNamed | NodeKind.DeclFn | NodeKind.DeclDo | NodeKind.DeclLit | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum | NodeKind.EnumCast | NodeKind.DeclMod | NodeKind.DeclProve | NodeKind.DeclRequire | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Check | NodeKind.Invariant | NodeKind.Decreases ->
+        | NodeKind.Var | NodeKind.Int | NodeKind.Float | NodeKind.Bool | NodeKind.Str | NodeKind.Let | NodeKind.Param | NodeKind.AssignVar | NodeKind.For | NodeKind.Forall | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.PatVar | NodeKind.PatCtor | NodeKind.PatQual | NodeKind.TyNamed | NodeKind.DeclFn | NodeKind.DeclDo | NodeKind.DeclLit | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum | NodeKind.DeclAlgebra | NodeKind.DeclBasis | NodeKind.DeclFrame | NodeKind.DeclDimension | NodeKind.DeclAxis | NodeKind.DeclMeasure | NodeKind.DeclAbbrev | NodeKind.EnumCast | NodeKind.DeclMod | NodeKind.DeclProve | NodeKind.DeclRequire | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Check | NodeKind.Invariant | NodeKind.Decreases ->
             ast.F1.[o].Idx
         | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
             if ast.Aux.[o] >= 0 then ast.Aux.[o] else -1
@@ -1003,12 +1003,10 @@ let tcCanAccess (accLevel: int) (declOwnerMod: int) (declOff: int) (useOff: int)
 /// @spec-rule: rule.accessibility.default-public@0161
 let tcFnAccessLevel (flags: int) (ownerMod: int) (sym: SymStore) : int =
     ensure fun r -> 0 <= r && r <= 2
-    let selfAcc =
-        if hasFnFlag flags FnFlag.Private then 2
-        elif hasFnFlag flags FnFlag.Internal then 1
-        else 0
     let modAcc = tcModAccessLevel sym ownerMod
-    if selfAcc > modAcc then selfAcc else modAcc
+    if hasFnFlag flags FnFlag.Private || modAcc = 2 then 2
+    elif hasFnFlag flags FnFlag.Internal || modAcc = 1 then 1
+    else 0
 
 /// Emit `CLEF6002` when function/member `fi` is not accessible at byte offset `useOff`.
 /// @spec-rule: rule.accessibility.enforced@0161, rule.accessibility.private-file-or-block@0161

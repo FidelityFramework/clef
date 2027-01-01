@@ -1874,8 +1874,8 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             accCnt.[0] <- savedAcc
         | NodeKind.Binop ->
             let op = ast.F1.[o].Idx
-            if op = int TokenKind.And || op = int TokenKind.Or then
-                let sites = tcLogicalSites o op ast
+            if op = int TokenKind.And || op = int TokenKind.Or || tcArithmeticSite op then
+                let sites = tcLogicalSites o (if tcArithmeticSite op then -1 else op) ast
                 let mutable j = sites.Length - 1
                 let first = if j >= 0 && j < sites.Length then ast.F2.[sites.[j]].Idx else ast.F2.[o].Idx
                 checkAccessAndLinearExpr first inLoop src tok ast ex sym st fnRetAcc effects recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
@@ -4411,7 +4411,7 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     if allConstRes then
                         let spanLen = maxTag - minTag + 1
                         let pSlot = anAllocMatchPlan sym
-                        let lutOff = if pSlot >= 0 && spanLen >= 0 then anAllocMatchLut sym (spanLen + 1) else -1
+                        let lutOff = if pSlot >= 0 && spanLen >= 0 && spanLen < 9223372036854775807 then anAllocMatchLut sym (spanLen + 1) else -1
                         if pSlot >= 0 && lutOff >= 0 then
                             let defVal = armVals.[armCnt - 1]
                             let mutable li = 0

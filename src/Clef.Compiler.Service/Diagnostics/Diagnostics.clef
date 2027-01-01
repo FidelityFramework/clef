@@ -2149,7 +2149,7 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
         bufEmitStr outBuf pos "\",\"hint\":\""
         bufEmitJsonEscStr outBuf pos (diagFormatRichHint src sym st off len cid aux)
         bufEmitStr outBuf pos "\",\"snippet\":\""
-        if le > ls && le - ls < 512 then
+        if le > ls && le - ls <= (outBuf.Length - pos.[0] - 8) / 6 then
             bufEmitJsonEscSlice outBuf pos src ls (le - ls)
         bufEmitStr outBuf pos "\"}"
         i <- i + 1

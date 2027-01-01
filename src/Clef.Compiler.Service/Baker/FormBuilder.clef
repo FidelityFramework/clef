@@ -8,6 +8,7 @@ open PHG.PhgPhysicalStores
 open PHG.PhgScopeDelta
 open PHG.PhgForm
 open Clef.Arena.SyntaxKinds
+open Clef.Compiler.Service.Frontend.TypeChecker.GeometricFrameAlgebra
 open Clef.Arena.Directives
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 
@@ -1045,6 +1046,36 @@ let rec formLowerPat (ctx: FormBuildCtx) (nid: int) (depth: int) : int =
             ctx.Form.Counts.[FC_OVERFLOW] <- 1
             formEmit ctx FCON_QWILD 0 tyRow 0 0 0 nid false
 
+/// Keep the written source anchor and both arms for each application.
+/// @spec-rule: rule.not.value@0080
+let formEmitNot (ctx: FormBuildCtx) (nid: int) (tyRow: int) (scrut: int) : int =
+    require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.CurUnit.Length >= 1 && ctx.FallbackSpanOff.Length >= 1 && ctx.FallbackSpanLen.Length >= 1)
+    let pT = formEmitBoolConst ctx true true nid true
+    let bF = formEmitBoolConst ctx false false nid true
+    let a1Ks = ctx.Form.Counts.[FC_KID]
+    if a1Ks < 0 then scrut
+    else
+        let _ = formAppendKid ctx.Form pT 0
+        let _ = formAppendKid ctx.Form (-1) 1
+        let _ = formAppendKid ctx.Form bF 2
+        let arm1 = formEmit ctx FCON_ARM 0 (-1) 0 a1Ks 3 nid true
+        let pW = formEmit ctx FCON_QWILD 0 (-1) 0 0 0 nid true
+        let bT = formEmitBoolConst ctx true false nid true
+        let a2Ks = ctx.Form.Counts.[FC_KID]
+        if a2Ks < 0 then scrut
+        else
+            let _ = formAppendKid ctx.Form pW 0
+            let _ = formAppendKid ctx.Form (-1) 1
+            let _ = formAppendKid ctx.Form bT 2
+            let arm2 = formEmit ctx FCON_ARM 0 (-1) 0 a2Ks 3 nid true
+            let mKs = ctx.Form.Counts.[FC_KID]
+            if mKs < 0 then scrut
+            else
+                let _ = formAppendKid ctx.Form scrut 0
+                let _ = formAppendKid ctx.Form arm1 1
+                let _ = formAppendKid ctx.Form arm2 2
+                formEmit ctx FCON_TMATCH 0 tyRow 0 mKs 3 nid false
+
 let rec formLowerBlock (ctx: FormBuildCtx) (exStart: int) (cnt: int) (fnRetTy: int) (depth: int) : int =
     require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.CurUnit.Length >= 1 && ctx.FallbackSpanOff.Length >= 1 && ctx.FallbackSpanLen.Length >= 1 && ctx.LocTop.Length >= 1 && ctx.NextPlaceholder.Length >= 1 && depth >= 0 && cnt >= 0)
     decreases depth
@@ -1346,6 +1377,50 @@ let rec formLowerBlock (ctx: FormBuildCtx) (exStart: int) (cnt: int) (fnRetTy: i
             j <- j - 1
         curBody
 
+/// Emit the original operator after both operands, including the two
+/// synthetic arms used to encode short-circuit evaluation.
+/// @spec-rule: rule.arithmetic.demand@0044, rule.shortcut.and@0030, rule.shortcut.or@0030
+let formEmitBinary (ctx: FormBuildCtx) (nid: int) (tyRow: int) (lRow: int) (rRow: int) : int =
+    require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.CurUnit.Length >= 1 && ctx.FallbackSpanOff.Length >= 1 && ctx.FallbackSpanLen.Length >= 1 && ctx.LocTop.Length >= 1 && ctx.NextPlaceholder.Length >= 1)
+    let opT = ctx.Ast.F1.[nid].Idx
+    let lhsN = ctx.Ast.F2.[nid].Idx
+    if opT = (int TokenKind.And) || opT = (int TokenKind.Or) then
+        let pT = formEmitBoolConst ctx true true nid true
+        let bT = if opT = (int TokenKind.And) then rRow else formEmitBoolConst ctx true false nid true
+        let a1Ks = ctx.Form.Counts.[FC_KID]
+        if a1Ks < 0 then lRow
+        else
+            let _ = formAppendKid ctx.Form pT 0
+            let _ = formAppendKid ctx.Form (-1) 1
+            let _ = formAppendKid ctx.Form bT 2
+            let arm1 = formEmit ctx FCON_ARM 0 (-1) 0 a1Ks 3 nid true
+            let pW = formEmit ctx FCON_QWILD 0 (-1) 0 0 0 nid true
+            let bF = if opT = (int TokenKind.And) then formEmitBoolConst ctx false false nid true else rRow
+            let a2Ks = ctx.Form.Counts.[FC_KID]
+            if a2Ks < 0 then lRow
+            else
+                let _ = formAppendKid ctx.Form pW 0
+                let _ = formAppendKid ctx.Form (-1) 1
+                let _ = formAppendKid ctx.Form bF 2
+                let arm2 = formEmit ctx FCON_ARM 0 (-1) 0 a2Ks 3 nid true
+                let mKs = ctx.Form.Counts.[FC_KID]
+                if mKs < 0 then lRow
+                else
+                    let _ = formAppendKid ctx.Form lRow 0
+                    let _ = formAppendKid ctx.Form arm1 1
+                    let _ = formAppendKid ctx.Form arm2 2
+                    formEmit ctx FCON_TMATCH 0 tyRow 0 mKs 3 nid false
+    else
+        let lTy = if lhsN >= 0 && lhsN < ctx.Ast.Ty.Length then ctx.Ast.Ty.[lhsN].Idx else int PrimType.Int
+        let isFlt = lTy = (int PrimType.Float) || (lTy >= (int TypeRange.FloatDimBase) && lTy <= (int TypeRangeMax.FloatDimMax))
+        let kOp = formKernelBinop opT isFlt
+        let ks = ctx.Form.Counts.[FC_KID]
+        if ks >= 0 then
+            let _ = formAppendKid ctx.Form lRow 0
+            let _ = formAppendKid ctx.Form rRow 1
+            formEmit ctx FCON_TPRIM_AS 0 tyRow (kOp + 1) ks 2 nid false
+        else lRow
+
 let rec formLowerExpr (ctx: FormBuildCtx) (nid: int) (fnRetTy: int) (depth: int) : int =
     require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.CurUnit.Length >= 1 && ctx.FallbackSpanOff.Length >= 1 && ctx.FallbackSpanLen.Length >= 1 && ctx.LocTop.Length >= 1 && ctx.NextPlaceholder.Length >= 1 && depth >= 0)
     decreases depth
@@ -1448,32 +1523,32 @@ let rec formLowerExpr (ctx: FormBuildCtx) (nid: int) (fnRetTy: int) (depth: int)
                     formEmit ctx FCON_TFIELD_AS 0 tyRow 1 ks 1 nid false
                 else sub
             elif opT = (int TokenKind.Not) then
-                let scrut = formLowerExpr ctx argN fnRetTy (depth - 1)
-                let pT = formEmitBoolConst ctx true true nid true
-                let bF = formEmitBoolConst ctx false false nid true
-                let a1Ks = ctx.Form.Counts.[FC_KID]
-                if a1Ks < 0 then scrut
-                else
-                    let _ = formAppendKid ctx.Form pT 0
-                    let _ = formAppendKid ctx.Form (-1) 1
-                    let _ = formAppendKid ctx.Form bF 2
-                    let arm1 = formEmit ctx FCON_ARM 0 (-1) 0 a1Ks 3 nid true
-                    let pW = formEmit ctx FCON_QWILD 0 (-1) 0 0 0 nid true
-                    let bT = formEmitBoolConst ctx true false nid true
-                    let a2Ks = ctx.Form.Counts.[FC_KID]
-                    if a2Ks < 0 then scrut
-                    else
-                        let _ = formAppendKid ctx.Form pW 0
-                        let _ = formAppendKid ctx.Form (-1) 1
-                        let _ = formAppendKid ctx.Form bT 2
-                        let arm2 = formEmit ctx FCON_ARM 0 (-1) 0 a2Ks 3 nid true
-                        let mKs = ctx.Form.Counts.[FC_KID]
-                        if mKs < 0 then scrut
-                        else
-                            let _ = formAppendKid ctx.Form scrut 0
-                            let _ = formAppendKid ctx.Form arm1 1
-                            let _ = formAppendKid ctx.Form arm2 2
-                            formEmit ctx FCON_TMATCH 0 tyRow 0 mKs 3 nid false
+                // Nodes of the same type share the interned type row. Lower
+                // the operand once, then emit every enclosing match inside out.
+                let mutable parent = nid
+                let mutable arg = argN
+                let mutable count = 0
+                while arg >= 0 && arg < parent && arg < ctx.Ast.Kind.Length && ctx.Ast.Kind.[arg] = NodeKind.Unary &&
+                      ctx.Ast.F1.[arg].Idx = int TokenKind.Not && ctx.Ast.Ty.[arg].Idx = astTy do
+                    decreases parent
+                    count <- count + 1
+                    parent <- arg
+                    arg <- ctx.Ast.F2.[arg].Idx
+                let mutable scrut = formLowerExpr ctx arg fnRetTy (depth - 1)
+                if count > 0 then
+                    let chain : int array = Array.zeroCreate count
+                    let mutable pos = 0
+                    let mutable inner = argN
+                    while pos < count && inner >= 0 && inner < ctx.Ast.Kind.Length do
+                        decreases (count - pos)
+                        chain.[pos] <- inner
+                        inner <- ctx.Ast.F2.[inner].Idx
+                        pos <- pos + 1
+                    while pos > 0 && pos <= chain.Length do
+                        decreases pos
+                        scrut <- formEmitNot ctx chain.[pos - 1] tyRow scrut
+                        pos <- pos - 1
+                formEmitNot ctx nid tyRow scrut
             else
                 let sub = formLowerExpr ctx argN fnRetTy (depth - 1)
                 let isFlt = astTy = (int PrimType.Float)
@@ -1487,46 +1562,36 @@ let rec formLowerExpr (ctx: FormBuildCtx) (nid: int) (fnRetTy: int) (depth: int)
             let opT = ctx.Ast.F1.[o].Idx
             let lhsN = ctx.Ast.F2.[o].Idx
             let rhsN = ctx.Ast.F3.[o].Idx
-            if opT = (int TokenKind.And) || opT = (int TokenKind.Or) then
-                let lRow = formLowerExpr ctx lhsN fnRetTy (depth - 1)
-                let rRow = formLowerExpr ctx rhsN fnRetTy (depth - 1)
-                let pT = formEmitBoolConst ctx true true nid true
-                let bT = if opT = (int TokenKind.And) then rRow else formEmitBoolConst ctx true false nid true
-                let a1Ks = ctx.Form.Counts.[FC_KID]
-                if a1Ks < 0 then lRow
+            if lhsN >= 0 && lhsN < ctx.Ast.Kind.Length && ctx.Ast.Kind.[lhsN] = NodeKind.Binop then
+                // Intern types from the root inwards. Emit terms in the
+                // opposite direction, exactly as in a left-first descent.
+                let sites = tcLogicalSites lhsN (if tcArithmeticSite opT then -1 else opT) ctx.Ast
+                let rows : int array = Array.zeroCreate sites.Length
+                let mutable j = 0
+                let mutable first = lhsN
+                while j < sites.Length do
+                    decreases (sites.Length - j)
+                    let site = sites.[j]
+                    rows.[j] <- formLowerType ctx ctx.Ast.Ty.[site].Idx 4
+                    first <- ctx.Ast.F2.[site].Idx
+                    j <- j + 1
+                if sites.Length >= depth then
+                    ctx.Form.Counts.[FC_OVERFLOW] <- 1
+                    formEmitUnitConst ctx (-1) true
                 else
-                    let _ = formAppendKid ctx.Form pT 0
-                    let _ = formAppendKid ctx.Form (-1) 1
-                    let _ = formAppendKid ctx.Form bT 2
-                    let arm1 = formEmit ctx FCON_ARM 0 (-1) 0 a1Ks 3 nid true
-                    let pW = formEmit ctx FCON_QWILD 0 (-1) 0 0 0 nid true
-                    let bF = if opT = (int TokenKind.And) then formEmitBoolConst ctx false false nid true else rRow
-                    let a2Ks = ctx.Form.Counts.[FC_KID]
-                    if a2Ks < 0 then lRow
-                    else
-                        let _ = formAppendKid ctx.Form pW 0
-                        let _ = formAppendKid ctx.Form (-1) 1
-                        let _ = formAppendKid ctx.Form bF 2
-                        let arm2 = formEmit ctx FCON_ARM 0 (-1) 0 a2Ks 3 nid true
-                        let mKs = ctx.Form.Counts.[FC_KID]
-                        if mKs < 0 then lRow
-                        else
-                            let _ = formAppendKid ctx.Form lRow 0
-                            let _ = formAppendKid ctx.Form arm1 1
-                            let _ = formAppendKid ctx.Form arm2 2
-                            formEmit ctx FCON_TMATCH 0 tyRow 0 mKs 3 nid false
+                    let mutable left = formLowerExpr ctx first fnRetTy (depth - 1)
+                    while j > 0 && j <= sites.Length && j <= rows.Length do
+                        decreases j
+                        let site = sites.[j - 1]
+                        let right = formLowerExpr ctx ctx.Ast.F3.[site].Idx fnRetTy (depth - 1)
+                        left <- formEmitBinary ctx site rows.[j - 1] left right
+                        j <- j - 1
+                    let right = formLowerExpr ctx rhsN fnRetTy (depth - 1)
+                    formEmitBinary ctx nid tyRow left right
             else
                 let lRow = formLowerExpr ctx lhsN fnRetTy (depth - 1)
                 let rRow = formLowerExpr ctx rhsN fnRetTy (depth - 1)
-                let lTy = if lhsN >= 0 && lhsN < ctx.Ast.Ty.Length then ctx.Ast.Ty.[lhsN].Idx else int PrimType.Int
-                let isFlt = lTy = (int PrimType.Float) || (lTy >= (int TypeRange.FloatDimBase) && lTy <= (int TypeRangeMax.FloatDimMax))
-                let kOp = formKernelBinop opT isFlt
-                let ks = ctx.Form.Counts.[FC_KID]
-                if ks >= 0 then
-                    let _ = formAppendKid ctx.Form lRow 0
-                    let _ = formAppendKid ctx.Form rRow 1
-                    formEmit ctx FCON_TPRIM_AS 0 tyRow (kOp + 1) ks 2 nid false
-                else lRow
+                formEmitBinary ctx nid tyRow lRow rRow
         | NodeKind.Field ->
             let fk = toFieldKind ctx.Ast.F4.[o].Idx
             if fk = FieldKind.EnumMember then
@@ -2634,28 +2699,42 @@ let formUnitForByteOff (byteOff: int) (corePreludeLimit: int) (fileSpans: FileSp
             fi <- fi + 1
         uIdx
 
-let rec formIndexRecDecls (ast: AstSoA) (ex: int array) (dStart: int) (dCnt: int) (recDeclAst: int array) (depth: int) : unit =
-    require (dCnt >= 0 && depth >= 0)
-    decreases depth
-    if depth <= 0 || dStart < 0 then ()
-    else
-        let mutable i = 0
-        while i < dCnt && dStart + i < ex.Length do
-            invariant (0 <= i && i <= dCnt)
-            decreases (dCnt - i)
-            let dn = ex.[dStart + i]
-            if dn >= 0 && dn < ast.Kind.Length then
-                let dk = ast.Kind.[dn]
-                if dk = NodeKind.DeclMod then
-                    let subStart = ast.F2.[dn].Idx
-                    let subCnt = ast.F3.[dn].Idx
-                    let safeSub = if subCnt <= 0 then 0 elif subStart >= 0 && subStart + subCnt <= ex.Length then subCnt else 0
-                    formIndexRecDecls ast ex subStart safeSub recDeclAst (depth - 1)
-                elif dk = NodeKind.DeclRec then
-                    let ri = ast.F4.[dn].Idx
-                    if ri >= 0 && ri < recDeclAst.Length then
-                        recDeclAst.[ri] <- dn
-            i <- i + 1
+/// Traverse module declaration lists only. A generator inside an algebra
+/// belongs to its signature and must not become an independent declaration.
+let formIndexDecls (ast: AstSoA) (ex: int array) (dStart: int) (dCnt: int) (recDeclAst: int array) (order: int array) : int =
+    ensure fun r -> 0 <= r && r <= order.Length
+    let seen : bool array = Array.zeroCreate order.Length
+    let mutable cursor = -1
+    let mutable tail = 0
+    while cursor < tail && cursor < order.Length do
+        invariant (0 <= tail && tail <= order.Length)
+        decreases (order.Length - cursor)
+        let parent = if cursor < 0 then -1 else order.[cursor]
+        if parent < 0 || (parent < ast.Kind.Length && ast.Kind.[parent] = NodeKind.DeclMod) then
+            let start = if parent < 0 then dStart else ast.F2.[parent].Idx
+            let count = if parent < 0 then dCnt else ast.F3.[parent].Idx
+            let mutable i = 0
+            while start >= 0 && i < count && count <= ex.Length - start do
+                invariant (0 <= tail && tail <= order.Length)
+                decreases (count - i)
+                let dn = ex.[start + i]
+                if dn >= 0 && dn < ast.Kind.Length && dn < seen.Length && not seen.[dn] && tail < order.Length then
+                    seen.[dn] <- true
+                    order.[tail] <- dn
+                    tail <- tail + 1
+                    if ast.Kind.[dn] = NodeKind.DeclRec then
+                        let ri = ast.F4.[dn].Idx
+                        if ri >= 0 && ri < recDeclAst.Length then recDeclAst.[ri] <- dn
+                i <- i + 1
+        cursor <- cursor + 1
+    tail
+
+/// Check a source slice without forming start + count before its range
+/// is established. Negative and out-of-range slices contain no entries.
+/// @spec-rule: rule.index.required@0062, rule.arithmetic.integer-exact@0044
+let formValidCount (start: int) (count: int) (length: int) : int =
+    ensure fun r -> r >= 0
+    if length >= 0 && start >= 0 && count > 0 && count <= length - start then count else 0
 
 let rec formMarkCoreUsedType (sym: SymStore) (tyId: int) (coreUsedRec: bool array) (coreUsedDu: bool array) (depth: int) : unit =
     require (depth >= 0)
@@ -2668,7 +2747,7 @@ let rec formMarkCoreUsedType (sym: SymStore) (tyId: int) (coreUsedRec: bool arra
             if rid < sym.Core.Rec.FldStart.Length && rid < sym.Core.Rec.FldCnt.Length then
                 let fs = sym.Core.Rec.FldStart.[rid]
                 let fc = sym.Core.Rec.FldCnt.[rid]
-                let safeFc = if fc <= 0 || fs < 0 || fs + fc > sym.Core.RecFld.Ty.Length then 0 else fc
+                let safeFc = formValidCount fs fc sym.Core.RecFld.Ty.Length
                 let mutable fi = 0
                 while fi < safeFc do
                     invariant (0 <= fi && fi <= safeFc)
@@ -2682,7 +2761,7 @@ let rec formMarkCoreUsedType (sym: SymStore) (tyId: int) (coreUsedRec: bool arra
             if did < sym.Core.Du.CaseStart.Length && did < sym.Core.Du.CaseCnt.Length then
                 let cs = sym.Core.Du.CaseStart.[did]
                 let cc = sym.Core.Du.CaseCnt.[did]
-                let safeCc = if cc <= 0 || cs < 0 || cs + cc > sym.Core.DuCase.PayCnt.Length then 0 else cc
+                let safeCc = formValidCount cs cc sym.Core.DuCase.PayCnt.Length
                 let mutable ci = 0
                 while ci < safeCc do
                     invariant (0 <= ci && ci <= safeCc)
@@ -2731,7 +2810,31 @@ let rec formMarkCoreUsedType (sym: SymStore) (tyId: int) (coreUsedRec: bool arra
             formMarkCoreUsedType sym sym.Core.FnSig.P0.[fi] coreUsedRec coreUsedDu (depth - 1)
             formMarkCoreUsedType sym sym.Core.FnSig.RetTy.[fi] coreUsedRec coreUsedDu (depth - 1)
 
-let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int) (fileSpans: FileSpanSoA) (fileCnt: int) : unit =
+/// @spec-rule: rule.basis-frame.metric-required@0174
+let formDeclaredMetrics (ast: AstSoA) (ex: int array) (dn: int) : int =
+    ensure fun r -> r >= 0
+    let validDecl = dn >= 0 && dn < ast.Kind.Length && ast.Kind.[dn] = NodeKind.DeclAlgebra
+    let start = if validDecl then ast.F2.[dn].Idx else -1
+    let count = if validDecl then ast.F3.[dn].Idx else 0
+    let mutable pos = 0
+    let mutable neg = 0
+    let mutable nulls = 0
+    let mutable valid = start >= 0 && count > 0 && count <= ex.Length - start
+    let mutable j = 0
+    while valid && j < count do
+        decreases (count - j)
+        let basisNode = ex.[start + j]
+        if basisNode < 0 || basisNode >= ast.Kind.Length || ast.Kind.[basisNode] <> NodeKind.DeclBasis then valid <- false
+        else
+            let metric = ast.F4.[basisNode].Idx
+            if metric = GF_METRIC_POS then pos <- pos + 1
+            elif metric = GF_METRIC_NEG then neg <- neg + 1
+            elif metric = GF_METRIC_ZERO then nulls <- nulls + 1
+            else valid <- false
+        j <- j + 1
+    if valid then formAlgebraSignature pos neg nulls else 0
+
+let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (order: int array) (dCnt: int) (fileSpans: FileSpanSoA) (fileCnt: int) : unit =
     require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.St.Length >= 64 && dCnt >= 0)
     let recCnt = ctx.St.[stSlotIdx StateSlot.RecCnt]
     let recLim = if recCnt <= 0 then 0 elif recCnt <= ctx.Sym.Core.Rec.NameOff.Length && recCnt <= ctx.RecToDecl.Length then recCnt else 0
@@ -2836,7 +2939,7 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int
                 elif alignRaw = (int AlignmentKind.Page) then FALIGN_PAGE
                 else FALIGN_NONE
             let partStart = ctx.Form.Counts.[FC_DECL_PART]
-            let safeF = if fCnt0 <= 0 then 0 elif fStart0 >= 0 && fStart0 + fCnt0 <= ctx.Sym.Core.RecFld.Ty.Length then fCnt0 else 0
+            let safeF = formValidCount fStart0 fCnt0 ctx.Sym.Core.RecFld.Ty.Length
             let rDeclN = if ri < ctx.RecDeclAst.Length then ctx.RecDeclAst.[ri] else -1
             let rExS = if rDeclN >= 0 && rDeclN < ctx.Ast.Kind.Length && ctx.Ast.Kind.[rDeclN] = NodeKind.DeclRec then ctx.Ast.F2.[rDeclN].Idx else -1
             let mutable fi = 0
@@ -2888,7 +2991,7 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int
             let duPartStart = ctx.Form.Counts.[FC_DECL_PART]
             let cStart0 = if di < ctx.Sym.Core.Du.CaseStart.Length then ctx.Sym.Core.Du.CaseStart.[di] else 0
             let cCnt0 = if di < ctx.Sym.Core.Du.CaseCnt.Length then ctx.Sym.Core.Du.CaseCnt.[di] else 0
-            let safeC = if cCnt0 <= 0 then 0 elif cStart0 >= 0 && cStart0 + cCnt0 <= ctx.Sym.Core.DuCase.PayCnt.Length then cCnt0 else 0
+            let safeC = formValidCount cStart0 cCnt0 ctx.Sym.Core.DuCase.PayCnt.Length
             let mutable ciD = 0
             while ciD < safeC do
                 invariant (0 <= ciD && ciD <= safeC)
@@ -2930,10 +3033,10 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int
         ei <- ei + 1
 
     let mutable i = 0
-    while i < dCnt && dStart >= 0 && dStart + i < ctx.Ex.Length do
+    while i < dCnt && i < order.Length do
         invariant (0 <= i && i <= dCnt)
         decreases (dCnt - i)
-        let dn = ctx.Ex.[dStart + i]
+        let dn = order.[i]
         if dn >= 0 && dn < ctx.Ast.Kind.Length then
             let bOff = formDeclByteOff ctx.Ast ctx.Tok dn
             let dUnit = if bOff >= 0 then formUnitForByteOff bOff ctx.CorePreludeLimit fileSpans fileCnt else 0
@@ -2952,16 +3055,30 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: int
                     let nt = ctx.Ast.F1.[dn].Idx
                     let nOff = if nt >= 0 && nt < ctx.Tok.Start.Length then tokStart ctx.Tok nt else 0
                     let nLen = if nt >= 0 && nt < ctx.Tok.Len.Length then tokLen ctx.Tok nt else 0
-                    let tpCnt = if dk = NodeKind.DeclAbbrev && ctx.Ast.F4.[dn].Idx > 0 then ctx.Ast.F4.[dn].Idx else 0
-                    let nmOrd = ctx.Form.Counts.[FC_DECL]
-                    let _ =
-                        formAppendDecl ctx.Form shape nOff nLen unitId
-                            FSTATED_FALSE FSTATED_FALSE FSTATED_FALSE
-                            FLAID_AS_CHOSEN FALIGN_NONE
-                            FEQORD_NOT_AT_ALL FEQORD_NOT_AT_ALL (-1) (-1) (-1)
-                            FSTATED_FALSE
-                            0 0 0 0 0 0 tpCnt nmOrd
-                    ()
+                    let tpCnt =
+                        if dk = NodeKind.DeclAlgebra then formDeclaredMetrics ctx.Ast ctx.Ex dn
+                        elif dk = NodeKind.DeclAbbrev && ctx.Ast.F4.[dn].Idx > 0 then ctx.Ast.F4.[dn].Idx
+                        elif dk = NodeKind.DeclBasis then ctx.Ast.F4.[dn].Idx
+                        elif dk = NodeKind.DeclMeasure then ctx.Ast.Aux.[dn]
+                        else 0
+                    // Named declarations have no record parts or members.
+                    // Preserve the actual RHS and dimension token spans.
+                    let namedSpan = dk = NodeKind.DeclFrame || dk = NodeKind.DeclMeasure || dk = NodeKind.DeclDimension || dk = NodeKind.DeclBasis || dk = NodeKind.DeclAxis
+                    let spanStart = if namedSpan then ctx.Ast.F2.[dn].Idx else 0
+                    let spanCount = if namedSpan then ctx.Ast.F3.[dn].Idx else 0
+                    if spanCount < 0 || tpCnt < 0 || shape <= 0 ||
+                       (dk = NodeKind.DeclAlgebra && (tpCnt = 0 || bOff < 0)) then
+                        ctx.Form.Counts.[FC_OVERFLOW] <- 1
+                    else
+                        let nmOrd = ctx.Form.Counts.[FC_DECL]
+                        let _ =
+                            formAppendDecl ctx.Form shape nOff nLen unitId
+                                FSTATED_FALSE FSTATED_FALSE FSTATED_FALSE
+                                FLAID_AS_CHOSEN FALIGN_NONE
+                                FEQORD_NOT_AT_ALL FEQORD_NOT_AT_ALL (-1) (-1) (-1)
+                                FSTATED_FALSE
+                                spanStart spanCount 0 0 0 0 tpCnt nmOrd
+                        ()
         i <- i + 1
 
 let formFindFnForDecl (sym: SymStore) (st: int array) (dn: int) : int =
@@ -3072,6 +3189,11 @@ let rec formEmitUnitDefs (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: 
     if depth <= 0 then
         ctx.Form.Counts.[FC_OVERFLOW] <- 1
     else
+    // An acyclic expression path can visit each AST row once. A block
+    // row may add a second activation for its sequence of statements.
+    let rows = ctx.Ast.Kind.Length
+    let height = if rows >= 0 && rows <= 4611686018427387903 then rows * 2 + 1 else 9223372036854775807
+    let exprHeight = if height >= 1 then height else 1
     let mutable skipUntil = 0
     let mutable i = 0
     while i < dCnt && dStart >= 0 && dStart + i < ctx.Ex.Length do
@@ -3175,7 +3297,7 @@ let rec formEmitUnitDefs (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: 
                                         if ptK >= 0 && ptK < ctx.Tok.Start.Length && ptK < ctx.Tok.Len.Length then
                                             formPushLoc ctx (tokStart ctx.Tok ptK) (tokLen ctx.Tok ptK) qvK
                                     piK <- piK + 1
-                                let bodyRowK = if bodyNK >= 0 then formLowerExpr ctx bodyNK retTyK 512 else formEmitUnitConst ctx dnK true
+                                let bodyRowK = if bodyNK >= 0 then formLowerExpr ctx bodyNK retTyK exprHeight else formEmitUnitConst ctx dnK true
                                 ctx.LocTop.[0] <- savedTopK
                                 let mutable fnValRowK = bodyRowK
                                 if safePK > 1 then
@@ -3321,7 +3443,7 @@ let rec formEmitUnitDefs (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: 
                                     formPushLoc ctx (tokStart ctx.Tok pt) (tokLen ctx.Tok pt) qv
                             pi <- pi + 1
                         let bodyStart = ctx.Form.Counts.[FC_FORM]
-                        let bodyRow = if bodyN >= 0 then formLowerExpr ctx bodyN retTy 512 else formEmitUnitConst ctx dn true
+                        let bodyRow = if bodyN >= 0 then formLowerExpr ctx bodyN retTy exprHeight else formEmitUnitConst ctx dn true
                         ctx.LocTop.[0] <- savedTop
                         let mutable fnValRow = bodyRow
                         // For `TRecIn`, `Fun` takes `(pRows.[0], rest)` directly so `pRows.[0]` has strictly ONE parent (Rule 2).
@@ -3419,7 +3541,7 @@ let rec formEmitUnitDefs (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: 
                                 ctx.SeenPart.[FLPART_GRADE_ZERO] <- true
                 elif dk = NodeKind.DeclLit then
                     let rhsN = ctx.Ast.F2.[dn].Idx
-                    let rhsRow = formLowerExpr ctx rhsN (int PrimType.Int) 256
+                    let rhsRow = formLowerExpr ctx rhsN (int PrimType.Int) exprHeight
                     let lTy = if rhsRow >= 1 && rhsRow < ctx.Form.Core.Ty.Length then ctx.Form.Core.Ty.[rhsRow].Idx else formLowerType ctx (int PrimType.Int) 2
                     let qv = formEmit ctx FCON_QVAR 0 lTy 0 0 0 dn true
                     let ks = ctx.Form.Counts.[FC_KID]
@@ -3436,7 +3558,7 @@ let rec formEmitUnitDefs (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: 
                                 ()
                 elif dk = NodeKind.DeclDo then
                     let rhsN = ctx.Ast.F1.[dn].Idx
-                    let rhsRow = formLowerExpr ctx rhsN (int PrimType.Unit) 256
+                    let rhsRow = formLowerExpr ctx rhsN (int PrimType.Unit) exprHeight
                     let uTy = formLowerType ctx (int PrimType.Unit) 2
                     let uC1 = formInternConstFast ctx.Form ctx.Intern FCONST_UNIT 0 0 uTy
                     let qU = formEmit ctx FCON_QCONST 0 uTy uC1 0 0 dn true
@@ -3452,7 +3574,7 @@ let rec formEmitUnitDefs (ctx: FormBuildCtx) (unitId: int) (dStart: int) (dCnt: 
                             ()
                 elif dk = NodeKind.DeclRequire || dk = NodeKind.DeclProve || dk = NodeKind.DeclRequireLet || dk = NodeKind.DeclProveLet then
                     let bodyN = ctx.Ast.F5.[dn]
-                    let bRow = if bodyN >= 0 then formLowerExpr ctx bodyN (int PrimType.Bool) 256 else formEmitBoolConst ctx true false dn true
+                    let bRow = if bodyN >= 0 then formLowerExpr ctx bodyN (int PrimType.Bool) exprHeight else formEmitBoolConst ctx true false dn true
                     let sub = if dk = NodeKind.DeclProve then 2 elif dk = NodeKind.DeclProveLet then 1 else 0
                     let lf1 = formAppendLaterForm ctx.Form FLATER_ERASED sub 0 0
                     let ks = ctx.Form.Counts.[FC_KID]
@@ -3554,10 +3676,11 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
 
     let dStart = st.[stSlotIdx StateSlot.DeclStart]
     let dCnt = st.[stSlotIdx StateSlot.DeclCnt]
-    let safeDCnt = if dCnt <= 0 then 0 elif dStart >= 0 && dStart + dCnt <= ex.Length then dCnt else 0
+    let safeDCnt = formValidCount dStart dCnt ex.Length
 
     let recDeclAst : int array = Array.create (max 1 recCap) (-1)
-    formIndexRecDecls ast ex dStart safeDCnt recDeclAst 16
+    let order : int array = Array.zeroCreate (max 0 astCnt)
+    let declCount = formIndexDecls ast ex dStart safeDCnt recDeclAst order
     let isMonoDu : bool array = Array.zeroCreate (max 1 duCap)
     let monoCntSlot = symSlot SymRegion.MonoTypeCnt
     let rawMonoCnt = if monoCntSlot < sym.Raw.Length then sym.Raw.[monoCntSlot] else 0
@@ -3658,7 +3781,7 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
             ctx.CurUnit.[0] <- u
             let uid = formBeginUnit f
             if uid >= 0 && uid < f.Units.StartRow.Length && uid < f.Units.EndRow.Length && uid < f.Units.Digest3.Length then
-                formEmitUnitDecls ctx uid dStart safeDCnt fileSpans fileCnt
+                formEmitUnitDecls ctx uid order declCount fileSpans fileCnt
                 formEmitUnitDefs ctx uid dStart safeDCnt fileSpans fileCnt 16
                 formAttachUnitDeclMembers ctx uid
                 if u = totalUnits - 1 then

@@ -426,13 +426,11 @@ let ccDischargeRecordInvClause (invN: int) (recN: int) (ownerNid: int) (rTy: int
             let prevSupRec = ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
             ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- rTy
             let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA effSc 0
-            ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- prevSupRec
-            ccPoolPop ccPool spInv fEnv relEnv fMeta
             let errSiteN = if recN >= 0 then recN elif fCnt > 0 then ex.[fStart + 1] else recN
             if outc = (int ProofOutcome.Proved) then
                 if phgHdr.Length > 0 then
                     let accepted = phgAddContract ast phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
-                    ccBindLiveCertToCt ccPool.LiveCerts accepted (recN + 1) ownerNid (int ContractKind.TypeInvariant) (predN + 1)
+                    ccBindPredicateProof ccPool phgHdr accepted (recN + 1) ownerNid (int ContractKind.TypeInvariant) predN src tok ast ex sym st fEnv relEnv fMeta subP subA effSc
                     let _ = ccPublished accepted st
                     ()
             elif outc = (int ProofOutcome.Refuted) then
@@ -445,6 +443,8 @@ let ccDischargeRecordInvClause (invN: int) (recN: int) (ownerNid: int) (rTy: int
                     let _ = phgAddContract ast phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Unsettled) 0 (-1)
                     ()
                 ccReportDiagAtAux "CCS8483 [ContractUnsettled]: record construction does not statically satisfy type invariant" tok ast errSiteN (int DiagKind.ProofUnsettled) (int ContractKind.TypeInvariant) sym st
+            ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- prevSupRec
+            ccPoolPop ccPool spInv fEnv relEnv fMeta
         else
             ccReportDiagAt "CCS8488 [KernelProofRejected]: ProofKernel pool capacity exceeded during record invariant discharge" tok ast recN (int DiagKind.KernelRejected) sym st
 
@@ -532,7 +532,7 @@ let ccDischargeDuInvClause (invN: int) (siteN: int) (isPayloadCall: bool) (owner
         if outc = (int ProofOutcome.Proved) then
             if phgHdr.Length > 0 then
                 let accepted = phgAddContract ast phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
-                ccBindLiveCertToCt ccPool.LiveCerts accepted (siteN + 1) ownerNid (int ContractKind.TypeInvariant) (predN + 1)
+                ccBindPredicateProof ccPool phgHdr accepted (siteN + 1) ownerNid (int ContractKind.TypeInvariant) predN src tok ast ex sym st fEnv relEnv fMeta subP subA sc
                 let _ = ccPublished accepted st
                 ()
         elif outc = (int ProofOutcome.Refuted) then
@@ -617,12 +617,10 @@ let ccDischargeZeroInvClause (invN: int) (ty: int) (siteN: int) (ownerNid: int) 
             let savedSup = ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
             ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- ty
             let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
-            ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- savedSup
-            ccPoolPop ccPool spZ fEnv relEnv fMeta
             if outc = (int ProofOutcome.Proved) then
                 if phgHdr.Length > 0 then
                     let accepted = phgAddContract ast phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
-                    ccBindLiveCertToCt ccPool.LiveCerts accepted (siteN + 1) ownerNid (int ContractKind.TypeInvariant) (predN + 1)
+                    ccBindPredicateProof ccPool phgHdr accepted (siteN + 1) ownerNid (int ContractKind.TypeInvariant) predN src tok ast ex sym st fEnv relEnv fMeta subP subA sc
                     let _ = ccPublished accepted st
                     ()
             elif outc = (int ProofOutcome.Refuted) then
@@ -637,6 +635,8 @@ let ccDischargeZeroInvClause (invN: int) (ty: int) (siteN: int) (ownerNid: int) 
                     ()
                 ccReportDiagAtAux "CCS8483 [ContractUnsettled]: zero-initialization does not statically satisfy type invariant" tok ast siteN (int DiagKind.ProofUnsettled) (int ContractKind.TypeInvariant) sym st
                 ccReportDiagAt "CCS8530 [NonZeroInhabited]: zero does not establish the required type invariant" tok ast siteN (int DiagKind.NonZeroInhabited) sym st
+            ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- savedSup
+            ccPoolPop ccPool spZ fEnv relEnv fMeta
         else
             ccReportDiagAt "CCS8488 [KernelProofRejected]: ProofKernel pool capacity exceeded during zero-init invariant discharge" tok ast siteN (int DiagKind.KernelRejected) sym st
 

@@ -35,8 +35,6 @@ open Clef.Compiler.Service.Baker.DContStateMachineElaborator
 // Everything that cannot be resolved statically is `CCS8483`.
 // =========================================================================
 
-// `ast.F3` of a generated `Prove` node. The parser always writes `-1` there, so source text cannot forge a mark.
-let literal RC_MARK_BASE = -8400
 // Diagnostic aux codes (`DiagKind.ProofUnsettled`); an obligation is marked `RC_MARK_BASE - aux`.
 let literal RC_AUX_TARGET = 64
 let literal RC_AUX_REPLY_SHAPE = 65

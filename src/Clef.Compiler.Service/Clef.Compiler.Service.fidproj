@@ -58,6 +58,7 @@ sources = [
     "Verification/ProofKernel/ProofWitnessChecker.clef",
     "Verification/Contracts/EnvAndState.clef",
     "Verification/Contracts/Tier12Folding.clef",
+    "Verification/ProofKernel/SemanticDistillation.clef",
     "Verification/Contracts/EvalAndAssume.clef",
     "Verification/Contracts/AlgebraAndDivisor.clef",
     "Verification/Contracts/QuadSosAndFunext.clef",

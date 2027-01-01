@@ -240,7 +240,7 @@ let msRatIsOne (num: int) (den: int) : bool =
 /// @spec-rule: rule.measure-conversion.integer-whole@0129
 let msRatIsInt (num: int) (den: int) : bool =
     ensure (fun r -> r = msRatIsIntSpec num den)
-    num > 0 && den > 0 && num % den = 0
+    if num > 0 && den > 0 then num % den = 0 else false
 
 /// True iff the reduced positive rational `num/den` is `2^k` for some integer `k` (zero-ULP conversion, §3.5.5).
 /// @spec-rule: rule.rounding.power-of-two-convert-exact@0171
