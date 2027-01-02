@@ -3878,6 +3878,23 @@ let feRetireClausesUsing (varH: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 read <- read + 1
             fEnv.Raw.[feSlot FeRegion.OrCnt] <- kept
 
+/// Retire the value and every relation that mentions it, including when
+/// the index was tracked without a scalar bound. Length has its own key.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
+let feRetireElement (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ii: int) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let key = fEnv.Idx.ElemKeyH.[ii]
+    feDropKeyRelations fEnv relEnv fMeta key
+    let row = feFind fEnv fMeta key
+    if row >= 0 then
+        let fv = fEnv.Var
+        feSetHasLo fv row 0
+        feSetHasHi fv row 0
+        feSetNeq0 fv row 0
+        fv.EqBase.[row] <- 0
+        fv.EqOff.[row] <- 0
+    fEnv.Idx.Active.[ii] <- 0
+
 let feDropIndexedEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     sdAdvance fEnv.Eval.Clock
@@ -3890,8 +3907,7 @@ let feDropIndexedEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int arr
     let mutable ii = 0
     while ii < ixCnt do
         if fIdx.Active.[ii] <> 0 then
-            feDropKeyRelations fEnv relEnv fMeta fIdx.ElemKeyH.[ii]
-            fIdx.Active.[ii] <- 0
+            feRetireElement fEnv relEnv fMeta ii
         ii <- ii + 1
     let fCnt = fMeta.[fmSlot FMetaSlot.VarCnt]
     let mutable j = 0
@@ -4069,16 +4085,7 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
             if fIdx.Active.[ii] <> 0 && (idxOvf || fIdx.ArrH.[ii] = h || (fIdx.IdxKind.[ii] = 2 && fIdx.IdxVal.[ii] = h) ||
                 (fIdx.IdxKind.[ii] = (int IdxKeyKind.Unknown) && fIdx.IdxOff.[ii] <> -1) ||
                 pkAddressDepends fEnv.Values.[0] fIdx.ElemKeyH.[ii] h fEnv.Eval.Projection) then
-                let ek = fIdx.ElemKeyH.[ii]
-                feDropKeyRelations fEnv relEnv fMeta ek
-                let eIdx = feFind fEnv fMeta ek
-                if eIdx >= 0 then
-                    feSetHasLo fv (eIdx) (0)
-                    feSetHasHi fv (eIdx) (0)
-                    feSetNeq0 fv (eIdx) (0)
-                    fv.EqBase.[eIdx] <- 0
-                    fv.EqOff.[eIdx] <- 0
-                fIdx.Active.[ii] <- 0
+                feRetireElement fEnv relEnv fMeta ii
             ii <- ii + 1
         if idxOvf then
             fMeta.[fmSlot FMetaSlot.LinCnt] <- 0
@@ -5174,6 +5181,58 @@ prove cc_eg_store_gate_sound =
 let ccEgIsTrivialStoreVal (valN: int) (ast: AstSoA) (ex: int array) : bool =
     sdInertStore ast ex valN
 
+/// An array's current version can be a Store, even when its original Var
+/// is outside the class of the destination. Advance both direct reads and
+/// substitution-based reads. Historical selects remain valid for old values.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.revision@0239
+let ccEgAdvanceArrays (arrH: int) (key: int) (oldRoot: int) (next: int) (before: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN)
+    let mutable ok = arrH <> 0 && key <> 0 && next >= 0
+    let versions = fEnv.ArrEg
+    let mutable i = 0
+    // Include names bound to an existing Store, not just syntactic bases
+    // of Index nodes. An unversionable projection needs full graph havoc.
+    while ok && i < before do
+        let core = relEnv.EgCore
+        let mutable baseVar = -1
+        if core.Kind.[i] = int EgNodeKind.Index then
+            let baseId = core.Arg0.[i]
+            let kind = core.Kind.[baseId]
+            if kind = int EgNodeKind.Var then baseVar <- baseId
+            elif kind <> int EgNodeKind.Store && kind <> int EgNodeKind.Fresh then ok <- false
+        elif core.Kind.[i] = int EgNodeKind.Var && egFind relEnv i = oldRoot then
+            baseVar <- i
+        if baseVar >= 0 then
+            let candidate = core.Sym.[baseVar]
+            if candidate = 0 then ok <- false
+            elif candidate <> key && not (ccArraysDisjoint fEnv arrH candidate || fePairDirectlyDisjoint relEnv arrH candidate) then
+                ok <- feSetArrEgId fEnv candidate baseVar
+        i <- i + 1
+    if ok then ok <- feSetArrEgId fEnv key next
+    i <- 0
+    while ok && i < fEnv.Raw.[feSlot FeRegion.ArrEgCnt] do
+        let other = versions.ArrH.[i]
+        if other = key || not (ccArraysDisjoint fEnv arrH other || fePairDirectlyDisjoint relEnv arrH other) then
+            ok <- egBumpVarGen relEnv other
+            if ok && other <> key then
+                let fresh = egFreshSkolem relEnv
+                if fresh < 0 then ok <- false
+                else versions.EgId.[i] <- fresh
+        i <- i + 1
+    if not ok then ccResetEg fEnv relEnv
+
+/// Bulk and atomic stores have no exact post-store value.
+let ccEgHavocArray (arrN: int) (arrH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN)
+    let before = relEnv.Raw.[egHdrIdx EgHeaderSlot.Cnt]
+    if before > 0 && (relEnv.Raw.[egHdrIdx EgHeaderSlot.HasIndex] <> 0 || fEnv.Raw.[feSlot FeRegion.ArrEgCnt] > 0) then
+        if arrH = 0 || sdVariableToken ast arrN < 0 then ccResetEg fEnv relEnv
+        else
+            let key = pkKeyHash arrN src tok ast fMeta fMeta 0 0
+            let previous = egLookupVar relEnv key
+            let root = if previous < 0 then -1 else egFind relEnv previous
+            ccEgAdvanceArrays arrH key root (egFreshSkolem relEnv) before fEnv relEnv
+
 /// Record `a.[idxN] <- valN` in the e-graph using `EGK_STORE` and preserve `select(store(a,i,v),k) = select(a,k)` for provably distinct indices `i <> k`.
 let ccEgStoreArrayWrite (arrN: int) (arrH: int) (idxN: int) (valN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
@@ -5228,42 +5287,9 @@ let ccEgStoreArrayWrite (arrN: int) (arrH: int) (idxN: int) (valN: int) (src: in
                                 if newSel >= 0 then egUnion relEnv newSel ci
                         ci <- ci + 1
                     let arrEgH = pkKeyHash arrN src tok ast emptyA emptyA 0 0
-                    if (int ast.Kind.[arrN]) <> (int NodeKind.Var) || arrEgH = 0 then
+                    if sdVariableToken ast arrN < 0 || arrEgH = 0 then
                         ccResetEg fEnv relEnv
-                    elif feSetArrEgId fEnv arrEgH storeId then
-                        // Sound alias havoc in e-graph for non-fresh arrays: advance any other potentially aliasing array to a fresh Skolem!
-                        if not (feIsFreshArr fEnv arrH) then
-                            let arrNode = egLookupVar relEnv arrEgH
-                            let hasVarGens = relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] > 0
-                            let mutable aliasedUnknown = false
-                            let mutable ai2 = 0
-                            while ai2 < cntBefore && not aliasedUnknown do
-                                // The old class may include both the written name and other
-                                // binders. Equal values do not establish disjoint storage.
-                                if egCore.Kind.[ai2] = int EgNodeKind.Var && egFind relEnv ai2 = oldArrRoot && ai2 <> arrNode then
-                                    let vH = egCore.Sym.[ai2]
-                                    if vH <> arrEgH && not (ccArraysDisjoint fEnv arrH vH || fePairDirectlyDisjoint relEnv arrH vH) then
-                                        if hasVarGens then aliasedUnknown <- true
-                                        else
-                                            let sk = egFreshSkolem relEnv
-                                            if sk < 0 || not (feSetArrEgId fEnv vH sk) then aliasedUnknown <- true
-                                if egCore.Kind.[ai2] = (int EgNodeKind.Index) then
-                                    let oBase = egCore.Arg0.[ai2]
-                                    if egFind relEnv oBase <> oldArrRoot then
-                                        if egCore.Kind.[oBase] = (int EgNodeKind.Var) then
-                                            let oH = egCore.Sym.[oBase]
-                                            if oH = arrEgH || (oH <> 0 && (ccArraysDisjoint fEnv arrH oH || fePairDirectlyDisjoint relEnv arrH oH)) then
-                                                ()
-                                            elif not hasVarGens && oH <> 0 then
-                                                let skO = egFreshSkolem relEnv
-                                                if skO < 0 || not (feSetArrEgId fEnv oH skO) then aliasedUnknown <- true
-                                            else
-                                                aliasedUnknown <- true
-                                        else
-                                            aliasedUnknown <- true
-                                ai2 <- ai2 + 1
-                            if aliasedUnknown then ccResetEg fEnv relEnv
-                    else ccResetEg fEnv relEnv
+                    else ccEgAdvanceArrays arrH arrEgH oldArrRoot storeId cntBefore fEnv relEnv
                 else ccResetEg fEnv relEnv
             else ccResetEg fEnv relEnv
         else ccResetEg fEnv relEnv
@@ -5931,16 +5957,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                     let mutable ii = 0
                     while ii < ixCnt do
                         if fIdx.Active.[ii] <> 0 && not (ccArraysDisjoint fEnv wArrH fIdx.ArrH.[ii]) then
-                            let ek = fIdx.ElemKeyH.[ii]
-                            feDropKeyRelations fEnv relEnv fMeta ek
-                            let eIdx = feFind fEnv fMeta ek
-                            if eIdx >= 0 then
-                                feSetHasLo fv (eIdx) (0)
-                                feSetHasHi fv (eIdx) (0)
-                                feSetNeq0 fv (eIdx) (0)
-                                fv.EqBase.[eIdx] <- 0
-                                fv.EqOff.[eIdx] <- 0
-                            fIdx.Active.[ii] <- 0
+                            feRetireElement fEnv relEnv fMeta ii
                         ii <- ii + 1
                     let qc = fMeta.[fmSlot FMetaSlot.QFactCnt]
                     let mutable qi = 0
@@ -5956,30 +5973,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                                 relEnv.QFact.[qo] <- 0
                                 relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
                         qi <- qi + 1
-                    if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <> 0 then
-                        let cntBefore = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
-                        let wArrEgH = pkKeyHash ast.F1.[o].Idx src tok ast fMeta fMeta 0 0
-                        let skW = egFreshSkolem relEnv
-                        if skW < 0 || wArrEgH = 0 || (int ast.Kind.[ast.F1.[o].Idx]) <> (int NodeKind.Var) || not (feSetArrEgId fEnv wArrEgH skW) then
-                            ccResetEg fEnv relEnv
-                        elif not (feIsFreshArr fEnv wArrH) then
-                            let arrNode = egLookupVar relEnv wArrEgH
-                            let hasVarGens = relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] > 0
-                            let egCore = relEnv.EgCore
-                            let mutable aliasedUnknown = false
-                            let mutable ai2 = 0
-                            while ai2 < cntBefore && not aliasedUnknown do
-                                if egCore.Kind.[ai2] = (int EgNodeKind.Index) then
-                                    let oBase = egCore.Arg0.[ai2]
-                                    if not hasVarGens && egCore.Kind.[oBase] = (int EgNodeKind.Var) then
-                                        let oH = egCore.Sym.[oBase]
-                                        if oH <> 0 && oH <> wArrEgH && not (ccArraysDisjoint fEnv wArrH oH) then
-                                            let skO = egFreshSkolem relEnv
-                                            if skO < 0 || not (feSetArrEgId fEnv oH skO) then aliasedUnknown <- true
-                                    elif oBase <> arrNode then
-                                        aliasedUnknown <- true
-                                ai2 <- ai2 + 1
-                            if aliasedUnknown then ccResetEg fEnv relEnv
+                    ccEgHavocArray ast.F1.[o].Idx wArrH src tok ast fEnv relEnv fMeta
                 ccHavocAssigned ast.F1.[o].Idx src tok ast ex sym fEnv relEnv fMeta ccPool (depth + 1)
                 ccHavocAssigned ast.F2.[o].Idx src tok ast ex sym fEnv relEnv fMeta ccPool (depth + 1)
                 ccHavocAssigned ast.F3.[o].Idx src tok ast ex sym fEnv relEnv fMeta ccPool (depth + 1)
@@ -6064,16 +6058,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                             let mutable ii = 0
                             while ii < ixCnt do
                                 if fIdx.Active.[ii] <> 0 && not (ccArraysDisjoint fEnv wArrH fIdx.ArrH.[ii]) then
-                                    let ek = fIdx.ElemKeyH.[ii]
-                                    feDropKeyRelations fEnv relEnv fMeta ek
-                                    let eIdx = feFind fEnv fMeta ek
-                                    if eIdx >= 0 then
-                                        feSetHasLo fv (eIdx) (0)
-                                        feSetHasHi fv (eIdx) (0)
-                                        feSetNeq0 fv (eIdx) (0)
-                                        fv.EqBase.[eIdx] <- 0
-                                        fv.EqOff.[eIdx] <- 0
-                                    fIdx.Active.[ii] <- 0
+                                    feRetireElement fEnv relEnv fMeta ii
                                 ii <- ii + 1
                             let qc = fMeta.[fmSlot FMetaSlot.QFactCnt]
                             let mutable qi = 0
@@ -6089,30 +6074,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                                         relEnv.QFact.[qo] <- 0
                                         relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
                                 qi <- qi + 1
-                            if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <> 0 then
-                                let cntBefore = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
-                                let wArrEgH = pkKeyHash arrN src tok ast fMeta fMeta 0 0
-                                let skW = egFreshSkolem relEnv
-                                if skW < 0 || wArrEgH = 0 || (int ast.Kind.[arrN]) <> (int NodeKind.Var) || not (feSetArrEgId fEnv wArrEgH skW) then
-                                    ccResetEg fEnv relEnv
-                                elif not (feIsFreshArr fEnv wArrH) then
-                                    let arrNode = egLookupVar relEnv wArrEgH
-                                    let hasVarGens = relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] > 0
-                                    let egCore = relEnv.EgCore
-                                    let mutable aliasedUnknown = false
-                                    let mutable ai2 = 0
-                                    while ai2 < cntBefore && not aliasedUnknown do
-                                        if egCore.Kind.[ai2] = (int EgNodeKind.Index) then
-                                            let oBase = egCore.Arg0.[ai2]
-                                            if not hasVarGens && egCore.Kind.[oBase] = (int EgNodeKind.Var) then
-                                                let oH = egCore.Sym.[oBase]
-                                                if oH <> 0 && oH <> wArrEgH && not (ccArraysDisjoint fEnv wArrH oH) then
-                                                    let skO = egFreshSkolem relEnv
-                                                    if skO < 0 || not (feSetArrEgId fEnv oH skO) then aliasedUnknown <- true
-                                            elif oBase <> arrNode then
-                                                aliasedUnknown <- true
-                                        ai2 <- ai2 + 1
-                                    if aliasedUnknown then ccResetEg fEnv relEnv
+                            ccEgHavocArray arrN wArrH src tok ast fEnv relEnv fMeta
                 | CallKind.FnLambda ->
                     let cfi = ast.F5.[o]
                     if phgForwardsCallback ast ex o || not (isObservationallyPureFn cfi sym && ccCallHofArgsObsPureSym o ast ex sym) then

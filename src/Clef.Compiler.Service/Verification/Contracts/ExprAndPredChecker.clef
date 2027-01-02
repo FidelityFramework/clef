@@ -209,37 +209,8 @@ let ccSimdProveDisjoint (uOffN: int) (vOffN: int) (blocks4N: int) (src: int arra
 let ccSimdInvalidateDst (dstN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let dstH = ccKeyHash dstN src tok ast fMeta fMeta 0 0
-    if dstH = 0 then
-        feInvalidateAllQFacts relEnv fMeta
-        feDropIndexedEntries fEnv relEnv fMeta
-    else
-        feInvalidateArrayWrite dstH (-1) src tok ast fEnv relEnv fMeta
-        if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <> 0 then
-            let cntBefore = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
-            let wArrEgH = pkKeyHash dstN src tok ast fMeta fMeta 0 0
-            let skW = egFreshSkolem relEnv
-            if skW < 0 || wArrEgH = 0 || dstN < 0 || dstN >= ast.Kind.Length || (int ast.Kind.[dstN]) <> (int NodeKind.Var) || not (feSetArrEgId fEnv wArrEgH skW) then
-                ccResetEg fEnv relEnv
-            elif not (feIsFreshArr fEnv dstH) then
-                // Sound alias havoc in e-graph for non-fresh written array: advance every other
-                // potentially aliasing array (not provably disjoint from `dstH`) to a fresh Skolem!
-                let dstNode = egLookupVar relEnv wArrEgH
-                let hasVarGens = relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] > 0
-                let egCore = relEnv.EgCore
-                let mutable aliasedUnknown = false
-                let mutable ai2 = 0
-                while ai2 < cntBefore && not aliasedUnknown do
-                    if egCore.Kind.[ai2] = (int EgNodeKind.Index) then
-                        let oBase = egCore.Arg0.[ai2]
-                        if not hasVarGens && egCore.Kind.[oBase] = (int EgNodeKind.Var) then
-                            let oH = egCore.Sym.[oBase]
-                            if oH <> 0 && oH <> wArrEgH && not (ccArraysDisjoint fEnv dstH oH || feAreAssumedDisjoint relEnv dstH oH) then
-                                let skO = egFreshSkolem relEnv
-                                if skO < 0 || not (feSetArrEgId fEnv oH skO) then aliasedUnknown <- true
-                        elif oBase <> dstNode then
-                            aliasedUnknown <- true
-                    ai2 <- ai2 + 1
-                if aliasedUnknown then ccResetEg fEnv relEnv
+    feInvalidateArrayWrite dstH (-1) src tok ast fEnv relEnv fMeta
+    ccEgHavocArray dstN dstH src tok ast fEnv relEnv fMeta
 
 /// Sound parameter-scoped interprocedural havoc: when `fi` has a valid, non-top, parameter-only
 /// array write summary (`(eff &&& 512) <> 0 && (eff &&& 4) = 0 && (eff &&& 8) = 0`) and every
@@ -4563,12 +4534,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let arrH = ccKeyHash arrN src tok ast emptyP emptyA 0 0
                 let iB : int array = Array.zeroCreate 8
                 let indexSafe = ccRuntimeIndexSafe idxN iB src tok ast ex sym fEnv relEnv fMeta
-                if (ck = (int CallKind.AtomicStoreAt) || ck = (int CallKind.AtomicFetchAddAt) || ck = (int CallKind.AtomicExchangeAt) || ck = (int CallKind.AtomicCompareExchangeAt)) && arrH <> 0 then
+                if (ck = (int CallKind.AtomicStoreAt) || ck = (int CallKind.AtomicFetchAddAt) || ck = (int CallKind.AtomicExchangeAt) || ck = (int CallKind.AtomicCompareExchangeAt)) then
                     feInvalidateArrayWrite (if indexSafe then arrH else 0) idxN src tok ast fEnv relEnv fMeta
-                    if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
-                        let wArrEgH = pkKeyHash arrN src tok ast emptyP emptyA 0 0
-                        let skW = egFreshSkolem relEnv
-                        if skW < 0 || wArrEgH = 0 || not (feSetArrEgId fEnv wArrEgH skW) then ccResetEg fEnv relEnv
+                    ccEgHavocArray arrN arrH src tok ast fEnv relEnv fMeta
                 let lenH = if arrH <> 0 then pkProjection ast.Values arrH ".Length" else 0
                 let ge0 = indexSafe && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
                 let ltLen = if ge0 then ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta else false

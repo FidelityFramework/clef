@@ -3125,7 +3125,6 @@ let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: Toke
     feRetireMutableClauses true fEnv
     let fIdx = fEnv.Idx
     let fQb = fEnv.QBnd
-    let fv = fEnv.Var
     let idxOvf = (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Idx)) <> 0
     if wArrH = 0 || idxOvf then
         feInvalidateAllQFacts relEnv fMeta
@@ -3173,16 +3172,7 @@ let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: Toke
                     (eArr <> -1 && allocation >= 0 && feAreAssumedDisjoint relEnv wArrH eArr) ||
                     (eArr = wArrH && eK >= 1 && eK <= 2 && wK >= 1 && wK <= 2 && feProveIdxDistinct fEnv relEnv fMeta eK eV eO wK wV wO)
                 if not preserve || pkAddressDepends fEnv.Values.[0] eKey 0 fEnv.Eval.Projection then
-                    feDropKeyRelations fEnv relEnv fMeta eKey
-                    let eFi = feFind fEnv fMeta eKey
-                    if eFi >= 0 then
-                        sdAdvance fEnv.Eval.Clock
-                        feSetHasLo fv (eFi) (0)
-                        feSetHasHi fv (eFi) (0)
-                        feSetNeq0 fv (eFi) (0)
-                        fv.EqBase.[eFi] <- 0
-                        fv.EqOff.[eFi] <- 0
-                    fIdx.Active.[ii] <- 0
+                    feRetireElement fEnv relEnv fMeta ii
             ii <- ii + 1
         // 2. Targeted invalidation of active `qFacts`
         let qc = fMeta.[fmSlot FMetaSlot.QFactCnt]
@@ -3204,6 +3194,7 @@ let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: Toke
                     feProveIdxOutsideRange fEnv relEnv fMeta wK wV wO qLoK fQb.LoVal.[qi] fQb.LoOff.[qi] qHiK fQb.HiVal.[qi] fQb.HiOff.[qi]
                 if not (arrDisjoint || idxOutside) then
                     relEnv.QFact.[qo] <- 0
+                    relEnv.Raw.[relSlot RelRegion.QfMutSeq] <- relEnv.Raw.[relSlot RelRegion.QfMutSeq] + 1
             qi <- qi + 1
         // Pure/local-only Defs (no array/mutable-field reads, gated by `feAddDef`) survive array element writes!
 
