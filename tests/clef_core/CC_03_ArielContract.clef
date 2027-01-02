@@ -1,0 +1,57 @@
+/// @spec-test: rule.scheduler.fairness@0173, rule.scheduler.turn-atomic@0173, rule.scheduler.control-plane-immunity@0173, rule.scheduler.deterministic-replay-capture@0231
+/// Verifies Clef.Core.Ariel high-level contract vocabulary, section 7.1 TieBreakKey total order,
+/// AssumptionManifest validation/JSON rendering, and `.fidproj` `[platform]` backend resolution.
+module CC_03_ArielContract
+
+open Clef.Core.Ariel
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let k1 : TieBreakKey = { LogicalTag = 4; Microstep = 0; ApgLevel = 1; SlotIndex = 2 }
+    let k2 : TieBreakKey = { LogicalTag = 4; Microstep = 0; ApgLevel = 1; SlotIndex = 5 }
+    let k3 : TieBreakKey = { LogicalTag = 4; Microstep = 1; ApgLevel = 0; SlotIndex = 0 }
+    let orderOk =
+        Ariel.compareTieBreak k1 k1 = 0
+        && Ariel.tieBreakLess k1 k2
+        && Ariel.tieBreakLess k2 k3
+        && Ariel.tieBreakLess k1 k3
+        && Ariel.compareTieBreak k2 k1 = 1
+
+    let bLinux = Ariel.resolveBackendForPlatform "linux" ""
+    let bSim = Ariel.resolveBackendForPlatform "linux" "simulated"
+    let bFree = Ariel.resolveBackendForPlatform "freestanding" "auto"
+    let bWin = Ariel.resolveBackendForPlatform "windows" ""
+    let bMac = Ariel.resolveBackendForPlatform "darwin" ""
+    let bIso = Ariel.resolveBackendForPlatform "wasm" ""
+
+    let resolveOk =
+        Ariel.backendFidprojRelativePath bLinux = "src/Ariel/Linux/Scheduling.Ariel.fidproj"
+        && Ariel.backendFidprojRelativePath bSim = "src/Ariel/Simulated/Scheduling.Ariel.fidproj"
+        && Ariel.backendFidprojRelativePath bFree = "src/Ariel/Freestanding/Scheduling.Ariel.fidproj"
+        && Ariel.backendFidprojRelativePath bWin = "src/Ariel/Windows/Scheduling.Ariel.fidproj"
+        && Ariel.backendFidprojRelativePath bMac = "src/Ariel/Darwin/Scheduling.Ariel.fidproj"
+        && Ariel.backendFidprojRelativePath bIso = "src/Ariel/Isolate/Scheduling.Ariel.fidproj"
+        && Ariel.backendRequiresHostFfi bLinux
+        && not (Ariel.backendRequiresHostFfi bFree)
+        && not (Ariel.backendRequiresHostFfi bSim)
+
+    let mLinux = Ariel.defaultManifestForBackend bLinux 4 32
+    let mFree = Ariel.defaultManifestForBackend bFree 1 16
+    let mSim = Ariel.defaultManifestForBackend bSim 1 16
+    let mIso = Ariel.defaultManifestForBackend bIso 1 8
+    let manifestOk =
+        Ariel.manifestValid mLinux
+        && not (Ariel.clauseIsDischarged mLinux.Fairness)
+        && Ariel.manifestValid mFree
+        && Ariel.clauseIsDischarged mFree.Fairness
+        && Ariel.manifestValid mSim
+        && mSim.ReplayDeterministic
+        && Ariel.manifestValid mIso
+        && String.length (Ariel.manifestToJson mLinux) > 80
+
+    if orderOk && resolveOk && manifestOk then
+        Console.writeln "ARIEL_CONTRACT_OK"
+        0
+    else
+        Console.writeln "ARIEL_CONTRACT_FAIL"
+        1

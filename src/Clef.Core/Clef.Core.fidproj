@@ -25,5 +25,6 @@ sources = [
     "JsInterop.clef",
     "SI.clef",
     "Actors.clef",
-    "Reactors.clef"
+    "Reactors.clef",
+    "Ariel.clef"
 ]

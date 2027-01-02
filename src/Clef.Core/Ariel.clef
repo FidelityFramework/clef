@@ -1,0 +1,359 @@
+/// High-level Ariel scheduling contract vocabulary, AssumptionManifest model,
+/// canonical section 7.1 TieBreakKey total order, and `.fidproj` `[platform]`
+/// to `FidelityFramework/Scheduling` target-backend resolution.
+///
+/// Ariel is a high-level contract decoupled from concrete OS threads, interrupt
+/// controllers, or cloud isolate event loops. Concrete target braids live in the
+/// `FidelityFramework/Scheduling` composite repository and are selected by the
+/// project's `[platform]` declaration.
+/// @spec-rule: rule.scheduler.not-user-addressable@0173, rule.scheduler.fairness@0173, rule.scheduler.turn-atomic@0173, rule.scheduler.control-plane-immunity@0173, rule.scheduler.no-cross-domain-dispatch@0173, rule.scheduler.deterministic-replay-capture@0231
+[<ClefCorePrelude>]
+module Clef.Core.Ariel
+
+/// Status code returned when an Ariel lifecycle or dispatch operation succeeds.
+let literal ARIEL_OK = 0
+
+/// Status code returned when an Ariel carrier pool is already started or active.
+let literal ARIEL_BUSY = 16
+
+/// Status code returned when an Ariel operation receives out-of-range parameters.
+let literal ARIEL_INVALID = 22
+
+/// Status code returned when dispatch is requested against a stopped Ariel braid.
+let literal ARIEL_STOPPED = 125
+
+/// Status code returned when substrate allocation fails during Ariel startup.
+let literal ARIEL_ENOMEM = 12
+
+/// The six normative clauses of the Ariel scheduler contract (`spec/scheduler-contract.md`).
+type SchedulerClause : struct =
+    | ClauseDispatch
+    | ClauseTurnDiscipline
+    | ClauseControlPlaneImmunity
+    | ClauseAdmission
+    | ClauseReplay
+    | ClauseTelemetry
+
+/// Distinguishes locally discharged scheduler guarantees from substrate assumptions.
+type ClauseDischarge =
+    | Discharged
+    | Assumed of string
+
+/// Execution profile realized by a concrete `FidelityFramework/Scheduling` braid.
+type SchedulerProfile : struct =
+    | ProfileSimulated
+    | ProfileFreestanding
+    | ProfileHosted
+    | ProfileIsolate
+
+/// Authority model governing a scheduler domain (`spec/scheduler-contract.md` section 8).
+type SchedulerAuthority : struct =
+    | AuthoritySovereign
+    | AuthorityFederated
+    | AuthorityDelegated
+
+/// Concrete `FidelityFramework/Scheduling` target backend selected from `.fidproj` `[platform]`.
+type ArielTargetBackend : struct =
+    | BackendSimulated
+    | BackendFreestanding
+    | BackendLinux
+    | BackendWindows
+    | BackendDarwin
+    | BackendIsolate
+
+/// Auditable manifest stating which scheduler clauses a braid discharges versus assumes.
+type AssumptionManifest = {
+    Profile: SchedulerProfile
+    Authority: SchedulerAuthority
+    SubstrateName: string
+    MaxCarriers: int
+    MaxActors: int
+    Fairness: ClauseDischarge
+    TurnDiscipline: ClauseDischarge
+    ControlPlaneImmunity: ClauseDischarge
+    Admission: ClauseDischarge
+    ReplayDeterministic: bool
+}
+
+/// Canonical lexicographic wakeup tie-break key (`spec/scheduler-contract.md` section 7.1).
+type TieBreakKey : struct = {
+    LogicalTag: int
+    Microstep: int
+    ApgLevel: int
+    SlotIndex: int
+}
+
+/// Dispatch decision produced by a single scheduler step.
+type DispatchDecision =
+    | DispatchRun of int
+    | DispatchControlFirst of int
+    | DispatchIdleWait
+    | DispatchDone
+
+/// Reason for pre-emptive interruption above the cooperative actor turn boundary.
+type PreemptReason : struct =
+    | PreemptNone
+    | PreemptControlPlaneUrgent
+    | PreemptBudgetExhausted
+    | PreemptTimerExpiry
+    | PreemptShutdown
+
+/// Hardware or substrate carrier capability envelope published by a Scheduling braid.
+type CarrierCapability : struct = {
+    OnlineCpus: int
+    EffectiveBudgetCpus: int
+    SupportsPreemptUrgent: bool
+    SupportsArenaFloor: bool
+    ZeroHeapCapable: bool
+}
+
+/// High-level Ariel contract operations shared across Clef.Core and FidelityFramework/Scheduling.
+[<ClefCorePrelude>]
+module Ariel =
+    /// Compares two canonical section 7.1 wakeup keys lexicographically.
+    /// @param a: First tie-break key.
+    /// @param b: Second tie-break key.
+    /// @returns: `-1` when `a < b`, `0` when `a = b`, and `1` when `a > b`.
+    let compareTieBreak (a: TieBreakKey) (b: TieBreakKey) : int =
+        ensure (fun r -> r = -1 || r = 0 || r = 1)
+        if a.LogicalTag < b.LogicalTag then -1
+        elif a.LogicalTag > b.LogicalTag then 1
+        elif a.Microstep < b.Microstep then -1
+        elif a.Microstep > b.Microstep then 1
+        elif a.ApgLevel < b.ApgLevel then -1
+        elif a.ApgLevel > b.ApgLevel then 1
+        elif a.SlotIndex < b.SlotIndex then -1
+        elif a.SlotIndex > b.SlotIndex then 1
+        else 0
+
+    /// Strict total-order comparison over canonical wakeup keys.
+    /// @param a: First tie-break key.
+    /// @param b: Second tie-break key.
+    /// @returns: `true` iff `a` strictly precedes `b`.
+    let tieBreakLess (a: TieBreakKey) (b: TieBreakKey) : bool =
+        compareTieBreak a b < 0
+
+    /// Structural equality over canonical wakeup keys.
+    /// @param a: First tie-break key.
+    /// @param b: Second tie-break key.
+    /// @returns: `true` iff all four tuple coordinates match.
+    let tieBreakEqual (a: TieBreakKey) (b: TieBreakKey) : bool =
+        compareTieBreak a b = 0
+
+    /// Reports whether a scheduler clause is locally discharged rather than substrate-assumed.
+    /// @param d: Clause discharge status.
+    /// @returns: `true` when `d` is `Discharged`.
+    let clauseIsDischarged (d: ClauseDischarge) : bool =
+        match d with
+        | Discharged -> true
+        | Assumed _ -> false
+
+    /// Formats a `SchedulerProfile` as a canonical name string.
+    /// @param p: Scheduler profile value.
+    /// @returns: Canonical profile name.
+    let profileName (p: SchedulerProfile) : string =
+        match p with
+        | ProfileSimulated -> "Simulated"
+        | ProfileFreestanding -> "Freestanding"
+        | ProfileHosted -> "Hosted"
+        | ProfileIsolate -> "Isolate"
+
+    /// Formats a `SchedulerAuthority` as a canonical name string.
+    /// @param a: Scheduler authority value.
+    /// @returns: Canonical authority name.
+    let authorityName (a: SchedulerAuthority) : string =
+        match a with
+        | AuthoritySovereign -> "Sovereign"
+        | AuthorityFederated -> "Federated"
+        | AuthorityDelegated -> "Delegated"
+
+    /// Formats an `ArielTargetBackend` as a canonical target directory name.
+    /// @param b: Target backend selector.
+    /// @returns: Canonical backend name.
+    let backendName (b: ArielTargetBackend) : string =
+        match b with
+        | BackendSimulated -> "Simulated"
+        | BackendFreestanding -> "Freestanding"
+        | BackendLinux -> "Linux"
+        | BackendWindows -> "Windows"
+        | BackendDarwin -> "Darwin"
+        | BackendIsolate -> "Isolate"
+
+    /// Formats a `ClauseDischarge` value for manifest serialization.
+    /// @param d: Clause discharge value.
+    /// @returns: `"Discharged"` or `"Assumed:<substrate>"`.
+    let dischargeLabel (d: ClauseDischarge) : string =
+        match d with
+        | Discharged -> "Discharged"
+        | Assumed s -> String.concat2 "Assumed:" s
+
+    /// Validates an `AssumptionManifest` against the normative clause rules of its profile.
+    /// @param m: Manifest to validate.
+    /// @returns: `true` iff capacities, substrate name, and profile clause obligations hold.
+    let manifestValid (m: AssumptionManifest) : bool =
+        let baseOk = m.MaxCarriers >= 1 && m.MaxActors >= 1 && String.length m.SubstrateName > 0
+        let profileOk =
+            match m.Profile with
+            | ProfileSimulated ->
+                m.ReplayDeterministic
+                && clauseIsDischarged m.Fairness
+                && clauseIsDischarged m.TurnDiscipline
+                && clauseIsDischarged m.ControlPlaneImmunity
+                && clauseIsDischarged m.Admission
+            | ProfileFreestanding ->
+                clauseIsDischarged m.Fairness
+                && clauseIsDischarged m.TurnDiscipline
+                && clauseIsDischarged m.ControlPlaneImmunity
+                && clauseIsDischarged m.Admission
+            | ProfileHosted ->
+                clauseIsDischarged m.TurnDiscipline
+                && clauseIsDischarged m.ControlPlaneImmunity
+                && clauseIsDischarged m.Admission
+            | ProfileIsolate ->
+                m.MaxCarriers = 1
+        baseOk && profileOk
+
+    /// Serializes an `AssumptionManifest` as deterministic single-line JSON for certification packets.
+    /// @param m: Manifest to serialize.
+    /// @returns: Single-line JSON representation.
+    let manifestToJson (m: AssumptionManifest) : string =
+        let s1 = String.concat2 "{\"profile\":\"" (profileName m.Profile)
+        let s2 = String.concat2 s1 "\",\"authority\":\""
+        let s3 = String.concat2 s2 (authorityName m.Authority)
+        let s4 = String.concat2 s3 "\",\"substrate\":\""
+        let s5 = String.concat2 s4 m.SubstrateName
+        let s6 = String.concat2 s5 "\",\"maxCarriers\":"
+        let s7 = String.concat2 s6 (String.ofInt m.MaxCarriers)
+        let s8 = String.concat2 s7 ",\"maxActors\":"
+        let s9 = String.concat2 s8 (String.ofInt m.MaxActors)
+        let s10 = String.concat2 s9 ",\"fairness\":\""
+        let s11 = String.concat2 s10 (dischargeLabel m.Fairness)
+        let s12 = String.concat2 s11 "\",\"turnDiscipline\":\""
+        let s13 = String.concat2 s12 (dischargeLabel m.TurnDiscipline)
+        let s14 = String.concat2 s13 "\",\"controlPlaneImmunity\":\""
+        let s15 = String.concat2 s14 (dischargeLabel m.ControlPlaneImmunity)
+        let s16 = String.concat2 s15 "\",\"admission\":\""
+        let s17 = String.concat2 s16 (dischargeLabel m.Admission)
+        let detStr = if m.ReplayDeterministic then "true" else "false"
+        let s18 = String.concat2 s17 "\",\"replayDeterministic\":"
+        let s19 = String.concat2 s18 detStr
+        String.concat2 s19 "}"
+
+    /// Resolves the concrete `FidelityFramework/Scheduling` backend from `.fidproj` `[platform]` fields.
+    /// An explicit `schedulerOverride` (`"simulated"`, `"freestanding"`, `"linux"`, `"windows"`, `"darwin"`, `"isolate"`)
+    /// takes precedence over `osName` so CI and certification runs can force deterministic replay without editing source.
+    /// @param osName: Value of `[platform].os` (e.g. `"linux"`, `"windows"`, `"darwin"`, `"freestanding"`, `"wasm"`).
+    /// @param schedulerOverride: Optional `[platform].scheduler` override (`""` or `"auto"` uses `osName`).
+    /// @returns: Selected `ArielTargetBackend`.
+    let resolveBackendForPlatform (osName: string) (schedulerOverride: string) : ArielTargetBackend =
+        let sel =
+            if String.length schedulerOverride > 0 && schedulerOverride <> "auto" then schedulerOverride
+            else osName
+        if sel = "simulated" then BackendSimulated
+        elif sel = "freestanding" || sel = "none" || sel = "mcu" || sel = "unikernel" then BackendFreestanding
+        elif sel = "linux" then BackendLinux
+        elif sel = "windows" then BackendWindows
+        elif sel = "darwin" || sel = "macos" then BackendDarwin
+        elif sel = "wasm" || sel = "js" || sel = "isolate" then BackendIsolate
+        else BackendFreestanding
+
+    /// Returns the relative `.fidproj` path inside `FidelityFramework/Scheduling` for a resolved backend.
+    /// Used by `FidprojLoader` to bind `Scheduling.Ariel` automatically from `[platform]` with zero user wiring.
+    /// @param b: Resolved target backend.
+    /// @returns: Repository-relative `.fidproj` path inside `FidelityFramework/Scheduling`.
+    let backendFidprojRelativePath (b: ArielTargetBackend) : string =
+        match b with
+        | BackendSimulated -> "src/Ariel/Simulated/Scheduling.Ariel.fidproj"
+        | BackendFreestanding -> "src/Ariel/Freestanding/Scheduling.Ariel.fidproj"
+        | BackendLinux -> "src/Ariel/Linux/Scheduling.Ariel.fidproj"
+        | BackendWindows -> "src/Ariel/Windows/Scheduling.Ariel.fidproj"
+        | BackendDarwin -> "src/Ariel/Darwin/Scheduling.Ariel.fidproj"
+        | BackendIsolate -> "src/Ariel/Isolate/Scheduling.Ariel.fidproj"
+
+    /// Reports whether the selected Scheduling backend requires Zone B host FFI bindings.
+    /// @param b: Resolved target backend.
+    /// @returns: `false` for Zone A pure-Clef backends (`Simulated`, `Freestanding`, `Isolate`); `true` for hosted OS backends.
+    let backendRequiresHostFfi (b: ArielTargetBackend) : bool =
+        match b with
+        | BackendSimulated -> false
+        | BackendFreestanding -> false
+        | BackendIsolate -> false
+        | BackendLinux -> true
+        | BackendWindows -> true
+        | BackendDarwin -> true
+
+    /// Constructs the baseline `AssumptionManifest` for a resolved target backend.
+    /// @param b: Resolved target backend.
+    /// @param maxCarriers: Upper bound on concurrent execution carriers (clamped `>= 1`).
+    /// @param maxActors: Upper bound on supervised actor slots (clamped `>= 1`).
+    /// @returns: Valid baseline `AssumptionManifest` matching the target's profile and authority.
+    let defaultManifestForBackend (b: ArielTargetBackend) (maxCarriers: int) (maxActors: int) : AssumptionManifest =
+        let mc = if maxCarriers < 1 then 1 else maxCarriers
+        let ma = if maxActors < 1 then 1 else maxActors
+        match b with
+        | BackendSimulated ->
+            { Profile = ProfileSimulated
+              Authority = AuthoritySovereign
+              SubstrateName = "Scheduling.Simulated.DeterministicReplay"
+              MaxCarriers = 1
+              MaxActors = ma
+              Fairness = Discharged
+              TurnDiscipline = Discharged
+              ControlPlaneImmunity = Discharged
+              Admission = Discharged
+              ReplayDeterministic = true }
+        | BackendFreestanding ->
+            { Profile = ProfileFreestanding
+              Authority = AuthoritySovereign
+              SubstrateName = "Scheduling.Freestanding.UnikernelSingleCore"
+              MaxCarriers = 1
+              MaxActors = ma
+              Fairness = Discharged
+              TurnDiscipline = Discharged
+              ControlPlaneImmunity = Discharged
+              Admission = Discharged
+              ReplayDeterministic = true }
+        | BackendLinux ->
+            { Profile = ProfileHosted
+              Authority = AuthorityDelegated
+              SubstrateName = "Scheduling.Linux.PthreadMulticore"
+              MaxCarriers = mc
+              MaxActors = ma
+              Fairness = Assumed "Linux kernel CFS/EEVDF preemptive scheduler"
+              TurnDiscipline = Discharged
+              ControlPlaneImmunity = Discharged
+              Admission = Discharged
+              ReplayDeterministic = false }
+        | BackendWindows ->
+            { Profile = ProfileHosted
+              Authority = AuthorityDelegated
+              SubstrateName = "Scheduling.Windows.IocpMulticore"
+              MaxCarriers = mc
+              MaxActors = ma
+              Fairness = Assumed "Windows kernel priority-preemptive scheduler"
+              TurnDiscipline = Discharged
+              ControlPlaneImmunity = Discharged
+              Admission = Discharged
+              ReplayDeterministic = false }
+        | BackendDarwin ->
+            { Profile = ProfileHosted
+              Authority = AuthorityFederated
+              SubstrateName = "Scheduling.Darwin.MachQosMulticore"
+              MaxCarriers = mc
+              MaxActors = ma
+              Fairness = Assumed "XNU Mach priority-preemptive scheduler"
+              TurnDiscipline = Discharged
+              ControlPlaneImmunity = Discharged
+              Admission = Discharged
+              ReplayDeterministic = false }
+        | BackendIsolate ->
+            { Profile = ProfileIsolate
+              Authority = AuthorityDelegated
+              SubstrateName = "Scheduling.Isolate.HostEventLoop"
+              MaxCarriers = 1
+              MaxActors = ma
+              Fairness = Assumed "Host isolate single-threaded event loop"
+              TurnDiscipline = Assumed "Host isolate run-to-completion turn boundary"
+              ControlPlaneImmunity = Discharged
+              Admission = Discharged
+              ReplayDeterministic = false }
