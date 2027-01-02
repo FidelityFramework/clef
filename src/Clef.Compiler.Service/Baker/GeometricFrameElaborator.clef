@@ -965,12 +965,9 @@ let gfHasGeoRecs (sym: SymStore) (st: int array) : bool =
 
 /// Rewrites node `o` in place as the 1-field record literal `{ f0 = v0 }` of record type `ty`.
 let gfSetRecordLit1 (o: int) (ty: int) (v0: int) (name0: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
-    let at = reserveExSpan ast ex 1 2
+    let at = appendEx2 ast ex st name0 v0
     if at < 0 then false
     else
-        ex.[at] <- name0
-        ex.[at + 1] <- v0
-        let _ = publishExSpan ast ex at 1 2
         ast.Kind.[o] <- toNodeKind ((int NodeKind.Record))
         ast.F1.[o] <- nodeIndex (-1)
         ast.F2.[o] <- nodeIndex (at)
@@ -990,15 +987,16 @@ let gfSetRecordLit (o: int) (ty: int) (vals: int array) (names: int array) (ast:
             ex.[at + 2 * j] <- names.[j]
             ex.[at + 2 * j + 1] <- vals.[j]
             j <- j + 1
-        let _ = publishExSpan ast ex at 3 2
-        ast.Kind.[o] <- toNodeKind ((int NodeKind.Record))
-        ast.F1.[o] <- nodeIndex (-1)
-        ast.F2.[o] <- nodeIndex (at)
-        ast.F3.[o] <- nodeIndex (3)
-        ast.F4.[o] <- nodeIndex (ty - (int TypeRange.RecBase))
-        ast.F5.[o] <- 0
-        ast.Ty.[o] <- nodeIndex (ty)
-        true
+        if not (publishExSpan ast ex at 3 2) then false
+        else
+            ast.Kind.[o] <- toNodeKind ((int NodeKind.Record))
+            ast.F1.[o] <- nodeIndex (-1)
+            ast.F2.[o] <- nodeIndex (at)
+            ast.F3.[o] <- nodeIndex (3)
+            ast.F4.[o] <- nodeIndex (ty - (int TypeRange.RecBase))
+            ast.F5.[o] <- 0
+            ast.Ty.[o] <- nodeIndex (ty)
+            true
 
 /// Elaborates the (fused) reorientation at `o` reading vector `xN` (components of type `compTy`) through the
 /// signed permutation `(perm, sign)`: the identity becomes a `CallKind.Id` pass-through, anything else a record
@@ -1039,10 +1037,11 @@ let gfNewRecordLit (ty: int) (vals: int array) (names: int array) (ast: AstSoA) 
             ex.[at + 2 * j] <- names.[j]
             ex.[at + 2 * j + 1] <- vals.[j]
             j <- j + 1
-        let _ = publishExSpan ast ex at 3 2
-        let n = allocAst ast st (int NodeKind.Record) (-1) at 3 (ty - (int TypeRange.RecBase)) 0
-        ast.Ty.[n] <- nodeIndex (ty)
-        n
+        if not (publishExSpan ast ex at 3 2) then exCapacityError st
+        else
+            let n = allocAst ast st (int NodeKind.Record) (-1) at 3 (ty - (int TypeRange.RecBase)) 0
+            ast.Ty.[n] <- nodeIndex (ty)
+            n
 
 /// Allocates `lhs op rhs` of type `ty`.
 let gfBin (op: int) (lhs: int) (rhs: int) (ty: int) (ast: AstSoA) (st: int array) : int =
@@ -1254,8 +1253,8 @@ let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                 vals.[0] <- ex.[a]
                 vals.[1] <- ex.[a + 1]
                 vals.[2] <- ex.[a + 2]
-                let _ = gfSetRecordLit o ast.Ty.[o].Idx vals names ast ex st
-                ()
+                if not (gfSetRecordLit o ast.Ty.[o].Idx vals names ast ex st) then
+                    recordTypeDiag 0 1 (int DiagKind.CsResourceBudget) sym st
             elif k = (int NodeKind.Call) && (gfIsPendingCall o GF_IN_MV_SCALAR src tok ast sym st || gfIsPendingCall o GF_IN_MV_BLADE src tok ast sym st) && ast.F3.[o].Idx = 1 then
                 let a = ast.F2.[o].Idx
                 if not (gfSetRecordLit1 o ast.Ty.[o].Idx ex.[a] names.[0] ast ex st) then
@@ -1288,8 +1287,8 @@ let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                         ast.Ty.[b] <- nodeIndex (cTy)
                         vals.[j] <- b
                         j <- j + 1
-                    let _ = gfSetRecordLit o ty vals names ast ex st
-                    ()
+                    if not (gfSetRecordLit o ty vals names ast ex st) then
+                        recordTypeDiag 0 1 (int DiagKind.CsResourceBudget) sym st
             elif k = (int NodeKind.Binop) && gfGeoKind sym ast.Ty.[o].Idx = GF_KIND_MV then
                 let op = ast.F1.[o].Idx
                 let lN = ast.F2.[o].Idx

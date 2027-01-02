@@ -478,31 +478,34 @@ let tcSynthesizeCaseAsFn (o: int) (dci: int) (caseTok: int) (ast: AstSoA) (ex: i
                 ex.[bStart + 1] <- cn
                 let blkN = astAppendRow ast NodeKind.Block bStart 2 0 0 0 duTy 0
                 blkN
-        let _ = publishExSpan ast ex pExStart (if payCnt <= 1 then 2 else payCnt * 2 + 3) 1
-        // 3. Populate function table & lambda metadata
-        sym.Core.Fn.NameOff.[fi] <- 0
-        sym.Core.Fn.NameLen.[fi] <- 0
-        sym.Core.Fn.DeclNode.[fi] <- o
-        sym.Core.Fn.ParamStart.[fi] <- pExStart
-        sym.Core.Fn.ParamCnt.[fi] <- 1
-        sym.Core.Fn.RetTy.[fi] <- duTy
-        sym.Core.Fn.Flags.[fi] <- if st.[(stSlotIdx StateSlot.InContract)] <> 0 then (int FnFlag.Lambda) ||| (int FnFlag.Erased) else (int FnFlag.Lambda)
-        sym.Core.Fn.Aux.[fi] <- lamId
-        sym.Ext.LamMeta.CapStart.[lamId] <- 0
-        sym.Ext.LamMeta.CapCnt.[lamId] <- 0
-        sym.Ext.LamMeta.Flags.[lamId] <- (int LamFlag.Escapes)
-        sym.Ext.LamMeta.OwnerLetN.[lamId] <- 0
-        sym.Ext.LamMeta.Used <- lamId + 1
-        // 4. Rewrite node `o` in-place to `NodeKind.Lambda`
-        ast.Kind.[o] <- NodeKind.Lambda
-        ast.F1.[o] <- nodeIndex pExStart
-        ast.F2.[o] <- nodeIndex 1
-        ast.F3.[o] <- nodeIndex bodyN
-        ast.F4.[o] <- nodeIndex (-1)
-        ast.F5.[o] <- fi
-        ast.Aux.[o] <- 4
-        ast.Ty.[o] <- nodeIndex fnTy
-        fnTy
+        if not (publishExSpan ast ex pExStart (if payCnt <= 1 then 2 else payCnt * 2 + 3) 1) then
+            csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+            int PrimType.Unknown
+        else
+            // 3. Populate function table & lambda metadata
+            sym.Core.Fn.NameOff.[fi] <- 0
+            sym.Core.Fn.NameLen.[fi] <- 0
+            sym.Core.Fn.DeclNode.[fi] <- o
+            sym.Core.Fn.ParamStart.[fi] <- pExStart
+            sym.Core.Fn.ParamCnt.[fi] <- 1
+            sym.Core.Fn.RetTy.[fi] <- duTy
+            sym.Core.Fn.Flags.[fi] <- if st.[(stSlotIdx StateSlot.InContract)] <> 0 then (int FnFlag.Lambda) ||| (int FnFlag.Erased) else (int FnFlag.Lambda)
+            sym.Core.Fn.Aux.[fi] <- lamId
+            sym.Ext.LamMeta.CapStart.[lamId] <- 0
+            sym.Ext.LamMeta.CapCnt.[lamId] <- 0
+            sym.Ext.LamMeta.Flags.[lamId] <- (int LamFlag.Escapes)
+            sym.Ext.LamMeta.OwnerLetN.[lamId] <- 0
+            sym.Ext.LamMeta.Used <- lamId + 1
+            // 4. Rewrite node `o` in-place to `NodeKind.Lambda`
+            ast.Kind.[o] <- NodeKind.Lambda
+            ast.F1.[o] <- nodeIndex pExStart
+            ast.F2.[o] <- nodeIndex 1
+            ast.F3.[o] <- nodeIndex bodyN
+            ast.F4.[o] <- nodeIndex (-1)
+            ast.F5.[o] <- fi
+            ast.Aux.[o] <- 4
+            ast.Ty.[o] <- nodeIndex fnTy
+            fnTy
 
 /// Convert an extra argument pattern atom in a parameterized active pattern (`Add 5 n`, `MultipleOf k _`) to an expression AST node.
 let tcPatAtomToExpr (pNode: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
@@ -522,20 +525,25 @@ let tcPatAtomToExpr (pNode: int) (ast: AstSoA) (ex: int array) (st: int array) :
 let tcBuildActivePatCall (apFn: int) (extraStart: int) (extraCnt: int) (scrutExpr: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let apDeclN = sym.Core.Fn.DeclNode.[apFn]
     let apNameTok = if apDeclN >= 0 then ast.F1.[apDeclN].Idx else -1
-    let calleeN = allocAst ast st (int NodeKind.Var) apNameTok 0 0 0 0
     let totalA = extraCnt + 1
     let aStart = reserveExSpan ast ex totalA 1
-    if aStart < 0 || extraCnt < 0 then exCapacityError st
+    if aStart < 0 || extraCnt < 0 then
+        csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+        -1
     else
         let mutable i = 0
         while i < extraCnt do
             ex.[aStart + i] <- tcPatAtomToExpr ex.[extraStart + i] ast ex st
             i <- i + 1
         ex.[aStart + extraCnt] <- scrutExpr
-        let _ = publishExSpan ast ex aStart totalA 1
-        let callN = allocAst ast st (int NodeKind.Call) calleeN aStart totalA 0 0
-        ast.Aux.[callN] <- apFn + 1
-        callN
+        if not (publishExSpan ast ex aStart totalA 1) then
+            csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+            -1
+        else
+            let calleeN = allocAst ast st (int NodeKind.Var) apNameTok 0 0 0 0
+            let callN = allocAst ast st (int NodeKind.Call) calleeN aStart totalA 0 0
+            ast.Aux.[callN] <- apFn + 1
+            callN
 
 /// Inspect pattern `patN` and return active pattern index `>= 0` if it references a single-case/partial/multi-case active pattern, else `-1`.
 let rec tcFindActivePatInPat (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
@@ -567,7 +575,7 @@ let rec tcDesugarActivePatArm (patN: int) (scrutExpr: int) (guardN: int) (thenBo
         match toNodeKind (int ast.Kind.[patN]) with
         | NodeKind.PatAnd ->
             let inner = tcDesugarActivePatArm ast.F2.[patN].Idx scrutExpr guardN thenBody elseBody src tok ast ex sym st (depth + 1)
-            tcDesugarActivePatArm ast.F1.[patN].Idx scrutExpr (-1) inner elseBody src tok ast ex sym st (depth + 1)
+            if inner < 0 then -1 else tcDesugarActivePatArm ast.F1.[patN].Idx scrutExpr (-1) inner elseBody src tok ast ex sym st (depth + 1)
         | NodeKind.PatActive | NodeKind.PatCtor | NodeKind.PatVar ->
             let nt = ast.F1.[patN].Idx
             let apIdx =
@@ -596,15 +604,18 @@ let rec tcDesugarActivePatArm (patN: int) (scrutExpr: int) (guardN: int) (thenBo
                 else
                     payPat <- allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
                 let callN = tcBuildActivePatCall apFn extraStart extraCnt scrutExpr ast ex sym st
-                if isPart then
+                if callN < 0 then -1
+                elif isPart then
                     // Partial active pattern returns `Option<'T>`: match against `Some payPat`
                     let sEx = appendEx1 ast ex st payPat
-                    let somePat = allocAst ast st (int NodeKind.PatCtor) (-2) sEx 1 0 0
-                    let arm1 = allocAst ast st (int NodeKind.MatchArm) somePat guardN thenBody 0 0
-                    let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
-                    let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
-                    let aEx = appendEx2 ast ex st arm1 arm2
-                    allocAst ast st (int NodeKind.Match) callN aEx 2 nt 0
+                    if sEx < 0 then -1
+                    else
+                        let somePat = allocAst ast st (int NodeKind.PatCtor) (-2) sEx 1 0 0
+                        let arm1 = allocAst ast st (int NodeKind.MatchArm) somePat guardN thenBody 0 0
+                        let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+                        let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
+                        let aEx = appendEx2 ast ex st arm1 arm2
+                        if aEx < 0 then -1 else allocAst ast st (int NodeKind.Match) callN aEx 2 nt 0
                 else
                     // Single-case total active pattern: match `callN` directly against `payPat`
                     let arm1 = allocAst ast st (int NodeKind.MatchArm) payPat guardN thenBody 0 0
@@ -613,16 +624,16 @@ let rec tcDesugarActivePatArm (patN: int) (scrutExpr: int) (guardN: int) (thenBo
                         let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
                         let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
                         let aEx = appendEx2 ast ex st arm1 arm2
-                        allocAst ast st (int NodeKind.Match) callN aEx 2 nt 0
+                        if aEx < 0 then -1 else allocAst ast st (int NodeKind.Match) callN aEx 2 nt 0
                     else
                         let aEx = appendEx1 ast ex st arm1
-                        allocAst ast st (int NodeKind.Match) callN aEx 1 nt 0
+                        if aEx < 0 then -1 else allocAst ast st (int NodeKind.Match) callN aEx 1 nt 0
             else
                 let arm1 = allocAst ast st (int NodeKind.MatchArm) patN guardN thenBody 0 0
                 let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
                 let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
                 let aEx = appendEx2 ast ex st arm1 arm2
-                allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
+                if aEx < 0 then -1 else allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
         | NodeKind.PatWild ->
             if guardN < 0 then thenBody
             else
@@ -630,13 +641,13 @@ let rec tcDesugarActivePatArm (patN: int) (scrutExpr: int) (guardN: int) (thenBo
                 let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
                 let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
                 let aEx = appendEx2 ast ex st arm1 arm2
-                allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
+                if aEx < 0 then -1 else allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
         | _ ->
             let arm1 = allocAst ast st (int NodeKind.MatchArm) patN guardN thenBody 0 0
             let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
             let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
             let aEx = appendEx2 ast ex st arm1 arm2
-            allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
+            if aEx < 0 then -1 else allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
 
 // =========================================================================
 // Wave 4A Helpers: Lazy<'T>, Seq<'T> pull lowering, 0-arg generic module values
@@ -704,19 +715,23 @@ let tcBuildPreludeCall (modName: string) (fnName: string) (args: int array) (arg
         let unitLhs = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
         let fldN = allocAst ast st (int NodeKind.Field) unitLhs fnTok 0 0 0
         let aStart = appendExRange ast ex st args 0 argCnt 1
-        let callN = allocAst ast st (int NodeKind.Call) fldN aStart argCnt 0 0
-        ast.Aux.[callN] <- fi + 1
-        callN
+        if aStart < 0 then allocAst ast st (int NodeKind.ParseErr) 0 1 (int DiagKind.CsResourceBudget) 0 0
+        else
+            let callN = allocAst ast st (int NodeKind.Call) fldN aStart argCnt 0 0
+            ast.Aux.[callN] <- fi + 1
+            callN
 
 let tcBuildThunk (bodyN: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     let pN = allocAst ast st (int NodeKind.Param) (-1) (-2) 0 0 0
     let pStart = appendEx1 ast ex st pN
-    allocAst ast st (int NodeKind.Lambda) pStart 1 bodyN (-1) 0
+    if pStart < 0 then allocAst ast st (int NodeKind.ParseErr) 0 1 (int DiagKind.CsResourceBudget) 0 0
+    else allocAst ast st (int NodeKind.Lambda) pStart 1 bodyN (-1) 0
 
 let tcBuildUnaryLam (pTok: int) (bodyN: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     let pN = allocAst ast st (int NodeKind.Param) pTok (-1) 0 0 0
     let pStart = appendEx1 ast ex st pN
-    allocAst ast st (int NodeKind.Lambda) pStart 1 bodyN (-1) 0
+    if pStart < 0 then allocAst ast st (int NodeKind.ParseErr) 0 1 (int DiagKind.CsResourceBudget) 0 0
+    else allocAst ast st (int NodeKind.Lambda) pStart 1 bodyN (-1) 0
 
 let tcIsGenZeroArgModField (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
     if n >= 0 && (int ast.Kind.[n]) = (int NodeKind.Field) && ast.Aux.[n] = 0 then
@@ -769,12 +784,13 @@ let rec tcElabSeqExprNode (nid: int) (src: int array) (ast: AstSoA) (ex: int arr
             else
                 let mutable acc = tcElabSeqExprNode ex.[bs + bc - 1] src ast ex sym st (depth + 1)
                 let mutable bi = bc - 2
-                while bi >= 0 do
+                while bi >= 0 && acc >= 0 do
                     let sn = ex.[bs + bi]
                     let sk = if sn >= 0 then (int ast.Kind.[sn]) else -1
                     if tcIsSeqUnitOnlyStmt sn ast then
                         let exS = appendEx2 ast ex st sn acc
-                        acc <- tcMakeSeqDelayCall (allocAst ast st (int NodeKind.Block) exS 2 0 0 0) src ast ex sym st
+                        if exS < 0 then acc <- -1
+                        else acc <- tcMakeSeqDelayCall (allocAst ast st (int NodeKind.Block) exS 2 0 0 0) src ast ex sym st
                     elif sk = (int NodeKind.CeYield) || sk = (int NodeKind.If) || sk = (int NodeKind.Match) || sk = (int NodeKind.While) || sk = (int NodeKind.For) || sk = (int NodeKind.Block) then
                         let firstS = tcElabSeqExprNode sn src ast ex sym st (depth + 1)
                         acc <- tcMakeSeqAppendCall firstS acc src ast ex sym st
@@ -807,16 +823,25 @@ let rec tcElabSeqExprNode (nid: int) (src: int array) (ast: AstSoA) (ex: int arr
             let aCnt = ast.F3.[o].Idx
             let kwT = ast.F4.[o].Idx
             let nStart = beginExChildren ast ex aCnt 1
-            if nStart >= 0 && aCnt > 0 then
+            if nStart < 0 then
+                csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+                -1
+            else
+                let beforeArms = st.[stSlotIdx StateSlot.ErrCnt]
                 let mutable ai = 0
-                while ai < aCnt do
+                while ai < aCnt && st.[stSlotIdx StateSlot.ErrCnt] = beforeArms do
                     let armN = ex.[aStart + ai]
                     let newBody = tcElabSeqExprNode ast.F3.[armN].Idx src ast ex sym st (depth + 1)
-                    ex.[nStart + ai] <- allocAst ast st (int NodeKind.MatchArm) ast.F1.[armN].Idx ast.F2.[armN].Idx newBody 0 0
+                    if newBody >= 0 then
+                        ex.[nStart + ai] <- allocAst ast st (int NodeKind.MatchArm) ast.F1.[armN].Idx ast.F2.[armN].Idx newBody 0 0
                     ai <- ai + 1
-                finishExChildren ast nStart
-            let mN = allocAst ast st (int NodeKind.Match) scrutN nStart aCnt kwT 0
-            tcMakeSeqDelayCall mN src ast ex sym st
+                if st.[stSlotIdx StateSlot.ErrCnt] <> beforeArms then
+                    cancelExChildren ast nStart
+                    -1
+                else
+                    finishExChildren ast nStart
+                    let mN = allocAst ast st (int NodeKind.Match) scrutN nStart aCnt kwT 0
+                    tcMakeSeqDelayCall mN src ast ex sym st
         | NodeKind.While ->
             let condN = ast.F1.[o].Idx
             let bodyN = tcElabSeqExprNode ast.F2.[o].Idx src ast ex sym st (depth + 1)
@@ -860,20 +885,26 @@ let rec tcElabSeqExprNode (nid: int) (src: int array) (ast: AstSoA) (ex: int arr
                 let nextI = allocAst ast st (int NodeKind.Binop) (int TokenKind.Plus) (allocAst ast st (int NodeKind.Var) iTok 0 0 0 0) (allocAst ast st (int NodeKind.Var) stTok 0 0 0 0) 0 0
                 let incI = allocAst ast st (int NodeKind.AssignVar) iTok nextI 0 0 0
                 let stepBlkS = appendEx3 ast ex st letUserV incI bodySeq
-                let stepBlk = allocAst ast st (int NodeKind.Block) stepBlkS 3 0 0 0
-                let wArgs : int array = Array.zeroCreate 2
-                wArgs.[0] <- tcBuildThunk condW ast ex st
-                wArgs.[1] <- tcBuildThunk stepBlk ast ex st
-                let whileSeq = tcBuildPreludeCall "Seq" "__while" wArgs 2 src ast ex sym st
-                let outBlkS = appendEx5 ast ex st letHi letSt letI letZ whileSeq
-                let outBlk = allocAst ast st (int NodeKind.Block) outBlkS 5 0 0 0
-                tcMakeSeqDelayCall outBlk src ast ex sym st
+                if stepBlkS < 0 then -1
+                else
+                    let stepBlk = allocAst ast st (int NodeKind.Block) stepBlkS 3 0 0 0
+                    let wArgs : int array = Array.zeroCreate 2
+                    wArgs.[0] <- tcBuildThunk condW ast ex st
+                    wArgs.[1] <- tcBuildThunk stepBlk ast ex st
+                    let whileSeq = tcBuildPreludeCall "Seq" "__while" wArgs 2 src ast ex sym st
+                    let outBlkS = appendEx5 ast ex st letHi letSt letI letZ whileSeq
+                    if outBlkS < 0 then -1
+                    else
+                        let outBlk = allocAst ast st (int NodeKind.Block) outBlkS 5 0 0 0
+                        tcMakeSeqDelayCall outBlk src ast ex sym st
         | _ ->
             if tcIsSeqUnitOnlyStmt nid ast then
                 let emp = tcMakeSeqEmptyCall src ast ex sym st
                 let bs = appendEx2 ast ex st nid emp
-                let blk = allocAst ast st (int NodeKind.Block) bs 2 0 0 0
-                tcMakeSeqDelayCall blk src ast ex sym st
+                if bs < 0 then -1
+                else
+                    let blk = allocAst ast st (int NodeKind.Block) bs 2 0 0 0
+                    tcMakeSeqDelayCall blk src ast ex sym st
             else
                 // Tag `F2 = 3`, `F3 = -1` -> `checkExpr` inspects type: unit -> empty seq, non-unit -> implicit yield (`Seq.__singleton`)
                 allocAst ast st (int NodeKind.CeYield) nid 3 (-1) 0 0
@@ -1537,12 +1568,19 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     csRecordDiag sym.Core.Fn.NameOff.[tfo] sym.Core.Fn.NameLen.[tfo] (int DiagKind.CsResourceBudget) sym st
                     tmplFi
                 else
-                    let cfi = reserveFnSlot sym.Core.Fn.NameOff.[tfo] sym.Core.Fn.NameLen.[tfo] sym st
-                    if cfi < 0 then -1
+                    let tpCntP = sym.Core.Fn.ParamCnt.[tfo]
+                    let cPStart = beginExChildren ast ex tpCntP 1
+                    let cfi =
+                        if cPStart < 0 then
+                            csRecordDiag sym.Core.Fn.NameOff.[tfo] sym.Core.Fn.NameLen.[tfo] (int DiagKind.CsResourceBudget) sym st
+                            -1
+                        else reserveFnSlot sym.Core.Fn.NameOff.[tfo] sym.Core.Fn.NameLen.[tfo] sym st
+                    if cfi < 0 then
+                        if cPStart >= 0 then cancelExChildren ast cPStart
+                        -1
                     else
                         let tdn = sym.Core.Fn.DeclNode.[tfo]
                         let tpStart = sym.Core.Fn.ParamStart.[tfo]
-                        let tpCntP = sym.Core.Fn.ParamCnt.[tfo]
                         let tRetTyNode = ast.F4.[tdn].Idx
                         let tBodyNode = ast.F5.[tdn]
                         let tFlags = sym.Core.Fn.Flags.[tfo]
@@ -1553,8 +1591,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- ownerTag
                         openModLoadFn tmplFi sym
                         // Clone formal parameters & body AST subtree for this concrete specialization
-                        let cPStart = beginExChildren ast ex tpCntP 1
-                        if cPStart >= 0 && tpCntP > 0 then
+                        if tpCntP > 0 then
                             let mutable pi = 0
                             while pi < tpCntP do
                                 let cpn = tcCloneAstSubtree ex.[tpStart + pi] ast ex st 0
@@ -1937,15 +1974,16 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 let vN = allocAst ast st (int NodeKind.Var) ti 0 0 0 0
                                 let bN = allocAst ast st (int NodeKind.Unary) (int TokenKind.Not) vN 0 0 0
                                 let pStartN = appendEx1 ast ex st pN
-                                ast.Kind.[o] <- NodeKind.Lambda
-                                ast.F1.[o] <- nodeIndex pStartN
-                                ast.F2.[o] <- nodeIndex 1
-                                ast.F3.[o] <- nodeIndex bN
-                                ast.F4.[o] <- nodeIndex (-1)
-                                ast.F5.[o] <- 0
-                                ast.Aux.[o] <- 0
-                                let notFnTy = internFnSig sym st 1 (int PrimType.Bool) (int PrimType.Bool) 0 0 0
-                                ty <- checkExpr o notFnTy src tok ast ex sym strBuf st
+                                if pStartN >= 0 then
+                                    ast.Kind.[o] <- NodeKind.Lambda
+                                    ast.F1.[o] <- nodeIndex pStartN
+                                    ast.F2.[o] <- nodeIndex 1
+                                    ast.F3.[o] <- nodeIndex bN
+                                    ast.F4.[o] <- nodeIndex (-1)
+                                    ast.F5.[o] <- 0
+                                    ast.Aux.[o] <- 0
+                                    let notFnTy = internFnSig sym st 1 (int PrimType.Bool) (int PrimType.Bool) 0 0 0
+                                    ty <- checkExpr o notFnTy src tok ast ex sym strBuf st
                             else
                                 let cckV = classifyCastName src tok ti
                                 let isUnaryMono =
@@ -1966,16 +2004,17 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     let pN = allocAst ast st (int NodeKind.Param) ti (-1) 0 0 0
                                     let vN = allocAst ast st (int NodeKind.Var) ti 0 0 0 0
                                     let exS = appendEx2 ast ex st pN vN
-                                    let bN = allocAst ast st (int NodeKind.Call) (-1) (exS + 1) 1 cckV 0
-                                    ast.Kind.[o] <- NodeKind.Lambda
-                                    ast.F1.[o] <- nodeIndex exS
-                                    ast.F2.[o] <- nodeIndex 1
-                                    ast.F3.[o] <- nodeIndex bN
-                                    ast.F4.[o] <- nodeIndex (-1)
-                                    ast.F5.[o] <- 0
-                                    ast.Aux.[o] <- 0
-                                    let monoFnTy = internFnSig sym st 1 rTyV pTyV 0 0 0
-                                    ty <- checkExpr o monoFnTy src tok ast ex sym strBuf st
+                                    if exS >= 0 then
+                                        let bN = allocAst ast st (int NodeKind.Call) (-1) (exS + 1) 1 cckV 0
+                                        ast.Kind.[o] <- NodeKind.Lambda
+                                        ast.F1.[o] <- nodeIndex exS
+                                        ast.F2.[o] <- nodeIndex 1
+                                        ast.F3.[o] <- nodeIndex bN
+                                        ast.F4.[o] <- nodeIndex (-1)
+                                        ast.F5.[o] <- 0
+                                        ast.Aux.[o] <- 0
+                                        let monoFnTy = internFnSig sym st 1 rTyV pTyV 0 0 0
+                                        ty <- checkExpr o monoFnTy src tok ast ex sym strBuf st
                                 else
                                     recordTypeDiag ns nl (int DiagKind.UndefIdent) sym st
                                     ty <- (int PrimType.Int)
@@ -2386,13 +2425,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         if propFi >= 0 && hasFnFlag sym.Core.Fn.Flags.[propFi] FnFlag.PropMember then
                             tcCheckFnAccess propFi (tokStart tok fTok) (tokLen tok fTok) sym st
                             let newExP = appendEx1 ast ex st lhsN
-                            ast.Kind.[o] <- NodeKind.Call
-                            ast.F1.[o] <- nodeIndex (-1)
-                            ast.F2.[o] <- nodeIndex newExP
-                            ast.F3.[o] <- nodeIndex 1
-                            ast.F4.[o] <- nodeIndex (int CallKind.User)
-                            ast.F5.[o] <- propFi
-                            ty <- sym.Core.Fn.RetTy.[propFi]
+                            if newExP >= 0 then
+                                ast.Kind.[o] <- NodeKind.Call
+                                ast.F1.[o] <- nodeIndex (-1)
+                                ast.F2.[o] <- nodeIndex newExP
+                                ast.F3.[o] <- nodeIndex 1
+                                ast.F4.[o] <- nodeIndex (int CallKind.User)
+                                ast.F5.[o] <- propFi
+                                ty <- sym.Core.Fn.RetTy.[propFi]
                         else
                             reportOblDiagAt "CCS0039 [UndefinedIdent]: record does not define requested field" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
                             ty <- (int PrimType.Int)
@@ -2401,13 +2441,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     if propNonRecFi >= 0 && hasFnFlag sym.Core.Fn.Flags.[propNonRecFi] FnFlag.PropMember then
                         tcCheckFnAccess propNonRecFi (tokStart tok fTok) (tokLen tok fTok) sym st
                         let newExP2 = appendEx1 ast ex st lhsN
-                        ast.Kind.[o] <- NodeKind.Call
-                        ast.F1.[o] <- nodeIndex (-1)
-                        ast.F2.[o] <- nodeIndex newExP2
-                        ast.F3.[o] <- nodeIndex 1
-                        ast.F4.[o] <- nodeIndex (int CallKind.User)
-                        ast.F5.[o] <- propNonRecFi
-                        ty <- sym.Core.Fn.RetTy.[propNonRecFi]
+                        if newExP2 >= 0 then
+                            ast.Kind.[o] <- NodeKind.Call
+                            ast.F1.[o] <- nodeIndex (-1)
+                            ast.F2.[o] <- nodeIndex newExP2
+                            ast.F3.[o] <- nodeIndex 1
+                            ast.F4.[o] <- nodeIndex (int CallKind.User)
+                            ast.F5.[o] <- propNonRecFi
+                            ty <- sym.Core.Fn.RetTy.[propNonRecFi]
                     else
                     // Erased T4 `Trace.alignLoops` named loop-state field projection (`simd.index`, `simd.laneSum`, `scalar.total`, ...)
                     let isLoopStateField =
@@ -2890,22 +2931,24 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 uOpMemFi <- candU
                     if uOpMemFi >= 0 then
                         let uExStart = appendEx1 ast ex st subN
-                        ast.Kind.[o] <- NodeKind.Call
-                        ast.F1.[o] <- nodeIndex (-1)
-                        ast.F2.[o] <- nodeIndex uExStart
-                        ast.F3.[o] <- nodeIndex 1
-                        ast.F4.[o] <- nodeIndex (int CallKind.User)
-                        ast.F5.[o] <- uOpMemFi
-                        ty <- sym.Core.Fn.RetTy.[uOpMemFi]
+                        if uExStart >= 0 then
+                            ast.Kind.[o] <- NodeKind.Call
+                            ast.F1.[o] <- nodeIndex (-1)
+                            ast.F2.[o] <- nodeIndex uExStart
+                            ast.F3.[o] <- nodeIndex 1
+                            ast.F4.[o] <- nodeIndex (int CallKind.User)
+                            ast.F5.[o] <- uOpMemFi
+                            ty <- sym.Core.Fn.RetTy.[uOpMemFi]
                     elif op = (int TokenKind.Plus) then
                         if tcIsNonNumericTy subTy then
                             let ut = tcAstTok ast ast.F2.[o].Idx 0
                             reportOblDiagAt "CCS0001 [TypeMismatch]: unary plus requires a numeric operand" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) (int DiagKind.TypeMismatch) sym st
                         // Rewrite built-in unary `+x` to `x` (via 1-stmt Block so no backend change needed!)
                         let bExS = appendEx1 ast ex st subN
-                        ast.Kind.[o] <- NodeKind.Block
-                        ast.F1.[o] <- nodeIndex bExS
-                        ast.F2.[o] <- nodeIndex 1
+                        if bExS >= 0 then
+                            ast.Kind.[o] <- NodeKind.Block
+                            ast.F1.[o] <- nodeIndex bExS
+                            ast.F2.[o] <- nodeIndex 1
                         ty <- subTy
                     else
                         if op = (int TokenKind.Minus) && tcIsNonNumericTy subTy then
@@ -2971,56 +3014,56 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     let fstArg = if isSimpleVar then pairN else allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
                     let sndArg = if isSimpleVar then pairN else allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
                     let fsStart = appendEx2 ast ex st fstArg sndArg
-                    let fstN = allocAst ast st (int NodeKind.Call) (-1) fsStart 1 (int CallKind.Fst) 0
-                    let sndN = allocAst ast st (int NodeKind.Call) (-1) (fsStart + 1) 1 (int CallKind.Snd) 0
-                    let mutable callCallee = fnN
-                    let mutable newAStart = -1
-                    let mutable newACnt = 2
-                    if fnN >= 0 && (int ast.Kind.[fnN]) = (int NodeKind.Call) then
-                        callCallee <- ast.F1.[fnN].Idx
-                        let oldS = ast.F2.[fnN].Idx
-                        let oldC = ast.F3.[fnN].Idx
-                        newACnt <- oldC + 2
-                        newAStart <- reserveExSpan ast ex newACnt 1
-                        if newAStart >= 0 then
-                            let mutable ai = 0
-                            while ai < oldC do
-                                ex.[newAStart + ai] <- ex.[oldS + ai]
-                                ai <- ai + 1
-                            ex.[newAStart + oldC] <- fstN
-                            ex.[newAStart + oldC + 1] <- sndN
-                            let _ = publishExSpan ast ex newAStart newACnt 1
-                            ()
-                    else
-                        newAStart <- appendEx2 ast ex st fstN sndN
-                    if newAStart < 0 then
-                        let _ = exCapacityError st
-                        ()
-                    elif isSimpleVar then
-                        ast.Kind.[o] <- NodeKind.Call
-                        ast.F1.[o] <- nodeIndex callCallee
-                        ast.F2.[o] <- nodeIndex newAStart
-                        ast.F3.[o] <- nodeIndex newACnt
-                        ast.F4.[o] <- nodeIndex 0
-                        ast.F5.[o] <- 0
-                        ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
-                    else
-                        let letN = allocAst ast st (int NodeKind.Let) opTok 0 (-1) pairN 0
-                        ast.Ty.[letN] <- nodeIndex (int PrimType.Unit)
-                        ast.F5.[letN] <- pairTy
-                        let callN = allocAst ast st (int NodeKind.Call) callCallee newAStart newACnt 0 0
-                        let bStart = appendEx2 ast ex st letN callN
-                        ast.Kind.[o] <- NodeKind.Block
-                        ast.F1.[o] <- nodeIndex bStart
-                        ast.F2.[o] <- nodeIndex 2
-                        ast.F3.[o] <- nodeIndex 0
-                        ast.F4.[o] <- nodeIndex 0
-                        ast.F5.[o] <- 0
-                        let savedLocP = symLocCheckpoint sym.Core.Loc
-                        if opTok >= 0 then
-                            pushLocalToken tok sym st opTok pairTy 0
-                        ty <- checkExpr callN expectedTy src tok ast ex sym strBuf st
-                        symLocRestore sym.Core.Loc savedLocP st
+                    if fsStart >= 0 then
+                        let fstN = allocAst ast st (int NodeKind.Call) (-1) fsStart 1 (int CallKind.Fst) 0
+                        let sndN = allocAst ast st (int NodeKind.Call) (-1) (fsStart + 1) 1 (int CallKind.Snd) 0
+                        let mutable callCallee = fnN
+                        let mutable newAStart = -1
+                        let mutable newACnt = 2
+                        if fnN >= 0 && (int ast.Kind.[fnN]) = (int NodeKind.Call) then
+                            callCallee <- ast.F1.[fnN].Idx
+                            let oldS = ast.F2.[fnN].Idx
+                            let oldC = ast.F3.[fnN].Idx
+                            newACnt <- oldC + 2
+                            newAStart <- reserveExSpan ast ex newACnt 1
+                            if newAStart >= 0 then
+                                let mutable ai = 0
+                                while ai < oldC do
+                                    ex.[newAStart + ai] <- ex.[oldS + ai]
+                                    ai <- ai + 1
+                                ex.[newAStart + oldC] <- fstN
+                                ex.[newAStart + oldC + 1] <- sndN
+                                if not (publishExSpan ast ex newAStart newACnt 1) then newAStart <- -1
+                        else
+                            newAStart <- appendEx2 ast ex st fstN sndN
+                        if newAStart < 0 then
+                            if fnN >= 0 && ast.Kind.[fnN] = NodeKind.Call then csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+                        elif isSimpleVar then
+                            ast.Kind.[o] <- NodeKind.Call
+                            ast.F1.[o] <- nodeIndex callCallee
+                            ast.F2.[o] <- nodeIndex newAStart
+                            ast.F3.[o] <- nodeIndex newACnt
+                            ast.F4.[o] <- nodeIndex 0
+                            ast.F5.[o] <- 0
+                            ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
+                        else
+                            let letN = allocAst ast st (int NodeKind.Let) opTok 0 (-1) pairN 0
+                            ast.Ty.[letN] <- nodeIndex (int PrimType.Unit)
+                            ast.F5.[letN] <- pairTy
+                            let callN = allocAst ast st (int NodeKind.Call) callCallee newAStart newACnt 0 0
+                            let bStart = appendEx2 ast ex st letN callN
+                            if bStart >= 0 then
+                                ast.Kind.[o] <- NodeKind.Block
+                                ast.F1.[o] <- nodeIndex bStart
+                                ast.F2.[o] <- nodeIndex 2
+                                ast.F3.[o] <- nodeIndex 0
+                                ast.F4.[o] <- nodeIndex 0
+                                ast.F5.[o] <- 0
+                                let savedLocP = symLocCheckpoint sym.Core.Loc
+                                if opTok >= 0 then
+                                    pushLocalToken tok sym st opTok pairTy 0
+                                ty <- checkExpr callN expectedTy src tok ast ex sym strBuf st
+                                symLocRestore sym.Core.Loc savedLocP st
             elif op = (int TokenKind.ComposeR) || op = (int TokenKind.ComposeL) then
                 let opTok = ast.Aux.[o]
                 let firstN = if op = (int TokenKind.ComposeR) then lhsN else rhsN
@@ -3058,17 +3101,18 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         ex.[a1Start + 1] <- xN
                         let call1 = allocAst ast st (int NodeKind.Call) firstN (a1Start + 1) 1 0 0
                         ex.[a1Start + 2] <- call1
-                        let _ = publishExSpan ast ex a1Start 3 1
-                        let call2 = allocAst ast st (int NodeKind.Call) secondN (a1Start + 2) 1 0 0
-                        ast.Kind.[o] <- NodeKind.Lambda
-                        ast.F1.[o] <- nodeIndex a1Start
-                        ast.F2.[o] <- nodeIndex 1
-                        ast.F3.[o] <- nodeIndex call2
-                        ast.F4.[o] <- nodeIndex (-1)
-                        ast.F5.[o] <- 0
-                        ast.Aux.[o] <- 0
-                        let compHint = internFnSig sym st 1 outTy inTy 0 0 0
-                        ty <- checkExpr o compHint src tok ast ex sym strBuf st
+                        if publishExSpan ast ex a1Start 3 1 then
+                            let call2 = allocAst ast st (int NodeKind.Call) secondN (a1Start + 2) 1 0 0
+                            ast.Kind.[o] <- NodeKind.Lambda
+                            ast.F1.[o] <- nodeIndex a1Start
+                            ast.F2.[o] <- nodeIndex 1
+                            ast.F3.[o] <- nodeIndex call2
+                            ast.F4.[o] <- nodeIndex (-1)
+                            ast.F5.[o] <- 0
+                            ast.Aux.[o] <- 0
+                            let compHint = internFnSig sym st 1 outTy inTy 0 0 0
+                            ty <- checkExpr o compHint src tok ast ex sym strBuf st
+                        else csRecordDiag eOff eLen (int DiagKind.CsResourceBudget) sym st
             elif op = (int TokenKind.Pow) then
                 let opTok = ast.Aux.[o]
                 let lt = checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
@@ -3139,13 +3183,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     elif powL >= 0 || powR >= 0 then
                         powOpFi <- if powL >= 0 then powL else powR
                         let pEx = appendEx2 ast ex st lhsN rhsN
-                        ast.Kind.[o] <- NodeKind.Call
-                        ast.F1.[o] <- nodeIndex (-1)
-                        ast.F2.[o] <- nodeIndex pEx
-                        ast.F3.[o] <- nodeIndex 2
-                        ast.F4.[o] <- nodeIndex (int CallKind.User)
-                        ast.F5.[o] <- powOpFi
-                        ty <- sym.Core.Fn.RetTy.[powOpFi]
+                        if pEx >= 0 then
+                            ast.Kind.[o] <- NodeKind.Call
+                            ast.F1.[o] <- nodeIndex (-1)
+                            ast.F2.[o] <- nodeIndex pEx
+                            ast.F3.[o] <- nodeIndex 2
+                            ast.F4.[o] <- nodeIndex (int CallKind.User)
+                            ast.F5.[o] <- powOpFi
+                            ty <- sym.Core.Fn.RetTy.[powOpFi]
                     else
                         let tmAux = ((lt &&& 2147483647) <<< 31) ||| (rt &&& 2147483647)
                         reportOblDiagAtAux "CCS0001 [TypeMismatch]: power operator '**' expects int ** int, float<'u> ** int, or float ** float" eOff eLen (int DiagKind.TypeMismatch) tmAux sym st
@@ -3249,32 +3294,34 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     let eqFi = if rawEq >= 0 && hasFnFlag sym.Core.Fn.Flags.[rawEq] FnFlag.GenericTmpl then checkExpr (-500000 - rawEq) ltE src tok ast ex sym strBuf st else rawEq
                     if eqFi >= 0 then
                         let cEx = appendEx2 ast ex st lhsN rhsN
-                        if op = (int TokenKind.Eq) then
-                            ast.Kind.[o] <- NodeKind.Call
-                            ast.F1.[o] <- nodeIndex (-1)
-                            ast.F2.[o] <- nodeIndex cEx
-                            ast.F3.[o] <- nodeIndex 2
-                            ast.F4.[o] <- nodeIndex (int CallKind.User)
-                            ast.F5.[o] <- eqFi
-                        else
-                            let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) eqFi
-                            ast.Ty.[callN] <- nodeIndex (int PrimType.Bool)
-                            ast.Kind.[o] <- NodeKind.Unary
-                            ast.F1.[o] <- nodeIndex (int TokenKind.Not)
-                            ast.F2.[o] <- nodeIndex callN
+                        if cEx >= 0 then
+                            if op = (int TokenKind.Eq) then
+                                ast.Kind.[o] <- NodeKind.Call
+                                ast.F1.[o] <- nodeIndex (-1)
+                                ast.F2.[o] <- nodeIndex cEx
+                                ast.F3.[o] <- nodeIndex 2
+                                ast.F4.[o] <- nodeIndex (int CallKind.User)
+                                ast.F5.[o] <- eqFi
+                            else
+                                let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) eqFi
+                                ast.Ty.[callN] <- nodeIndex (int PrimType.Bool)
+                                ast.Kind.[o] <- NodeKind.Unary
+                                ast.F1.[o] <- nodeIndex (int TokenKind.Not)
+                                ast.F2.[o] <- nodeIndex callN
                 elif ltE = rtE && tcHasCustomComparison ltE sym then
                     // Set 0152: customComparison without customEquality derives `=` / `<>` from `T.CompareTo (a, b) = Comparison.Equal`
                     let rawCmpE = findTypeStaticMemberLit ltE "CompareTo" src ast sym st
                     let cmpFi = if rawCmpE >= 0 && hasFnFlag sym.Core.Fn.Flags.[rawCmpE] FnFlag.GenericTmpl then checkExpr (-500000 - rawCmpE) ltE src tok ast ex sym strBuf st else rawCmpE
                     if cmpFi >= 0 then
                         let cEx = appendEx2 ast ex st lhsN rhsN
-                        let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) cmpFi
-                        ast.Ty.[callN] <- nodeIndex (int PrimType.Comparison)
-                        let eqConstN = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) (-1)
-                        ast.Ty.[eqConstN] <- nodeIndex (int PrimType.Comparison)
-                        ast.Aux.[eqConstN] <- 1 // Comparison.Equal
-                        ast.F2.[o] <- nodeIndex callN
-                        ast.F3.[o] <- nodeIndex eqConstN
+                        if cEx >= 0 then
+                            let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) cmpFi
+                            ast.Ty.[callN] <- nodeIndex (int PrimType.Comparison)
+                            let eqConstN = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) (-1)
+                            ast.Ty.[eqConstN] <- nodeIndex (int PrimType.Comparison)
+                            ast.Aux.[eqConstN] <- 1 // Comparison.Equal
+                            ast.F2.[o] <- nodeIndex callN
+                            ast.F3.[o] <- nodeIndex eqConstN
                 ty <- (int PrimType.Bool)
             elif op = (int TokenKind.Lt) || op = (int TokenKind.Le) || op = (int TokenKind.Gt) || op = (int TokenKind.Ge) then
                 if isUnresolvedEmptyContainer lt sym && not (isUnresolvedEmptyContainer rt sym) then
@@ -3312,16 +3359,17 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     let cmpFi = if rawCmpO >= 0 && hasFnFlag sym.Core.Fn.Flags.[rawCmpO] FnFlag.GenericTmpl then checkExpr (-500000 - rawCmpO) ltO src tok ast ex sym strBuf st else rawCmpO
                     if cmpFi >= 0 then
                         let cEx = appendEx2 ast ex st lhsN rhsN
-                        let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) cmpFi
-                        ast.Ty.[callN] <- nodeIndex (int PrimType.Comparison)
-                        let tagWant = if op = (int TokenKind.Lt) || op = (int TokenKind.Ge) then 0 else 2 // Less=0, More=2
-                        let cmpOp = if op = (int TokenKind.Lt) || op = (int TokenKind.Gt) then (int TokenKind.Eq) else (int TokenKind.Neq)
-                        let cmpConstN = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) (-1)
-                        ast.Ty.[cmpConstN] <- nodeIndex (int PrimType.Comparison)
-                        ast.Aux.[cmpConstN] <- tagWant
-                        ast.F1.[o] <- nodeIndex cmpOp
-                        ast.F2.[o] <- nodeIndex callN
-                        ast.F3.[o] <- nodeIndex cmpConstN
+                        if cEx >= 0 then
+                            let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) cmpFi
+                            ast.Ty.[callN] <- nodeIndex (int PrimType.Comparison)
+                            let tagWant = if op = (int TokenKind.Lt) || op = (int TokenKind.Ge) then 0 else 2 // Less=0, More=2
+                            let cmpOp = if op = (int TokenKind.Lt) || op = (int TokenKind.Gt) then (int TokenKind.Eq) else (int TokenKind.Neq)
+                            let cmpConstN = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) (-1)
+                            ast.Ty.[cmpConstN] <- nodeIndex (int PrimType.Comparison)
+                            ast.Aux.[cmpConstN] <- tagWant
+                            ast.F1.[o] <- nodeIndex cmpOp
+                            ast.F2.[o] <- nodeIndex callN
+                            ast.F3.[o] <- nodeIndex cmpConstN
                 ty <- (int PrimType.Bool)
             elif op = (int TokenKind.And) || op = (int TokenKind.Or) then
                 tcLogicalOperands lhsN lt rt tok ast sym st
@@ -3375,13 +3423,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 elif omL >= 0 || omR >= 0 then
                     let omFi = if omL >= 0 then omL else omR
                     let cEx = appendEx2 ast ex st lhsN rhsN
-                    ast.Kind.[o] <- NodeKind.Call
-                    ast.F1.[o] <- nodeIndex (-1)
-                    ast.F2.[o] <- nodeIndex cEx
-                    ast.F3.[o] <- nodeIndex 2
-                    ast.F4.[o] <- nodeIndex (int CallKind.User)
-                    ast.F5.[o] <- omFi
-                    ty <- sym.Core.Fn.RetTy.[omFi]
+                    if cEx >= 0 then
+                        ast.Kind.[o] <- NodeKind.Call
+                        ast.F1.[o] <- nodeIndex (-1)
+                        ast.F2.[o] <- nodeIndex cEx
+                        ast.F3.[o] <- nodeIndex 2
+                        ast.F4.[o] <- nodeIndex (int CallKind.User)
+                        ast.F5.[o] <- omFi
+                        ty <- sym.Core.Fn.RetTy.[omFi]
                 else
                     let bt = tcAstTok ast lhsN 0
                     let tmAux = ((lt &&& 2147483647) <<< 31) ||| (rt &&& 2147483647)
@@ -3850,15 +3899,17 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             let capTokA = if anchorA >= 0 then anchorA else dcTokA
                             reportOblDiagAtAux "CCS0001 [TypeMismatch]: DCont.create step function unexpectedly captured an outer variable" (if capTokA >= 0 then tokStart tok capTokA else 0) (if capTokA >= 0 then tokLen tok capTokA else 1) (int DiagKind.TypeMismatch) (-6) sym st
                         let at = reserveExSpan ast ex 4 1
-                        if st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA && at >= 0 then
+                        if at < 0 then csRecordDiag (tokStart tok dcTokA) (tokLen tok dcTokA) (int DiagKind.CsResourceBudget) sym st
+                        elif st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA then
                             ex.[at] <- ex.[argStart]
                             ex.[at + 1] <- ex.[argStart + 1]
                             ex.[at + 2] <- outA.[0]
                             ex.[at + 3] <- outA.[1]
-                            let _ = publishExSpan ast ex at 4 1
-                            ast.F2.[o] <- nodeIndex (at)
-                            ast.Aux.[o] <- -1
-                            if outA.[2] >= 0 then ast.Aux.[outA.[2]] <- -(o + 2)
+                            if publishExSpan ast ex at 4 1 then
+                                ast.F2.[o] <- nodeIndex (at)
+                                ast.Aux.[o] <- -1
+                                if outA.[2] >= 0 then ast.Aux.[outA.[2]] <- -(o + 2)
+                            else csRecordDiag (tokStart tok dcTokA) (tokLen tok dcTokA) (int DiagKind.CsResourceBudget) sym st
                 elif (ckA = (int CallKind.DContStep) && argCnt = 2) || ((ckA = (int CallKind.DContClone) || ckA = (int CallKind.DContAbort)) && argCnt = 1) then
                     // Helper for a handle whose site is not known statically: the aborted step, slot-copying clone or
                     // first-claim abort, stashed at `ex.[F2 + F3]`.
@@ -3868,15 +3919,17 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         if argCnt = 2 then psA.[1] <- argTysA.[1]
                         let _ = checkExpr helperA (internFnSigArr sym st argCnt (int PrimType.Unknown) psA) src tok ast ex sym strBuf st
                         let at = reserveExSpan ast ex (argCnt + 1) 1
-                        if at >= 0 then
+                        if at < 0 then csRecordDiag (tokStart tok dcTokA) (tokLen tok dcTokA) (int DiagKind.CsResourceBudget) sym st
+                        else
                             let mutable hiA = 0
                             while hiA < argCnt do
                                 ex.[at + hiA] <- ex.[argStart + hiA]
                                 hiA <- hiA + 1
                             ex.[at + argCnt] <- helperA
-                            let _ = publishExSpan ast ex at (argCnt + 1) 1
-                            ast.F2.[o] <- nodeIndex (at)
-                            ast.Aux.[o] <- -1
+                            if publishExSpan ast ex at (argCnt + 1) 1 then
+                                ast.F2.[o] <- nodeIndex (at)
+                                ast.Aux.[o] <- -1
+                            else csRecordDiag (tokStart tok dcTokA) (tokLen tok dcTokA) (int DiagKind.CsResourceBudget) sym st
                 let incA = acIsIncremental laCodeA
                 let mutable witnessA = false
                 if incA && st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA then
@@ -3931,15 +3984,17 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             ()
                         laMarkEscapes laR LA_DEPTH ast ex sym st
                         let at = reserveExSpan ast ex (argCnt + 1) 1
-                        if st.[(stSlotIdx StateSlot.ErrCnt)] = laErrA && at >= 0 then
+                        if at < 0 then csRecordDiag (tokStart tok dcTokA) (tokLen tok dcTokA) (int DiagKind.CsResourceBudget) sym st
+                        elif st.[(stSlotIdx StateSlot.ErrCnt)] = laErrA then
                             let mutable lsi = 0
                             while lsi < argCnt do
                                 ex.[at + lsi] <- ex.[argStart + lsi]
                                 lsi <- lsi + 1
                             ex.[at + argCnt] <- laR
-                            let _ = publishExSpan ast ex at (argCnt + 1) 1
-                            ast.F2.[o] <- nodeIndex (at)
-                            ast.Aux.[o] <- -1
+                            if publishExSpan ast ex at (argCnt + 1) 1 then
+                                ast.F2.[o] <- nodeIndex (at)
+                                ast.Aux.[o] <- -1
+                            else csRecordDiag (tokStart tok dcTokA) (tokLen tok dcTokA) (int DiagKind.CsResourceBudget) sym st
             elif naIntrinsicOf callee src tok ast sym st > 0 then
                 // RFC 0014 signal / named tensor intrinsics: typed and layout-checked here, elaborated by Baker (`bakeNamedTensors`).
                 let nCode = naIntrinsicOf callee src tok ast sym st
@@ -5343,7 +5398,6 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                 isUseBound <- true
                                         if isUseBound then
                                             recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.UseManualDispose) sym st
-                                    let mutable memFi = memFi
                                     let fTaStartI = ast.F3.[callee].Idx
                                     let fTaCntI = ast.Aux.[callee]
                                     if hasFnFlag sym.Core.Fn.Flags.[memFi] FnFlag.GenericTmpl then
@@ -5361,7 +5415,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                         let mPCntI = sym.Core.Fn.ParamCnt.[memFi]
                                         let totalArgsI = 1 + argCnt
                                         let newExStartI = beginExChildren ast ex totalArgsI 1
-                                        if newExStartI >= 0 then
+                                        if newExStartI < 0 then
+                                            csRecordDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.CsResourceBudget) sym st
+                                            ty <- int PrimType.Unknown
+                                        else
                                             ex.[newExStartI] <- lhsN
                                             let mutable aiI = 0
                                             while aiI < argCnt do
@@ -5372,22 +5429,23 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                 ex.[newExStartI + 1 + aiI] <- argNI
                                                 aiI <- aiI + 1
                                             finishExChildren ast newExStartI
-                                        tcCheckFnMemConstrs memFi tpStartI tpCntI infI (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
-                                        let savedSubI = sym.Ext.TSub.Used
-                                        symEnsureTSubCap sym (savedSubI + tpCntI)
-                                        let mutable tiI1 = 0
-                                        while tiI1 < tpCntI && tiI1 < CS_MAX_TP do
-                                            pushTParamSub (tpStartI + tiI1) (if infI.[tiI1] <> (int PrimType.Unknown) then infI.[tiI1] else (int PrimType.Int)) sym st
-                                            tiI1 <- tiI1 + 1
-                                        let cfiI = checkExpr (-1000 - memFi) tiI1 src tok ast ex sym strBuf st
-                                        sym.Ext.TSub.Used <- savedSubI
-                                        if cfiI >= 0 then memFi <- cfiI
-                                        ast.F1.[o] <- nodeIndex (-1)
-                                        ast.F2.[o] <- nodeIndex newExStartI
-                                        ast.F3.[o] <- nodeIndex totalArgsI
-                                        ast.F4.[o] <- nodeIndex (int CallKind.User)
-                                        ast.F5.[o] <- memFi
-                                        ty <- sym.Core.Fn.RetTy.[memFi]
+                                            tcCheckFnMemConstrs memFi tpStartI tpCntI infI (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
+                                            let savedSubI = sym.Ext.TSub.Used
+                                            symEnsureTSubCap sym (savedSubI + tpCntI)
+                                            let mutable tiI1 = 0
+                                            while tiI1 < tpCntI && tiI1 < CS_MAX_TP do
+                                                pushTParamSub (tpStartI + tiI1) (if infI.[tiI1] <> (int PrimType.Unknown) then infI.[tiI1] else (int PrimType.Int)) sym st
+                                                tiI1 <- tiI1 + 1
+                                            let cfiI = checkExpr (-1000 - memFi) tiI1 src tok ast ex sym strBuf st
+                                            sym.Ext.TSub.Used <- savedSubI
+                                            if cfiI >= 0 then
+                                                ast.F1.[o] <- nodeIndex (-1)
+                                                ast.F2.[o] <- nodeIndex newExStartI
+                                                ast.F3.[o] <- nodeIndex totalArgsI
+                                                ast.F4.[o] <- nodeIndex (int CallKind.User)
+                                                ast.F5.[o] <- cfiI
+                                                ty <- sym.Core.Fn.RetTy.[cfiI]
+                                            else ty <- int PrimType.Unknown
                                     else
                                     if fTaCntI > 0 then
                                         recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeAppNoList) sym st
@@ -5397,19 +5455,23 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                         if argCnt > 1 || (argCnt = 1 && (int ast.Kind.[ex.[argStart]]) <> (int NodeKind.Unit)) then
                                             recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
                                         let newExStart = appendEx1 ast ex st lhsN
-                                        ast.F1.[o] <- nodeIndex (-1)
-                                        ast.F2.[o] <- nodeIndex newExStart
-                                        ast.F3.[o] <- nodeIndex 1
-                                        ast.F4.[o] <- nodeIndex (int CallKind.User)
-                                        ast.F5.[o] <- memFi
-                                        ty <- sym.Core.Fn.RetTy.[memFi]
+                                        if newExStart >= 0 then
+                                            ast.F1.[o] <- nodeIndex (-1)
+                                            ast.F2.[o] <- nodeIndex newExStart
+                                            ast.F3.[o] <- nodeIndex 1
+                                            ast.F4.[o] <- nodeIndex (int CallKind.User)
+                                            ast.F5.[o] <- memFi
+                                            ty <- sym.Core.Fn.RetTy.[memFi]
                                     else
                                         let extraNeed = mPCnt - 1
                                         if argCnt <> extraNeed then
                                             recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
                                         let totalArgs = 1 + argCnt
                                         let newExStart = beginExChildren ast ex totalArgs 1
-                                        if newExStart >= 0 then
+                                        if newExStart < 0 then
+                                            csRecordDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.CsResourceBudget) sym st
+                                            ty <- int PrimType.Unknown
+                                        else
                                             ex.[newExStart] <- lhsN
                                             let mutable aiM = 0
                                             while aiM < argCnt do
@@ -5421,12 +5483,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                 ex.[newExStart + 1 + aiM] <- argNM
                                                 aiM <- aiM + 1
                                             finishExChildren ast newExStart
-                                        ast.F1.[o] <- nodeIndex (-1)
-                                        ast.F2.[o] <- nodeIndex newExStart
-                                        ast.F3.[o] <- nodeIndex totalArgs
-                                        ast.F4.[o] <- nodeIndex (int CallKind.User)
-                                        ast.F5.[o] <- memFi
-                                        ty <- sym.Core.Fn.RetTy.[memFi]
+                                            ast.F1.[o] <- nodeIndex (-1)
+                                            ast.F2.[o] <- nodeIndex newExStart
+                                            ast.F3.[o] <- nodeIndex totalArgs
+                                            ast.F4.[o] <- nodeIndex (int CallKind.User)
+                                            ast.F5.[o] <- memFi
+                                            ty <- sym.Core.Fn.RetTy.[memFi]
                                 elif objTy > (int PrimType.Comparison) && not (isForeignHandleTy objTy) then
                                     handledMember <- true
                                     reportOblDiagAt "CCS0039 [UndefinedIdent]: type does not define requested member (or optional extension module is not open)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.UndefField) sym st
@@ -6381,13 +6443,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     let refRi = refRecTy - (int TypeRange.RecBase)
                                     noteBoxNeed sym initTy st
                                     let fExStart = appendEx2 ast ex st (-1) initN
-                                    ast.Kind.[o] <- NodeKind.Record
-                                    ast.F1.[o] <- nodeIndex (-1)
-                                    ast.F2.[o] <- nodeIndex fExStart
-                                    ast.F3.[o] <- nodeIndex 1
-                                    ast.F4.[o] <- nodeIndex refRi
-                                    ast.F5.[o] <- if callee >= 0 && (int ast.Kind.[callee]) = (int NodeKind.Var) then ast.F1.[callee].Idx else 0
-                                ty <- refRecTy
+                                    if fExStart >= 0 then
+                                        ast.Kind.[o] <- NodeKind.Record
+                                        ast.F1.[o] <- nodeIndex (-1)
+                                        ast.F2.[o] <- nodeIndex fExStart
+                                        ast.F3.[o] <- nodeIndex 1
+                                        ast.F4.[o] <- nodeIndex refRi
+                                        ast.F5.[o] <- if callee >= 0 && (int ast.Kind.[callee]) = (int NodeKind.Var) then ast.F1.[callee].Idx else 0
+                                    ty <- refRecTy
                         | CallKind.Compare ->
                             /// @spec-rule: rule.compare.supplied@0094, rule.compare.type@0094, rule.compare.ordered-type@0094, rule.compare.value@0094, rule.comparison.incremental-refused@0149, rule.comparison.observable-refused@0179
                             /// @spec-diag: CLEF4008@0179
@@ -7327,25 +7390,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         subCnt <- ast.F3.[patN].Idx
                         if subCnt = 1 then subPat <- ex.[subStart]
                     let callN = tcBuildActivePatCall apFn exSt exCn rhsOrig ast ex sym st
-                    if subCnt >= 2 then
-                        // `let (Pair (p1, p2)) = 5` -> `LetTup (p1, p2) = (|Pair|) 5`
-                        let nEx = reserveExSpan ast ex subCnt 1
-                        if nEx >= 0 then
-                            let mutable k = 0
-                            while k < subCnt do
-                                let sp = ex.[subStart + k]
-                                ex.[nEx + k] <- if sp >= 0 && (int ast.Kind.[sp]) = (int NodeKind.PatVar) then ast.F1.[sp].Idx else -1
-                                k <- k + 1
-                        let _ = publishExSpan ast ex nEx subCnt 1
-                        ast.F1.[o] <- nodeIndex nEx
-                        ast.F2.[o] <- nodeIndex subCnt
-                        ast.F3.[o] <- nodeIndex callN
-                        ast.F4.[o] <- nodeIndex tyNodeOrig
-                        ast.F5.[o] <- 0
-                        ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
-                    elif subPat >= 0 && (int ast.Kind.[subPat]) = (int NodeKind.PatTup) then
-                        let tSt = ast.F1.[subPat].Idx
-                        let tCn = ast.F2.[subPat].Idx
+                    if callN < 0 then ty <- int PrimType.Unknown
+                    elif subCnt >= 2 || (subPat >= 0 && ast.Kind.[subPat] = NodeKind.PatTup) then
+                        let tSt = if subCnt >= 2 then subStart else ast.F1.[subPat].Idx
+                        let tCn = if subCnt >= 2 then subCnt else ast.F2.[subPat].Idx
                         let nEx = reserveExSpan ast ex tCn 1
                         if nEx >= 0 then
                             let mutable k = 0
@@ -7353,13 +7401,16 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 let sp = ex.[tSt + k]
                                 ex.[nEx + k] <- if sp >= 0 && (int ast.Kind.[sp]) = (int NodeKind.PatVar) then ast.F1.[sp].Idx else -1
                                 k <- k + 1
-                        let _ = publishExSpan ast ex nEx tCn 1
-                        ast.F1.[o] <- nodeIndex nEx
-                        ast.F2.[o] <- nodeIndex tCn
-                        ast.F3.[o] <- nodeIndex callN
-                        ast.F4.[o] <- nodeIndex tyNodeOrig
-                        ast.F5.[o] <- 0
-                        ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
+                        if nEx < 0 || not (publishExSpan ast ex nEx tCn 1) then
+                            csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+                            ty <- int PrimType.Unknown
+                        else
+                            ast.F1.[o] <- nodeIndex nEx
+                            ast.F2.[o] <- nodeIndex tCn
+                            ast.F3.[o] <- nodeIndex callN
+                            ast.F4.[o] <- nodeIndex tyNodeOrig
+                            ast.F5.[o] <- 0
+                            ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
                     else
                         let vTok = if subPat >= 0 && (int ast.Kind.[subPat]) = (int NodeKind.PatVar) then ast.F1.[subPat].Idx else -1
                         ast.Kind.[o] <- NodeKind.Let
@@ -7523,9 +7574,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
             if hasMultiAp >= 0 && not hasSingleOrPartAp then
                 let apFnM = apEntryFn hasMultiAp sym
                 let newScrut = tcBuildActivePatCall apFnM 0 0 scrutN ast ex sym st
-                ast.F1.[o] <- nodeIndex newScrut
+                if newScrut >= 0 then ast.F1.[o] <- nodeIndex newScrut
                 scrutN <- newScrut
-            if hasSingleOrPartAp then
+            if scrutN < 0 then ty <- int PrimType.Unknown
+            elif hasSingleOrPartAp then
                 let synthTok = -2 - o
                 let needBindScrut =
                     scrutN >= 0
@@ -7538,7 +7590,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     else scrutN
                 let mutable chainN = -1
                 let mutable aiR = armCnt - 1
-                while aiR >= 0 do
+                let mutable armFailed = false
+                while aiR >= 0 && not armFailed do
                     let armR = ex.[armStart + aiR]
                     let patR = ast.F1.[armR].Idx
                     let grdR = ast.F2.[armR].Idx
@@ -7551,19 +7604,19 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             chainN <- tcDesugarActivePatArm patR scrutRef grdR bdyR bdyR src tok ast ex sym st 0
                     else
                         chainN <- tcDesugarActivePatArm patR scrutRef grdR bdyR chainN src tok ast ex sym st 0
+                    armFailed <- chainN < 0
                     aiR <- aiR - 1
-                if needBindScrut then
-                    let letScrutN = allocAst ast st (int NodeKind.Let) synthTok 0 (-1) scrutN 0
-                    let blkEx = appendEx2 ast ex st letScrutN chainN
-                    ast.Kind.[o] <- NodeKind.Block
-                    ast.F1.[o] <- nodeIndex blkEx
-                    ast.F2.[o] <- nodeIndex 2
-                else
-                    let blkEx = appendEx1 ast ex st chainN
-                    ast.Kind.[o] <- NodeKind.Block
-                    ast.F1.[o] <- nodeIndex blkEx
-                    ast.F2.[o] <- nodeIndex 1
-                ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
+                if not armFailed then
+                    let blkEx =
+                        if needBindScrut then
+                            let letScrutN = allocAst ast st (int NodeKind.Let) synthTok 0 (-1) scrutN 0
+                            appendEx2 ast ex st letScrutN chainN
+                        else appendEx1 ast ex st chainN
+                    if blkEx >= 0 then
+                        ast.Kind.[o] <- NodeKind.Block
+                        ast.F1.[o] <- nodeIndex blkEx
+                        ast.F2.[o] <- nodeIndex (if needBindScrut then 2 else 1)
+                        ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
             else
             let mutable scrutTy = checkExpr scrutN (int PrimType.Unknown) src tok ast ex sym strBuf st
             let mutable ambigCons = false
@@ -8148,9 +8201,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 if eTy = (int PrimType.Unit) then
                     let tailN = if restSeq >= 0 then restSeq else tcMakeSeqEmptyCall src ast ex sym st
                     let bs = appendEx2 ast ex st yExpr tailN
-                    let blkN = allocAst ast st (int NodeKind.Block) bs 2 0 0 0
-                    ceReplaceNodeInPlace nid blkN ast
-                    ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
+                    if bs >= 0 then
+                        let blkN = allocAst ast st (int NodeKind.Block) bs 2 0 0 0
+                        ceReplaceNodeInPlace nid blkN ast
+                        ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
                 else
                     let prevEl = sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy]
                     if prevEl = (int PrimType.Unknown) && eTy <> (int PrimType.Unknown) then
@@ -8672,9 +8726,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     stmts.[sc] <- ceMakeFnCall runFi rArgs 1 ast ex sym st
                     sc <- sc + 1
                     let bs = appendExRange ast ex st stmts 0 sc 1
-                    let blkN = allocAst ast st (int NodeKind.Block) bs sc 0 0 0
-                    ceReplaceNodeInPlace nid blkN ast
-                    ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
+                    if bs >= 0 then
+                        let blkN = allocAst ast st (int NodeKind.Block) bs sc 0 0 0
+                        ceReplaceNodeInPlace nid blkN ast
+                        ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
             else
                 // Plain `string` compile-time NTU interpolation (zero CLR `obj` boxing / RTTI)
                 let mutable accN = -1
@@ -8697,16 +8752,18 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         elif hTy = (int PrimType.Int) then
                             st.[(stSlotIdx StateSlot.UseFmtInt)] <- 1
                             let aStart = appendEx1 ast ex st holeN
-                            let cN = allocAst ast st (int NodeKind.Call) (-1) aStart 1 (int CallKind.FmtInt) 0
-                            ast.Ty.[cN] <- nodeIndex ((int PrimType.Str))
-                            partN <- cN
+                            if aStart >= 0 then
+                                let cN = allocAst ast st (int NodeKind.Call) (-1) aStart 1 (int CallKind.FmtInt) 0
+                                ast.Ty.[cN] <- nodeIndex ((int PrimType.Str))
+                                partN <- cN
                         elif isFloatTy hTy then
                             st.[(stSlotIdx StateSlot.UseFmtInt)] <- 1
                             st.[(stSlotIdx StateSlot.UseFmtFloat)] <- 1
                             let aStart = appendEx1 ast ex st holeN
-                            let cN = allocAst ast st (int NodeKind.Call) (-1) aStart 1 (int CallKind.FmtFloat) 0
-                            ast.Ty.[cN] <- nodeIndex ((int PrimType.Str))
-                            partN <- cN
+                            if aStart >= 0 then
+                                let cN = allocAst ast st (int NodeKind.Call) (-1) aStart 1 (int CallKind.FmtFloat) 0
+                                ast.Ty.[cN] <- nodeIndex ((int PrimType.Str))
+                                partN <- cN
                         elif hTy = (int PrimType.Bool) then
                             let tSid = internConstStrLit "true" sym strBuf st
                             let fSid = internConstStrLit "false" sym strBuf st
@@ -8721,9 +8778,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             partN <- ifN
                         elif hTy = (int PrimType.Char) then
                             let aStart = appendEx1 ast ex st holeN
-                            let cN = allocAst ast st (int NodeKind.Call) (-1) aStart 1 (int CallKind.FmtChar) 0
-                            ast.Ty.[cN] <- nodeIndex ((int PrimType.Str))
-                            partN <- cN
+                            if aStart >= 0 then
+                                let cN = allocAst ast st (int NodeKind.Call) (-1) aStart 1 (int CallKind.FmtChar) 0
+                                ast.Ty.[cN] <- nodeIndex ((int PrimType.Str))
+                                partN <- cN
                         else
                             let ht = tcAstTok ast holeN 0
                             reportOblDiagAt "CCS0001 [TypeMismatch]: interpolated string hole must have a formattable NTU type (string, int, float, bool, char) or target an `interpolatedHandler` module" (if ht >= 0 then tokStart tok ht else t0Off) (if ht >= 0 then tokLen tok ht else t0Len) (int DiagKind.TypeMismatch) sym st
@@ -8738,9 +8796,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         else
                             st.[(stSlotIdx StateSlot.UseStrCat)] <- 1
                             let aStart = appendEx2 ast ex st accN partN
-                            let catN = allocAst ast st (int NodeKind.Call) (-1) aStart 2 (int CallKind.StrCat2) 0
-                            ast.Ty.[catN] <- nodeIndex ((int PrimType.Str))
-                            accN <- catN
+                            if aStart >= 0 then
+                                let catN = allocAst ast st (int NodeKind.Call) (-1) aStart 2 (int CallKind.StrCat2) 0
+                                ast.Ty.[catN] <- nodeIndex ((int PrimType.Str))
+                                accN <- catN
                     pi <- pi + 1
                 if accN < 0 then
                     let emptySid = internConstStrLit "" sym strBuf st
@@ -8977,16 +9036,18 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 noneArgs.[0] <- allocAst ast st (int NodeKind.Var) loTok 0 0 0 0
                 let noneN = tcBuildPreludeCall "Seq" "__noneLike" noneArgs 1 src ast ex sym st
                 let tS = appendEx3 ast ex st letV setCur someN
-                let thenBlk = allocAst ast st (int NodeKind.Block) tS 3 0 0 0
-                let stepIf = allocAst ast st (int NodeKind.If) condR thenBlk noneN 0 0
-                let innerFn = tcBuildThunk stepIf ast ex st
-                let oS = appendEx7 ast ex st letLo letHi letSt letZ proveNz letCur innerFn
-                let outerBlk = allocAst ast st (int NodeKind.Block) oS 7 0 0 0
-                let mArgs : int array = Array.zeroCreate 1
-                mArgs.[0] <- tcBuildThunk outerBlk ast ex st
-                let mkCall = tcBuildPreludeCall "Seq" "__make" mArgs 1 src ast ex sym st
-                ceReplaceNodeInPlace nid mkCall ast
-                ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
+                if tS >= 0 then
+                    let thenBlk = allocAst ast st (int NodeKind.Block) tS 3 0 0 0
+                    let stepIf = allocAst ast st (int NodeKind.If) condR thenBlk noneN 0 0
+                    let innerFn = tcBuildThunk stepIf ast ex st
+                    let oS = appendEx7 ast ex st letLo letHi letSt letZ proveNz letCur innerFn
+                    if oS >= 0 then
+                        let outerBlk = allocAst ast st (int NodeKind.Block) oS 7 0 0 0
+                        let mArgs : int array = Array.zeroCreate 1
+                        mArgs.[0] <- tcBuildThunk outerBlk ast ex st
+                        let mkCall = tcBuildPreludeCall "Seq" "__make" mArgs 1 src ast ex sym st
+                        ceReplaceNodeInPlace nid mkCall ast
+                        ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
         | NodeKind.SeqExpr ->
             let bodyS = ast.F1.[o].Idx
             let seqModId = tcFindModByLit "seq" src sym st
@@ -9001,9 +9062,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 let expEl = tcSeqElemTy expectedTy src sym
                 sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] <- expEl
                 sym.Raw.[tcFlagIdx TcFlagSlot.InYieldCtx] <- 1
+                let beforeElab = st.[stSlotIdx StateSlot.ErrCnt]
                 let elabS = tcElabSeqExprNode bodyS src ast ex sym st 0
-                ceReplaceNodeInPlace nid elabS ast
-                ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
+                if elabS >= 0 && st.[stSlotIdx StateSlot.ErrCnt] = beforeElab then
+                    ceReplaceNodeInPlace nid elabS ast
+                    ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
                 sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] <- prevCompElem
                 sym.Raw.[tcFlagIdx TcFlagSlot.InYieldCtx] <- prevYieldCtx
         | _ -> ()

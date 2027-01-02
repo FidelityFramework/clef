@@ -675,23 +675,21 @@ let tcMaterializeModuleCells (first: int) (limit: int) (ast: AstSoA) (ex: int ar
         decreases (limit - fi)
         if fi >= 0 && fi < fns.Flags.Length && hasFnFlag fns.Flags.[fi] FnFlag.ModuleMutable then
             let dn = fns.DeclNode.[fi]
-            let pos = reserveExSpan ast ex 2 1
             let elemTy = fns.RetTy.[fi]
             let cellTy = internRefRecType elemTy sym st
-            if dn >= 0 && dn < ast.Kind.Length && pos >= 0 && isRefRecTy sym cellTy then
+            if dn >= 0 && dn < ast.Kind.Length && isRefRecTy sym cellTy then
                 let initN = ast.F5.[dn]
                 tcCheckNoCopyImplicit initN elemTy fns.NameOff.[fi] fns.NameLen.[fi] ast sym st
-                ex.[pos] <- -1
-                ex.[pos + 1] <- initN
-                let _ = publishExSpan ast ex pos 2 1
-                let cell = allocAst ast st (int NodeKind.Record) (-1) pos 1 (cellTy - int TypeRange.RecBase) ast.F1.[dn].Idx
-                ast.Ty.[cell] <- nodeIndex cellTy
-                ast.Aux.[cell] <- fi + 1
-                ast.F5.[dn] <- cell
-                fns.RetTy.[fi] <- cellTy
-                noteBoxNeed sym elemTy st
+                let pos = appendEx2 ast ex st (-1) initN
+                if pos >= 0 then
+                    let cell = allocAst ast st (int NodeKind.Record) (-1) pos 1 (cellTy - int TypeRange.RecBase) ast.F1.[dn].Idx
+                    ast.Ty.[cell] <- nodeIndex cellTy
+                    ast.Aux.[cell] <- fi + 1
+                    ast.F5.[dn] <- cell
+                    fns.RetTy.[fi] <- cellTy
+                    noteBoxNeed sym elemTy st
             else
-                st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+                recordTypeDiag fns.NameOff.[fi] fns.NameLen.[fi] (int DiagKind.CsResourceBudget) sym st
         fi <- fi + 1
 
 /// @spec-rule: rule.contracts.position-permitted@0012, rule.module.strict-file-order@0160, rule.signature.conformance@0162, rule.signature.hides-unlisted@0162, rule.module.do.unit-type@0163
@@ -2044,12 +2042,15 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 else (int ContractTier.Runtime)
                             let tpStartP = sym.Core.Fn.ParamStart.[pfo]
                             let tpCntP = sym.Core.Fn.ParamCnt.[pfo]
-                            if ((astStatedCount ast) + tpCntP + 4) > ast.Kind.Length || reserveExSpan ast ex (tpCntP + 1) 1 < 0 then
+                            let cPStartAlt =
+                                if tpCntP > ast.Kind.Length - astCurAstCnt ast st - 4 then -1
+                                else beginExChildren ast ex tpCntP 1
+                            if cPStartAlt < 0 then
                                 csRecordDiag sym.Core.Fn.NameOff.[pfo] sym.Core.Fn.NameLen.[pfo] (int DiagKind.CsResourceBudget) sym st
                             else
                                 let altCfi = reserveFnSlot sym.Core.Fn.NameOff.[pfo] sym.Core.Fn.NameLen.[pfo] sym st
-                                if altCfi >= 0 then
-                                    let cPStartAlt = beginExChildren ast ex tpCntP 1
+                                if altCfi < 0 then cancelExChildren ast cPStartAlt
+                                else
                                     let mutable piAlt = 0
                                     while piAlt < tpCntP do
                                         let pnAlt = ex.[tpStartP + piAlt]

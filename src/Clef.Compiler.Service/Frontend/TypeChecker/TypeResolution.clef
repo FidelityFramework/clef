@@ -3114,14 +3114,16 @@ let tcGroupTuplePayload (site: int) (caseId: int) (ast: AstSoA) (ex: int array) 
         let ty = phgDuCasePayloadTy sym caseId 0
         if ty >= int TypeRange.TupBase && ty < int TypeRange.OptBase then
             let slot = reserveExSpan ast ex 1 1
-            let tuple = allocAst ast st (int NodeKind.PatTup) ast.F2.[site].Idx count 0 0 0
-            if tuple >= 0 && slot >= 0 then
-                ex.[slot] <- tuple
-                let _ = publishExSpan ast ex slot 1 1
-                ast.F2.[site] <- nodeIndex slot
-                ast.F3.[site] <- nodeIndex 1
-            else
+            if slot < 0 then
                 recordTypeDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+            else
+                let tuple = allocAst ast st (int NodeKind.PatTup) ast.F2.[site].Idx count 0 0 0
+                ex.[slot] <- tuple
+                if publishExSpan ast ex slot 1 1 then
+                    ast.F2.[site] <- nodeIndex slot
+                    ast.F3.[site] <- nodeIndex 1
+                else
+                    recordTypeDiag 0 1 (int DiagKind.CsResourceBudget) sym st
 
 /// @spec-rule: rule.pattern.name-type@0042, rule.pattern.tuple.type@0042, rule.pattern.constant.type@0042, rule.pattern.record.type@0051, rule.pattern.union-case.type@0053, rule.pattern.cons.is-case-pattern@0059, rule.pattern.cons.enumerable-only@0060, rule.signature.abstract-type.opaque@0162
 /// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.or.matches@0042, rule.pattern.name-is-case@0087, rule.pattern.enumeration-constant@0057, rule.enumeration.constant-qualified@0077, rule.union-case.qualified@0073, rule.union-case.qualified.case-exists@0073, rule.pattern.name-is-literal@0087
@@ -3423,26 +3425,33 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                             slots.[matchSlot] <- subP
                         piN <- piN + 1
                     let newStart = reserveExSpan ast ex payCnt 1
-                    if newStart >= 0 then
+                    if newStart < 0 then
+                        recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
+                    else
+                        let mutable ready = true
                         let mutable wi = 0
                         while wi < payCnt do
                             if slots.[wi] >= 0 then
                                 ex.[newStart + wi] <- slots.[wi]
                             else
-                                ex.[newStart + wi] <- astAppendRow ast NodeKind.PatWild 0 0 0 0 0 0 0
+                                let wild = astAppendRow ast NodeKind.PatWild 0 0 0 0 0 0 0
+                                if wild < 0 then ready <- false
+                                else ex.[newStart + wi] <- wild
                             wi <- wi + 1
-                        let _ = publishExSpan ast ex newStart payCnt 1
-                        ast.F2.[o] <- nodeIndex newStart
-                        ast.F3.[o] <- nodeIndex payCnt
-                        ast.F4.[o] <- nodeIndex (int PatCtorKind.DuCase)
-                        ast.F5.[o] <- sym.Core.DuCase.Tag.[co]
-                        let mutable ciCheck = 0
-                        while ciCheck < payCnt do
-                            let pTy = phgDuCasePayloadTy sym co ciCheck
-                            let spN = ex.[newStart + ciCheck]
-                            if spN >= 0 then
-                                checkPattern spN pTy src tok ast ex sym strBuf st
-                            ciCheck <- ciCheck + 1
+                        if not ready || not (publishExSpan ast ex newStart payCnt 1) then
+                            recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
+                        else
+                            ast.F2.[o] <- nodeIndex newStart
+                            ast.F3.[o] <- nodeIndex payCnt
+                            ast.F4.[o] <- nodeIndex (int PatCtorKind.DuCase)
+                            ast.F5.[o] <- sym.Core.DuCase.Tag.[co]
+                            let mutable ciCheck = 0
+                            while ciCheck < payCnt do
+                                let pTy = phgDuCasePayloadTy sym co ciCheck
+                                let spN = ex.[newStart + ciCheck]
+                                if spN >= 0 then
+                                    checkPattern spN pTy src tok ast ex sym strBuf st
+                                ciCheck <- ciCheck + 1
                 else
                     recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.BadPattern) sym st
             elif qualPack <> 0 then

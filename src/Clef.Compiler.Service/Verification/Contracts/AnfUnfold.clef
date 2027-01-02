@@ -642,14 +642,17 @@ let ccAnfAllocAst (k: int) (a1: int) (a2: int) (a3: int) (a4: int) (a5: int) (ty
             ast.Aux.[row] <- aux
             row
 
+/// @spec-rule: rule.saturation.dependencies@0239, rule.index.required@0062
 let ccAnfAllocEx (cnt: int) (ast: AstSoA) (ex: int array) (st: int array) (budget: int array) : int =
     require (budget.Length >= 1)
+    ensure fun r -> r = -1 || (r >= 0 && r <= ex.Length && cnt >= 0 && cnt <= ex.Length - r)
     if budget.[0] < 0 || cnt < 0 then
         budget.[0] <- -1
         -1
     else
         let curE = beginExChildren ast ex cnt 1
-        if curE < 0 then
+        if curE < 0 || curE > ex.Length || cnt > ex.Length - curE then
+            if curE >= 0 then cancelExChildren ast curE
             budget.[0] <- -1
             -1
         else curE
@@ -836,7 +839,8 @@ let rec ccAnfUnfoldExpr
                                         let vN = ccAnfAllocAst (int NodeKind.Var) ex.[sStart + tIdx] 0 0 2 (-1) ty 0 ast st budget
                                         ex.[blkStart] <- ltN
                                         ex.[blkStart + 1] <- vN
-                                        finishExChildren ast sStart
+                                        if budget.[0] < 0 then cancelExChildren ast sStart
+                                        else finishExChildren ast sStart
                                         ccAnfAllocAst (int NodeKind.Block) blkStart 2 0 0 0 ty 0 ast st budget
                                 else
                                     ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
@@ -933,7 +937,8 @@ let rec ccAnfUnfoldExpr
                                 ex.[blkS + bi] <- letNodes.[bi]
                                 bi <- bi + 1
                             ex.[blkS + aCnt] <- uBody
-                            finishExChildren ast blkS
+                            if budget.[0] < 0 then cancelExChildren ast blkS
+                            else finishExChildren ast blkS
                             ccAnfAllocAst (int NodeKind.Block) blkS (aCnt + 1) 0 0 0 ty 0 ast st budget
             else
                 let uCallee = if ck = (int CallKind.User) then ast.F1.[o].Idx else ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
@@ -946,7 +951,9 @@ let rec ccAnfUnfoldExpr
                         decreases (aCnt - ai)
                         ex.[newAS + ai] <- ccAnfUnfoldExpr ex.[aStart + ai] envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
                         ai <- ai + 1
-                    if aCnt > 0 then finishExChildren ast newAS
+                    if aCnt > 0 then
+                        if budget.[0] < 0 then cancelExChildren ast newAS
+                        else finishExChildren ast newAS
                     ccAnfAllocAst k uCallee newAS aCnt ck cfi ty ast.Aux.[o] ast st budget
         | NodeKind.Block ->
             let bStart = ast.F1.[o].Idx
@@ -1011,7 +1018,8 @@ let rec ccAnfUnfoldExpr
                                     bEnvCnt <- bEnvCnt + 1
                                 elif vt >= 0 then budget.[0] <- -1
                                 ti <- ti + 1
-                            finishExChildren ast sStart
+                            if budget.[0] < 0 then cancelExChildren ast sStart
+                            else finishExChildren ast sStart
                             let ltN = ccAnfAllocAst (int NodeKind.LetTup) sStart arity uRhs (-1) ast.F5.[sn] (int PrimType.Unit) 0 ast st budget
                             if ltN >= 0 && outCnt < outStmts.Length then
                                 outStmts.[outCnt] <- ltN
@@ -1035,7 +1043,8 @@ let rec ccAnfUnfoldExpr
                         decreases (outCnt - oi)
                         ex.[outS + oi] <- outStmts.[oi]
                         oi <- oi + 1
-                    finishExChildren ast outS
+                    if budget.[0] < 0 then cancelExChildren ast outS
+                    else finishExChildren ast outS
                     ccAnfAllocAst (int NodeKind.Block) outS outCnt 0 0 0 ty 0 ast st budget
         | NodeKind.Binop ->
             let uL = ccAnfUnfoldExpr ast.F2.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
@@ -1076,7 +1085,9 @@ let rec ccAnfUnfoldExpr
                     decreases (eC - i)
                     ex.[newS + i] <- ccAnfUnfoldExpr ex.[eS + i] envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
                     i <- i + 1
-                if eC > 0 then finishExChildren ast newS
+                if eC > 0 then
+                    if budget.[0] < 0 then cancelExChildren ast newS
+                    else finishExChildren ast newS
                 ccAnfAllocAst k newS eC ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
         | NodeKind.Record ->
             let uBase = if ast.F1.[o].Idx >= 0 then ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1) else -1
@@ -1092,7 +1103,9 @@ let rec ccAnfUnfoldExpr
                     ex.[newFS + i * 2] <- ex.[fS + i * 2]
                     ex.[newFS + i * 2 + 1] <- ccAnfUnfoldExpr ex.[fS + i * 2 + 1] envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
                     i <- i + 1
-                if fC > 0 then finishExChildren ast newFS
+                if fC > 0 then
+                    if budget.[0] < 0 then cancelExChildren ast newFS
+                    else finishExChildren ast newFS
                 ccAnfAllocAst k uBase newFS fC ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
         | NodeKind.Match ->
             let uScr = ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
@@ -1110,7 +1123,9 @@ let rec ccAnfUnfoldExpr
                     let uB = ccAnfUnfoldExpr ast.F3.[armN].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
                     ex.[newAS + i] <- ccAnfAllocAst (int NodeKind.MatchArm) ast.F1.[armN].Idx uG uB ast.F4.[armN].Idx ast.F5.[armN] ast.Ty.[armN].Idx ast.Aux.[armN] ast st budget
                     i <- i + 1
-                if aC > 0 then finishExChildren ast newAS
+                if aC > 0 then
+                    if budget.[0] < 0 then cancelExChildren ast newAS
+                    else finishExChildren ast newAS
                 ccAnfAllocAst k uScr newAS aC ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
         | _ ->
             ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget

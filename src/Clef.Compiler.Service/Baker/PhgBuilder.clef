@@ -3258,8 +3258,11 @@ let phgArgumentValues (site: int) (ast: AstSoA) (ex: int array) (st: int array) 
                             sym.Journal.State.[7] <- 1
                         else
                             Array.blit ex first ex basePos count
-                            let _ = publishExSpan ast ex basePos count 1
-                            ast.ValueArgs.[site] <- basePos + 1
+                            if publishExSpan ast ex basePos count 1 then
+                                ast.ValueArgs.[site] <- basePos + 1
+                            else
+                                okArgs <- false
+                                sym.Journal.State.[7] <- 1
                     if okArgs then
                         let key = -2 - ast.Kind.Length - curAst
                         let value = astAllocWorkRow ast st (int NodeKind.Var) key 0 0 (int VarKind.Local) (-1)

@@ -713,15 +713,9 @@ let sbFinish (o: int) (res: int) (ty: int) (lets: int array) (cnt: int) (ast: As
         sbBecome o res ast
         true
     else
-        let at = reserveExSpan ast ex (cnt + 1) 1
-        if at < 0 || cnt > lets.Length then false
+        let at = appendExBlock1 ast ex st lets cnt res
+        if at < 0 then false
         else
-            let mutable i = 0
-            while i < cnt do
-                ex.[at + i] <- lets.[i]
-                i <- i + 1
-            ex.[at + cnt] <- res
-            let _ = publishExSpan ast ex at (cnt + 1) 1
             ast.Kind.[o] <- toNodeKind ((int NodeKind.Block))
             ast.F1.[o] <- nodeIndex (at)
             ast.F2.[o] <- nodeIndex (cnt + 1)

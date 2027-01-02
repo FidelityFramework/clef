@@ -348,17 +348,7 @@ let dsmResolveSymbols (c: DsmCtx) (dcontTok: int) (src: int array) (tok: TokenSo
 
 /// Appends `cnt` node ids from `items` to the extra-data arena; returns the start or `-1`.
 let dsmExList (ast: AstSoA) (items: int array) (cnt: int) (ex: int array) (st: int array) : int =
-    let at = reserveExSpan ast ex cnt 1
-    if cnt < 0 || cnt > items.Length || at < 0 then -1
-    else
-        let mutable i = 0
-        while i < cnt do
-            invariant (0 <= i && i <= cnt)
-            decreases (cnt - i)
-            ex.[at + i] <- items.[i]
-            i <- i + 1
-        let _ = publishExSpan ast ex at cnt 1
-        at
+    appendExRange ast ex st items 0 cnt 1
 
 let dsmVar (t: int) (ast: AstSoA) (st: int array) : int =
     allocAst ast st (int NodeKind.Var) t 0 0 0 0

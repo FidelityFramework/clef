@@ -4343,54 +4343,65 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
                         ast.Aux.[nnAbs] <- implSc + 1
                         nnAbs
                     else tyN
-                elif aCnt > 0 && reserveExSpan ast ex aCnt 1 >= 0 then
+                elif aCnt > 0 then
                     let nEx = beginExChildren ast ex aCnt 1
-                    let mutable i = 0
-                    let mutable changed = isSigAbs && implSc > 0
-                    while i < aCnt do
-                        invariant (0 <= i)
-                        decreases (aCnt - i)
-                        let orig = ex.[aStart + i]
-                        let exp = csExpandSigAbsInImpl orig sigIdx implSc src tok ast ex sym st (depth + 1)
-                        ex.[nEx + i] <- exp
-                        if exp <> orig then changed <- true
-                        i <- i + 1
-                    finishExChildren ast nEx
-                    let abIdP = if isSigAbs then csFindAbbrevInScope src sym implSc ns nl else -1
-                    let mutable expandedParamAb = -1
-                    if abIdP >= 0 then
-                        let aoP = abIdP
-                        let abTpStartP = sym.Cs.Abbrev.C3.[aoP]
-                        let abTpCntP = sym.Cs.Abbrev.C4.[aoP]
-                        let abRhsP = sym.Cs.Abbrev.C2.[aoP]
-                        if abTpCntP = aCnt && abTpCntP <= CS_MAX_TP && abRhsP >= 0 && toAbbrevCycleState sym.Cs.Abbrev.C7.[aoP] = AbbrevCycleState.Acyclic then
-                            let pOffsP : int array = Array.zeroCreate CS_MAX_TP
-                            let pLensP : int array = Array.zeroCreate CS_MAX_TP
-                            let argNodesP : int array = Array.zeroCreate CS_MAX_TP
-                            let mutable tiP = 0
-                            while tiP < abTpCntP do
-                                invariant (0 <= tiP && tiP <= abTpCntP)
-                                decreases (abTpCntP - tiP)
-                                let tpoP = abTpStartP + tiP
-                                pOffsP.[tiP] <- sym.Ext.TParam.Off.[tpoP]
-                                pLensP.[tiP] <- sym.Ext.TParam.Len.[tpoP]
-                                argNodesP.[tiP] <- ex.[nEx + tiP]
-                                tiP <- tiP + 1
-                            let substP = csSubstTypeAst abRhsP pOffsP pLensP argNodesP abTpCntP src tok ast ex st 0
-                            let savedScAP = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- implSc
-                            expandedParamAb <- csExpandAbbrevTypeNode substP src tok ast ex sym st 0
-                            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScAP
-                    if expandedParamAb >= 0 then
-                        expandedParamAb
-                    elif changed && ((astStatedCount ast) + 1) <= ast.Kind.Length then
-                        let nnS = allocAst ast st (int NodeKind.TyNamed) nt nEx aCnt 0 ast.F5.[o]
-                        ast.Ty.[nnS] <- nodeIndex (ast.Ty.[o].Idx)
-                        ast.Aux.[nnS] <- if isSigAbs && implSc > 0 then implSc + 1 else ast.Aux.[o]
-                        nnS
-                    else
-                        let _ = restoreExPrefix ast nEx
+                    if nEx < 0 then
+                        let _ = exCapacityError st
                         tyN
+                    else
+                        let errors = st.[stSlotIdx StateSlot.ErrCnt]
+                        let before = astCurAstCnt ast st
+                        let mutable i = 0
+                        let mutable changed = isSigAbs && implSc > 0
+                        while i < aCnt do
+                            invariant (0 <= i)
+                            decreases (aCnt - i)
+                            let orig = ex.[aStart + i]
+                            let exp = csExpandSigAbsInImpl orig sigIdx implSc src tok ast ex sym st (depth + 1)
+                            ex.[nEx + i] <- exp
+                            if exp <> orig then changed <- true
+                            i <- i + 1
+                        if st.[stSlotIdx StateSlot.ErrCnt] <> errors then
+                            cancelExChildren ast nEx
+                            astSetWorkAstCnt ast st before
+                            tyN
+                        else
+                            finishExChildren ast nEx
+                            let abIdP = if isSigAbs then csFindAbbrevInScope src sym implSc ns nl else -1
+                            let mutable expandedParamAb = -1
+                            if abIdP >= 0 then
+                                let aoP = abIdP
+                                let abTpStartP = sym.Cs.Abbrev.C3.[aoP]
+                                let abTpCntP = sym.Cs.Abbrev.C4.[aoP]
+                                let abRhsP = sym.Cs.Abbrev.C2.[aoP]
+                                if abTpCntP = aCnt && abTpCntP <= CS_MAX_TP && abRhsP >= 0 && toAbbrevCycleState sym.Cs.Abbrev.C7.[aoP] = AbbrevCycleState.Acyclic then
+                                    let pOffsP : int array = Array.zeroCreate CS_MAX_TP
+                                    let pLensP : int array = Array.zeroCreate CS_MAX_TP
+                                    let argNodesP : int array = Array.zeroCreate CS_MAX_TP
+                                    let mutable tiP = 0
+                                    while tiP < abTpCntP do
+                                        invariant (0 <= tiP && tiP <= abTpCntP)
+                                        decreases (abTpCntP - tiP)
+                                        let tpoP = abTpStartP + tiP
+                                        pOffsP.[tiP] <- sym.Ext.TParam.Off.[tpoP]
+                                        pLensP.[tiP] <- sym.Ext.TParam.Len.[tpoP]
+                                        argNodesP.[tiP] <- ex.[nEx + tiP]
+                                        tiP <- tiP + 1
+                                    let substP = csSubstTypeAst abRhsP pOffsP pLensP argNodesP abTpCntP src tok ast ex st 0
+                                    let savedScAP = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+                                    sym.Raw.[(symSlot SymRegion.CsCurScope)] <- implSc
+                                    expandedParamAb <- csExpandAbbrevTypeNode substP src tok ast ex sym st 0
+                                    sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScAP
+                            if expandedParamAb >= 0 then
+                                expandedParamAb
+                            elif changed && ((astStatedCount ast) + 1) <= ast.Kind.Length then
+                                let nnS = allocAst ast st (int NodeKind.TyNamed) nt nEx aCnt 0 ast.F5.[o]
+                                ast.Ty.[nnS] <- nodeIndex (ast.Ty.[o].Idx)
+                                ast.Aux.[nnS] <- if isSigAbs && implSc > 0 then implSc + 1 else ast.Aux.[o]
+                                nnS
+                            else
+                                let _ = restoreExPrefix ast nEx
+                                tyN
                 else tyN
             else tyN
         | NodeKind.TyOpt ->
@@ -4403,7 +4414,12 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
             let s = ast.F1.[o].Idx
             let c = ast.F2.[o].Idx
             let nEx = beginExChildren ast ex c 1
-            if c > 0 && nEx >= 0 then
+            if nEx < 0 then
+                let _ = exCapacityError st
+                tyN
+            elif c > 0 then
+                let errors = st.[stSlotIdx StateSlot.ErrCnt]
+                let before = astCurAstCnt ast st
                 let mutable i = 0
                 let mutable changed = false
                 while i < c do
@@ -4414,18 +4430,28 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
                     ex.[nEx + i] <- exp
                     if exp <> orig then changed <- true
                     i <- i + 1
-                finishExChildren ast nEx
-                if changed && ((astStatedCount ast) + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyTup) nEx c ast.F3.[o].Idx 0 0
-                else
-                    let _ = restoreExPrefix ast nEx
+                if st.[stSlotIdx StateSlot.ErrCnt] <> errors then
+                    cancelExChildren ast nEx
+                    astSetWorkAstCnt ast st before
                     tyN
+                else
+                    finishExChildren ast nEx
+                    if changed && ((astStatedCount ast) + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyTup) nEx c ast.F3.[o].Idx 0 0
+                    else
+                        let _ = restoreExPrefix ast nEx
+                        tyN
             else tyN
         | NodeKind.TyFn ->
             let s = ast.F1.[o].Idx
             let c = ast.F2.[o].Idx
             let rE = csExpandSigAbsInImpl ast.F3.[o].Idx sigIdx implSc src tok ast ex sym st (depth + 1)
             let nEx = beginExChildren ast ex c 1
-            if c > 0 && nEx >= 0 then
+            if nEx < 0 then
+                let _ = exCapacityError st
+                tyN
+            elif c > 0 then
+                let errors = st.[stSlotIdx StateSlot.ErrCnt]
+                let before = astCurAstCnt ast st
                 let mutable i = 0
                 let mutable changed = rE <> ast.F3.[o].Idx
                 while i < c do
@@ -4436,11 +4462,16 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
                     ex.[nEx + i] <- exp
                     if exp <> orig then changed <- true
                     i <- i + 1
-                finishExChildren ast nEx
-                if changed && ((astStatedCount ast) + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyFn) nEx c rE 0 0
-                else
-                    let _ = restoreExPrefix ast nEx
+                if st.[stSlotIdx StateSlot.ErrCnt] <> errors then
+                    cancelExChildren ast nEx
+                    astSetWorkAstCnt ast st before
                     tyN
+                else
+                    finishExChildren ast nEx
+                    if changed && ((astStatedCount ast) + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyFn) nEx c rE 0 0
+                    else
+                        let _ = restoreExPrefix ast nEx
+                        tyN
             else tyN
         | _ -> tyN
 

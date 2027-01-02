@@ -47,14 +47,15 @@ let mbConstInt (v: int) (ast: AstSoA) (st: int array) : int =
 /// Allocates `float v` (`CallKind.FloatConv` over an immediate), or `-1` when the `ex` arena is exhausted.
 let mbConstFloat (v: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     let exAt = reserveExSpan ast ex 1 1
-    if exAt < 0 then -1
+    if exAt < 0 then exCapacityError st
     else
         let k = mbConstInt v ast st
         ex.[exAt] <- k
-        let _ = publishExSpan ast ex exAt 1 1
-        let c = allocAst ast st (int NodeKind.Call) (-1) exAt 1 (int CallKind.FloatConv) 0
-        ast.Ty.[c] <- nodeIndex ((int PrimType.Float))
-        c
+        if not (publishExSpan ast ex exAt 1 1) then exCapacityError st
+        else
+            let c = allocAst ast st (int NodeKind.Call) (-1) exAt 1 (int CallKind.FloatConv) 0
+            ast.Ty.[c] <- nodeIndex ((int PrimType.Float))
+            c
 
 /// Rewrites node `o` in place as the binary operation `lhs op rhs` of type `ty`.
 let mbSetBinop (o: int) (op: int) (lhs: int) (rhs: int) (ty: int) (ast: AstSoA) : unit =

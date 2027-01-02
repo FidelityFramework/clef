@@ -498,11 +498,9 @@ let rxDiscardStmt (argN: int) (ast: AstSoA) (ex: int array) (st: int array) : in
     if argN < 0 || argN >= ast.Kind.Length then -1
     elif ast.Ty.[argN].Idx = (int PrimType.Unit) then argN
     else
-        let at = reserveExSpan ast ex 1 1
+        let at = appendEx1 ast ex st argN
         if at < 0 then -1
         else
-            ex.[at] <- argN
-            let _ = publishExSpan ast ex at 1 1
             let c = allocAst ast st (int NodeKind.Call) (-1) at 1 (int CallKind.Ignore) 0
             if c >= 0 then ast.Ty.[c] <- nodeIndex ((int PrimType.Unit))
             c
@@ -543,16 +541,9 @@ let rxRewriteBlock (o: int) (drops: int array) (dropCnt: int) (resNode: int) (as
             else stmts.[i] <- s
             i <- i + 1
         stmts.[dropCnt] <- resNode
-        let at = reserveExSpan ast ex (dropCnt + 1) 1
-        if not ok || at < 0 then false
+        let at = if not ok then -1 else appendExRange ast ex st stmts 0 (dropCnt + 1) 1
+        if at < 0 then false
         else
-            let mutable j = 0
-            while j <= dropCnt do
-                invariant (0 <= j && j <= dropCnt + 1)
-                decreases (dropCnt + 1 - j)
-                ex.[at + j] <- stmts.[j]
-                j <- j + 1
-            let _ = publishExSpan ast ex at (dropCnt + 1) 1
             ast.Kind.[o] <- toNodeKind ((int NodeKind.Block))
             ast.F1.[o] <- nodeIndex (at)
             ast.F2.[o] <- nodeIndex (dropCnt + 1)
@@ -628,12 +619,9 @@ let rxSetCombinePair (o: int) (ast: AstSoA) (ex: int array) (st: int array) : bo
         let drops : int array = Array.zeroCreate 8
         let dropCnt = rxCollectDrops o ((1 <<< 1) ||| (1 <<< 2)) drops ast ex
         if dropCnt > 0 then
-            let at = reserveExSpan ast ex 2 1
+            let at = appendEx2 ast ex st l r
             if at < 0 then false
             else
-                ex.[at] <- l
-                ex.[at + 1] <- r
-                let _ = publishExSpan ast ex at 2 1
                 let tup = allocAst ast st (int NodeKind.Tuple) at 2 1 0 0
                 if tup < 0 then false
                 else
@@ -723,17 +711,16 @@ let rxSetSpawn (o: int) (fieldToks: int array) (ast: AstSoA) (ex: int array) (sy
             ex.[at + 1] <- epoch
             ex.[at + 2] <- fieldToks.[1]
             ex.[at + 3] <- slot
-            let _ = publishExSpan ast ex at 4 1
-            let r = allocAst ast st (int NodeKind.Record) (-1) at 2 (refTy - (int TypeRange.RecBase)) 0
+            let r =
+                if publishExSpan ast ex at 4 1 then allocAst ast st (int NodeKind.Record) (-1) at 2 (refTy - (int TypeRange.RecBase)) 0
+                else exCapacityError st
             if r < 0 then false
             else
                 ast.Ty.[r] <- nodeIndex (refTy)
                 if dropCnt > 0 then
-                    let atC = reserveExSpan ast ex 1 1
+                    let atC = appendEx1 ast ex st r
                     if atC < 0 then false
                     else
-                        ex.[atC] <- r
-                        let _ = publishExSpan ast ex atC 1 1
                         let c = allocAst ast st (int NodeKind.Call) (-1) atC 1 (int CallKind.CtorOk) 0
                         if c < 0 then false
                         else

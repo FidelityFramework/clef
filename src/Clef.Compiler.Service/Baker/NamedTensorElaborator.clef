@@ -235,7 +235,9 @@ let naTensorTy (rank: int) (roles: int array) (axes: int array) (tail: int) (ele
         if found >= 0 then found
         else
             let at = reserveExSpan ast ex (rank + 1) 2
-            if at < 0 || at + 1 > GF_TAG_MASK then (int PrimType.Unknown)
+            if at < 0 || at + 1 > GF_TAG_MASK then
+                recordTypeDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+                (int PrimType.Unknown)
             else
                 ex.[at] <- rank
                 ex.[at + 1] <- tail
@@ -244,11 +246,14 @@ let naTensorTy (rank: int) (roles: int array) (axes: int array) (tail: int) (ele
                     ex.[at + 2 + 2 * s] <- roles.[s]
                     ex.[at + 3 + 2 * s] <- axes.[s]
                     s <- s + 1
-                let _ = publishExSpan ast ex at (rank + 1) 2
-                let n = 1 + 2 * rank
-                let fTys : int array = Array.create n (int PrimType.Int)
-                fTys.[0] <- naFloatArrTy sym
-                naInternRec (gfPackFlags NA_KIND_TENSOR (at + 1) ek) fTys n headTok src tok sym st
+                if not (publishExSpan ast ex at (rank + 1) 2) then
+                    recordTypeDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+                    (int PrimType.Unknown)
+                else
+                    let n = 1 + 2 * rank
+                    let fTys : int array = Array.create n (int PrimType.Int)
+                    fTys.[0] <- naFloatArrTy sym
+                    naInternRec (gfPackFlags NA_KIND_TENSOR (at + 1) ek) fTys n headTok src tok sym st
 
 // ---- Names -----------------------------------------------------------------
 
@@ -1493,11 +1498,9 @@ let naMkStore (arr: int) (i: int) (v: int) (ast: AstSoA) (st: int array) : int =
 let naMkCall1 (kind: int) (arg: int) (ty: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     if arg < 0 then -1
     else
-        let at = reserveExSpan ast ex 1 1
+        let at = appendEx1 ast ex st arg
         if at < 0 then -1
         else
-            ex.[at] <- arg
-            let _ = publishExSpan ast ex at 1 1
             let c = allocAst ast st (int NodeKind.Call) (-1) at 1 kind 0
             ast.Ty.[c] <- nodeIndex (ty)
             c
@@ -1513,14 +1516,9 @@ let naMkBlock (items: int array) (n: int) (ty: int) (ast: AstSoA) (ex: int array
     while ok && i < n do
         if items.[i] < 0 then ok <- false
         i <- i + 1
-    let at = if ok then reserveExSpan ast ex n 1 else -1
+    let at = if not ok then -1 else appendExRange ast ex st items 0 n 1
     if at < 0 then -1
     else
-        let mutable j = 0
-        while j < n do
-            ex.[at + j] <- items.[j]
-            j <- j + 1
-        let _ = publishExSpan ast ex at n 1
         let b = allocAst ast st (int NodeKind.Block) at n 0 0 0
         ast.Ty.[b] <- nodeIndex (ty)
         b
@@ -1539,14 +1537,9 @@ let naMkTuple (vals: int array) (n: int) (ty: int) (ast: AstSoA) (ex: int array)
     while ok && i < n && i < vals.Length do
         if vals.[i] < 0 then ok <- false
         i <- i + 1
-    let at = if ok then reserveExSpan ast ex n 1 else -1
+    let at = if not ok then -1 else appendExRange ast ex st vals 0 n 1
     if at < 0 then -1
     else
-        let mutable j = 0
-        while j < n && j < vals.Length do
-            ex.[at + j] <- vals.[j]
-            j <- j + 1
-        let _ = publishExSpan ast ex at n 1
         let t = allocAst ast st (int NodeKind.Tuple) at n 0 0 0
         ast.Ty.[t] <- nodeIndex (ty)
         t

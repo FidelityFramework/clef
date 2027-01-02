@@ -523,19 +523,30 @@ let rec csSubstTypeAst (tyN: int) (tpSrcOffs: int array) (tpSrcLens: int array) 
                     ti <- ti + 1
                 if matched >= 0 && argNodes.[matched] >= 0 then argNodes.[matched]
                 else tyN
-            elif aCnt > 0 && isMeas = 0 && reserveExSpan ast ex aCnt 1 >= 0 then
+            elif aCnt > 0 && isMeas = 0 then
                 let ns = beginExChildren ast ex aCnt 1
-                let mutable i = 0
-                while i < aCnt do
-                    invariant (0 <= i)
-                    decreases (aCnt - i)
-                    ex.[ns + i] <- csSubstTypeAst ex.[aStart + i] tpSrcOffs tpSrcLens argNodes tpCnt src tok ast ex st (depth + 1)
-                    i <- i + 1
-                finishExChildren ast ns
-                let nn = allocAst ast st (int NodeKind.TyNamed) nt ns aCnt 0 ast.F5.[o]
-                ast.Ty.[nn] <- nodeIndex (ast.Ty.[o].Idx)
-                ast.Aux.[nn] <- ast.Aux.[o]
-                nn
+                if ns < 0 then
+                    let _ = exCapacityError st
+                    tyN
+                else
+                    let errors = st.[stSlotIdx StateSlot.ErrCnt]
+                    let before = astCurAstCnt ast st
+                    let mutable i = 0
+                    while i < aCnt do
+                        invariant (0 <= i)
+                        decreases (aCnt - i)
+                        ex.[ns + i] <- csSubstTypeAst ex.[aStart + i] tpSrcOffs tpSrcLens argNodes tpCnt src tok ast ex st (depth + 1)
+                        i <- i + 1
+                    if st.[stSlotIdx StateSlot.ErrCnt] <> errors then
+                        cancelExChildren ast ns
+                        astSetWorkAstCnt ast st before
+                        tyN
+                    else
+                        finishExChildren ast ns
+                        let nn = allocAst ast st (int NodeKind.TyNamed) nt ns aCnt 0 ast.F5.[o]
+                        ast.Ty.[nn] <- nodeIndex (ast.Ty.[o].Idx)
+                        ast.Aux.[nn] <- ast.Aux.[o]
+                        nn
             else tyN
         | NodeKind.TyArr ->
             let e = csSubstTypeAst ast.F1.[o].Idx tpSrcOffs tpSrcLens argNodes tpCnt src tok ast ex st (depth + 1)
@@ -548,30 +559,50 @@ let rec csSubstTypeAst (tyN: int) (tpSrcOffs: int array) (tpSrcLens: int array) 
             let c = ast.F2.[o].Idx
             let isSt = ast.F3.[o].Idx
             let ns = beginExChildren ast ex c 1
-            if c > 0 && ns >= 0 then
+            if ns < 0 then
+                let _ = exCapacityError st
+                tyN
+            elif c > 0 then
+                let errors = st.[stSlotIdx StateSlot.ErrCnt]
+                let before = astCurAstCnt ast st
                 let mutable i = 0
                 while i < c do
                     invariant (0 <= i)
                     decreases (c - i)
                     ex.[ns + i] <- csSubstTypeAst ex.[s + i] tpSrcOffs tpSrcLens argNodes tpCnt src tok ast ex st (depth + 1)
                     i <- i + 1
-                finishExChildren ast ns
-                allocAst ast st (int NodeKind.TyTup) ns c isSt 0 0
+                if st.[stSlotIdx StateSlot.ErrCnt] <> errors then
+                    cancelExChildren ast ns
+                    astSetWorkAstCnt ast st before
+                    tyN
+                else
+                    finishExChildren ast ns
+                    allocAst ast st (int NodeKind.TyTup) ns c isSt 0 0
             else tyN
         | NodeKind.TyFn ->
             let s = ast.F1.[o].Idx
             let c = ast.F2.[o].Idx
             let r = csSubstTypeAst ast.F3.[o].Idx tpSrcOffs tpSrcLens argNodes tpCnt src tok ast ex st (depth + 1)
             let ns = beginExChildren ast ex c 1
-            if c > 0 && ns >= 0 then
+            if ns < 0 then
+                let _ = exCapacityError st
+                tyN
+            elif c > 0 then
+                let errors = st.[stSlotIdx StateSlot.ErrCnt]
+                let before = astCurAstCnt ast st
                 let mutable i = 0
                 while i < c do
                     invariant (0 <= i)
                     decreases (c - i)
                     ex.[ns + i] <- csSubstTypeAst ex.[s + i] tpSrcOffs tpSrcLens argNodes tpCnt src tok ast ex st (depth + 1)
                     i <- i + 1
-                finishExChildren ast ns
-                allocAst ast st (int NodeKind.TyFn) ns c r 0 0
+                if st.[stSlotIdx StateSlot.ErrCnt] <> errors then
+                    cancelExChildren ast ns
+                    astSetWorkAstCnt ast st before
+                    tyN
+                else
+                    finishExChildren ast ns
+                    allocAst ast st (int NodeKind.TyFn) ns c r 0 0
             else allocAst ast st (int NodeKind.TyFn) s c r 0 0
         | _ -> tyN
 
@@ -705,7 +736,12 @@ let rec csExpandAbbrevTypeNode (tyN: int) (src: int array) (tok: TokenSoA) (ast:
                         else csResolveNominalOwnerTag tyN src tok ast ex sym
                     let needStamp = (sealFlag <> 0 && ast.F5.[o] = 0) || (canonOwner <> 0 && ast.Aux.[o] <> canonOwner)
                     let ns = beginExChildren ast ex aCnt 1
-                    if aCnt > 0 && ns >= 0 then
+                    if ns < 0 then
+                        let _ = exCapacityError st
+                        tyN
+                    elif aCnt > 0 then
+                        let errors = st.[stSlotIdx StateSlot.ErrCnt]
+                        let before = astCurAstCnt ast st
                         let mutable i = 0
                         let mutable changed = false
                         while i < aCnt do
@@ -716,15 +752,20 @@ let rec csExpandAbbrevTypeNode (tyN: int) (src: int array) (tok: TokenSoA) (ast:
                             ex.[ns + i] <- exp
                             if exp <> orig then changed <- true
                             i <- i + 1
-                        finishExChildren ast ns
-                        if (changed || needStamp) && ((astStatedCount ast) + 1) <= ast.Kind.Length then
-                            let nn = allocAst ast st (int NodeKind.TyNamed) nt ns aCnt 0 (if sealFlag <> 0 then sealFlag else ast.F5.[o])
-                            ast.Ty.[nn] <- nodeIndex (ast.Ty.[o].Idx)
-                            ast.Aux.[nn] <- if canonOwner <> 0 then canonOwner else ast.Aux.[o]
-                            nn
-                        else
-                            let _ = restoreExPrefix ast ns
+                        if st.[stSlotIdx StateSlot.ErrCnt] <> errors then
+                            cancelExChildren ast ns
+                            astSetWorkAstCnt ast st before
                             tyN
+                        else
+                            finishExChildren ast ns
+                            if (changed || needStamp) && ((astStatedCount ast) + 1) <= ast.Kind.Length then
+                                let nn = allocAst ast st (int NodeKind.TyNamed) nt ns aCnt 0 (if sealFlag <> 0 then sealFlag else ast.F5.[o])
+                                ast.Ty.[nn] <- nodeIndex (ast.Ty.[o].Idx)
+                                ast.Aux.[nn] <- if canonOwner <> 0 then canonOwner else ast.Aux.[o]
+                                nn
+                            else
+                                let _ = restoreExPrefix ast ns
+                                tyN
                     elif needStamp && aCnt = 0 && sealFlag <> 0 && ast.Aux.[o] = 0 && canonOwner >= 0 &&
                          sym.Raw.Length > symSlot SymRegion.CsScopeModule &&
                          sym.Raw.[(symSlot SymRegion.CsCurScope)] >= 0 &&
@@ -751,7 +792,12 @@ let rec csExpandAbbrevTypeNode (tyN: int) (src: int array) (tok: TokenSoA) (ast:
             let s = ast.F1.[o].Idx
             let c = ast.F2.[o].Idx
             let ns = beginExChildren ast ex c 1
-            if c > 0 && ns >= 0 then
+            if ns < 0 then
+                let _ = exCapacityError st
+                tyN
+            elif c > 0 then
+                let errors = st.[stSlotIdx StateSlot.ErrCnt]
+                let before = astCurAstCnt ast st
                 let mutable i = 0
                 let mutable changed = false
                 while i < c do
@@ -762,11 +808,16 @@ let rec csExpandAbbrevTypeNode (tyN: int) (src: int array) (tok: TokenSoA) (ast:
                     ex.[ns + i] <- exp
                     if exp <> orig then changed <- true
                     i <- i + 1
-                finishExChildren ast ns
-                if changed then allocAst ast st (int NodeKind.TyTup) ns c ast.F3.[o].Idx 0 0
-                else
-                    let _ = restoreExPrefix ast ns
+                if st.[stSlotIdx StateSlot.ErrCnt] <> errors then
+                    cancelExChildren ast ns
+                    astSetWorkAstCnt ast st before
                     tyN
+                else
+                    finishExChildren ast ns
+                    if changed then allocAst ast st (int NodeKind.TyTup) ns c ast.F3.[o].Idx 0 0
+                    else
+                        let _ = restoreExPrefix ast ns
+                        tyN
             else tyN
         | NodeKind.TyFn ->
             let s = ast.F1.[o].Idx
@@ -774,7 +825,12 @@ let rec csExpandAbbrevTypeNode (tyN: int) (src: int array) (tok: TokenSoA) (ast:
             let origR = ast.F3.[o].Idx
             let expR = csExpandAbbrevTypeNode origR src tok ast ex sym st (depth + 1)
             let ns = beginExChildren ast ex c 1
-            if c > 0 && ns >= 0 then
+            if ns < 0 then
+                let _ = exCapacityError st
+                tyN
+            elif c > 0 then
+                let errors = st.[stSlotIdx StateSlot.ErrCnt]
+                let before = astCurAstCnt ast st
                 let mutable i = 0
                 let mutable changed = expR <> origR
                 while i < c do
@@ -785,11 +841,16 @@ let rec csExpandAbbrevTypeNode (tyN: int) (src: int array) (tok: TokenSoA) (ast:
                     ex.[ns + i] <- exp
                     if exp <> orig then changed <- true
                     i <- i + 1
-                finishExChildren ast ns
-                if changed then allocAst ast st (int NodeKind.TyFn) ns c expR 0 0
-                else
-                    let _ = restoreExPrefix ast ns
+                if st.[stSlotIdx StateSlot.ErrCnt] <> errors then
+                    cancelExChildren ast ns
+                    astSetWorkAstCnt ast st before
                     tyN
+                else
+                    finishExChildren ast ns
+                    if changed then allocAst ast st (int NodeKind.TyFn) ns c expR 0 0
+                    else
+                        let _ = restoreExPrefix ast ns
+                        tyN
             else tyN
         | _ -> tyN
 
@@ -3429,9 +3490,11 @@ let rec csPromoteAbbrevInTypeAst (tyN: int) (ownerKind: CsOwnerKind) (ownerId: i
                                                     decreases (cMemCnt - k)
                                                     ex.[exS + k] <- subMems.[k]
                                                     k <- k + 1
-                                                let _ = publishExSpan ast ex exS cMemCnt 1
-                                                let _ = csAppendConstr ownerKind ownerId ownIdx (if isRelAb then 1 else 0) exS cMemCnt cLawStart cLawCnt (tokStart tok nt) (tokLen tok nt) ex sym st
-                                                ()
+                                                if publishExSpan ast ex exS cMemCnt 1 then
+                                                    let _ = csAppendConstr ownerKind ownerId ownIdx (if isRelAb then 1 else 0) exS cMemCnt cLawStart cLawCnt (tokStart tok nt) (tokLen tok nt) ex sym st
+                                                    ()
+                                                else
+                                                    csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
                                             else
                                                 csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
                                     elif bareT >= 0 && mode = CsPromoteMode.NonHeader && not instArgAnon && ownerKind <> CsOwnerKind.None then
