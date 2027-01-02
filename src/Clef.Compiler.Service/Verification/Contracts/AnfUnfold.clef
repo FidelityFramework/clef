@@ -1488,11 +1488,12 @@ let rec ccExprTouchesInvType (nid: int) (ast: AstSoA) (ex: int array) (sym: SymS
                 hit
             | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.Eager ->
                 ccExprTouchesInvType ast.F1.[o].Idx ast ex sym (depth + 1)
-            | NodeKind.Index | NodeKind.AssignVar ->
+            | NodeKind.Index ->
                 ccExprTouchesInvType ast.F1.[o].Idx ast ex sym (depth + 1) || ccExprTouchesInvType ast.F2.[o].Idx ast ex sym (depth + 1)
             | NodeKind.Binop ->
                 ccExprTouchesInvType ast.F2.[o].Idx ast ex sym (depth + 1) || ccExprTouchesInvType ast.F3.[o].Idx ast ex sym (depth + 1)
-            | NodeKind.Unary ->
+            // AssignVar.F1 is a token. Only its right-hand side is an expression.
+            | NodeKind.Unary | NodeKind.AssignVar ->
                 ccExprTouchesInvType ast.F2.[o].Idx ast ex sym (depth + 1)
             | _ -> false
 
@@ -1582,13 +1583,14 @@ let rec ccExprNeedsInvEg (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore
             hit
         | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.Eager ->
             ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1)
-        | NodeKind.Index | NodeKind.AssignVar ->
+        | NodeKind.Index ->
             ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1) || ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1)
         | NodeKind.AssignIdx ->
             ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1) || ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1) || ccExprNeedsInvEg ast.F3.[o].Idx ast ex sym (depth + 1)
         | NodeKind.Binop ->
             ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1) || ccExprNeedsInvEg ast.F3.[o].Idx ast ex sym (depth + 1)
-        | NodeKind.Unary ->
+        // AssignVar.F1 is a token. Only its right-hand side is an expression.
+        | NodeKind.Unary | NodeKind.AssignVar ->
             ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1)
         | _ -> false
 
