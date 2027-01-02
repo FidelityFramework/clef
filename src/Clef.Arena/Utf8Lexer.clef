@@ -797,9 +797,9 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
         emitLexErr tok errOff 1 (int DiagKind.LexUntermStr) st
         pushTok tok st (int TokenKind.InterpEnd) n 0 col 0
 
-let lexAll (src: int array) (tok: TokenSoA) (st: int array) : unit =
+let lexAll (src: int array) (sourceEnd: int) (tok: TokenSoA) (st: int array) : unit =
     tok.Count.[0] <- 0
-    let n = st.[(stSlotIdx StateSlot.SrcLen)]
+    let n = sourceEnd
     if n > 0 && n <= src.Length then
         lexRange src 0 n tok st
     pushTok tok st (int TokenKind.Eof) n 0 0 1

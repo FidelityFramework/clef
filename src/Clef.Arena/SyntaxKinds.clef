@@ -2,6 +2,7 @@ module Clef.Arena.SyntaxKinds
 open PHG.PhgTypes
 open PHG.PhgCompilerSlots
 open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
 
 // =========================================================================
 // 3. Pure Octet Text Buffers, Path & Arena Helpers (Zone A)
@@ -204,16 +205,6 @@ let allocAst (ast: AstSoA) (st: int array) (kind: int) (a: int) (b: int) (c: int
         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
         if ast.Kind.Length > 0 then ast.Kind.Length - 1 else 0
 
-let flushStkToEx (stk: int array) (ex: int array) (st: int array) (baseTop: int) : int =
-    let curTop = st.[(stSlotIdx StateSlot.StkTop)]
-    let cnt = curTop - baseTop
-    let exStart = st.[(stSlotIdx StateSlot.ExCnt)]
-    if cnt > 0 then
-        Array.blit stk baseTop ex exStart cnt
-    st.[(stSlotIdx StateSlot.ExCnt)] <- exStart + cnt
-    st.[(stSlotIdx StateSlot.StkTop)] <- baseTop
-    exStart
-
 // =========================================================================
 // Phase 4 JSIR Async, Default Export, Host Class & Bridge flags live in `PhgTypes.FnFlag`
 // =========================================================================
@@ -243,6 +234,118 @@ let recordParseErr (off: int) (len: int) (codeId: int) (st: int array) : unit =
         st.[(stSlotIdx StateSlot.ParseErrLen)] <- if len > 0 then len else 1
         st.[(stSlotIdx StateSlot.ParseErrCode)] <- codeId
     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+
+let exCapacityError (st: int array) : int =
+    ensure fun r -> r = -1
+    recordParseErr 0 1 (int DiagKind.CsResourceBudget) st
+    -1
+
+let appendEx1 (ast: AstSoA) (ex: int array) (st: int array) (a: int) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r <= ex.Length && 1 <= ex.Length - r)
+    let first = exFrontier ast
+    if first < 0 || first > ex.Length || 1 > ex.Length - first then exCapacityError st
+    else
+        ex.[first] <- a
+        commitExSpan ast ex (first + 1)
+        first
+
+let appendEx2 (ast: AstSoA) (ex: int array) (st: int array) (a: int) (b: int) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r <= ex.Length && 2 <= ex.Length - r)
+    let first = exFrontier ast
+    if first < 0 || first > ex.Length || 2 > ex.Length - first then exCapacityError st
+    else
+        ex.[first] <- a
+        ex.[first + 1] <- b
+        commitExSpan ast ex (first + 2)
+        first
+
+let appendEx3 (ast: AstSoA) (ex: int array) (st: int array) (a: int) (b: int) (c: int) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r <= ex.Length && 3 <= ex.Length - r)
+    let first = exFrontier ast
+    if first < 0 || first > ex.Length || 3 > ex.Length - first then exCapacityError st
+    else
+        ex.[first] <- a
+        ex.[first + 1] <- b
+        ex.[first + 2] <- c
+        commitExSpan ast ex (first + 3)
+        first
+
+let appendEx4 (ast: AstSoA) (ex: int array) (st: int array) (a: int) (b: int) (c: int) (d: int) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r <= ex.Length && 4 <= ex.Length - r)
+    let first = exFrontier ast
+    if first < 0 || first > ex.Length || 4 > ex.Length - first then exCapacityError st
+    else
+        ex.[first] <- a
+        ex.[first + 1] <- b
+        ex.[first + 2] <- c
+        ex.[first + 3] <- d
+        commitExSpan ast ex (first + 4)
+        first
+
+let appendEx5 (ast: AstSoA) (ex: int array) (st: int array) (a: int) (b: int) (c: int) (d: int) (e: int) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r <= ex.Length && 5 <= ex.Length - r)
+    let first = exFrontier ast
+    if first < 0 || first > ex.Length || 5 > ex.Length - first then exCapacityError st
+    else
+        ex.[first] <- a
+        ex.[first + 1] <- b
+        ex.[first + 2] <- c
+        ex.[first + 3] <- d
+        ex.[first + 4] <- e
+        commitExSpan ast ex (first + 5)
+        first
+
+let appendEx7 (ast: AstSoA) (ex: int array) (st: int array) (a: int) (b: int) (c: int) (d: int) (e: int) (f: int) (g: int) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r <= ex.Length && 7 <= ex.Length - r)
+    let first = exFrontier ast
+    if first < 0 || first > ex.Length || 7 > ex.Length - first then exCapacityError st
+    else
+        ex.[first] <- a
+        ex.[first + 1] <- b
+        ex.[first + 2] <- c
+        ex.[first + 3] <- d
+        ex.[first + 4] <- e
+        ex.[first + 5] <- f
+        ex.[first + 6] <- g
+        commitExSpan ast ex (first + 7)
+        first
+
+let appendExRange (ast: AstSoA) (ex: int array) (st: int array) (src: int array) (offset: int) (count: int) (stride: int) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r <= ex.Length && count >= 0 && stride > 0 && count <= (ex.Length - r) / stride)
+    let first = exFrontier ast
+    if first < 0 || first > ex.Length || count < 0 || stride <= 0 || count > (ex.Length - first) / stride || offset < 0 || offset > src.Length || count > (src.Length - offset) / stride then exCapacityError st
+    else
+        if count > 0 then Array.blit src offset ex first (count * stride)
+        if publishExSpan ast ex first count stride then first else exCapacityError st
+
+let flushStkToEx (ast: AstSoA) (stk: ScratchStack) (ex: int array) (st: int array) (baseTop: int) : int =
+    let curTop = stk.Used
+    if baseTop < 0 || baseTop > curTop || curTop > stk.Data.Length then exCapacityError st
+    else
+        let first = appendExRange ast ex st stk.Data baseTop (curTop - baseTop) 1
+        restoreStk stk st baseTop
+        first
+
+let appendExBlock1 (ast: AstSoA) (ex: int array) (st: int array) (src: int array) (count: int) (a: int) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r <= ex.Length && count >= 0 && count + 1 <= ex.Length - r)
+    let first = exFrontier ast
+    if first < 0 || first > ex.Length || count > ex.Length - first - 1 || count < 0 || count > src.Length then exCapacityError st
+    else
+        if count > 0 then Array.blit src 0 ex first count
+        ex.[first + count] <- a
+        commitExSpan ast ex (first + (count + 1))
+        first
+
+let appendExBlock2 (ast: AstSoA) (ex: int array) (st: int array) (src: int array) (count: int) (a: int) (b: int) : int =
+    ensure fun r -> r = -1 || (r >= 0 && r <= ex.Length && count >= 0 && count + 2 <= ex.Length - r)
+    let first = exFrontier ast
+    if first < 0 || first > ex.Length || count > ex.Length - first - 2 || count < 0 || count > src.Length then exCapacityError st
+    else
+        if count > 0 then Array.blit src 0 ex first count
+        ex.[first + count] <- a
+        ex.[first + count + 1] <- b
+        commitExSpan ast ex (first + (count + 2))
+        first
 
 let recordParseErrAst (ast: AstSoA) (off: int) (len: int) (codeId: int) (st: int array) : int =
     recordParseErr off len codeId st
