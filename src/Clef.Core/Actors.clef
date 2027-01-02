@@ -1787,13 +1787,15 @@ module ActorRuntime =
                 let r = rtTurn.[s] RtOpDeliver (0 - (s + 1))
                 rtRegs.[RgActive] <- -1
                 rtAfterTurnCore s r genBefore
-            elif rtSuspend.[s] = RtSusNone && rtMbCount.[s] > 0 && rtMbHead.[s] >= 0 && rtMbHead.[s] < RtMboxCap then
-                let env = rtEnvBase s rtMbHead.[s]
-                rtInCtrlTurn.[s] <- 0
-                rtRegs.[RgActive] <- s
-                let r = rtTurn.[s] RtOpDeliver env
-                rtRegs.[RgActive] <- -1
-                rtAfterTurnCore s r genBefore
+            elif rtSuspend.[s] = RtSusNone && rtMbCount.[s] > 0 then
+                let head = rtMbHead.[s]
+                if head >= 0 && head < RtMboxCap then
+                    let env = rtEnvBase s head
+                    rtInCtrlTurn.[s] <- 0
+                    rtRegs.[RgActive] <- s
+                    let r = rtTurn.[s] RtOpDeliver env
+                    rtRegs.[RgActive] <- -1
+                    rtAfterTurnCore s r genBefore
 
     /// Earliest pending deadline (timer expiry or supervised-call timeout), or `-1<ms>` when none is pending.
     let rtNextDeadline () : int<Clef.SI.ms> =

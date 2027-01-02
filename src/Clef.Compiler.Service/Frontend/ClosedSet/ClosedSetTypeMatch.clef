@@ -92,7 +92,7 @@ let csIsDeclaredTypeName (nt: int) (src: int array) (tok: TokenSoA) (sym: SymSto
         let nl = tokLen tok nt
         let mutable hit = csFindAbbrev src sym ns nl >= 0
         if not hit then
-            let rRaw = st.[(stSlotIdx StateSlot.RecCnt)]
+            let rRaw = sym.Core.Rec.Used
             let rLim = if rRaw < 0 then 0 elif rRaw > sym.Core.Rec.NameOff.Length then sym.Core.Rec.NameOff.Length else rRaw
             let mutable i = 0
             while i < rLim && not hit do
@@ -101,7 +101,7 @@ let csIsDeclaredTypeName (nt: int) (src: int array) (tok: TokenSoA) (sym: SymSto
                 if bytesEq src sym.Core.Rec.NameOff.[i] sym.Core.Rec.NameLen.[i] src ns nl then hit <- true
                 i <- i + 1
         if not hit then
-            let dRaw = st.[(stSlotIdx StateSlot.DuCnt)]
+            let dRaw = sym.Core.Du.Used
             let dLim = if dRaw < 0 then 0 elif dRaw > sym.Core.Du.NameOff.Length then sym.Core.Du.NameOff.Length else dRaw
             let mutable i = 0
             while i < dLim && not hit do
@@ -4289,7 +4289,7 @@ let csOwnerScope (ok: CsOwnerKind) (oid: int) (ast: AstSoA) (sym: SymStore) (st:
             if el >= 0 && ast.Ty.[el].Idx >= 0 then -(ast.Ty.[el].Idx + 1) else 0
         else 0
     | CsOwnerKind.Fn ->
-        if oid >= 0 && oid < st.[(stSlotIdx StateSlot.FnCnt)] then (sym.Core.Fn.Flags.[oid] >>> 16) &&& 4095 else 0
+        if oid >= 0 && oid < sym.Core.Fn.Used.[0] then (sym.Core.Fn.Flags.[oid] >>> 16) &&& 4095 else 0
     | CsOwnerKind.GenericType ->
         if oid >= 0 && oid < sym.Ext.GType.OwnerMod.Length then
             let m = sym.Ext.GType.OwnerMod.[oid]
@@ -4315,7 +4315,7 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
                 let mutable isSigAbs = false
                 // Only unqualified non-external references (`slot+6 = 0` and `slot+7 <= 0` or already tagged with `implSc + 1` via `SYM_CS_CUR_SCOPE + 1`) can refer to `sigIdx`'s own abstract type!
                 if ast.Ty.[o].Idx = 0 && (ast.Aux.[o] <= 0 || (implSc > 0 && ast.Aux.[o] = implSc + 1)) then
-                    let seTot = st.[(stSlotIdx StateSlot.SigElemCnt)]
+                    let seTot = sym.SigElems.Count.[0]
                     let mutable sei = 0
                     while sei < seTot && not isSigAbs do
                         invariant (0 <= sei)
@@ -4336,7 +4336,7 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScA
                             rA
                         else tyN
-                    elif implSc > 0 && (st.[(stSlotIdx StateSlot.AstCnt)] + 1) <= ast.Kind.Length then
+                    elif implSc > 0 && ((astStatedCount ast) + 1) <= ast.Kind.Length then
                         // Realized as a nominal type in implementing module `implSc - 1` -> canonical owner tag `implSc + 1`!
                         let nnAbs = allocAst ast st (int NodeKind.TyNamed) nt aStart aCnt 0 ast.F5.[o]
                         ast.Ty.[nnAbs] <- nodeIndex (ast.Ty.[o].Idx)
@@ -4383,7 +4383,7 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScAP
                     if expandedParamAb >= 0 then
                         expandedParamAb
-                    elif changed && (st.[(stSlotIdx StateSlot.AstCnt)] + 1) <= ast.Kind.Length then
+                    elif changed && ((astStatedCount ast) + 1) <= ast.Kind.Length then
                         let nnS = allocAst ast st (int NodeKind.TyNamed) nt nEx aCnt 0 ast.F5.[o]
                         ast.Ty.[nnS] <- nodeIndex (ast.Ty.[o].Idx)
                         ast.Aux.[nnS] <- if isSigAbs && implSc > 0 then implSc + 1 else ast.Aux.[o]
@@ -4395,10 +4395,10 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
             else tyN
         | NodeKind.TyOpt ->
             let e = csExpandSigAbsInImpl ast.F1.[o].Idx sigIdx implSc src tok ast ex sym st (depth + 1)
-            if e <> ast.F1.[o].Idx && (st.[(stSlotIdx StateSlot.AstCnt)] + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyOpt) e 0 0 0 0 else tyN
+            if e <> ast.F1.[o].Idx && ((astStatedCount ast) + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyOpt) e 0 0 0 0 else tyN
         | NodeKind.TyArr ->
             let e = csExpandSigAbsInImpl ast.F1.[o].Idx sigIdx implSc src tok ast ex sym st (depth + 1)
-            if e <> ast.F1.[o].Idx && (st.[(stSlotIdx StateSlot.AstCnt)] + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyArr) e 0 0 0 0 else tyN
+            if e <> ast.F1.[o].Idx && ((astStatedCount ast) + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyArr) e 0 0 0 0 else tyN
         | NodeKind.TyTup ->
             let s = ast.F1.[o].Idx
             let c = ast.F2.[o].Idx
@@ -4415,7 +4415,7 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
                     ex.[nEx + i] <- exp
                     if exp <> orig then changed <- true
                     i <- i + 1
-                if changed && (st.[(stSlotIdx StateSlot.AstCnt)] + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyTup) nEx c ast.F3.[o].Idx 0 0
+                if changed && ((astStatedCount ast) + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyTup) nEx c ast.F3.[o].Idx 0 0
                 else
                     st.[(stSlotIdx StateSlot.ExCnt)] <- nEx
                     tyN
@@ -4437,7 +4437,7 @@ let rec csExpandSigAbsInImpl (tyN: int) (sigIdx: int) (implSc: int) (src: int ar
                     ex.[nEx + i] <- exp
                     if exp <> orig then changed <- true
                     i <- i + 1
-                if changed && (st.[(stSlotIdx StateSlot.AstCnt)] + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyFn) nEx c rE 0 0
+                if changed && ((astStatedCount ast) + 1) <= ast.Kind.Length then allocAst ast st (int NodeKind.TyFn) nEx c rE 0 0
                 else
                     st.[(stSlotIdx StateSlot.ExCnt)] <- nEx
                     tyN
@@ -4452,7 +4452,7 @@ let csIsWitnessBinOp (k: int) : bool =
 /// Find a module ID (`>= 0`, else `-1`) matching `(ns, nl)`.
 let csFindModIdByBytes (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
     ensure (fun r -> r >= -1)
-    let mCnt = st.[(stSlotIdx StateSlot.ModCnt)]
+    let mCnt = sym.Core.Mod.Used.[0]
     let mutable mi = 0
     let mutable hit = -1
     while mi < mCnt && hit < 0 do
@@ -4467,7 +4467,7 @@ let csFindModIdByBytes (src: int array) (sym: SymStore) (st: int array) (ns: int
 let csFindFnInModByBytes (src: int array) (sym: SymStore) (st: int array) (modId: int) (ns: int) (nl: int) : int =
     ensure (fun r -> r >= -1)
     let wantTag = if modId < 0 then 0 else modId + 1
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let mutable fi = 0
     let mutable hit = -1
     while fi < fnCnt && hit < 0 do
@@ -4572,8 +4572,8 @@ let csCheckOwnerWidening (sigKind: CsOwnerKind) (sigId: int) (sigTpStart: int) (
             let implScW = csOwnerScope implKind implId ast sym st
             let posImplScW = if implScW > 0 then implScW elif sigScW > 0 then sigScW else 0
             let sigIdxW =
-                if sigKind = CsOwnerKind.SigElem && sigId < st.[(stSlotIdx StateSlot.SigElemCnt)] then symSigElemSigIdx sym sigId
-                elif posImplScW > 0 && posImplScW - 1 < st.[(stSlotIdx StateSlot.ModCnt)] && sym.Core.Mod.C2.[posImplScW - 1] <> 0 then
+                if sigKind = CsOwnerKind.SigElem && sigId < sym.SigElems.Count.[0] then symSigElemSigIdx sym sigId
+                elif posImplScW > 0 && posImplScW - 1 < sym.Core.Mod.Used.[0] && sym.Core.Mod.C2.[posImplScW - 1] <> 0 then
                     sym.Core.Mod.C3.[posImplScW - 1]
                 else -1
             let implOwnerModW = if implScW > 0 then implScW - 1 else -1

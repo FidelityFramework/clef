@@ -1062,7 +1062,7 @@ let rec pkTnumEvalMemo (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     else { Val = 0; Mask = -1 }
                 else { Val = 0; Mask = -1 }
             | CallKind.User ->
-                if ast.Target.[o] >= 0 && ast.Target.[o] < st.[stSlotIdx StateSlot.FnCnt] then
+                if ast.Target.[o] >= 0 && ast.Target.[o] < sym.Core.Fn.Used.[0] then
                     let fi = ast.Target.[o]
                     let fo = fi
                     let flags = _sFn.Flags.[fo]
@@ -1235,7 +1235,7 @@ let rec pkBvSliceVarHash (nid: int) (srcMask: int) (shiftR: int) (src: int array
             | NodeKind.Call ->
                 if ast.F4.[o].Idx = (int CallKind.CastInt) && ast.F5.[o] >= 0 then
                     pkBvSliceVarHash ast.F5.[o] srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
-                elif ast.F4.[o].Idx = (int CallKind.User) && ast.Target.[o] >= 0 && ast.Target.[o] < st.[stSlotIdx StateSlot.FnCnt] then
+                elif ast.F4.[o].Idx = (int CallKind.User) && ast.Target.[o] >= 0 && ast.Target.[o] < sym.Core.Fn.Used.[0] then
                     let fi = ast.Target.[o]
                     let fo = fi
                     let flags = _sFn.Flags.[fo]

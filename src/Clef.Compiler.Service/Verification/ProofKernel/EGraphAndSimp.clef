@@ -2987,7 +2987,7 @@ let rec egInternStep (path: EgInternPath) (nid: int) (eg: RelEnvStore) (src: int
             else egInternRaw eg (int EgNodeKind.Lambda) nid 0 (-1) (-1) (-1) (-1) astTag
         | SdTermRole.Named ->
             let fi = head.Symbol
-            if fi < 0 || fi >= st.[stSlotIdx StateSlot.FnCnt] then -1
+            if fi < 0 || fi >= sym.Core.Fn.Used.[0] then -1
             else egInternRaw eg (int EgNodeKind.NamedFunction) fi 0 (-1) (-1) (-1) (-1) astTag
         | SdTermRole.Constant ->
             let ci = head.Symbol

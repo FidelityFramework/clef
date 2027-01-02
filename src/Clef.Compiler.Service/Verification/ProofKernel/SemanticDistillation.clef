@@ -12,6 +12,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
 open Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticObservations
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
@@ -629,11 +630,11 @@ let sdDistillFnSummaries (t: SdFnSummaryTable) (ast: AstSoA) (sym: SymStore) (mi
         fi <- fi + 1
 
 let sdInitTable (t: SdFnSummaryTable) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let count = st.[stSlotIdx StateSlot.FnCnt]
+    let count = sym.Core.Fn.Used.[0]
     pkClearVisits t.Dependencies
     t.DependencyTop <- 0
     t.DependencyRevision <- ast.Checks.[0].Contracts.Revision
-    t.Risk <- Array.zeroCreate (max 0 (min ast.Kind.Length st.[stSlotIdx StateSlot.AstCnt]))
+    t.Risk <- Array.zeroCreate (max 0 (min ast.Kind.Length (astStatedCount ast)))
     sdDistillFnSummaries t ast sym (phgContractRecursion ast ex sym count)
     let limit = t.Risk.Length
     let mutable n = 0
@@ -3613,6 +3614,19 @@ let sdGuardRows (root: int) (positive: bool) (proposal: bool)
                     if guard <> 0 then rows <- if rows = 0 then guard else sdSpine rel.Summaries ast SD_AND rows guard
     rel.Summaries.GuardWork <- todo
     rows
+
+/// Follow transparent affine operands only to discover a projection demand.
+/// The original expression still goes through the runtime overflow check.
+/// @spec-rule: rule.saturation.equivalence@0239
+let sdScalarMemberDemand (ast: AstSoA) (operand: int) : int =
+    let mutable n = operand
+    let mutable memberN = -1
+    while n >= 0 && n < ast.Kind.Length do
+        decreases n
+        let edge = sdPathEdge ast n
+        if edge.RecordMember then memberN <- n
+        n <- if edge.Projects || edge.Extent || edge.ReadIndex >= 0 || edge.Receiver >= n then -1 else edge.Receiver
+    memberN
 
 let sdGuardAllowsStep (root: int) (positive: bool) (key: int) (dir: int) (step: int)
                       (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore)

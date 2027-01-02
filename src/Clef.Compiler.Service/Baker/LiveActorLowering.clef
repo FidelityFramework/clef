@@ -559,7 +559,7 @@ let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: Token
     let fnSkip0 = if fnSkip < 0 then 0 elif fnSkip > fnCnt then fnCnt else fnSkip
     let arrLen = if fnCnt > 0 then fnCnt else 1
     let names = laIndexNames src sym fnSkip0 fnCnt
-    let q = laTraversal st.[stSlotIdx StateSlot.AstCnt]
+    let q = laTraversal (astStatedCount ast)
     let patterns = laTraversal 0
     let fnMask : int array = Array.zeroCreate arrLen
     let work : int array = Array.zeroCreate arrLen
@@ -639,7 +639,7 @@ let laStaticStopTok (tk: TokenKind) : bool =
 /// an unused `let [mutable] name [: type] = Incremental...` or `let [mutable] name [: type] = incremental { ... }`.
 let laStaticRoot (t: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
     ensure fun r -> r = 0 || r = 1
-    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let nRaw = tok.Count.[0]
     let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
     let liveWord = sym.Raw.[symSlot SymRegion.LiveFlag]
     if (liveWord &&& LA_LIVE_DYN_DEMAND) <> 0 then 0
@@ -647,7 +647,7 @@ let laStaticRoot (t: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: 
         let ceTok = (liveWord >>> 3) - 1
         let mutable inIncPrelude = false
         if ceTok >= 0 && ceTok < n && t >= 0 && t < n && t < ceTok then
-            let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
+            let mcRaw = sym.Core.Mod.Used.[0]
             let mc = if mcRaw > 0 && mcRaw <= sym.Core.Mod.NameOff.Length && mcRaw <= sym.Core.Mod.NameLen.Length then mcRaw else 0
             let mutable incMod = -1
             let mutable mi = 0
@@ -665,7 +665,7 @@ let laStaticRoot (t: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: 
                     if incMod + 1 < mc then sym.Core.Mod.NameOff.[incMod + 1]
                     else tokStart tok ceTok
                 if incMod + 1 >= mc then
-                    let fcRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+                    let fcRaw = sym.Core.Fn.Used.[0]
                     let fc0 = if fcRaw < 0 then 0 elif fcRaw > sym.Core.Fn.Flags.Length then sym.Core.Fn.Flags.Length else fcRaw
                     let fc = if fc0 > sym.Core.Fn.NameOff.Length then sym.Core.Fn.NameOff.Length else fc0
                     let wantOwner = incMod + 1
@@ -799,7 +799,7 @@ let laRecordPristine (nameTok: int) (declNode: int) (body: int) (src: int array)
 let laResolvedDeclNode (checkedNode: int) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     if checkedNode < 0 || checkedNode >= ast.Kind.Length then -1
     else
-        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCntRaw = sym.Core.Fn.Used.[0]
         let fnCnt = if fnCntRaw < 0 then 0 elif fnCntRaw > sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.Length else fnCntRaw
         let k = (int ast.Kind.[checkedNode])
         let fi =
@@ -853,7 +853,7 @@ let laFailed (c: LaCtx) : bool =
 
 /// Module id of prelude module `name`, or `-1`.
 let laModOf (name: string) (src: int array) (sym: SymStore) (st: int array) : int =
-    let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
+    let mcRaw = sym.Core.Mod.Used.[0]
     let mc = if mcRaw > 0 && mcRaw <= sym.Core.Mod.NameOff.Length then mcRaw else 0
     let nl = name.Length
     let mutable found = -1
@@ -1037,7 +1037,7 @@ let laFreshK (c: LaCtx) : int =
 
 /// First identifier token spelled like source bytes `[off, off + len)`, or `-1`.
 let laFindTokBytes (off: int) (len: int) (src: int array) (tok: TokenSoA) (st: int array) : int =
-    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let nRaw = tok.Count.[0]
     let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
     let mutable found = -1
     let mutable t = 0
@@ -1080,7 +1080,7 @@ let laIsTagDu (ty: int) (sym: SymStore) (st: int array) : bool =
     if not (isTagOnlyDuTy sym ty) then false
     else
         let di = ty - (int TypeRange.DuBase)
-        let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+        let duCnt = sym.Core.Du.Used
         di >= 0 && di < duCnt && di < sym.Core.Du.CaseCnt.Length && duInvBlk sym di < 0
             && sym.Core.Du.CaseCnt.[di] >= 1 && sym.Core.Du.CaseCnt.[di] < DSM_LIT_CAP
 
@@ -1094,7 +1094,7 @@ let laRecShape (ty: int) (src: int array) (sym: SymStore) (st: int array) : int 
     if not (laIsRec ty) then LA_REC_PLAIN
     else
         let ro = ty - (int TypeRange.RecBase)
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length then LA_REC_PLAIN
         else
             let fc = sym.Core.Rec.FldCnt.[ro]
@@ -1123,7 +1123,7 @@ let rec laSlots (inc: bool) (ty: int) (rem: int) (src: int array) (sym: SymStore
     elif rem = 0 then -1
     elif laIsRec ty then
         let ro = ty - (int TypeRange.RecBase)
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length then -1
         else
             let fStart = sym.Core.Rec.FldStart.[ro]
@@ -1144,7 +1144,7 @@ let rec laSlots (inc: bool) (ty: int) (rem: int) (src: int array) (sym: SymStore
             total
     elif laIsTup ty then
         let ti = ty - (int TypeRange.TupBase)
-        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        let tupCnt = sym.Core.Tup.Used
         if ti < 0 || ti >= tupCnt || ti >= sym.Core.Tup.Arity.Length then -1
         else
             let arRaw = sym.Core.Tup.Arity.[ti]
@@ -1175,7 +1175,7 @@ let laIncWords (ty: int) (src: int array) (sym: SymStore) (st: int array) : int 
 let laResultTys (ty: int) (out: int array) (sym: SymStore) (st: int array) : bool =
     require (out.Length >= 2)
     let ro = ty - (int TypeRange.ResBase)
-    let resCnt = st.[(stSlotIdx StateSlot.ResCnt)]
+    let resCnt = sym.Core.Res.Used
     if ty < (int TypeRange.ResBase) || ty >= (int TypeRange.FnBase) || ro < 0 || ro >= resCnt || ro >= sym.Core.Res.OkTy.Length then false
     else
         out.[0] <- sym.Core.Res.OkTy.[ro]
@@ -1208,7 +1208,7 @@ let laPath (rootTok: int) (steps: int array) (depth: int) (ast: AstSoA) (st: int
 /// Encodes a tag-only DU value `vExpr` of type `ty` into its integer case tag via `match`.
 let laEncTagDu (c: LaCtx) (ty: int) (vExpr: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let di = ty - (int TypeRange.DuBase)
-    let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+    let duCnt = sym.Core.Du.Used
     if di < 0 || di >= duCnt || di >= sym.Core.Du.CaseCnt.Length || di >= sym.Core.Du.CaseStart.Length then
         laFail c
         dsmInt c.D 0 ast st
@@ -1245,7 +1245,7 @@ let laEncTagDu (c: LaCtx) (ty: int) (vExpr: int) (src: int array) (tok: TokenSoA
 /// Decodes integer tag `wExpr` into a tag-only DU value of type `ty` via `match`.
 let laDecTagDu (c: LaCtx) (ty: int) (wExpr: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let di = ty - (int TypeRange.DuBase)
-    let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+    let duCnt = sym.Core.Du.Used
     if di < 0 || di >= duCnt || di >= sym.Core.Du.CaseCnt.Length || di >= sym.Core.Du.CaseStart.Length then
         laFail c
         dsmUnit ast st
@@ -1319,7 +1319,7 @@ let rec laEnc (c: LaCtx) (putFn: int) (ty: int) (rootTok: int) (steps: int array
         at
     elif laIsRec ty then
         let ro = ty - (int TypeRange.RecBase)
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length || depth < 0 || depth >= steps.Length then
             laFail c
             at
@@ -1344,7 +1344,7 @@ let rec laEnc (c: LaCtx) (putFn: int) (ty: int) (rootTok: int) (steps: int array
             cur
     elif laIsTup ty then
         let ti = ty - (int TypeRange.TupBase)
-        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        let tupCnt = sym.Core.Tup.Used
         let arRaw = if ti >= 0 && ti < tupCnt && ti < sym.Core.Tup.Arity.Length then sym.Core.Tup.Arity.[ti] else 0
         let ar = if arRaw > 0 then arRaw else 0
         let names : int array = Array.create (if ar > 0 then ar else 1) (-1)
@@ -1459,7 +1459,7 @@ let rec laDec (c: LaCtx) (readFn: int) (baseTok: int) (baseFld: int) (toks: int 
             let call = laCall c f a cnt ast ex st
             if shape = LA_REC_TOKEN then call else laPinTy c ty call ast ex st
         else
-            let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+            let recCnt = sym.Core.Rec.Used
             if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length then
                 laFail c
                 dsmUnit ast st
@@ -1494,7 +1494,7 @@ let rec laDec (c: LaCtx) (readFn: int) (baseTok: int) (baseFld: int) (toks: int 
                         allocAst ast st (int NodeKind.Record) (-1) at fc ro (-2)
     elif laIsTup ty then
         let ti = ty - (int TypeRange.TupBase)
-        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        let tupCnt = sym.Core.Tup.Used
         let arRaw = if ti >= 0 && ti < tupCnt && ti < sym.Core.Tup.Arity.Length then sym.Core.Tup.Arity.[ti] else 0
         let ar = if arRaw > 0 then arRaw else 0
         let items : int array = Array.create (if ar > 0 then ar else 1) (-1)
@@ -1578,7 +1578,7 @@ let rec laRebuild (c: LaCtx) (ty: int) (leafToks: int array) (leafCnt: int) (idx
             let call = laCall c (if shape = LA_REC_REF then LA_FN_MK_REF elif shape = LA_REC_TOKEN then LA_FN_MK_TOKEN else LA_FN_INC_MK) a cnt ast ex st
             if shape = LA_REC_TOKEN then call else laPinTy c ty call ast ex st
         else
-            let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+            let recCnt = sym.Core.Rec.Used
             if shape = LA_REC_REPLY || ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length then
                 laFail c
                 dsmUnit ast st
@@ -1605,7 +1605,7 @@ let rec laRebuild (c: LaCtx) (ty: int) (leafToks: int array) (leafCnt: int) (idx
                     else allocAst ast st (int NodeKind.Record) (-1) at fc ro (-2)
     elif laIsTup ty then
         let ti = ty - (int TypeRange.TupBase)
-        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        let tupCnt = sym.Core.Tup.Used
         let arRaw = if ti >= 0 && ti < tupCnt && ti < sym.Core.Tup.Arity.Length then sym.Core.Tup.Arity.[ti] else 0
         let ar = if arRaw > 0 then arRaw else 0
         let items : int array = Array.create (if ar > 0 then ar else 1) (-1)
@@ -1921,7 +1921,7 @@ let rec laHoist (c: LaCtx) (ty: int) (rootTok: int) (steps: int array) (depth: i
     elif rem = 0 || depth < 0 || depth >= steps.Length then false
     elif laIsRec ty then
         let ro = ty - (int TypeRange.RecBase)
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length || laRecShape ty src sym st = LA_REC_REPLY then false
         else
             let fStart = sym.Core.Rec.FldStart.[ro]
@@ -1944,7 +1944,7 @@ let rec laHoist (c: LaCtx) (ty: int) (rootTok: int) (steps: int array) (depth: i
             ok
     elif laIsTup ty then
         let ti = ty - (int TypeRange.TupBase)
-        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        let tupCnt = sym.Core.Tup.Used
         let arRaw = if ti >= 0 && ti < tupCnt && ti < sym.Core.Tup.Arity.Length then sym.Core.Tup.Arity.[ti] else 0
         let ar = if arRaw > 0 then arRaw else 0
         let names : int array = Array.create (if ar > 0 then ar else 1) (-1)
@@ -2013,7 +2013,7 @@ let rec laCaptureComposites (c: LaCtx) (n: int) (bound: int array) (boundCnt: in
 
 /// A checked call of the `postAndReply` family anchored at member token `m`, or `-1`.
 let laCheckedPost (m: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) : int =
-    let rawCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    let rawCnt = (astStatedCount ast)
     let lim = if rawCnt > ast.Kind.Length then ast.Kind.Length elif rawCnt < 0 then 0 else rawCnt
     let mutable found = -1
     let mutable o = 0
@@ -2631,7 +2631,7 @@ let rec laSplitMsgTuples (c: LaCtx) (n: int) (msgTok: int) (msgTy: int) (rem: in
         if k = (int NodeKind.LetTup) && laIsTup msgTy then
             let rhs = ast.F3.[n].Idx
             let ti = msgTy - (int TypeRange.TupBase)
-            let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+            let tupCnt = sym.Core.Tup.Used
             let ar = ast.F2.[n].Idx
             if rhs >= 0 && (int ast.Kind.[rhs]) = (int NodeKind.Var) && ast.F1.[rhs].Idx >= 0
                 && bytesEq src (tokStart tok ast.F1.[rhs].Idx) (tokLen tok ast.F1.[rhs].Idx) src (tokStart tok msgTok) (tokLen tok msgTok)
@@ -3164,7 +3164,7 @@ let rec laMarkEscapes (n: int) (rem: int) (ast: AstSoA) (ex: int array) (sym: Sy
                 tcMarkEscapeExpr n ast ex sym st 0
             elif k = (int NodeKind.Call) && ast.F4.[n].Idx = (int CallKind.FnLambda) && ast.F5.[n] >= 0 then
                 let fi = ast.F5.[n]
-                if fi < st.[(stSlotIdx StateSlot.FnCnt)] && fi < sym.Core.Fn.Flags.Length && fi < sym.Core.Fn.Aux.Length && (sym.Core.Fn.Flags.[fi] &&& (int FnFlag.Lambda)) <> 0 then
+                if fi < sym.Core.Fn.Used.[0] && fi < sym.Core.Fn.Flags.Length && fi < sym.Core.Fn.Aux.Length && (sym.Core.Fn.Flags.[fi] &&& (int FnFlag.Lambda)) <> 0 then
                     let lamId = sym.Core.Fn.Aux.[fi]
                     if lamId >= 0 && lamId < sym.Ext.LamMeta.Flags.Length && (sym.Ext.LamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) <> 0 && sym.Ext.LamMeta.CapCnt.[lamId] > 0 then
                         tcStampCapCells lamId true ast sym st
@@ -3227,7 +3227,7 @@ let laIsSynthOwnedCtor (c: LaCtx) (o: int) (ast: AstSoA) : bool =
 let laRehomeOwnedCtors (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if laLiveProgram src tok sym st then
         let c = laNewCtx src tok sym st
-        let rawCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+        let rawCnt = (astStatedCount ast)
         let lim = if rawCnt > ast.Kind.Length then ast.Kind.Length elif rawCnt < 0 then 0 else rawCnt
         let mutable o = 0
         while o < lim do
@@ -3319,7 +3319,7 @@ let laScanUnloweredPosts (root: int) (q: LaTraversal) (live: bool) (visited: int
 let laRejectUnloweredPosts (hasReceive: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let live = laLiveProgram src tok sym st
     if (live || hasReceive) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCntRaw = sym.Core.Fn.Used.[0]
         let fnLim0 = if fnCntRaw < 0 then 0 else fnCntRaw
         let fnLim1 = if fnLim0 > sym.Core.Fn.Flags.Length then sym.Core.Fn.Flags.Length else fnLim0
         let fnLim2 = if fnLim1 > sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.Length else fnLim1
@@ -3327,7 +3327,7 @@ let laRejectUnloweredPosts (hasReceive: bool) (src: int array) (tok: TokenSoA) (
         let fnLim4 = if fnLim3 > sym.Core.Fn.NameLen.Length then sym.Core.Fn.NameLen.Length else fnLim3
         let fnCnt = if fnLim4 > sym.Core.Fn.ParamCnt.Length then sym.Core.Fn.ParamCnt.Length else fnLim4
         let arrLen = if fnCnt > 0 then fnCnt else 1
-        let q = laTraversal st.[stSlotIdx StateSlot.AstCnt]
+        let q = laTraversal (astStatedCount ast)
         let visited : int array = Array.zeroCreate arrLen
         let work : int array = Array.zeroCreate arrLen
         let workTail : int array = Array.zeroCreate 1
@@ -3368,7 +3368,7 @@ let laRejectUnloweredPosts (hasReceive: bool) (src: int array) (tok: TokenSoA) (
 /// closed helper is called over the call's own arguments; an in-place lowering replaces the call. `receives` selects
 /// the `Actor.receive` calls or all others. Returns whether the program contains an `Actor.receive`.
 let laSwapLowered (receives: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    let rawCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    let rawCnt = (astStatedCount ast)
     let lim = if rawCnt > ast.Kind.Length then ast.Kind.Length elif rawCnt < 0 then 0 else rawCnt
     let mutable hasReceive = false
     let mutable o = 0

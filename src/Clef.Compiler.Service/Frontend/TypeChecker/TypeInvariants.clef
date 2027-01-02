@@ -35,7 +35,7 @@ let tcVisitTypeParts (ty: int) (sym: SymStore) (work: SymTypeVisit) : unit =
     | TypeKind.List -> symTypeVisitAdd work (builtinListElemTy sym ty)
     | TypeKind.Option ->
         let oi = ty - (int TypeRange.OptBase)
-        if oi >= 0 && oi < sym.Aux.Opt.Length then symTypeVisitAdd work sym.Aux.Opt.[oi]
+        if oi >= 0 && oi < sym.Aux.Opt.Data.Length then symTypeVisitAdd work sym.Aux.Opt.Data.[oi]
     | TypeKind.Result ->
         let row = ty - (int TypeRange.ResBase)
         if row >= 0 && row < core.Res.OkTy.Length then
@@ -203,7 +203,7 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                 let vk = toVarKind ast.F4.[o].Idx
                 if vk = VarKind.ZeroArgFn then
                     let cfi = ast.F5.[o]
-                    if cfi >= 0 && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                    if cfi >= 0 && cfi < sym.Core.Fn.Used.[0] then
                         let cfo = cfi
                         if hasAnyForeignFnFlag sym.Core.Fn.Flags.[cfo] then false
                         else
@@ -239,7 +239,7 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                     else depend recN
                 elif fk = FieldKind.ModZeroArgFn then
                     let cfi = ast.F5.[o]
-                    if cfi >= 0 && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                    if cfi >= 0 && cfi < sym.Core.Fn.Used.[0] then
                         let cfo = cfi
                         if hasAnyForeignFnFlag sym.Core.Fn.Flags.[cfo] then false
                         else
@@ -399,7 +399,7 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
                         ai <- ai + 1
                     if ok && (ck = CallKind.User || ck = CallKind.FnLambda) then
                         let cfi = ast.F5.[o]
-                        if cfi >= 0 && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                        if cfi >= 0 && cfi < sym.Core.Fn.Used.[0] then
                             let cfo = cfi
                             if hasAnyForeignFnFlag sym.Core.Fn.Flags.[cfo] then ok <- false
                             else
@@ -413,7 +413,7 @@ let tcInvHeapStep (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
             | _ -> false
 
 let tcInvExprHeapIndependent (root: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    let work = phgVisitCreate st.[stSlotIdx StateSlot.AstCnt]
+    let work = phgVisitCreate (astStatedCount ast)
     phgVisitAdd work root
     let mutable i = 0
     let mutable ok = root >= 0 && root < work.Size
@@ -716,7 +716,7 @@ let tcPolarizedInvBoundaryForbidden (root: int) (posForeignToClef: bool) (sym: S
 /// @spec-rule: rule.invariant.type.required@0159
 /// @spec-diag: CLEF5006@0159
 let tcCheckForeignInvBoundaries (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntRaw = sym.Core.Fn.Used.[0]
     let fnCnt = if fnCntRaw > 0 then fnCntRaw else 0
     let mutable fi = 0
     while fi < fnCnt do
@@ -907,7 +907,7 @@ let rec tcSettleBitPackedRec (ri: int) (src: int array) (tok: TokenSoA) (ast: As
                         symZiMark sym.Zi rTy allZeroInhab
 
 let tcSettleAllBitPackedRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let recCnt = sym.Core.Rec.Used
     let lim = if recCnt < 0 then 0 else min recCnt sym.Core.Rec.Flags.Length
     let bndS : int array = Array.zeroCreate 4
     let mutable ri = 0

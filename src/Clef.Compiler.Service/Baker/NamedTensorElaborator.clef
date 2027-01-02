@@ -165,7 +165,7 @@ let naInternRec (flags: int) (fTys: int array) (n: int) (headTok: int) (src: int
     while bf < n && bf < fTys.Length do
         noteBoxNeed sym fTys.[bf] st
         bf <- bf + 1
-    let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let cnt = sym.Core.Rec.Used
     let mutable found = -1
     let mutable i = 0
     while found < 0 && i < cnt && i < sym.Core.Rec.FldCnt.Length do
@@ -179,33 +179,25 @@ let naInternRec (flags: int) (fTys: int array) (n: int) (headTok: int) (src: int
         i <- i + 1
     if found >= 0 then (int TypeRange.RecBase) + found
     else
-        let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
-        if cnt < 0 || n < 1 || n > fTys.Length || fldStart < 0 then (int PrimType.Unknown)
+        let fldStart = sym.Core.RecFld.Used
+        if cnt < 0 || cnt >= TYPE_RANGE_STRIDE || n < 1 || n > fTys.Length || fldStart < 0 || n > ARENA_MAX_WORDS - fldStart then (int PrimType.Unknown)
         else
             let names : int array = Array.create n (-1)
             let picked = sbPickFieldToks src tok st names
             let ri = cnt
-            symEnsureRecCap sym (ri + 1)
-            symEnsureRecFldCap sym (fldStart + n)
-            st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
-            st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + n
-            sym.Core.Rec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
-            sym.Core.Rec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
-            sym.Core.Rec.FldStart.[ri] <- fldStart
-            sym.Core.Rec.FldCnt.[ri] <- n
-            sym.Core.Rec.DeclNode.[ri] <- -1
-            sym.Core.Rec.OwnerMod.[ri] <- 0
-            gfStoreKey sym ri flags
-            sym.Core.Rec.Inv.[ri] <- 0
+            let _ = symEnsureRecCap sym (ri + 1)
+            let _ = symEnsureRecFldCap sym (fldStart + n)
+            gfInitRec sym ri flags fldStart n tok headTok
             let mutable f = 0
             while f < n do
                 let nt = if f < picked then names.[f] else -1
                 let fo = fldStart + f
-                sym.Core.RecFld.NameOff.[fo] <- if nt >= 0 then tokStart tok nt else 0
-                sym.Core.RecFld.NameLen.[fo] <- if nt >= 0 then tokLen tok nt else 0
-                sym.Core.RecFld.Ty.[fo] <- fTys.[f]
-                sym.Core.RecFld.Flags.[fo] <- ri
+                let ns = if nt >= 0 then tokStart tok nt else 0
+                let nl = if nt >= 0 then tokLen tok nt else 0
+                initRecField sym fo ns nl fTys.[f] ri
                 f <- f + 1
+            sym.Core.RecFld.Used <- fldStart + n
+            sym.Core.Rec.Used <- ri + 1
             (int TypeRange.RecBase) + ri
 
 /// `Signal<axis, step, val>` carrier (`Unknown` for a non-float step / value or a missing axis).
@@ -225,7 +217,7 @@ let naTensorTy (rank: int) (roles: int array) (axes: int array) (tail: int) (ele
     let ek = naFloatKey elemTy
     if rank < 0 || rank > NA_MAX_RANK || rank > roles.Length || rank > axes.Length || ek <= 0 || (rank = 0 && tail = 0) then (int PrimType.Unknown)
     else
-        let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let cnt = sym.Core.Rec.Used
         let mutable found = -1
         let mutable i = 0
         while found < 0 && i < cnt && i < sym.Core.Rec.Flags.Length do
@@ -847,7 +839,7 @@ let naRecipDimId (did: int) (sym: SymStore) (st: int array) : int =
     let off = did * SYM_DIM_STRIDE
     let mutable j = 0
     while j < SYM_DIM_STRIDE do
-        v.[j] <- if did > 0 && off + j < sym.Aux.Dim.Length then ratExpNeg sym.Aux.Dim.[off + j] else 0
+        v.[j] <- if did > 0 && off + j < sym.Aux.Dim.Data.Length then ratExpNeg sym.Aux.Dim.Data.[off + j] else 0
         j <- j + 1
     internDimVec v sym st
 
@@ -1406,7 +1398,7 @@ let literal NT_CAP = 16
 
 /// Picks up to `out.Length` tokens of pairwise distinct non-identifier spellings (`-1` when the file has fewer).
 let naPickTmps (src: int array) (tok: TokenSoA) (st: int array) (out: int array) : unit =
-    let tokCnt0 = st.[(stSlotIdx StateSlot.TokCnt)]
+    let tokCnt0 = tok.Count.[0]
     let tokCnt = if tokCnt0 > tok.Kind.Length then tok.Kind.Length else tokCnt0
     let mutable i = 0
     while i < out.Length do
@@ -2287,9 +2279,9 @@ let rec naCloneSpec (n: int) (tb: int array) (headTok: int) (ok: int array) (all
         ok.[0] <- 0
         -1
     else
-        let before = st.[(stSlotIdx StateSlot.AstCnt)]
+        let before = (astStatedCount ast)
         let c = sbClone n ast st
-        if c <> before || st.[(stSlotIdx StateSlot.AstCnt)] <> before + 1 then
+        if c <> before || (astStatedCount ast) <> before + 1 then
             ok.[0] <- 0
             -1
         else
@@ -2334,7 +2326,7 @@ let naTailCallee (o: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int
     if o < 0 || (int ast.Kind.[o]) <> (int NodeKind.Call) || ast.F4.[o].Idx <> (int CallKind.User) then -1
     else
         let fi = ast.F5.[o]
-        if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] || hasAnyForeignFnFlag sym.Core.Fn.Flags.[fi] || hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.Erased then -1
+        if fi < 0 || fi >= sym.Core.Fn.Used.[0] || hasAnyForeignFnFlag sym.Core.Fn.Flags.[fi] || hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.Erased then -1
         else
             let pStart = sym.Core.Fn.ParamStart.[fi]
             let pCnt = sym.Core.Fn.ParamCnt.[fi]
@@ -2397,7 +2389,7 @@ let naSpecializeTailCalls (tmp: int array) (src: int array) (tok: TokenSoA) (ast
         o <- o + 1
     // Row-tail polymorphic functions are open templates specialized at every concrete call site; mark them unreachable so
     // library modules without `[<EntryPoint>]` do not attempt to lower or demand closed-shape proofs on the open template.
-    let fnCntT = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntT = sym.Core.Fn.Used.[0]
     let mutable fiT = 0
     while fiT < fnCntT && fiT < sym.Core.Fn.Flags.Length do
         if not (hasAnyForeignFnFlag sym.Core.Fn.Flags.[fiT]) && not (hasFnFlag sym.Core.Fn.Flags.[fiT] FnFlag.Erased) then

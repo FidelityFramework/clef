@@ -134,7 +134,7 @@ let pkExtractArrayQueryTerms (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int
     require (outIdx.Length >= ast.Kind.Length && outCoeff.Length >= ast.Kind.Length && outCnt.Length >= 1)
     let _sFn = sym.Core.Fn
     outCnt.[0] <- 0
-    if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] then false
+    if fi < 0 || fi >= sym.Core.Fn.Used.[0] then false
     else
         let fo = fi
         let flags = _sFn.Flags.[fo]
@@ -160,7 +160,7 @@ let pkExtractGaussianBody (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int ar
     outInfo.[0] <- 0
     outInfo.[1] <- 0
     outInfo.[2] <- 0
-    if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] then false
+    if fi < 0 || fi >= sym.Core.Fn.Used.[0] then false
     else
         let fo = fi
         let flags = _sFn.Flags.[fo]
@@ -860,7 +860,7 @@ let pkVerifyTraceObs (fEnv: FEnvStore) (relEnv: RelEnvStore) (phgHdr: int array)
                                             mj <- mj + 1
                                 mi <- mi + 1
                             let checkMode = if ck = (int CallKind.TraceSameBranches) then 1 else 2
-                            let fnCntCt = st.[(stSlotIdx StateSlot.FnCnt)]
+                            let fnCntCt = sym.Core.Fn.Used.[0]
                             let ctActive : int array = Array.zeroCreate (if fnCntCt > 0 && fnCntCt <= 4611686018427387903 then fnCntCt + 1 else 1)
                             let resCt = pkCheckConstTimeBody ast.F5.[dn] checkMode src tok ast ex sym tArr tCnt ctActive 0 0
                             if resCt = (int ProofOutcome.Proved) && tCnt.[3] <> 0 then (int ProofOutcome.Unsettled)

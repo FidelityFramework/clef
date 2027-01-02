@@ -32,7 +32,7 @@ let rec tcStampCapCellsRec (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym:
         let inRange = cStart >= 0 && cCnt <= sym.Ext.Cap.Ty.Length - cStart && cCnt <= sym.Ext.Cap.Flags.Length - cStart
         let usable = if inRange then cCnt else 0
         let lim = if usable > 0 then usable else 0
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         let mutable ci = 0
         while ci < lim do
             invariant (0 <= ci && ci <= lim)
@@ -72,7 +72,7 @@ let tcStampCapCells (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym: SymSto
     tcStampCapCellsRec lamId markEscaping ast sym st 0
 
 let tcDemoteLocalFn (fi: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
-    if fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
+    if fi >= 0 && fi < sym.Core.Fn.Used.[0] then
         let fo = fi
         let fFlags = sym.Core.Fn.Flags.[fo]
         if (fFlags &&& (int FnFlag.Lambda)) <> 0 then
@@ -239,7 +239,7 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
                         let cVal = sym.Core.Loc.AuxVal.[lo]
                         let mutable lim = li
                         if toLocKind sym.Core.Loc.Kind.[lo] = LocKind.LocalErased then
-                            if cVal >= 0 && cVal < st.[(stSlotIdx StateSlot.FnCnt)] then
+                            if cVal >= 0 && cVal < sym.Core.Fn.Used.[0] then
                                 let eDn = sym.Core.Fn.DeclNode.[cVal]
                                 if eDn >= 0 then
                                     tcCollectCapturesRec ast.F5.[eDn] lim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
@@ -256,7 +256,7 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
             tcCollectCapturesRec ast.F2.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
         | NodeKind.Lambda ->
             let innerFi = ast.F5.[o]
-            if innerFi >= 0 && innerFi < st.[(stSlotIdx StateSlot.FnCnt)] && innerFi <> selfFi then
+            if innerFi >= 0 && innerFi < sym.Core.Fn.Used.[0] && innerFi <> selfFi then
                 let ilam = sym.Core.Fn.Aux.[innerFi]
                 if ilam >= 0 && ilam < sym.Ext.LamMeta.CapStart.Length then
                     let imo = ilam
@@ -274,7 +274,7 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
             let calleeN = ast.F1.[o].Idx
             if ck = (int CallKind.FnLambda) then
                 let cFi = ast.F5.[o]
-                if cFi >= 0 && cFi < st.[(stSlotIdx StateSlot.FnCnt)] && cFi <> selfFi then
+                if cFi >= 0 && cFi < sym.Core.Fn.Used.[0] && cFi <> selfFi then
                     let clam = sym.Core.Fn.Aux.[cFi]
                     if clam >= 0 && clam < sym.Ext.LamMeta.Flags.Length then
                         let cmo = clam
@@ -487,22 +487,14 @@ let rec tcCollectTypeVarsInNode (tyNode: int) (tpStart: int) (tpCntRef: int arra
 /// Deep-clone an AST subtree into fresh `ast` & `ex` arena slots for monomorphized generic function specialization.
 let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int array) (depth: int) : int =
     if nid < 0 || depth > 64 then nid
-    elif (st.[(stSlotIdx StateSlot.AstCnt)] + 2) > ast.Kind.Length then nid
+    elif ((astStatedCount ast) + 2) > ast.Kind.Length then nid
     else
         let o = nid
         let k = (int ast.Kind.[o])
-        let nn = st.[(stSlotIdx StateSlot.AstCnt)]
-        st.[(stSlotIdx StateSlot.AstCnt)] <- nn + 1
+        // Index and AssignIdx retain the one-based source occurrence.
+        let origin = if k = int NodeKind.Index || k = int NodeKind.AssignIdx then o + 1 else 0
+        let nn = astAppendRow ast (toNodeKind k) ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx origin 0 0 0
         let no = nn
-        ast.Kind.[no] <- toNodeKind (k)
-        ast.F1.[no] <- nodeIndex (ast.F1.[o].Idx)
-        ast.F2.[no] <- nodeIndex (ast.F2.[o].Idx)
-        ast.F3.[no] <- nodeIndex (ast.F3.[o].Idx)
-        // Index and AssignIdx reserve F4 for the exact one-based source occurrence.
-        ast.F4.[no] <- nodeIndex (if k = int NodeKind.Index || k = int NodeKind.AssignIdx then o + 1 else 0)
-        ast.F5.[no] <- 0
-        ast.Ty.[no] <- nodeIndex (0)
-        ast.Aux.[no] <- 0
         match toNodeKind (k) with
         | NodeKind.Unary | NodeKind.AssignVar | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Decreases ->
             ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
@@ -833,9 +825,9 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
 /// a representative copy, while each copy keeps its own F4 and proof context.
 /// @spec-rule: rule.index.required@0062, rule.saturation.dependencies@0239
 let tcCloneGenericBody (body: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
-    let first = st.[stSlotIdx StateSlot.AstCnt]
+    let first = (astStatedCount ast)
     let cloned = tcCloneAstSubtree body ast ex st 0
-    let limit = st.[stSlotIdx StateSlot.AstCnt]
+    let limit = (astStatedCount ast)
     let mutable copy = first
     while copy >= 0 && copy < limit && copy < ast.Kind.Length do
         decreases (limit - copy)
@@ -903,14 +895,14 @@ let tcHasLeadingFnParam (pdn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
 
 /// Find the matching sealed-signature `val` element index (`>= 0`, else `-1`) when calling function `fi` from outside its sealed module (§6.4).
 let tcFindSealedSigValElem (fi: int) (src: int array) (sym: SymStore) (st: int array) : int =
-    if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] then -1
+    if fi < 0 || fi >= sym.Core.Fn.Used.[0] then -1
     else
         let fo = fi
         let ownerTag = (sym.Core.Fn.Flags.[fo] >>> 16) &&& 4095
         let callModId = if ownerTag > 0 then ownerTag - 1 else -1
         if callModId >= 0 && st.[(stSlotIdx StateSlot.CurMod)] <> callModId && sym.Core.Mod.C2.[callModId] <> 0 then
             let mSigIdx = sym.Core.Mod.C3.[callModId]
-            let seTotC = st.[(stSlotIdx StateSlot.SigElemCnt)]
+            let seTotC = sym.SigElems.Count.[0]
             let mutable sigEi = -1
             let mutable seiC = 0
             while seiC < seTotC && sigEi < 0 do
@@ -926,14 +918,14 @@ let tcFindSealedSigValElem (fi: int) (src: int array) (sym: SymStore) (st: int a
 
 /// Find the matching sealed-signature `prove` element index (`>= 0`, else `-1`) when referencing law `fi` from outside its sealed module (§6.4).
 let tcFindSealedSigProveElem (fi: int) (src: int array) (sym: SymStore) (st: int array) : int =
-    if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] then -1
+    if fi < 0 || fi >= sym.Core.Fn.Used.[0] then -1
     else
         let fo = fi
         let ownerTag = (sym.Core.Fn.Flags.[fo] >>> 16) &&& 4095
         let callModId = if ownerTag > 0 then ownerTag - 1 else -1
         if callModId >= 0 && st.[(stSlotIdx StateSlot.CurMod)] <> callModId && sym.Core.Mod.C2.[callModId] <> 0 then
             let mSigIdx = sym.Core.Mod.C3.[callModId]
-            let seTotC = st.[(stSlotIdx StateSlot.SigElemCnt)]
+            let seTotC = sym.SigElems.Count.[0]
             let mutable sigEi = -1
             let mutable seiC = 0
             while seiC < seTotC && sigEi < 0 do
@@ -998,7 +990,7 @@ let rec tcUnwrapModAbsAbbrevTy (ty: int) (ownerMod: int) (src: int array) (tok: 
                 else ty
             else ty
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        let inner = sym.Aux.Opt.[ty - (int TypeRange.OptBase)]
+        let inner = sym.Aux.Opt.Data.[ty - (int TypeRange.OptBase)]
         let u = tcUnwrapModAbsAbbrevTy inner ownerMod src tok ast ex sym st (depth + 1)
         if u <> inner then internOptType sym st u else ty
     elif isCHandleTy ty then
@@ -1164,7 +1156,7 @@ let tcWarnFnLifecycle (fi: int) (off: int) (len: int) (sym: SymStore) (st: int a
 
 /// Register `NK_DECL_DOC_ATTR` companion nodes into `SYM_DOC_ATTR_BASE` for functions, modules, records, DUs, and enums.
 let tcRegisterDocAttrDecls (dStart: int) (dCnt: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let mutable i = 0
     while i < dCnt do
         let dn = ex.[dStart + i]
@@ -1387,7 +1379,7 @@ let tcInferRigidOuterClosedSetTypars (ownerKind: CsOwnerKind) (ownerId: int) (tp
         let savedScR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
         let savedSigModR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csOwnerScope ownerKind ownerId ast sym st
-        if ownerKind = CsOwnerKind.SigElem && ownerId >= 0 && ownerId < st.[(stSlotIdx StateSlot.SigElemCnt)] then
+        if ownerKind = CsOwnerKind.SigElem && ownerId >= 0 && ownerId < sym.SigElems.Count.[0] then
             let sIdxR = symSigElemSigIdx sym ownerId
             let omR = if sIdxR >= 0 then tcFindSigOwnerMod sIdxR sym st else -1
             sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if omR >= 0 then omR + 1 else 0
@@ -1454,7 +1446,7 @@ let tcVerifyCallSiteClosedSetFor (ownerKind: CsOwnerKind) (ownerId: int) (tpStar
             let savedScV = sym.Raw.[(symSlot SymRegion.CsCurScope)]
             let savedSigModV = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csOwnerScope ownerKind ownerId ast sym st
-            if ownerKind = CsOwnerKind.SigElem && ownerId >= 0 && ownerId < st.[(stSlotIdx StateSlot.SigElemCnt)] then
+            if ownerKind = CsOwnerKind.SigElem && ownerId >= 0 && ownerId < sym.SigElems.Count.[0] then
                 let sIdxV = symSigElemSigIdx sym ownerId
                 let omV = if sIdxV >= 0 then tcFindSigOwnerMod sIdxV sym st else -1
                 sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if omV >= 0 then omV + 1 else 0
@@ -3029,7 +3021,7 @@ let rec tcArenaCheckExpr (cursor: int array) (nid: int) (varH: int array) (arena
 /// @spec-diag: CLEF7027@0223
 let tcCheckArenaResetInvalidation (bodyNode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if tcExprHasArenaReset bodyNode ast ex 0 then
-        let capacity = max 0 st.[stSlotIdx StateSlot.AstCnt]
+        let capacity = max 0 (astStatedCount ast)
         let varH : int array = Array.zeroCreate capacity
         let arenaH : int array = Array.zeroCreate capacity
         let invalid : int array = Array.zeroCreate capacity

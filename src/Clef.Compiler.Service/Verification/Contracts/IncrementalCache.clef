@@ -649,7 +649,7 @@ let ccIncTypeDigest (root: int) (tyDig: CcIncTyDig) (sym: SymStore) (depth: int)
                         if ti >= 0 && oi < 0 && ti < sym.Core.Tup.Arity.Length then
                             ar <- sym.Core.Tup.Arity.[ti]
                             seed <- (0x5455504C ^^^ ar) * 1099511628211
-                        elif oi >= 0 && ri < 0 && oi < sym.Aux.Opt.Length then
+                        elif oi >= 0 && ri < 0 && oi < sym.Aux.Opt.Data.Length then
                             ar <- 1
                             seed <- 0x4F50544E
                         elif ri >= 0 && fi < 0 && ri < sym.Core.Res.OkTy.Length then
@@ -689,7 +689,7 @@ let ccIncTypeDigest (root: int) (tyDig: CcIncTyDig) (sym: SymStore) (depth: int)
                     let t = sym.Core.Tup
                     ty <- if pos = 0 then t.E0.[ti] elif pos = 1 then t.E1.[ti] elif pos = 2 then t.E2.[ti] else t.E3.[ti]
                 elif parent >= int TypeRange.OptBase && parent < int TypeRange.ResBase then
-                    ty <- sym.Aux.Opt.[parent - int TypeRange.OptBase]
+                    ty <- sym.Aux.Opt.Data.[parent - int TypeRange.OptBase]
                 elif parent >= int TypeRange.ResBase && parent < int TypeRange.FnBase then
                     let ri = parent - int TypeRange.ResBase
                     ty <- if pos = 0 then sym.Core.Res.OkTy.[ri] else sym.Core.Res.ErrTy.[ri]
@@ -1265,7 +1265,7 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let _sRecFld = sym.Core.RecFld
     let _sRecLayout = sym.Ext.RecLayout
     let fv = fEnv.Var
-    let rawRecCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let rawRecCnt = sym.Core.Rec.Used
     let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > _sRec.Flags.Length then _sRec.Flags.Length else rawRecCnt
     let mutable colH : int array = Array.zeroCreate 64
     let mutable colLenH : int array = Array.zeroCreate 64
@@ -1292,12 +1292,13 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     decreases (fCnt - fi)
                     let gFld = fStart + fi
                     let isImmA = not (isRecFldMutable sym gFld) && isContiguousTy _sRecFld.Ty.[gFld]
+                    if gFld < sym.Ext.RecLenRel.BoundColumnPlus1.Length then sym.Ext.RecLenRel.BoundColumnPlus1.[gFld] <- 0
                     colImmArr.[fi] <- isImmA
                     if isImmA then hasImmArr <- true
                     else allImmViews <- false
                     fi <- fi + 1
                 if hasImmArr then
-                    symEnsureRecFldCap sym (fStart + fCnt)
+                    let _ = symEnsureRecFldCap sym (fStart + fCnt)
                     let lr = sym.Ext.RecLenRel
                     let spSoa = ccPoolPush ccPool fEnv relEnv fMeta
                     if spSoa >= 0 then
@@ -1384,6 +1385,28 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                                         lr.Delta.[gFld] <- foundDelta
                                         hasAnyLenRel <- true
                                 ci <- ci + 1
+                            // Store only the ordinal proved for this revision's invariant receiver.
+                            // @spec-rule: rule.invariant.type.premise-eliminate@0159, rule.saturation.projection@0239
+                            if selfN >= 0 && selfH <> 0 && relEnv.Raw.[relSlot RelRegion.RelContradiction] = 0 &&
+                               relEnv.Raw.[egHdrIdx EgHeaderSlot.Contradiction] = 0 && fEnv.Raw.[feSlot FeRegion.Ovf] = 0 then
+                                ci <- 0
+                                while ci < fCnt do
+                                    invariant (0 <= ci && ci <= fCnt)
+                                    decreases (fCnt - ci)
+                                    let g = fStart + ci
+                                    if g >= 0 && g < lr.BoundColumnPlus1.Length && _sRecFld.Ty.[g] = int PrimType.Int && not (isRecFldMutable sym g) then
+                                        let scalar = pkFieldKey ast.Values selfH src _sRecFld.NameOff.[g] _sRecFld.NameLen.[g]
+                                        let slot = feFind fEnv fMeta scalar
+                                        if scalar <> 0 && slot >= 0 && feHasLo fv slot <> 0 && fv.Lo.[slot] >= 0 then
+                                            let mutable j = 0
+                                            while j < fCnt && lr.BoundColumnPlus1.[g] = 0 do
+                                                invariant (0 <= j && j <= fCnt)
+                                                decreases (fCnt - j)
+                                                if colLenH.[j] <> 0 && feCheckRelLe relEnv fMeta scalar colLenH.[j] 0 then
+                                                    lr.BoundColumnPlus1.[g] <- j + 1
+                                                    hasAnyLenRel <- true
+                                                j <- j + 1
+                                    ci <- ci + 1
                             // RFC 0007 Two-Tier `StructOfArrays` settlement (strictly sequential struct all-imm-views with all-equal lengths).
                             let mutable tierV = 0
                             if allImmViews && fCnt <= 64 then
@@ -1662,9 +1685,9 @@ let ccIncHashSigContracts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
     outSigH.[1] <- 0
     if st.[(stSlotIdx StateSlot.SigCnt)] > 0 then
         let _sMod = sym.Core.Mod
-        let modCntRaw = st.[(stSlotIdx StateSlot.ModCnt)]
+        let modCntRaw = sym.Core.Mod.Used.[0]
         let modCnt = if modCntRaw > 0 then modCntRaw else 0
-        let seTotRaw = st.[(stSlotIdx StateSlot.SigElemCnt)]
+        let seTotRaw = sym.SigElems.Count.[0]
         let seTot = if seTotRaw > 0 then seTotRaw else 0
         let hSigAcc : int array = Array.zeroCreate 2
         let hInvAcc : int array = Array.zeroCreate 2
@@ -1755,7 +1778,7 @@ let ccProofPartitions (ast: AstSoA) (ex: int array) (sym: SymStore) (fnCnt: int)
             let site = obs.Site.[oi].Idx - 1
             if obs.Kind.[oi] = ObligationKind.ArenaCapacity ||
                (obs.Kind.[oi] = ObligationKind.ArrBounds && obs.Status.[oi] = ObligationStatus.Pending &&
-                ccNeedsBoundContext ast ex site) then
+                ccNeedsBoundContext ast ex site && not (phgFormalProjectionIndex ast ex sym site)) then
                 if site >= 0 && site < ast.Owner.Length then
                     let owner = ast.Owner.[site]
                     if owner >= 0 && owner < fnCnt then groups.[owner + 1] <- 0
@@ -2533,7 +2556,7 @@ let checkContractsIncrementalSharded
         modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- 0
         egReset modRelEnv
         ccSettleAllSoaRecs src tok ast ex sym st fEnv relEnv fMeta ccPool
-        let fnCnt0 = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt0 = sym.Core.Fn.Used.[0]
         let mutable maxFnReq = 1
         let mutable maxFnEns = 1
         let mutable totReqPreds = 1
@@ -2560,7 +2583,7 @@ let checkContractsIncrementalSharded
         let _sMod = sym.Core.Mod
         let _sRecFld = sym.Core.RecFld
         let _sEnum = sym.Ext.Enum
-        let modCntRaw = st.[(stSlotIdx StateSlot.ModCnt)]
+        let modCntRaw = sym.Core.Mod.Used.[0]
         let modCntLim = if modCntRaw <= 0 then 0 else modCntRaw
         let modNameH : int array = Array.zeroCreate (if modCntLim > 0 then modCntLim else 1)
         let mutable miNm = 0
@@ -2574,7 +2597,7 @@ let checkContractsIncrementalSharded
             miNm <- miNm + 1
         let tyDig = ccIncTyDigCreate ()
         let mutable modDigest = 1469598103934665603
-        let cCntMod = st.[(stSlotIdx StateSlot.ConstCnt)]
+        let cCntMod = sym.Core.Const.Used
         let mutable ciMod = 0
         while ciMod < cCntMod do
             let co = ciMod
@@ -2591,7 +2614,7 @@ let checkContractsIncrementalSharded
             symIntMapSet tyDig.Enum eiMod (if edh = 0 then 1 else edh)
             modDigest <- ((modDigest ^^^ (eEnvMod.[0] * 131 + eEnvMod.[1])) * 1099511628211) ^^^ (eiMod + 7)
             eiMod <- eiMod + 1
-        let dCntMod = st.[(stSlotIdx StateSlot.DuCnt)]
+        let dCntMod = sym.Core.Du.Used
         let mutable diMod = 0
         while diMod < dCntMod && diMod < _sDu.NameLen.Length do
             let dfo = diMod
@@ -2601,7 +2624,7 @@ let checkContractsIncrementalSharded
             symIntMapSet tyDig.Du diMod (if ddh = 0 then 1 else ddh)
             modDigest <- ((modDigest ^^^ dnh) * 1099511628211) ^^^ (_sDu.CaseCnt.[dfo] * 17 + _sDu.OwnerMod.[dfo])
             diMod <- diMod + 1
-        let rCntMod = st.[(stSlotIdx StateSlot.RecCnt)]
+        let rCntMod = sym.Core.Rec.Used
         let mutable riMod = 0
         while riMod < rCntMod && riMod < _sRec.NameLen.Length do
             let rfo = riMod
@@ -2662,7 +2685,7 @@ let checkContractsIncrementalSharded
             symIntMapSet tyDig.Rec riT2 (if rdh2 = 0 then 1 else rdh2)
             riT2 <- riT2 + 1
         // Fold settled RFC 0007 record layout & alignment coeffects into `modDigest` before deriving `allIfaceDigest`/`thmEnvDigest`!
-        let recCntD = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCntD = sym.Core.Rec.Used
         let recLimD = if recCntD <= 0 then 0 elif recCntD > _sRecLayout.LayoutKind.Length then _sRecLayout.LayoutKind.Length else recCntD
         let mutable rdi = 0
         while rdi < recLimD do
@@ -2688,13 +2711,13 @@ let checkContractsIncrementalSharded
             ccIncKeyHashInsert fnKeyHash hiInit fcmInit.FnKey.[hiInit]
             hiInit <- hiInit + 1
         // 1b. Precompute `CallableInterfaceDigest` for every function (`0 .. fnCnt - 1`)
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         let fnIface : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
         let inputs = phgProofInputs (if trackInputs then fnCnt else 0)
         let reqStart : int array = Array.zeroCreate (fnIface.Length + 1)
         let reqPredCap = if totReqPreds > 1 then totReqPreds else 1
         let reqPred : int array = Array.zeroCreate reqPredCap
-        let reqOrd : NodeIndex array = Array.zeroCreate (max 1 (st.[stSlotIdx StateSlot.AstCnt] + 1))
+        let reqOrd : NodeIndex array = Array.zeroCreate (max 1 ((astStatedCount ast) + 1))
         let mutable fi0 = 0
         while fi0 < fnCnt do
             reqStart.[fi0 + 1] <- reqStart.[fi0]
@@ -2895,7 +2918,7 @@ let checkContractsIncrementalSharded
             allInvDigest <- (allInvDigest ^^^ sigHashes.[1]) * 1099511628211
         // Mix semantic CE/closed-set metadata into BOTH `allIfaceDigest` and `thmEnvDigest`
         let mutable ceCsHash = 1469598103934665603
-        let ceModLim = if st.[(stSlotIdx StateSlot.ModCnt)] < sym.Core.Mod.CeFlags.Length then st.[(stSlotIdx StateSlot.ModCnt)] else sym.Core.Mod.CeFlags.Length
+        let ceModLim = if sym.Core.Mod.Used.[0] < sym.Core.Mod.CeFlags.Length then sym.Core.Mod.Used.[0] else sym.Core.Mod.CeFlags.Length
         let mutable cmI = 0
         while cmI < ceModLim do
             let mFl = sym.Core.Mod.CeFlags.[cmI] &&& 255
@@ -3075,7 +3098,7 @@ let checkContractsIncrementalSharded
         let mutable incMisses = 0
         let fnHasCheck : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
         let obTot = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
-        ccCondReset ccPool fnCnt phgObs.Site.Length st.[stSlotIdx StateSlot.AstCnt] (st.[(stSlotIdx StateSlot.EntryFn)] >= 0)
+        ccCondReset ccPool fnCnt phgObs.Site.Length (astStatedCount ast) (st.[(stSlotIdx StateSlot.EntryFn)] >= 0)
         let cMeta = ccPool.Conditions.[0].Meta
         let partitions = ccProofPartitions ast ex sym fnCnt shardCnt phgObs obTot
         ccCondScanEscapes ast sym st ccPool

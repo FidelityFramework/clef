@@ -287,7 +287,7 @@ let pmCheckedDeclBody (fi: int) (isProveOut: int array) (ast: AstSoA) (sym: SymS
 /// `require let` body; deduplicated by body node so every monomorphized specialization is checked.
 let pmCheckPatProtocols (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if acActorSurfacePresent src sym st then
-        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCntRaw = sym.Core.Fn.Used.[0]
         let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
         let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
         let acc : int array = Array.zeroCreate 5

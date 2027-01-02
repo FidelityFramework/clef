@@ -755,7 +755,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
     let targetLine = jsonGetInt reqBuf reqLen "line"
     let targetChar = jsonGetInt reqBuf reqLen "character"
     let targetOff = lspOffsetInFile workBuf activeStart activeEnd targetLine targetChar
-    let tokCnt = st.[(stSlotIdx StateSlot.TokCnt)]
+    let tokCnt = tok.Count.[0]
     let hitTok = lspFindTokAtOff tok tokCnt activeStart activeEnd targetOff
     let resp : int array = Array.zeroCreate 32768
     let rpos : int array = Array.zeroCreate 1
@@ -768,9 +768,9 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
         let nl = tokLen tok hitTok
         let tk = tokKind tok hitTok
         let phgAstLim =
-            if phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] > 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] - 1 < st.[(stSlotIdx StateSlot.AstCnt)] then
+            if phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] > 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] - 1 < (astStatedCount ast) then
                 phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] - 1
-            else st.[(stSlotIdx StateSlot.AstCnt)]
+            else (astStatedCount ast)
         let hitAid = lspFindAstForTok ast phgAstLim hitTok
         let hitKind = if hitAid >= 0 then (int ast.Kind.[hitAid]) else -1
         let hitTy = if hitAid >= 0 then ast.Ty.[hitAid].Idx else (int PrimType.Unknown)
@@ -926,7 +926,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                     let callAidG = lspFindCallForCallee ast phgAstLim hitAid
                     if callAidG >= 0 && (int ast.Kind.[callAidG]) = (int NodeKind.Call) && ast.F4.[callAidG].Idx = (int CallKind.User) then
                         let specFi = ast.F5.[callAidG]
-                        if specFi >= 0 && specFi < st.[(stSlotIdx StateSlot.FnCnt)] && not (hasFnFlag _sFn.Flags.[specFi] FnFlag.GenericTmpl) then
+                        if specFi >= 0 && specFi < sym.Core.Fn.Used.[0] && not (hasFnFlag _sFn.Flags.[specFi] FnFlag.GenericTmpl) then
                             dispFi <- specFi
                 let fo = dispFi
                 let dn = _sFn.DeclNode.[fo]
@@ -1229,7 +1229,7 @@ let lspHandleDefinition (coreIdx: LspCoreIndex) (idRaw: string) (uri: string) (r
     let targetLine = jsonGetInt reqBuf reqLen "line"
     let targetChar = jsonGetInt reqBuf reqLen "character"
     let targetOff = lspOffsetInFile workBuf activeStart activeEnd targetLine targetChar
-    let tokCnt = st.[(stSlotIdx StateSlot.TokCnt)]
+    let tokCnt = tok.Count.[0]
     let candDefTok = lspFindTokAtOff tok tokCnt activeStart activeEnd targetOff
     let hitTok =
         if candDefTok >= 0 && (tokKind tok candDefTok = (int TokenKind.Ident) || (tokKind tok candDefTok = (int TokenKind.Of) && candDefTok > 0 && tokKind tok (candDefTok - 1) = (int TokenKind.Dot))) then
@@ -1245,7 +1245,7 @@ let lspHandleDefinition (coreIdx: LspCoreIndex) (idRaw: string) (uri: string) (r
     if hitTok >= 0 then
         let ns = tokStart tok hitTok
         let nl = tokLen tok hitTok
-        let astCntD = st.[(stSlotIdx StateSlot.AstCnt)]
+        let astCntD = (astStatedCount ast)
         let astLimD = if astCntD <= ast.Kind.Length then astCntD else ast.Kind.Length
         if lspIsAttrNameTok tok hitTok then
             coreDefIdx <- lspCoreFindAttr coreIdx workBuf ns nl
@@ -1466,7 +1466,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                 let modId = if segCnt = 1 then findMod workBuf sym st rootStart rootLen else -1
                 if modId >= 0 then
                     let wantOwner = modId + 1
-                    let fnCntM = st.[(stSlotIdx StateSlot.FnCnt)]
+                    let fnCntM = sym.Core.Fn.Used.[0]
                     let sigBufM : int array = Array.zeroCreate 1024
                     let sposM : int array = Array.zeroCreate 1
                     let rawDocM : int array = Array.zeroCreate 4096
@@ -1531,7 +1531,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                             cntRef.[0] <- cntRef.[0] + 1
                             ciD <- ciD + 1
                     else
-                        let astCntC = st.[(stSlotIdx StateSlot.AstCnt)]
+                        let astCntC = (astStatedCount ast)
                         let aLimC = if astCntC <= ast.Kind.Length then astCntC else ast.Kind.Length
                         let mutable recvTy = (int PrimType.Unknown)
                         let mutable bestOff = -1
@@ -1611,7 +1611,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                             lspEmitCompItem resp rpos cntRef "Length" 10 "int"
     else
         let mutable cnt = 0
-        let astCntL = st.[(stSlotIdx StateSlot.AstCnt)]
+        let astCntL = (astStatedCount ast)
         let aLimL = if astCntL <= ast.Kind.Length then astCntL else ast.Kind.Length
         let enclOffL = lspFindEnclDeclFnOff tok ast aLimL activeStart targetOff
         let locOffs : int array = Array.zeroCreate 64
@@ -1682,7 +1682,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                                     cnt <- cnt + 1
                         ktL <- ktL + 1
             aiL <- aiL + 1
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         let mutable fi = 0
         while fi < fnCnt && rpos.[0] < 60000 do
             let fo = fi
@@ -1702,7 +1702,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                 bufEmitStr resp rpos "}"
                 cnt <- cnt + 1
             fi <- fi + 1
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         let mutable ri = 0
         while ri < recCnt && rpos.[0] < 62000 do
             let ro = ri
@@ -1719,7 +1719,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                     bufEmitStr resp rpos "\",\"kind\":22}"
                 cnt <- cnt + 1
             ri <- ri + 1
-        let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+        let duCnt = sym.Core.Du.Used
         let mutable di = 0
         while di < duCnt && rpos.[0] < 63000 do
             let doo = di
@@ -2201,7 +2201,7 @@ let lspHandleSemanticTokens (idRaw: string) (workBuf: int array) (activeStart: i
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":{\"data\":["
-    let tokCnt = st.[(stSlotIdx StateSlot.TokCnt)]
+    let tokCnt = tok.Count.[0]
     let cur : int array = Array.zeroCreate 3
     cur.[0] <- activeStart
     cur.[1] <- 0
@@ -2313,9 +2313,9 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
     let mutable emitted = 0
     let phgNc = sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt]
     let astCnt =
-        if phgNc > 0 && phgNc - 1 < st.[(stSlotIdx StateSlot.AstCnt)] then
+        if phgNc > 0 && phgNc - 1 < (astStatedCount ast) then
             phgNc - 1
-        else st.[(stSlotIdx StateSlot.AstCnt)]
+        else (astStatedCount ast)
     let mutable aid = 0
     while aid < astCnt && rpos.[0] < 60000 do
         let ao = aid
@@ -2351,7 +2351,7 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
                 let ts = tokStart tok nt
                 let nl = tokLen tok nt
                 if ts >= activeStart && ts < activeEnd then
-                    let rawRecCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+                    let rawRecCnt = sym.Core.Rec.Used
                     let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > _sRec.NameOff.Length then _sRec.NameOff.Length else rawRecCnt
                     let mutable hitRi = -1
                     let mutable rj = 0
@@ -2481,7 +2481,7 @@ let lspHandleCodeLens (idRaw: string) (workBuf: int array) (activeStart: int) (a
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":["
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let ctCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
     let mutable emitted = 0
     let mutable fi = 0
@@ -2529,7 +2529,7 @@ let lspHandleCodeLens (idRaw: string) (workBuf: int array) (activeStart: int) (a
                     emitted <- emitted + 1
         fi <- fi + 1
     // RFC 0007 §4.5: O(1) CodeLens for settled Inferred StructOfArrays records (Tier 1 & Tier 2)
-    let rawRecCntCL = st.[(stSlotIdx StateSlot.RecCnt)]
+    let rawRecCntCL = sym.Core.Rec.Used
     let recLimCL = if rawRecCntCL <= 0 then 0 elif rawRecCntCL > _sRec.NameOff.Length then _sRec.NameOff.Length else rawRecCntCL
     let mutable rci = 0
     while rci < recLimCL && rpos.[0] < 60000 do
@@ -2691,9 +2691,9 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
     let diags = diagTableSoaCreate 128
     let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 128
     let matchSpan : int array = Array.zeroCreate 2
-    let astCntCa = st.[(stSlotIdx StateSlot.AstCnt)]
+    let astCntCa = (astStatedCount ast)
     let astLimCa = if astCntCa <= ast.Kind.Length then astCntCa else ast.Kind.Length
-    let tokCntCa = st.[(stSlotIdx StateSlot.TokCnt)]
+    let tokCntCa = tok.Count.[0]
     let dLim = if dCnt < diags.Off.Length then dCnt else diags.Off.Length
     let mutable di = 0
     while di < dLim && emitted < 6 && rpos.[0] < resp.Length - 1024 do
@@ -2906,7 +2906,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                 emitted <- emitted + 1
         oi <- oi + 1
     // 2b. Conditional bounds mode-shift quick-fixes (hoist synthesized `require (...)` onto function header)
-    let fnCntCa = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntCa = sym.Core.Fn.Used.[0]
     let fLimCa = if fnCntCa < 0 then 0 elif fnCntCa > ccPool.Conditions.[0].Meta.PremCnt.Length then ccPool.Conditions.[0].Meta.PremCnt.Length else fnCntCa
     let cMetaCa = ccPool.Conditions.[0].Meta
     let mutable cfi = 0
@@ -3080,7 +3080,7 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
             let mutable condMsM = (int ModeShiftState.None)
             if i < ccPool.Conditions.[0].Links.Length && ccPool.Conditions.[0].Links.[i] > 0 then
                 let cfi = ccPool.Conditions.[0].Links.[i] - 1
-                if cfi >= 0 && cfi < ccPool.Conditions.[0].Meta.PremCnt.Length && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                if cfi >= 0 && cfi < ccPool.Conditions.[0].Meta.PremCnt.Length && cfi < sym.Core.Fn.Used.[0] then
                     let cMetaO = ccPool.Conditions.[0].Meta
                     if cMetaO.PremCnt.[cfi] > 0 && cMetaO.ModeShift.[cfi] <> (int ModeShiftState.None) then
                         hasCondMeta <- true
@@ -3182,7 +3182,7 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
             emitted <- emitted + 1
         i <- i + 1
     // Emit signature-level conditional bounds mode-shift rollup markers & caller root-blocker markers!
-    let fnCntG = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntG = sym.Core.Fn.Used.[0]
     let fLimG = if fnCntG < 0 then 0 elif fnCntG > ccPool.Conditions.[0].Meta.PremCnt.Length then ccPool.Conditions.[0].Meta.PremCnt.Length else fnCntG
     let cMetaG = ccPool.Conditions.[0].Meta
     let mutable gfi = 0
@@ -3422,7 +3422,7 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitStr resp rpos ",\"discharged\":"
     bufEmitInt resp rpos obDis
     bufEmitStr resp rpos ",\"callables\":"
-    bufEmitInt resp rpos st.[(stSlotIdx StateSlot.FnCnt)]
+    bufEmitInt resp rpos sym.Core.Fn.Used.[0]
     bufEmitStr resp rpos ",\"matchBitmaskO1\":"
     bufEmitInt resp rpos phgHdr.[(phgHdrSlot PhgHdrSlot.DpBitmask)]
     bufEmitStr resp rpos ",\"matchSimd4\":"
@@ -3462,7 +3462,7 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
     // Reuse the visibility table as a declaration index until each node is emitted.
     // This avoids name-based lookups for shadowed and specialized functions.
-    let fnCnt = st.[stSlotIdx StateSlot.FnCnt]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let mutable fi = 0
     while fi < fnCnt && fi < sym.Core.Fn.DeclNode.Length do
         let dn = sym.Core.Fn.DeclNode.[fi]
@@ -3614,7 +3614,7 @@ let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (w
         let targetChar = jsonGetInt reqBuf reqLen "character"
         if targetLine >= 0 then
             let targetOff = lspOffsetInFile workBuf activeStart activeEnd targetLine targetChar
-            let tokCnt = st.[(stSlotIdx StateSlot.TokCnt)]
+            let tokCnt = tok.Count.[0]
             let mutable hitTok = -1
             let mutable ti = 0
             while ti < tokCnt && hitTok < 0 do
@@ -3625,9 +3625,9 @@ let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (w
                 ti <- ti + 1
             if hitTok >= 0 then
                 let phgAstLim =
-                    if phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] > 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] - 1 < st.[(stSlotIdx StateSlot.AstCnt)] then
+                    if phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] > 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] - 1 < (astStatedCount ast) then
                         phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] - 1
-                    else st.[(stSlotIdx StateSlot.AstCnt)]
+                    else (astStatedCount ast)
                 let hitAid = lspFindAstForTok ast phgAstLim hitTok
                 if hitAid >= 0 then nid <- hitAid + 1
     let n = phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
@@ -3687,7 +3687,7 @@ let lspHandleClefDossier (idRaw: string) (docUri: string) (gen: int) (workBuf: i
     let pkgName = if ownerIdx >= 0 && ownerIdx < wsProjNames.Length then wsProjNames.[ownerIdx] else hostStemNoExt (basenameOfPath (lspUriToPath docUri))
     let stats : int array = Array.zeroCreate 35
     diagComputeAnalysisStats ast phgHdr phgObs phgCts sym st stats
-    let dBufCap = dossierRecommendedBufSize phgHdr st workBuf.Length
+    let dBufCap = dossierRecommendedBufSize phgHdr sym workBuf.Length
     let dBuf : int array = Array.zeroCreate dBufCap
     let dLen = dossierEmitJson pkgName "0.0.0" workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool stats ifaceDigest dBuf
     let resp : int array = Array.zeroCreate (max 0 (dLen + 512))

@@ -33,7 +33,7 @@ open Clef.Compiler.Service.Verification.Contracts.EMatchAndAuto
 
 /// Return `true` iff any concrete record or DU in the current compilation unit carries a type `invariant`.
 let ccHasAnyTypeInvariant (sym: SymStore) (st: int array) : bool =
-    let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let recCnt = sym.Core.Rec.Used
     let recLim = if recCnt < 0 then 0 elif recCnt > sym.Core.Rec.Inv.Length then sym.Core.Rec.Inv.Length else recCnt
     let mutable found = false
     let mutable ri = 0
@@ -42,7 +42,7 @@ let ccHasAnyTypeInvariant (sym: SymStore) (st: int array) : bool =
         decreases (recLim - ri)
         if recInvBlk sym ri >= 0 then found <- true
         ri <- ri + 1
-    let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+    let duCnt = sym.Core.Du.Used
     let duLim = if duCnt < 0 then 0 elif duCnt > sym.Core.Du.Inv.Length then sym.Core.Du.Inv.Length else duCnt
     let mutable di = 0
     while di < duLim && not found do
@@ -675,7 +675,7 @@ let ccDischargeZeroInitInv (root: int) (siteN: int) (ownerNid: int) (src: int ar
 /// @spec-diag: CLEF5005@0037
 /// @spec-rule: rule.saturation.closure@0239, rule.saturation.unbounded@0239
 let ccCheckInvStratification (root: int) (targetTy: int) (typeDeclPos: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let work = phgVisitCreate st.[stSlotIdx StateSlot.AstCnt]
+    let work = phgVisitCreate (astStatedCount ast)
     phgVisitAdd work root
     let mutable next = 0
     let _sFn = sym.Core.Fn
@@ -685,7 +685,7 @@ let ccCheckInvStratification (root: int) (targetTy: int) (typeDeclPos: int) (tok
         let o = nid
         if o < ast.Kind.Length then
             let checkCalleeFn (cfi: int) (callSiteN: int) =
-                if cfi >= 0 && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                if cfi >= 0 && cfi < sym.Core.Fn.Used.[0] then
                     let cfo = cfi
                     let cflags = _sFn.Flags.[cfo]
                     let cSrcPos = _sFn.NameOff.[cfo]

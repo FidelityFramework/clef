@@ -64,7 +64,7 @@ prove dossier_verdict_fail_closed (errCnt: int) (obViol: int) (satCnt: int) (ctR
 
 let dossierEmitFnName (dst: int array) (pos: int array) (fi: int) (src: int array) (sym: SymStore) (st: int array) : unit =
     require (pos.Length >= 1)
-    if fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
+    if fi >= 0 && fi < sym.Core.Fn.Used.[0] then
         let fo = fi
         let no = sym.Core.Fn.NameOff.[fo]
         let nl = sym.Core.Fn.NameLen.[fo]
@@ -76,7 +76,7 @@ let dossierEmitFnName (dst: int array) (pos: int array) (fi: int) (src: int arra
         fdEmitStr dst pos "<module>"
 
 let dossierFindFnByDecl (dn: int) (sym: SymStore) (st: int array) : int =
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let mutable i = 0
     let mutable found = -1
     while i < fnCnt && found < 0 do
@@ -181,7 +181,7 @@ let rec dossierInspectConjuncts (nid0: int) (src: int array) (tok: TokenSoA) (as
 
 let dossierEmitFnModuleName (dst: int array) (pos: int array) (fi: int) (pkgName: string) (src: int array) (sym: SymStore) (st: int array) : unit =
     require (pos.Length >= 1)
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length then
         let ownerTag = (sym.Core.Fn.Flags.[fi] >>> 16) &&& 4095
         let modIdx = ownerTag - 1
@@ -504,7 +504,7 @@ let dossierCommitEntry (buf: int array) (pos: int array) (savedPos: int) (closeS
 /// @spec-rule: rule.ntu.alignment-resolution@0232, rule.ntu.coeffects-preserved@0232
 let dossierEmitLayoutsJsonBounded (src: int array) (sym: SymStore) (st: int array) (outBuf: int array) (pos: int array) (bodyLimit: int) (omitOut: int array) : unit =
     require (pos.Length >= 1 && omitOut.Length >= 1)
-    let rawRecCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let rawRecCnt = sym.Core.Rec.Used
     let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.Length else rawRecCnt
     let mutable lEm = 0
     let mutable lOmit = if rawRecCnt > sym.Core.Rec.Flags.Length then rawRecCnt - sym.Core.Rec.Flags.Length else 0
@@ -559,13 +559,12 @@ let dossierEmitLayoutsJson (src: int array) (sym: SymStore) (st: int array) (out
     dossierEmitLayoutsJsonBounded src sym st outBuf pos lim omitTmp
 
 /// Recommended JSON output buffer byte capacity for `dossierEmitJson` to avoid truncation.
-let dossierRecommendedBufSize (phgHdr: int array) (st: int array) (srcLen: int) : int =
+let dossierRecommendedBufSize (phgHdr: int array) (sym: SymStore) (srcLen: int) : int =
     require (phgHdr.Length >= 32)
     ensure fun r -> r >= 262144
     let ctRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
     let obViolRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)]
-    let fnSlot = stSlotIdx StateSlot.FnCnt
-    let fnRaw = if fnSlot >= 0 && fnSlot < st.Length then st.[fnSlot] else 0
+    let fnRaw = sym.Core.Fn.Used.[0]
     let ctC = if ctRaw <= 0 then 0 else ctRaw
     let obViolC = if obViolRaw <= 0 then 0 else obViolRaw
     let fnC = if fnRaw <= 0 then 0 else fnRaw
@@ -590,7 +589,7 @@ let dossierEmitJson
     // Count dynamic contracts before truncating the checks section.
     let rawCtCnt = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
     let ctCnt = if rawCtCnt <= 0 then 0 elif rawCtCnt <= phgCts.Rows.Owner.Length then rawCtCnt else phgCts.Rows.Owner.Length
-    let rawFnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let rawFnCnt = sym.Core.Fn.Used.[0]
     let fnCnt = if rawFnCnt <= 0 then 0 else rawFnCnt
     let fnCap = if fnCnt > 0 then fnCnt else 1
     let astCap = if ast.Kind.Length > 0 then ast.Kind.Length else 1

@@ -4759,6 +4759,33 @@ let ccCanonicalRecBaseHash (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                             fi <- fi - 1
                         if changed then canonH else 0
 
+/// A shortcut frame can discard the nested receiver's invariant before the
+/// comparison is replayed. Only immutable, established paths survive the join.
+/// @spec-rule: rule.invariant.type.premise-eliminate@0159, rule.saturation.dependencies@0239
+let ccLinkScalarBound (operand: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (suppressTy: int) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let n = sdScalarMemberDemand ast operand
+    if n >= 0 && n < ast.Kind.Length && ast.Ty.[n].Idx = int PrimType.Int then
+        let path = sdPathEdge ast n
+        let receiver = path.Receiver
+        if sdEstablishedReceiver ast receiver && receiver >= 0 && receiver < ast.Kind.Length then
+            let ty = ast.Ty.[receiver].Idx
+            let col = sdBoundColumn sym ty path.MemberIndex
+            if col >= 0 && ty <> suppressTy && feScalarClause src tok ast ex sym fEnv fMeta n then
+                let ri = ty - int TypeRange.RecBase
+                let g = sym.Core.Rec.FldStart.[ri] + col
+                let fields = sym.Core.RecFld
+                if g >= 0 && g < fields.NameOff.Length && not (isRecFldMutable sym g) then
+                    let baseH = ccKeyHash receiver src tok ast fMeta fMeta 0 0
+                    let fieldH = ccKeyHash n src tok ast fMeta fMeta 0 0
+                    let column = pkFieldKey ast.Values baseH src fields.NameOff.[g] fields.NameLen.[g]
+                    if baseH <> 0 && fieldH <> 0 && column <> 0 then
+                        let lenH = pkProjection ast.Values column ".Length"
+                        if lenH <> 0 then
+                            feAddLo fEnv fMeta fieldH 0
+                            feAddRelLe relEnv fMeta fieldH lenH 0
+                            ccLinkRecColLenByKey baseH ty col column src ast sym fEnv relEnv fMeta
+
 /// Lazily link `base.Col_i.Length = base.Anchor.Length + delta` and constant length bounds on demand when a column
 /// of ANY settled record (struct or heap) carrying `SymRecLenRelSoA` is queried (`.Length`) or indexed (`.[i]`).
 /// Eliminates eager `O(K)` `fEnv`/`relEnv` pollution on unused columns of large SoA records like `AstSoA`/`SymStore`.
@@ -4906,7 +4933,7 @@ let ccResolveUnaryPredSpec (predArg: int) (src: int array) (tok: TokenSoA) (ast:
             true
     else
         let cfi = closure.Function
-        let fnCnt = st.[stSlotIdx StateSlot.FnCnt]
+        let fnCnt = sym.Core.Fn.Used.[0]
         if cfi < 0 || cfi >= fnCnt || not (isObservationallyPureFn cfi sym) || sym.Core.Fn.ParamCnt.[cfi] <> 1 then false
         else
             let cpStart = sym.Core.Fn.ParamStart.[cfi]
@@ -5421,7 +5448,7 @@ let rec ccIsObsPurePredNode (nid: int) (ast: AstSoA) (ex: int array) (sym: SymSt
         else
             let call = sdPredicateCall ast ex nid
             let fi = call.Target
-            call.Effect = SdPredicateEffect.Exit && fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] &&
+            call.Effect = SdPredicateEffect.Exit && fi >= 0 && fi < sym.Core.Fn.Used.[0] &&
             isObservationallyPureFn fi sym && ccCallHofArgsObsPure nid ast ex sym st
 
 /// Record the boolean return value of a 1-arg parametric HOF predicate call (`pred arg = truth`)
@@ -6186,7 +6213,7 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
                         if arrH <> 0 then
                             let lenH = pkProjection ast.Values arrH ".Length"
                             feAddLo fEnv fMeta lenH 1
-                            if subCnt = 0 && nid < st.[stSlotIdx StateSlot.AstCnt] then
+                            if subCnt = 0 && nid < (astStatedCount ast) then
                                 feAddQFact fEnv relEnv fMeta QFactKind.Member skH arrH domN (-1) predN subParamH subArgNode 0
                             let _ = ccRecordDomainConflict fEnv relEnv fMeta nid
                         ccAssumePush work CC_AS_DOMAIN false false nid false fMeta fMeta 0 depth
@@ -6249,7 +6276,7 @@ let ccAssumeStep (work: CcAssumeWork) (erased: bool) (inherited: bool) (nid: int
                            ast.Definition.[collection].Idx = ex.[formal] + 1 && sdLocalKey ast tok call.First > 0 then
                             let key = ccKeyHash call.First src tok ast subParamH subArgNode subCnt 0
                             if key <> 0 then feAddLo fEnv fMeta (pkProjection ast.Values key ".Length") 1
-                    if fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] && ccFnHasEnsureSummary fi sym && isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st then
+                    if fi >= 0 && fi < sym.Core.Fn.Used.[0] && ccFnHasEnsureSummary fi sym && isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st then
                         let ensQ : int array = Array.create 1 (-1)
                         let ensNeg : int array = Array.zeroCreate 1
                         if ccPredicateExit fi o src tok ast ex sym ensQ ensNeg then

@@ -194,22 +194,8 @@ let isSpaceOctet (c: int) : bool =
     c = 32 || c = 9 || c = 13
 
 let allocAst (ast: AstSoA) (st: int array) (kind: int) (a: int) (b: int) (c: int) (d: int) (e: int) : int =
-    let id = st.[(stSlotIdx StateSlot.AstCnt)]
-    if id >= 0 && id < ast.Kind.Length then
-        st.[(stSlotIdx StateSlot.AstCnt)] <- id + 1
-        let o = id
-        ast.Kind.[o] <- toNodeKind (kind)
-        ast.F1.[o] <- nodeIndex (a)
-        ast.F2.[o] <- nodeIndex (b)
-        ast.F3.[o] <- nodeIndex (c)
-        ast.F4.[o] <- nodeIndex (d)
-        ast.F5.[o] <- e
-        ast.Ty.[o] <- nodeIndex ((int PrimType.Unknown))
-        ast.Aux.[o] <- 0
-        ast.EnumProof.[o] <- 0
-        ast.DuCoverage.[o] <- 0
-        ast.Definition.[o] <- nodeIndex 0
-        id
+    let id = astAppendRow ast (toNodeKind kind) a b c d e (int PrimType.Unknown) 0
+    if id >= 0 then id
     else
         if st.[(stSlotIdx StateSlot.ParseErrCode)] = 0 then
             st.[(stSlotIdx StateSlot.ParseErrOff)] <- 0
@@ -262,37 +248,35 @@ let recordParseErrAst (ast: AstSoA) (off: int) (len: int) (codeId: int) (st: int
     recordParseErr off len codeId st
     let safeOff = if off >= 0 then off else 0
     let safeLen = if len > 0 then len else 1
-    let id = st.[(stSlotIdx StateSlot.AstCnt)]
+    let id = (astStatedCount ast)
     if id >= 0 && id < ast.Kind.Length then
         allocAst ast st (int NodeKind.ParseErr) safeOff safeLen codeId 0 0
     else -1
 
 let recordTypeDiagAux (off: int) (len: int) (codeId: int) (aux: int) (sym: SymStore) (st: int array) : unit =
-    let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
+    let cnt = sym.Ext.Diag.Used
     if cnt >= 0 then
-        symEnsureDiagCap sym (cnt + 1)
-        let _sDiag = sym.Ext.Diag
+        let _sDiag = symEnsureDiagCap sym (cnt + 1)
         if cnt < _sDiag.Off.Length then
             let o = cnt
             _sDiag.Off.[o] <- if off >= 0 then off else 0
             _sDiag.Len.[o] <- if len > 0 then len else 1
             _sDiag.CodeId.[o] <- codeId
             _sDiag.Aux.[o] <- aux
-            st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
+            sym.Ext.Diag.Used <- cnt + 1
     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
 
 let recordTypeDiag (off: int) (len: int) (codeId: int) (sym: SymStore) (st: int array) : unit =
     recordTypeDiagAux off len codeId 0 sym st
 
 let recordWarnDiag (off: int) (len: int) (codeId: int) (aux: int) (sym: SymStore) (st: int array) : unit =
-    let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
+    let cnt = sym.Ext.Diag.Used
     if cnt >= 0 then
-        symEnsureDiagCap sym (cnt + 1)
-        let _sDiag = sym.Ext.Diag
+        let _sDiag = symEnsureDiagCap sym (cnt + 1)
         if cnt < _sDiag.Off.Length then
             let o = cnt
             _sDiag.Off.[o] <- if off >= 0 then off else 0
             _sDiag.Len.[o] <- if len > 0 then len else 1
             _sDiag.CodeId.[o] <- codeId
             _sDiag.Aux.[o] <- aux
-            st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
+            sym.Ext.Diag.Used <- cnt + 1

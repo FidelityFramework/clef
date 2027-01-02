@@ -713,6 +713,21 @@ let sdColumnRelation (ast: AstSoA) (row: int) (columns: int array) (count: int) 
         sdPart ast b 1 = -coeff && offset >= -1 && offset <= 1 &&
         y <> 0 && y <> x && Simd.findEq4 columns 0 count y >= 0
 
+/// Return a local column ordinal only for a settled immutable scalar.
+/// @spec-rule: rule.saturation.identity@0239
+let sdBoundColumn (sym: SymStore) (ty: int) (ordinal: int) : int =
+    let ri = ty - int TypeRange.RecBase
+    let recs = sym.Core.Rec
+    let bounds = sym.Ext.RecLenRel.BoundColumnPlus1
+    if ri < 0 || ri >= recs.FldCnt.Length || ordinal < 0 || ordinal >= recs.FldCnt.[ri] then -1
+    else
+        let start = recs.FldStart.[ri]
+        let g = start + ordinal
+        if start < 0 || g < start || g >= bounds.Length then -1
+        else
+            let col = bounds.[g] - 1
+            if col < 0 || col >= recs.FldCnt.[ri] then -1 else col
+
 /// An integer choice between a local value and a checked call can carry
 /// their common interval. Neither alternative is an equality for the join.
 let sdIntervalJoin (n: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =

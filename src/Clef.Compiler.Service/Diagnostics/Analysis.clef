@@ -620,7 +620,7 @@ let rec linTypeDisallowsFracAlloc (ty: int) (src: int array) (sym: SymStore) (de
             (ar >= 4 && linTypeDisallowsFracAlloc sym.Core.Tup.E3.[ti] src sym (depth + 1))
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
         let oi = ty - (int TypeRange.OptBase)
-        if oi >= 0 && oi < sym.Aux.Opt.Length then linTypeDisallowsFracAlloc sym.Aux.Opt.[oi] src sym (depth + 1) else false
+        if oi >= 0 && oi < sym.Aux.Opt.Data.Length then linTypeDisallowsFracAlloc sym.Aux.Opt.Data.[oi] src sym (depth + 1) else false
     elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
         let ri = ty - (int TypeRange.ResBase)
         if ri >= 0 && ri < sym.Core.Res.OkTy.Length && ri < sym.Core.Res.ErrTy.Length then
@@ -2273,7 +2273,7 @@ let octContainerKind (sym: SymStore) (ty: int) : int =
     elif isViewTy ty && ty <> (int PrimType.OctetView) && contiguousElemTy sym ty = (int PrimType.Int) then 2
     elif isRoViewTy ty && ty <> (int PrimType.OctetRoView) && contiguousElemTy sym ty = (int PrimType.Int) then 3
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        let inner = sym.Aux.Opt.[ty - (int TypeRange.OptBase)]
+        let inner = sym.Aux.Opt.Data.[ty - (int TypeRange.OptBase)]
         if isRoViewTy inner && inner <> (int PrimType.OctetRoView) && contiguousElemTy sym inner = (int PrimType.Int) then 4
         elif isViewTy inner && inner <> (int PrimType.OctetView) && contiguousElemTy sym inner = (int PrimType.Int) then 5
         else 0
@@ -2282,7 +2282,7 @@ let octContainerKind (sym: SymStore) (ty: int) : int =
 let octIsAlreadyOctet (sym: SymStore) (t: int) : bool =
     if t = (int PrimType.OctetArr) || isOctetViewTy t then true
     elif t >= (int TypeRange.OptBase) && t < (int TypeRange.ResBase) then
-        isOctetViewTy sym.Aux.Opt.[t - (int TypeRange.OptBase)]
+        isOctetViewTy sym.Aux.Opt.Data.[t - (int TypeRange.OptBase)]
     else false
 
 /// Strictly immutable octet view carriers (`ReadOnlyView` / `Option<ReadOnlyView>`).
@@ -2291,7 +2291,7 @@ let octIsAlreadyOctet (sym: SymStore) (t: int) : bool =
 let octIsReadOnlyOctet (sym: SymStore) (t: int) : bool =
     if t = (int PrimType.OctetRoView) then true
     elif t >= (int TypeRange.OptBase) && t < (int TypeRange.ResBase) then
-        sym.Aux.Opt.[t - (int TypeRange.OptBase)] = (int PrimType.OctetRoView)
+        sym.Aux.Opt.Data.[t - (int TypeRange.OptBase)] = (int PrimType.OctetRoView)
     else false
 
 let octPromoteType (sym: SymStore) (st: int array) (ty: int) : int =
@@ -3149,8 +3149,8 @@ let rec octHasViewWidthMismatch (sym: SymStore) (expT: int) (actT: int) (depth: 
     elif (expT = (int PrimType.OctetArr) && actT = (int PrimType.IntArr)) || (expT = (int PrimType.IntArr) && actT = (int PrimType.OctetArr)) then
         true
     elif expT >= (int TypeRange.OptBase) && expT < (int TypeRange.ResBase) && actT >= (int TypeRange.OptBase) && actT < (int TypeRange.ResBase) then
-        let eIn = sym.Aux.Opt.[expT - (int TypeRange.OptBase)]
-        let aIn = sym.Aux.Opt.[actT - (int TypeRange.OptBase)]
+        let eIn = sym.Aux.Opt.Data.[expT - (int TypeRange.OptBase)]
+        let aIn = sym.Aux.Opt.Data.[actT - (int TypeRange.OptBase)]
         octHasViewWidthMismatch sym eIn aIn (depth + 1)
     elif expT >= (int TypeRange.ResBase) && expT < (int TypeRange.FnBase) && actT >= (int TypeRange.ResBase) && actT < (int TypeRange.FnBase) then
         let eo = expT - (int TypeRange.ResBase)
@@ -3292,12 +3292,12 @@ let rec octVerifyViewCarriers (nid: int) (src: int array) (tok: TokenSoA) (ast: 
                     let optN = ex.[aStart + 1]
                     let optT = astEffTy ast optN
                     if optT >= (int TypeRange.OptBase) && optT < (int TypeRange.ResBase) then
-                        let innerT = sym.Aux.Opt.[optT - (int TypeRange.OptBase)]
+                        let innerT = sym.Aux.Opt.Data.[optT - (int TypeRange.OptBase)]
                         octCheckViewPair innerT (astEffTy ast defN) defN tok ast sym st
                 elif ck = (int CallKind.CtorSome) && aCnt >= 1 then
                     let resT = astEffTy ast o
                     if resT >= (int TypeRange.OptBase) && resT < (int TypeRange.ResBase) then
-                        let innerT = sym.Aux.Opt.[resT - (int TypeRange.OptBase)]
+                        let innerT = sym.Aux.Opt.Data.[resT - (int TypeRange.OptBase)]
                         octCheckViewPair innerT (astEffTy ast ex.[aStart]) ex.[aStart] tok ast sym st
                 elif ck = (int CallKind.CtorOk) && aCnt >= 1 then
                     let resT = astEffTy ast o
@@ -3561,10 +3561,10 @@ let octCloseWidths (edges: OctEdgeSoA) (eligible: int array) (meta: int array) (
 /// locals, parameters, return values, and record fields to packed 8-bit carriers (BUG-091 + Tranche 4A.2).
 /// @spec-rule: rule.width-inference.from-range@0170, rule.ntu.width-dimension-boundary-only@0232, rule.ntu.coeffects-preserved@0232
 let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (phgCts: PhgCtsSoA) : unit =
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let fnLimit = max 0 fnCnt
-    let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
-    let recFldCnt = st.[(stSlotIdx StateSlot.RecFldCnt)]
+    let recCnt = sym.Core.Rec.Used
+    let recFldCnt = sym.Core.RecFld.Used
     let recFldLimit = if recFldCnt < 0 then 0 elif recFldCnt > sym.Core.RecFld.Ty.Length then sym.Core.RecFld.Ty.Length else recFldCnt
     // Flat offsets give each specialization its own complete parameter vector.
     let mutable paramSpace = fnLimit
@@ -3579,7 +3579,7 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
         fnParamArr.[pf] <- cursor
         cursor <- cursor + sym.Core.Fn.ParamCnt.[pf]
         pf <- pf + 1
-    let requested = st.[stSlotIdx StateSlot.AstCnt] + st.[stSlotIdx StateSlot.ExCnt] + 1
+    let requested = (astStatedCount ast) + st.[stSlotIdx StateSlot.ExCnt] + 1
     let scopeSpace = if requested > OCT_SCOPE_MAX_ROWS then 0 else max 1 requested
     let fnRetArr : int array = Array.create fnLimit (-1)
     let recFldArr : int array = Array.create (if recFldLimit > 0 then recFldLimit else 1) (-1)
@@ -3877,7 +3877,7 @@ let rec typeTouchesForeign (ty: int) (sym: SymStore) (seen: SymIntMap) (stamp: i
         elif isPassingRefTy ty then typeTouchesForeign (passingRefElemTy sym ty) sym seen stamp
         elif ty = (int PrimType.JsValue) || (ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax)) then true
         elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-            typeTouchesForeign sym.Aux.Opt.[ty - (int TypeRange.OptBase)] sym seen stamp
+            typeTouchesForeign sym.Aux.Opt.Data.[ty - (int TypeRange.OptBase)] sym seen stamp
         elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
             let ro = ty - (int TypeRange.ResBase)
             typeTouchesForeign sym.Core.Res.OkTy.[ro] sym seen stamp || typeTouchesForeign sym.Core.Res.ErrTy.[ro] sym seen stamp
@@ -3917,7 +3917,7 @@ let rec typeTouchesForeign (ty: int) (sym: SymStore) (seen: SymIntMap) (stamp: i
 /// @spec-rule: rule.js-boundary.grade-isolation@0180, rule.saturation.delta@0239
 /// @spec-diag: CLEF7015@0180
 let checkBoundaryGrades (nodes: PhgNodesSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     if fnCnt > 0 then
         let seen = symIntMapCreate 64
         let fnGrade : bool array = Array.zeroCreate fnCnt
@@ -4783,7 +4783,7 @@ let runDispatchPlanAnalysisFrom (startAst: int) (src: int array) (tok: TokenSoA)
         phgHdr.[(phgHdrSlot PhgHdrSlot.DpAlloca)] <- 0
         phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopSimd4)] <- 0
         phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopScalar)] <- 0
-    let rawAstCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    let rawAstCnt = (astStatedCount ast)
     let phgNodeCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
     let astCnt0 = if phgNodeCnt > 0 && phgNodeCnt - 1 < rawAstCnt then phgNodeCnt - 1 else rawAstCnt
     let astCnt = if astCnt0 <= ast.Kind.Length then astCnt0 else ast.Kind.Length
@@ -4886,13 +4886,13 @@ let runDispatchPlanAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
 /// The same PHG write closure is consumed by call checks and proof invalidation.
 /// @spec-rule: rule.saturation.unbounded@0239, rule.access-kind.transitive-projection@0145
 let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnRetAccIn: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgCts: PhgCtsSoA) : unit =
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let useCallerBufs = fnRetAccIn.Length >= fnCnt && fnCnt > 0
     let isSuffix = startFn > 0 && startFn <= fnCnt && useCallerBufs
     let fn0 = if isSuffix then startFn else 0
     // Each active local, formal or pattern binding has a distinct site.
     // Include the retained prefix when checking a suffix in the editor.
-    let sites = st.[stSlotIdx StateSlot.AstCnt]
+    let sites = (astStatedCount ast)
     let globals = st.[stSlotIdx StateSlot.DeclCnt]
     let accEnv = accEnvSoaCreate (sites + globals)
     let accCnt : int array = Array.zeroCreate 2
@@ -4934,7 +4934,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
 
     let aliasEnv = accEnvSoaCreate sites
     let aliasCnt : int array = Array.zeroCreate 1
-    let recFldCntW = st.[(stSlotIdx StateSlot.RecFldCnt)]
+    let recFldCntW = sym.Core.RecFld.Used
     let recFldWritten : int array = Array.zeroCreate (if recFldCntW > 0 then recFldCntW else 1)
     let mutable fiRF = fn0
     while fiRF < fnCnt do

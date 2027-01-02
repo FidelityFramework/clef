@@ -169,7 +169,7 @@ let tfCloneLit (c: TfCtx) (a: int) (ast: AstSoA) (st: int array) : int =
 /// A nullary case of DU `du`, or `-1`.
 let tfNullaryCase (du: int) (sym: SymStore) (st: int array) : int =
     let cases = sym.Core.DuCase
-    let lim = st.[(stSlotIdx StateSlot.DuCaseCnt)]
+    let lim = sym.Core.DuCase.Used
     let n = if lim < 0 then 0 elif lim > cases.DuId.Length then cases.DuId.Length else lim
     let mutable found = -1
     let mutable i = 0
@@ -860,7 +860,7 @@ let tfInstrumentTurn (c: TfCtx) (o: int) (src: int array) (tok: TokenSoA) (ast: 
 let tfResolve (c: TfCtx) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : bool =
     require (c.W.Length >= TF_W_CNT)
     let m = laModOf "ActorRuntime" src sym st
-    let endTok = tcPreludeEndTok st.[(stSlotIdx StateSlot.TokCnt)] src tok
+    let endTok = tcPreludeEndTok tok.Count.[0] src tok
     c.W.[TF_W_PRELUDE] <- if endTok > 0 && endTok < tok.Kind.Length then tokStart tok endTok else 0
     c.W.[TF_W_FB] <- dkFindIdentTok "rtFb" src tok st
     c.W.[TF_W_FS] <- dkFindIdentTok "rtFs" src tok st
@@ -891,9 +891,9 @@ let tfResolve (c: TfCtx) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: i
 
 /// Instruments every `Actor.turnStrictFuel` call that `bakeDContAndActors` could not elide, enclosing turns first.
 let bakeTurnFuel (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let rawCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    let rawCnt = (astStatedCount ast)
     let lim = if rawCnt > ast.Kind.Length then ast.Kind.Length elif rawCnt < 0 then 0 else rawCnt
-    let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntRaw = sym.Core.Fn.Used.[0]
     let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
     let slots : int array = Array.zeroCreate TF_W_CNT
     let fnFlags : int array = Array.zeroCreate (fnCnt + 1)

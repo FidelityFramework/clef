@@ -338,7 +338,7 @@ let ccIsBulkBuiltin (ck: int) : bool =
 /// Fuel class of a resolved function table index `fi`: `CC_CALL_FREE` (erased core intrinsic), `CC_CALL_OPAQUE`
 /// (recursive, foreign, bridge, generic template, or bodyless), or `fi` (concrete non-recursive `DeclFn`).
 let ccFnIndexClass (fi: int) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     if fi < 0 || fi >= fnCnt || fi >= sym.Core.Fn.Flags.Length || fi >= sym.Core.Fn.DeclNode.Length then CC_CALL_OPAQUE
     else
         let flags = sym.Core.Fn.Flags.[fi]

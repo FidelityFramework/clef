@@ -77,7 +77,7 @@ let runNonEscaping (x: int) : int =
     applyTwice (fun v -> v + 3) x
 
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let t = setupWithLambdas ()
     let _ = clobberStack 99
     let f0 = t.Fns.[0]
@@ -124,8 +124,10 @@ let main () : int =
     $jsirSrc = @'
 module JsirParityTest
 
+#if FIDELITY
 [<EntryPoint>]
-let main () : int =
+#endif
+let main (_argv: string array) : int =
     let iPos = int 96.501
     let iNeg = int (-3.9)
     let iChr = int 'A'
@@ -168,7 +170,8 @@ let main () : int =
     $jsirOk = ($LASTEXITCODE -eq 0 -and (Test-Path $jsirMjs) -and (Get-Item $jsirMjs).Length -gt 0)
     Assert-Case "jsir_compile_emits_mjs" $jsirOk "exit=$LASTEXITCODE"
     if ($jsirOk) {
-        $nodeOut = (node $jsirMjs 2>&1) -join "`n"
+        $hostMain = 'import {pathToFileURL} from "node:url"; const m = await import(pathToFileURL(process.argv[1])); process.exitCode = m.main([]);'
+        $nodeOut = (node --input-type=module -e $hostMain $jsirMjs 2>&1) -join "`n"
         $nodeRc = $LASTEXITCODE
         $expectedLine = 'JSIR:96,-3,65|3,-1,1|4,0,1,1,0|7,3,9,10,3,4,4,-3'
         Assert-Case "jsir_zero_polyfill_node_exact" ($nodeRc -eq 0 -and $nodeOut.Trim() -eq $expectedLine) "rc=$nodeRc out=$nodeOut"

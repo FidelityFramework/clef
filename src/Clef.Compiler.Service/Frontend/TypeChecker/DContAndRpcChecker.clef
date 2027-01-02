@@ -305,7 +305,7 @@ let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
 /// Function index of the prelude val `Actor.tell` named by the infix `<!`, or `-1` without the actor prelude.
 let acTellOpFn (src: int array) (sym: SymStore) (st: int array) : int =
     ensure fun r -> r >= -1
-    let cntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let cntRaw = sym.Core.Fn.Used.[0]
     let cnt = if cntRaw < 0 then 0 elif cntRaw > sym.Core.Fn.Flags.Length then sym.Core.Fn.Flags.Length else cntRaw
     let mutable found = -1
     let mutable i = 0
@@ -340,7 +340,7 @@ let acIntrinsicFnOf (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     if modId < 0 then -1
                     else
                         let fi = findFnInMod src sym st modId (tokStart tok mTok) (tokLen tok mTok)
-                        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+                        let fnCnt = sym.Core.Fn.Used.[0]
                         if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.CoreIntrinsic then fi
                         else -1
 
@@ -413,7 +413,7 @@ let acStampedCallFn (n: int) (ast: AstSoA) (sym: SymStore) (st: int array) : int
     if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Call) then -1
     elif toCallKind ast.F4.[n].Idx = CallKind.User then
         let fi = ast.F5.[n]
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length then fi else -1
     else -1
 
@@ -853,7 +853,7 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
             || tk = TypeKind.InRef || tk = TypeKind.OutRef || tk = TypeKind.ByRef) then true
         elif tk = TypeKind.Record then
             let ri = ty - (int TypeRange.RecBase)
-            let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+            let recCnt = sym.Core.Rec.Used
             if ri < 0 || ri >= recCnt || ri >= sym.Core.Rec.NameOff.Length then (want = AC_TY_MAY_CARRY_FOREIGN)
             elif (want = AC_TY_FOREIGN_HANDLE || want = AC_TY_MAY_CARRY_FOREIGN) && acNameIsTy src sym.Core.Rec.NameOff.[ri] sym.Core.Rec.NameLen.[ri] "CHandle" then true
             elif want = AC_TY_NON_COPYABLE && (acNameIsLinear src sym.Core.Rec.NameOff.[ri] sym.Core.Rec.NameLen.[ri] || acDeclHasNoCopyTrait src sym.Core.Rec.NameOff.[ri] sym.Core.Rec.NameLen.[ri]) then true
@@ -878,8 +878,8 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
                 hit
         elif tk = TypeKind.Union then
             let di = ty - (int TypeRange.DuBase)
-            let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
-            let recCnt = max 0 st.[(stSlotIdx StateSlot.RecCnt)]
+            let duCnt = sym.Core.Du.Used
+            let recCnt = max 0 sym.Core.Rec.Used
             if di < 0 || di >= duCnt || di >= sym.Core.Du.CaseCnt.Length then (want = AC_TY_MAY_CARRY_FOREIGN)
             elif want = AC_TY_NON_COPYABLE && di < sym.Core.Du.NameOff.Length && acDeclHasNoCopyTrait src sym.Core.Du.NameOff.[di] sym.Core.Du.NameLen.[di] then true
             elif want = AC_TY_NO_EQUALITY && di < sym.Core.Du.NameOff.Length && acDeclHasTrait src sym.Core.Du.NameOff.[di] sym.Core.Du.NameLen.[di] "noEquality" then true
@@ -907,7 +907,7 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
                 hit
         elif tk = TypeKind.Tuple then
             let ti = ty - (int TypeRange.TupBase)
-            let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+            let tupCnt = sym.Core.Tup.Used
             if ti < 0 || ti >= tupCnt || ti >= sym.Core.Tup.Arity.Length then (want = AC_TY_MAY_CARRY_FOREIGN)
             else
                 let arRaw = sym.Core.Tup.Arity.[ti]
@@ -922,12 +922,12 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
                 hit
         elif tk = TypeKind.Option then
             let oi = ty - (int TypeRange.OptBase)
-            let optCnt = st.[(stSlotIdx StateSlot.OptCnt)]
-            if oi < 0 || oi >= optCnt || oi >= sym.Aux.Opt.Length then (want = AC_TY_MAY_CARRY_FOREIGN)
-            else acTyReachesAt sym.Aux.Opt.[oi] (rem - 1) want seen src sym st
+            let optCnt = sym.Aux.Opt.Used
+            if oi < 0 || oi >= optCnt || oi >= sym.Aux.Opt.Data.Length then (want = AC_TY_MAY_CARRY_FOREIGN)
+            else acTyReachesAt sym.Aux.Opt.Data.[oi] (rem - 1) want seen src sym st
         elif tk = TypeKind.Result then
             let ro = ty - (int TypeRange.ResBase)
-            let resCnt = st.[(stSlotIdx StateSlot.ResCnt)]
+            let resCnt = sym.Core.Res.Used
             if ro < 0 || ro >= resCnt || ro >= sym.Core.Res.OkTy.Length then (want = AC_TY_MAY_CARRY_FOREIGN)
             else acTyReachesAt sym.Core.Res.OkTy.[ro] (rem - 1) want seen src sym st || acTyReachesAt sym.Core.Res.ErrTy.[ro] (rem - 1) want seen src sym st
         elif tk = TypeKind.Array then acTyReachesAt (arrElemTy ty sym) (rem - 1) want seen src sym st
@@ -940,8 +940,8 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
 let acTyReaches (ty: int) (want: int) (src: int array) (sym: SymStore) (st: int array) : bool =
     if ty <= 0 then (want = AC_TY_MAY_CARRY_FOREIGN)
     else
-        let recCnt = max 0 st.[(stSlotIdx StateSlot.RecCnt)]
-        let duCnt = max 0 st.[(stSlotIdx StateSlot.DuCnt)]
+        let recCnt = max 0 sym.Core.Rec.Used
+        let duCnt = max 0 sym.Core.Du.Used
         let seen : int array = Array.zeroCreate (recCnt + duCnt + 1)
         acTyReachesAt ty AC_TY_WALK_BUDGET want seen src sym st
 
@@ -994,7 +994,7 @@ let acTyReachesUnmasked (ty: int) (want: int) (ovOff: int array) (ovLen: int arr
     require (ovBase >= 0 && ovBase <= ovCnt && ovCnt <= ovOff.Length && ovCnt <= ovLen.Length)
     if ovBase < ovCnt && ty > 0 && classifyType ty = TypeKind.Record then
         let ri = ty - (int TypeRange.RecBase)
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         if ri < 0 || ri >= recCnt || ri >= sym.Core.Rec.NameOff.Length then false
         elif want = AC_TY_NON_COPYABLE && acNameIsLinear src sym.Core.Rec.NameOff.[ri] sym.Core.Rec.NameLen.[ri] then true
         else
@@ -2818,7 +2818,7 @@ let acCallTargetFn (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym:
             if c < 0 || c >= ast.Kind.Length then -1
             elif (int ast.Kind.[c]) = (int NodeKind.Var) then
                 let vk = ast.F4.[c].Idx
-                let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+                let fnCnt = sym.Core.Fn.Used.[0]
                 if (vk = (int VarKind.FnRef) || vk = (int VarKind.ZeroArgFn)) && ast.F5.[c] >= 0 && ast.F5.[c] < fnCnt then ast.F5.[c]
                 elif vk = (int VarKind.Local) then -1
                 else
@@ -2827,7 +2827,7 @@ let acCallTargetFn (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym:
                     else findFn src sym st (tokStart tok t) (tokLen tok t)
             elif (int ast.Kind.[c]) = (int NodeKind.Field) then
                 let fk = ast.F4.[c].Idx
-                let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+                let fnCnt = sym.Core.Fn.Used.[0]
                 if (fk = (int FieldKind.ModFnRef) || fk = (int FieldKind.ModZeroArgFn)) && ast.F5.[c] >= 0 && ast.F5.[c] < fnCnt then ast.F5.[c]
                 elif fk = (int FieldKind.RecordField) || fk = (int FieldKind.LoopStateField) || fk = (int FieldKind.EnumMember) then -1
                 else
@@ -2846,7 +2846,7 @@ let acModuleFnOfNode (r: int) (fnBody: int) (src: int array) (tok: TokenSoA) (as
     if r < 0 || r >= ast.Kind.Length then -1
     elif (int ast.Kind.[r]) = (int NodeKind.Var) then
         let vk = ast.F4.[r].Idx
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         if (vk = (int VarKind.FnRef) || vk = (int VarKind.ZeroArgFn)) && ast.F5.[r] >= 0 && ast.F5.[r] < fnCnt then ast.F5.[r]
         elif vk = (int VarKind.Local) then -1
         else
@@ -2855,7 +2855,7 @@ let acModuleFnOfNode (r: int) (fnBody: int) (src: int array) (tok: TokenSoA) (as
             else findFn src sym st (tokStart tok t) (tokLen tok t)
     elif (int ast.Kind.[r]) = (int NodeKind.Field) then
         let fk = ast.F4.[r].Idx
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         if (fk = (int FieldKind.ModFnRef) || fk = (int FieldKind.ModZeroArgFn)) && ast.F5.[r] >= 0 && ast.F5.[r] < fnCnt then ast.F5.[r]
         elif fk = (int FieldKind.RecordField) || fk = (int FieldKind.LoopStateField) || fk = (int FieldKind.EnumMember) then -1
         else
@@ -2905,7 +2905,7 @@ let acParamIsReplyToken (pn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
             if ty <= 0 || classifyType ty <> TypeKind.Record then false
             else
                 let ri = ty - (int TypeRange.RecBase)
-                let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+                let recCnt = sym.Core.Rec.Used
                 ri >= 0 && ri < recCnt && ri < sym.Core.Rec.NameOff.Length && acNameIsTy src sym.Core.Rec.NameOff.[ri] sym.Core.Rec.NameLen.[ri] "ReplyToken"
 
 /// True iff declared parameter node `pn` is not itself a reply token but its resolved type structurally carries one (a
@@ -2960,7 +2960,7 @@ let acOpaqueCalleeMayConsume (calleeTy: int) (ai: int) (wantMax: bool) (src: int
         if tk = TypeKind.Unknown || tk = TypeKind.TyVar then 1
         elif tk = TypeKind.Fn then
             let fso = calleeTy - (int TypeRange.FnBase)
-            let fnSigCnt = st.[(stSlotIdx StateSlot.FnSigCnt)]
+            let fnSigCnt = sym.Core.FnSig.Used
             if fso < 0 || fso >= fnSigCnt || fso >= sym.Core.FnSig.ParamCnt.Length then 1
             elif ai < 0 || ai >= sym.Core.FnSig.ParamCnt.[fso] then 0
             else
@@ -5959,7 +5959,7 @@ let acDrainActorPlaneWork (work: int array) (workCnt: int array) (visited: int a
 /// True iff module-level user function `fi` reaches an actor-plane intrinsic call, transitively through the user
 /// functions it calls (each visited once; the worklist is bounded by the function count).
 let acFnReachesActorPlane (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntRaw = sym.Core.Fn.Used.[0]
     let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
     if fi < 0 || fi >= fnCnt then false
     else
@@ -5979,7 +5979,7 @@ let acFnReachesActorPlane (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSo
 /// True iff any reachable target of callee expression `callee` (inside `fnBody`) is or transitively reaches an
 /// actor-plane intrinsic call.
 let acCalleeReachesActorPlane (callee: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntRaw = sym.Core.Fn.Used.[0]
     let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
     let c = acPeel callee ast
     if c < 0 || c >= ast.Kind.Length then false
@@ -7514,7 +7514,7 @@ let acFieldRowOf (fr: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: 
     else
         let ft = ast.F2.[fr].Idx
         let bty = ast.Ty.[ast.F1.[fr].Idx].Idx
-        let recCntRaw = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCntRaw = sym.Core.Rec.Used
         let recCnt = if recCntRaw < 0 then 0 elif recCntRaw > sym.Core.Rec.FldStart.Length then sym.Core.Rec.FldStart.Length else recCntRaw
         let ownRi = if bty > 0 && classifyType bty = TypeKind.Record then bty - (int TypeRange.RecBase) else -1
         let mutable found = -1
@@ -8528,7 +8528,7 @@ let acTyIsReplyToken (ty: int) (src: int array) (sym: SymStore) (st: int array) 
     if ty <= 0 || classifyType ty <> TypeKind.Record then false
     else
         let ri = ty - (int TypeRange.RecBase)
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         ri >= 0 && ri < recCnt && ri < sym.Core.Rec.NameOff.Length && acNameIsTy src sym.Core.Rec.NameOff.[ri] sym.Core.Rec.NameLen.[ri] "ReplyToken"
 
 /// Reply-token linearity of one binding `(rootB, nameTok)` over `scope` (its multi-hop field path
@@ -8565,7 +8565,7 @@ let rec acCheckCompositeTokenPathAt (ty: int) (fldPath: int array) (fldDepth: in
         let nLen = tokLen tok nameTok
         let ri = ty - (int TypeRange.RecBase)
         let isRec =
-            classifyType ty = TypeKind.Record && ri >= 0 && ri < st.[(stSlotIdx StateSlot.RecCnt)]
+            classifyType ty = TypeKind.Record && ri >= 0 && ri < sym.Core.Rec.Used
             && ri < sym.Core.Rec.FldStart.Length
         if isRec && ri >= 0 && ri < seen.Length && fldDepth < AC_FLD_PATH_MAX && seen.[ri] = 0 then
             seen.[ri] <- 1
@@ -8598,7 +8598,7 @@ let rec acCheckCompositeTokenPathAt (ty: int) (fldPath: int array) (fldDepth: in
 /// composite, over `scope` (see `acCheckCompositeTokenPathAt`).
 let acCheckCompositeTokenTy (ty: int) (scope: int) (rootB: int) (nameTok: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let fldPath : int array = Array.zeroCreate AC_FLD_PATH_MAX
-    let seen : int array = Array.zeroCreate (max 1 st.[(stSlotIdx StateSlot.RecCnt)])
+    let seen : int array = Array.zeroCreate (max 1 sym.Core.Rec.Used)
     acCheckCompositeTokenPathAt ty fldPath 0 seen scope rootB nameTok fnBody src tok ast ex sym st
 
 /// `acCheckCompositeTokenTy` for a parameter node `pn` carrying reply tokens (`acParamCarriesReplyToken`).
@@ -9111,7 +9111,7 @@ let rec acMarkCoveredPatAt (pat: int) (scrTy: int) (rem: int) (covered: int arra
                     elif tokEqLit src tok nt "Error" then covered.[1] <- 1
                 elif tk = TypeKind.Union then
                     let di = scrTy - (int TypeRange.DuBase)
-                    if di >= 0 && di < st.[(stSlotIdx StateSlot.DuCnt)] && di < sym.Core.Du.CaseStart.Length && di < sym.Core.Du.CaseCnt.Length then
+                    if di >= 0 && di < sym.Core.Du.Used && di < sym.Core.Du.CaseStart.Length && di < sym.Core.Du.CaseCnt.Length then
                         let co = findDuCaseForDu src sym di (tokStart tok nt) (tokLen tok nt)
                         let ci = co - sym.Core.Du.CaseStart.[di]
                         if co >= 0 && ci >= 0 && ci < sym.Core.Du.CaseCnt.[di] && ci < covered.Length
@@ -9184,7 +9184,7 @@ let rec acCheckGuardNoConsumePathAt (ty: int) (fldPath: int array) (fldDepth: in
         else
             let ri = ty - (int TypeRange.RecBase)
             let isRec =
-                classifyType ty = TypeKind.Record && ri >= 0 && ri < st.[(stSlotIdx StateSlot.RecCnt)]
+                classifyType ty = TypeKind.Record && ri >= 0 && ri < sym.Core.Rec.Used
                 && ri < sym.Core.Rec.FldStart.Length
             if isRec && ri >= 0 && ri < seen.Length && fldDepth < AC_FLD_PATH_MAX && seen.[ri] = 0 then
                 seen.[ri] <- 1
@@ -9297,7 +9297,7 @@ let rec acPatTokenBindersConjAt (conjBuf: int array) (cStart: int) (cEnd: int) (
                     let ti = ty - (int TypeRange.TupBase)
                     let pcRaw = ast.F2.[firstTup].Idx
                     let pc = if pcRaw > 0 then pcRaw else 0
-                    if tk = TypeKind.Tuple && ti >= 0 && ti < st.[(stSlotIdx StateSlot.TupCnt)] && ti < sym.Core.Tup.Arity.Length && sym.Core.Tup.Arity.[ti] = pc then
+                    if tk = TypeKind.Tuple && ti >= 0 && ti < sym.Core.Tup.Used && ti < sym.Core.Tup.Arity.Length && sym.Core.Tup.Arity.[ti] = pc then
                         let mutable si = 0
                         while si < pc do
                             invariant (0 <= si && si <= pc)
@@ -9394,7 +9394,7 @@ let rec acPatTokenBindersConjAt (conjBuf: int array) (cStart: int) (cEnd: int) (
                             let tk = classifyType ty
                             if tk = TypeKind.Option && tokEqLit src tok nt0 "Some" && pc = 1 then
                                 let oi2 = ty - (int TypeRange.OptBase)
-                                if oi2 >= 0 && oi2 < st.[(stSlotIdx StateSlot.OptCnt)] && oi2 < sym.Aux.Opt.Length then
+                                if oi2 >= 0 && oi2 < sym.Aux.Opt.Used && oi2 < sym.Aux.Opt.Data.Length then
                                     let mutable endI = cEnd
                                     let mutable j = cStart
                                     while j < cEnd do
@@ -9405,10 +9405,10 @@ let rec acPatTokenBindersConjAt (conjBuf: int array) (cStart: int) (cEnd: int) (
                                             let ne = acPatFlattenAndAt (acExAt ex ast.F2.[pj].Idx) lim conjBuf endI ovFlag ast
                                             endI <- ne
                                         j <- j + 1
-                                    acPatTokenBindersConjAt conjBuf cEnd endI ovFlag sym.Aux.Opt.[oi2] (rem - 1) true scrLit nt0 arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+                                    acPatTokenBindersConjAt conjBuf cEnd endI ovFlag sym.Aux.Opt.Data.[oi2] (rem - 1) true scrLit nt0 arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
                             elif tk = TypeKind.Result && (tokEqLit src tok nt0 "Ok" || tokEqLit src tok nt0 "Error") && pc = 1 then
                                 let ro = ty - (int TypeRange.ResBase)
-                                if ro >= 0 && ro < st.[(stSlotIdx StateSlot.ResCnt)] && ro < sym.Core.Res.OkTy.Length then
+                                if ro >= 0 && ro < sym.Core.Res.Used && ro < sym.Core.Res.OkTy.Length then
                                     let pty = if tokEqLit src tok nt0 "Ok" then sym.Core.Res.OkTy.[ro] else sym.Core.Res.ErrTy.[ro]
                                     let mutable endI = cEnd
                                     let mutable j = cStart
@@ -9423,7 +9423,7 @@ let rec acPatTokenBindersConjAt (conjBuf: int array) (cStart: int) (cEnd: int) (
                                     acPatTokenBindersConjAt conjBuf cEnd endI ovFlag pty (rem - 1) true scrLit nt0 arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
                             elif tk = TypeKind.Union then
                                 let di = ty - (int TypeRange.DuBase)
-                                let co = if di >= 0 && di < st.[(stSlotIdx StateSlot.DuCnt)] then findDuCaseForDu src sym di (tokStart tok nt0) (tokLen tok nt0) else -1
+                                let co = if di >= 0 && di < sym.Core.Du.Used then findDuCaseForDu src sym di (tokStart tok nt0) (tokLen tok nt0) else -1
                                 if co >= 0 && co < sym.Core.DuCase.PayCnt.Length && sym.Core.DuCase.PayCnt.[co] = pc then
                                     let mutable si = 0
                                     while si < pc do
@@ -9448,7 +9448,7 @@ let rec acPatTokenBindersConjAt (conjBuf: int array) (cStart: int) (cEnd: int) (
                         let armGuard = if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) then ast.F2.[arm].Idx else -1
                         if armGuard >= 0 && acTyReaches ty AC_TY_REPLY_TOKEN src sym st then
                             let fldPath : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                            let seenG : int array = Array.zeroCreate (max 1 st.[(stSlotIdx StateSlot.RecCnt)])
+                            let seenG : int array = Array.zeroCreate (max 1 sym.Core.Rec.Used)
                             if acCheckGuardNoConsumePathAt ty fldPath 0 seenG armGuard arm t fnBody src tok ast ex sym st then
                                 acReport "CCS8369 [ReplyTokenDoubleUse]: a match guard cannot consume a pattern-bound reply token" t DiagKind.ReplyTokenDoubleUse tok sym st
                         if acTyIsReplyToken ty src sym st then acCheckLocalTokenBinding armBody arm t fnBody src tok ast ex sym st
@@ -9526,7 +9526,7 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
             let scrTk = if scrHasTok then classifyType scrTy else TypeKind.Unknown
             let duDi = if scrHasTok && scrTk = TypeKind.Union then scrTy - (int TypeRange.DuBase) else -1
             let duCaseCntRaw =
-                if duDi >= 0 && duDi < st.[(stSlotIdx StateSlot.DuCnt)] && duDi < sym.Core.Du.CaseCnt.Length then
+                if duDi >= 0 && duDi < sym.Core.Du.Used && duDi < sym.Core.Du.CaseCnt.Length then
                     sym.Core.Du.CaseCnt.[duDi]
                 else 0
             let duCaseCnt = if duCaseCntRaw > 0 then duCaseCntRaw else 0
@@ -9555,7 +9555,7 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
                                 dropped <- covered.[0] = 0
                             elif scrTk = TypeKind.Result then
                                 let ro = scrTy - (int TypeRange.ResBase)
-                                if ro >= 0 && ro < st.[(stSlotIdx StateSlot.ResCnt)] && ro < sym.Core.Res.OkTy.Length && ro < sym.Core.Res.ErrTy.Length then
+                                if ro >= 0 && ro < sym.Core.Res.Used && ro < sym.Core.Res.OkTy.Length && ro < sym.Core.Res.ErrTy.Length then
                                     dropped <-
                                         (acTyReaches sym.Core.Res.OkTy.[ro] AC_TY_REPLY_TOKEN src sym st && covered.[0] = 0)
                                         || (acTyReaches sym.Core.Res.ErrTy.[ro] AC_TY_REPLY_TOKEN src sym st && covered.[1] = 0)
@@ -9622,7 +9622,7 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
                         let ti = rty - (int TypeRange.TupBase)
                         let arRaw = ast.F2.[s].Idx
                         let ar = if arRaw > 0 then arRaw else 0
-                        if rty > 0 && classifyType rty = TypeKind.Tuple && ti >= 0 && ti < st.[(stSlotIdx StateSlot.TupCnt)] && ti < sym.Core.Tup.Arity.Length && sym.Core.Tup.Arity.[ti] = ar then
+                        if rty > 0 && classifyType rty = TypeKind.Tuple && ti >= 0 && ti < sym.Core.Tup.Used && ti < sym.Core.Tup.Arity.Length && sym.Core.Tup.Arity.[ti] = ar then
                             let mutable ei = 0
                             while ei < ar do
                                 invariant (0 <= ei && ei <= ar)
@@ -9661,7 +9661,7 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
 
 /// True iff the compilation declares the `Clef.Core.Actors` intrinsic modules at all.
 let acActorSurfacePresent (src: int array) (sym: SymStore) (st: int array) : bool =
-    let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
+    let mcRaw = sym.Core.Mod.Used.[0]
     let mc = if mcRaw > 0 && mcRaw <= sym.Core.Mod.NameOff.Length then mcRaw else 0
     let mutable hit = false
     let mutable mi = 0
@@ -10745,7 +10745,7 @@ let acCheckSelfWaitCycles (fnCntIn: int) (src: int array) (tok: TokenSoA) (ast: 
 /// Generic templates are checked through every concrete monomorphized specialization (deduplicated by `DeclNode`).
 let acCheckActorPhaseA (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if acActorSurfacePresent src sym st then
-        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCntRaw = sym.Core.Fn.Used.[0]
         let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
         let retireMask = acComputeRetireMasks fnCnt src tok ast ex sym st
         let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)

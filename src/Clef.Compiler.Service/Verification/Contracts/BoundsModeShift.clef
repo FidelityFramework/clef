@@ -139,8 +139,8 @@ let ccCondScanEscapes (ast: AstSoA) (sym: SymStore) (st: int array) (ccPool: CcP
     require (ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
     let cMeta = ccPool.Conditions.[0].Meta
-    let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let astCnt = (astStatedCount ast)
+    let fnCnt = sym.Core.Fn.Used.[0]
     let fLim = if fnCnt < 0 then 0 elif fnCnt > ccPool.Conditions.[0].Meta.PremCnt.Length then ccPool.Conditions.[0].Meta.PremCnt.Length else fnCnt
     let isClosedWorld = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondClosedWorld)] <> 0
     if astCnt > 0 && fLim > 0 then
@@ -1726,7 +1726,7 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
     let cond = ccPool.Conditions.[0]
     let cMeta = cond.Meta
     let cEdge = cond.Edges
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let fLim = if fnCnt < 0 then 0 elif fnCnt > cMeta.PremCnt.Length then cMeta.PremCnt.Length else fnCnt
     let edgeCnt = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)]
     let edgeOvf = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeOvf)]
@@ -1792,7 +1792,7 @@ let ccCloseConditionalBounds (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
     let seen : int array = Array.zeroCreate (max 1 fLim)
     let deadInCnt : int array = Array.zeroCreate (max 1 fLim)
     let heads : int array = Array.create (max 1 fLim) (-1)
-    let siteCount = st.[stSlotIdx StateSlot.AstCnt]
+    let siteCount = (astStatedCount ast)
     let sites : int array = Array.zeroCreate (max 1 (siteCount + 1))
     let n = if edgeCnt < 0 || edgeCnt > cEdge.CallerFi.Length || edgeOvf <> 0 then 0 else edgeCnt
     let next : int array = Array.create (max 1 n) (-1)
@@ -2572,7 +2572,7 @@ let ccAllocationFloor (w: ExtentWork) (ast: AstSoA) (sym: SymStore) (fnCnt: int)
 /// @spec-rule: rule.saturation.delta@0239, rule.saturation.identity@0239
 let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let fns = sym.Core.Fn
-    let fnCnt = st.[stSlotIdx StateSlot.FnCnt]
+    let fnCnt = sym.Core.Fn.Used.[0]
     match ast.Kind.[node] with
     | NodeKind.Str ->
         if ast.F1.[node].Idx >= 0 && ast.Extent.[node] > 0 then w.Size.[node] <- ast.Extent.[node] - 1
@@ -2778,7 +2778,7 @@ let ccExtentInputs (w: ExtentWork) (node: int) (src: int array) (tok: TokenSoA) 
             // scalar length of an arbitrary string.
             if count = 1 then
                 let arg = ex.[a]
-                let bytes = sdByteExtent ast sym st.[stSlotIdx StateSlot.StrCnt] arg
+                let bytes = sdByteExtent ast sym sym.Core.Str.Used arg
                 if bytes >= 0 then w.Size.[node] <- bytes
         | CallKind.ArrCreate | CallKind.ArrZero | CallKind.ArrInit ->
             if count > 0 && a >= 0 && a < ex.Length then
@@ -4041,7 +4041,7 @@ let ccCommitExtentIndex (w: ExtentWork) (floor: int array) (src: int array) (tok
 
 /// @spec-rule: rule.saturation.authority@0239, rule.saturation.delta@0239, rule.index.required@0062
 let ccCloseExtents (query: SdExtentContext) (rows: PkVisitTable) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (ledger: LiveCertLedger) : unit =
-    let n = max 0 st.[stSlotIdx StateSlot.AstCnt]
+    let n = max 0 (astStatedCount ast)
     let cnt = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
     let halfN = n / 2
     let rawEdge = if halfN < 64 then 64 elif halfN > VM_VSPACE_MAX then VM_VSPACE_MAX else halfN
@@ -4071,8 +4071,8 @@ let ccCloseExtents (query: SdExtentContext) (rows: PkVisitTable) (src: int array
           ParamHi = Array.create n (-1); Formal = Array.zeroCreate n; Origin = Array.create n (-2)
           LoopHi = Array.create n (-1); Minimum = Array.zeroCreate n
           Mask = Array.create n (-1)
-          Returned = Array.create (max 0 st.[stSlotIdx StateSlot.FnCnt]) (-2)
-          ReturnBranch = Array.create (max 0 st.[stSlotIdx StateSlot.FnCnt]) (-1)
+          Returned = Array.create (max 0 sym.Core.Fn.Used.[0]) (-2)
+          ReturnBranch = Array.create (max 0 sym.Core.Fn.Used.[0]) (-1)
           Edges = initialEdges; Count = Array.zeroCreate 3; Order = Array.zeroCreate n }
     let mutable oi = 0
     let mutable arenas = false
@@ -4240,7 +4240,7 @@ let ccCloseExtents (query: SdExtentContext) (rows: PkVisitTable) (src: int array
             ccCommitSliceExtent w floor ast ex phgHdr phgObs oi site indexLedger
         elif site >= 0 && site < n && phgObs.Kind.[oi] = ObligationKind.AxisShape then
             let owner = ast.Owner.[site]
-            if owner >= 0 && owner < st.[stSlotIdx StateSlot.FnCnt] && symFnIsUnreachable sym owner then
+            if owner >= 0 && owner < sym.Core.Fn.Used.[0] && symFnIsUnreachable sym owner then
                 phgSetObligationStatus phgHdr phgObs oi (site + 1) ObligationKind.AxisShape ObligationStatus.Static
                 if liveCertIsEnabled ledger then
                     let pOut : int array = Array.zeroCreate 3
@@ -4476,7 +4476,7 @@ let ccAssumeMatchCallEnsure (scrutN: int) (patN: int) (src: int array) (tok: Tok
         let callN = sdSavedCall ast scrutN
         if callN >= 0 then
             let cfi = ast.Target.[callN]
-            if cfi >= 0 && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
+            if cfi >= 0 && cfi < sym.Core.Fn.Used.[0] then
                 let cfo = cfi
                 let cdn = _sFn.DeclNode.[cfo]
                 if cdn >= 0 then

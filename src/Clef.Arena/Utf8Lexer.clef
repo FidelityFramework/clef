@@ -123,15 +123,15 @@ let singleCharTokKind (c: int) : int =
 
 /// @spec-rule: rule.phase.diagnosed-at-compile-time@0008
 let pushTok (tok: TokenSoA) (st: int array) (kind: int) (s: int) (l: int) (col: int) (lineStart: int) : unit =
-    let idx = st.[(stSlotIdx StateSlot.TokCnt)]
+    let idx = tok.Count.[0]
     if idx >= 0 && idx < tok.Kind.Length then
-        st.[(stSlotIdx StateSlot.TokCnt)] <- idx + 1
         tok.Kind.[idx] <- toTokenKind kind
         tok.Binder.[idx] <- 0
         tok.Shadowed.[idx] <- 0
         tok.Start.[idx] <- sourceOffset s
         tok.Len.[idx] <- sourceOffset l
         tok.Meta.[idx] <- { LineStart = lineStart <> 0; Col = col &&& TOK_COL_MASK }
+        tok.Count.[0] <- idx + 1
     else
         recordParseErr s l (int DiagKind.SyntaxExpr) st
 
@@ -798,6 +798,7 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
         pushTok tok st (int TokenKind.InterpEnd) n 0 col 0
 
 let lexAll (src: int array) (tok: TokenSoA) (st: int array) : unit =
+    tok.Count.[0] <- 0
     let n = st.[(stSlotIdx StateSlot.SrcLen)]
     if n > 0 && n <= src.Length then
         lexRange src 0 n tok st

@@ -2301,7 +2301,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     elif fnArg >= 0 && ccCallHofArgsObsPure rhsN ast ex sym st then
                         let mFi = callback.FunctionId
 
-                        if mFi >= 0 && mFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[mFi] = 1 then
+                        if mFi >= 0 && mFi < sym.Core.Fn.Used.[0] && _sFn.ParamCnt.[mFi] = 1 then
                             let mBody0 = ccFnBodyNode mFi ast sym
                             let mStart = _sFn.ParamStart.[mFi]
                             if mBody0 >= 0 && mStart >= 0 && mStart < ex.Length then
@@ -2455,7 +2455,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     elif fArg >= 0 && ccCallHofArgsObsPure rhsN ast ex sym st then
                         let mFi = callback.FunctionId
 
-                        if mFi >= 0 && mFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[mFi] = 1 then
+                        if mFi >= 0 && mFi < sym.Core.Fn.Used.[0] && _sFn.ParamCnt.[mFi] = 1 then
                             let mBody0 = ccFnBodyNode mFi ast sym
                             let mStart = _sFn.ParamStart.[mFi]
                             if mBody0 >= 0 && mStart >= 0 && mStart < ex.Length then
@@ -4274,6 +4274,12 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 while j >= 0 do
                     let row = phgShortcutRow ast sym sites.[j]
                     let right = if row >= 0 then edges.Right.[row] else -1
+                    if row >= 0 && not (phgMayWrite ast right) then
+                        let cmp = sdLogical ast right
+                        if phgSigns cmp.Op <> 0 then
+                            let suppressed = ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
+                            ccLinkScalarBound cmp.First src tok ast ex sym fEnv relEnv fMeta suppressed
+                            ccLinkScalarBound cmp.Second src tok ast ex sym fEnv relEnv fMeta suppressed
                     if row >= 0 && not (ccIsPureLeafPred right ast 0) then
                         let spSc = ccPoolPush ccPool fEnv relEnv fMeta
                         if ownerIsProveSc then ccAssumePred edges.Left.[row] (edges.Route.[row] > 0) src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
@@ -4938,7 +4944,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     // Element-`require` discharge once under `0 <= i < n` for `Array.init n f`!
                     let gFi = callback.FunctionId
 
-                    if gFi >= 0 && gFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[gFi] = 1 then
+                    if gFi >= 0 && gFi < sym.Core.Fn.Used.[0] && _sFn.ParamCnt.[gFi] = 1 then
                         let gBody = ccFnBodyNode gFi ast sym
                         let gPStart = _sFn.ParamStart.[gFi]
                         if gBody >= 0 && gPStart >= 0 && gPStart < ex.Length then
@@ -5005,7 +5011,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                     // e.g. `Array.map safeInv xs` verifies `safeInv`'s `require` under `for x in xs -> P x`.
                     let gFi = callback.FunctionId
 
-                    if gFi >= 0 && gFi < st.[stSlotIdx StateSlot.FnCnt] && _sFn.ParamCnt.[gFi] = 1 then
+                    if gFi >= 0 && gFi < sym.Core.Fn.Used.[0] && _sFn.ParamCnt.[gFi] = 1 then
                         let gBody = ccFnBodyNode gFi ast sym
                         let gPStart = _sFn.ParamStart.[gFi]
                         if gBody >= 0 && gPStart >= 0 && gPStart < ex.Length then
@@ -6300,8 +6306,8 @@ let ccCheckSignatureSubtyping (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
     let _sMod = sym.Core.Mod
-    let modCnt = st.[(stSlotIdx StateSlot.ModCnt)]
-    let seTotRaw = st.[(stSlotIdx StateSlot.SigElemCnt)]
+    let modCnt = sym.Core.Mod.Used.[0]
+    let seTotRaw = sym.SigElems.Count.[0]
     let seTot = if seTotRaw > 0 then seTotRaw else 0
     let mutable anyModHasSig = false
     let mutable mChk = 0

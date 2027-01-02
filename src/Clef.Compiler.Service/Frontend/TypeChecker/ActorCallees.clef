@@ -227,7 +227,7 @@ let rec acySettleAt (nid: int) (rem: int) (stray: bool) (fnBody: int) (spawnOf: 
 let acySettleRpcWaits (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     rpcWaitReset sym
     if acActorSurfacePresent src sym st then
-        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCntRaw = sym.Core.Fn.Used.[0]
         let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.DeclNode.Length then fnCntRaw else 0
         let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
         let spawnOf = symIntMapCreate 64

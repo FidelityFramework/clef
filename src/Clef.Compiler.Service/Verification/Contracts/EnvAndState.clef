@@ -5536,7 +5536,7 @@ let rec ccScanLocalWriteEff (nid: int) (fi: int) (src: int array) (tok: TokenSoA
 let ccComputeFnWriteEffects (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if not sym.Writes.Closed then
       let _sFn = sym.Core.Fn
-      let summary = phgFunctionEffects st.[stSlotIdx StateSlot.FnCnt]
+      let summary = phgFunctionEffects sym.Core.Fn.Used.[0]
       let fnEff = summary.Bits
       let fnLim = fnEff.Length
       let mutable fi = 0

@@ -682,13 +682,10 @@ let rocqRecommendedBufSize (phgHdr: int array) (st: int array) (sym: SymStore) (
     require (phgHdr.Length >= 32)
     ensure fun r -> r >= 262144
     let ctRaw = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
-    let fnSlot = stSlotIdx StateSlot.FnCnt
-    let fnRaw = if fnSlot >= 0 && fnSlot < st.Length then st.[fnSlot] else 0
-    let cSlot = stSlotIdx StateSlot.ConstCnt
-    let cRaw = if cSlot >= 0 && cSlot < st.Length then st.[cSlot] else 0
+    let fnRaw = sym.Core.Fn.Used.[0]
+    let cRaw = sym.Core.Const.Used
     let ecRaw = sym.Raw.[symSlot SymRegion.EnumCaseCnt]
-    let dcSlot = stSlotIdx StateSlot.DuCaseCnt
-    let dcRaw = if dcSlot >= 0 && dcSlot < st.Length then st.[dcSlot] else 0
+    let dcRaw = sym.Core.DuCase.Used
     let ctC = if ctRaw <= 0 then 0 else ctRaw
     let fnC = if fnRaw <= 0 then 0 else fnRaw
     let cC = if cRaw <= 0 then 0 else cRaw
@@ -713,7 +710,7 @@ let rocqEmitTier2Bridge
     let isEmerg = sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <> 0
     let rawCtCnt = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
     let ctCnt = if rawCtCnt <= 0 then 0 elif rawCtCnt <= phgCts.Rows.Owner.Length then rawCtCnt else phgCts.Rows.Owner.Length
-    let rawFnCnt = st.[stSlotIdx StateSlot.FnCnt]
+    let rawFnCnt = sym.Core.Fn.Used.[0]
     let fnCnt = if rawFnCnt <= 0 then 0 else rawFnCnt
     let fnCap = if fnCnt > 0 then fnCnt else 1
     let astCap = if ast.Kind.Length > 0 then ast.Kind.Length else 1
@@ -806,7 +803,7 @@ let rocqEmitTier2Bridge
         let mutable duEm = 0
         let mutable omitCnt = 0
 
-        let rawConstCnt = st.[stSlotIdx StateSlot.ConstCnt]
+        let rawConstCnt = sym.Core.Const.Used
         let constLimA = if rawConstCnt <= 0 then 0 elif rawConstCnt <= sym.Core.Const.NameOff.Length then rawConstCnt else sym.Core.Const.NameOff.Length
         let mutable kci = 0
         while kci < constLimA do
@@ -859,7 +856,7 @@ let rocqEmitTier2Bridge
                         omitCnt <- omitCnt + 1
             eci <- eci + 1
 
-        let rawDuCaseCnt = st.[stSlotIdx StateSlot.DuCaseCnt]
+        let rawDuCaseCnt = sym.Core.DuCase.Used
         let dcLimA = if rawDuCaseCnt <= 0 then 0 elif rawDuCaseCnt <= sym.Core.DuCase.NameOff.Length then rawDuCaseCnt else sym.Core.DuCase.NameOff.Length
         let mutable dci = 0
         while dci < dcLimA do

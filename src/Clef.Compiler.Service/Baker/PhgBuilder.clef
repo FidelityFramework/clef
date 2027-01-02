@@ -2817,8 +2817,8 @@ let phgIndexUses (graph: PhgOperandGraph) (startAst: int) (startFn: int) (astCnt
     // Type invariants are erased roots outside any function. Their calls
     // need the same purity closure as function-local contract predicates.
     /// @spec-rule: rule.invariant.type.obligation-construct@0159, rule.invariant.type.premise-eliminate@0159, rule.saturation.dependencies@0239
-    let recCnt = st.[stSlotIdx StateSlot.RecCnt]
-    let duCnt = st.[stSlotIdx StateSlot.DuCnt]
+    let recCnt = sym.Core.Rec.Used
+    let duCnt = sym.Core.Du.Used
     let mutable ri = 0
     while ri < recCnt + duCnt do
         let inv = if ri < recCnt then recInvBlk sym ri else duInvBlk sym (ri - recCnt)
@@ -3651,8 +3651,8 @@ let isObservationallyPureFn (fi: int) (sym: SymStore) : bool =
 /// Zero arbitrary depth/step caps: every function leaves the candidate set at most once (`O(V + E)`).
 /// @spec-rule: rule.contract.pure@0031, rule.saturation.closure@0239, rule.saturation.unbounded@0239
 let phgCloseObsPurity (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let fnCnt = st.[stSlotIdx StateSlot.FnCnt]
-    let astCnt = st.[stSlotIdx StateSlot.AstCnt]
+    let fnCnt = sym.Core.Fn.Used.[0]
+    let astCnt = (astStatedCount ast)
     let fns = sym.Core.Fn
     if fnCnt > 0 && fnCnt <= fns.Flags.Length && astCnt >= 0 && astCnt <= ast.Kind.Length then
         let obsPure : bool array = Array.zeroCreate fnCnt
@@ -3710,16 +3710,16 @@ let phgSettlePurityRequests (ast: AstSoA) (ex: int array) (sym: SymStore) (st: i
     let requests = sym.PurityRequests
     let words = requests.Block.[0].Words
     let fns = sym.Core.Fn
-    let missing = phgContractRecursion ast ex sym st.[stSlotIdx StateSlot.FnCnt]
+    let missing = phgContractRecursion ast ex sym sym.Core.Fn.Used.[0]
     let mutable pos = 0
     while pos < requests.Count.[0] do
         let kind = words.[pos]
         let fi = words.[pos + 1]
         let site = words.[pos + 2]
         let detail = words.[pos + 3]
-        let valid = fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt]
+        let valid = fi >= 0 && fi < sym.Core.Fn.Used.[0]
         let dn = if valid then fns.DeclNode.[fi] else -1
-        let synPure = dn >= 0 && dn < st.[stSlotIdx StateSlot.AstCnt] && ast.Pure.[dn] && not (hasAnyForeignFnFlag fns.Flags.[fi])
+        let synPure = dn >= 0 && dn < (astStatedCount ast) && ast.Pure.[dn] && not (hasAnyForeignFnFlag fns.Flags.[fi])
         let obsPure = valid && isObservationallyPureFn fi sym
         if kind = int PhgPurityUse.ValueKey then
             if synPure && site >= 0 && site < ast.Kind.Length && ast.Target.[site] = fi then
@@ -3757,7 +3757,7 @@ let reachMarkFn (fi: int) (fnCnt: int) (reachBits: int array) (qBuf: int array) 
 /// @spec-rule: rule.startup.eager-frontiers-ordered@0206, rule.entry-point.implicit-or-explicit@0206
 let phgCloseReachability (ast: AstSoA) (sym: SymStore) (st: int array) (nodes: PhgNodesSoA) (nodeBits: int array) : unit =
     let entryFi = st.[(stSlotIdx StateSlot.EntryFn)]
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let mutable hasCExportRoot = false
     let mutable hasStartup = false
     if fnCnt > 0 then
@@ -4152,7 +4152,7 @@ let phgArenaLayout (ast: AstSoA) (ex: int array) (sym: SymStore) (tok: TokenSoA)
 /// escape checks that distinguish source expressions from generated carriers.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.identity@0239
 let preparePhgAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    let userAstCnt = st.[stSlotIdx StateSlot.AstCnt]
+    let userAstCnt = (astStatedCount ast)
     if st.[stSlotIdx StateSlot.ErrCnt] = 0 then
         bakeLiveActors src tok ast ex sym st
         rxBakePhaseB src tok ast ex sym st
@@ -4275,7 +4275,7 @@ let phgIndexTemplateRepresented (ast: AstSoA) (hdr: int array) (obs: PhgObsSoA) 
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.borrow.no-escape@0168, rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225, rule.element-assignment.partial@0062, rule.range.step-required@0183
 /// @spec-diag: CLEF7003@0235, CLEF7027@0223
 let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
-    let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    let astCnt = (astStatedCount ast)
     let n = astCnt + 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] <- n
     sym.Work.State.[SYM_WORK_PHG_NODE_CNT] <- n
@@ -4299,10 +4299,10 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     phgCts.ProofSource <- src
     // Every revision has proof inputs, including programs with no check expression.
     ast.Checks.[0] <- { Header = phgHdr; Obligations = phgObs; Contracts = phgCts }
-    phgHdr.[(phgHdrSlot PhgHdrSlot.StrBytes)] <- st.[(stSlotIdx StateSlot.StrBytes)]
+    phgHdr.[(phgHdrSlot PhgHdrSlot.StrBytes)] <- sym.Core.Str.ByteCount
     phgHdr.[(phgHdrSlot PhgHdrSlot.EnumCnt)] <- sym.Raw.[(symSlot SymRegion.EnumCnt)]
     let mutable tagDuCnt = 0
-    let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+    let duCnt = sym.Core.Du.Used
     let mutable tdi = 0
     while tdi < duCnt && tdi < sym.Core.Du.Flags.Length do
         if (sym.Core.Du.Flags.[tdi] &&& (int DuFlag.TagOnly)) <> 0 then
@@ -4685,7 +4685,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
 
         aid <- aid + 1
     let entryFn = st.[(stSlotIdx StateSlot.EntryFn)]
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let headElems = max 1 (st.[stSlotIdx StateSlot.SrcLen] + 1)
     let headsVm : View<int> = clef_vm_reserve_i64 headElems
     let headsVmOk = headsVm.Length = headElems && clef_vm_commit_i64 headsVm 0 headElems = 1
@@ -5059,7 +5059,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
 
 
     // Payload-DU escape & placement pass (`ESC_LOCAL` -> `PLC_STACK`, `ESC_RETURN` -> `PLC_HEAP`)
-    let fnCntAll = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntAll = sym.Core.Fn.Used.[0]
     if duCnt > 0 && fnCntAll > 0 && duCtorCnt > 0 then
         let ctorIds : int array = Array.zeroCreate duCtorCnt
         let ctorCnt : int array = Array.zeroCreate 1
@@ -5144,8 +5144,8 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                     let retOptB =
                         if retRepE >= (int TypeRange.OptBase) && retRepE < (int TypeRange.ResBase) then
                             let oi = retRepE - (int TypeRange.OptBase)
-                            if oi >= 0 && oi < sym.Aux.Opt.Length then
-                                let inner = sym.Aux.Opt.[oi]
+                            if oi >= 0 && oi < sym.Aux.Opt.Data.Length then
+                                let inner = sym.Aux.Opt.Data.[oi]
                                 isAnyViewTy inner || isPassingRefTy inner
                             else false
                         else false
@@ -5800,7 +5800,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
 /// @spec-rule: rule.saturation.closure@0239, rule.width-inference.boundary-coverage@0170
 let buildPhgCore (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
     if ast.Kind.Length = 0 || tok.Kind.Length = 0 || phgNodes.Core.Kind.Length = 0 ||
-       phgObs.Site.Length = 0 || phgCts.Rows.Owner.Length = 0 || st.[stSlotIdx StateSlot.AstCnt] > PHG_INDEX_MAX then
+       phgObs.Site.Length = 0 || phgCts.Rows.Owner.Length = 0 || (astStatedCount ast) > PHG_INDEX_MAX then
         sym.Journal.State.[7] <- 1
         reportOblDiagAt "CCS8483 [ProofUnsettled]: PHG column storage exhausted" 0 1 (int DiagKind.ProofUnsettled) sym st
     else

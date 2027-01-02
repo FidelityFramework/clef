@@ -111,7 +111,7 @@ let sbSlotAt (cls: int) (k1: int) (k2: int) (r: int) (c: int) : int =
 /// Picks up to `out.Length` tokens of pairwise distinct spellings, non-identifier tokens first, so that no
 /// user-written record literal can name every field of a packed carrier. Returns the number picked.
 let sbPickFieldToks (src: int array) (tok: TokenSoA) (st: int array) (out: int array) : int =
-    let tokCnt0 = st.[(stSlotIdx StateSlot.TokCnt)]
+    let tokCnt0 = tok.Count.[0]
     let tokCnt = if tokCnt0 > tok.Kind.Length then tok.Kind.Length else tokCnt0
     let mutable n = 0
     let mutable pass = 0
@@ -146,7 +146,7 @@ let sbFieldTok (ty: int) (f: int) (hint: int) (src: int array) (tok: TokenSoA) (
         let nLen = sym.Core.RecFld.NameLen.[fo]
         if hint >= 0 && tokLen tok hint = nLen && bytesEq src (tokStart tok hint) nLen src nOff nLen then hint
         else
-            let tokCnt0 = st.[(stSlotIdx StateSlot.TokCnt)]
+            let tokCnt0 = tok.Count.[0]
             let tokCnt = if tokCnt0 > tok.Kind.Length then tok.Kind.Length else tokCnt0
             let mutable found = -1
             let mutable t = 0
@@ -159,7 +159,7 @@ let sbFieldTok (ty: int) (f: int) (hint: int) (src: int array) (tok: TokenSoA) (
 
 /// Finds or creates the synthetic record with flag word `flags` and `fCnt` fields of type `compTy`; `Unknown` on exhaustion.
 let sbInternRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
-    let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let cnt = sym.Core.Rec.Used
     let mutable found = -1
     let mutable i = 0
     while found < 0 && i < cnt && i < sym.Core.Rec.FldCnt.Length do
@@ -169,37 +169,29 @@ let sbInternRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: int 
     else
         let names : int array = Array.create SB_MAX_ENTRIES (-1)
         let picked = sbPickFieldToks src tok st names
-        let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
-        if cnt < 0 || fCnt < 1 || fCnt > SB_MAX_ENTRIES || fldStart < 0 then (int PrimType.Unknown)
+        let fldStart = sym.Core.RecFld.Used
+        if cnt < 0 || cnt >= TYPE_RANGE_STRIDE || fCnt < 1 || fCnt > SB_MAX_ENTRIES || fldStart < 0 || fCnt > ARENA_MAX_WORDS - fldStart then (int PrimType.Unknown)
         else
             let ri = cnt
-            symEnsureRecCap sym (ri + 1)
-            symEnsureRecFldCap sym (fldStart + fCnt)
-            st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
-            st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
-            sym.Core.Rec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
-            sym.Core.Rec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
-            sym.Core.Rec.FldStart.[ri] <- fldStart
-            sym.Core.Rec.FldCnt.[ri] <- fCnt
-            sym.Core.Rec.DeclNode.[ri] <- -1
-            sym.Core.Rec.OwnerMod.[ri] <- 0
-            gfStoreKey sym ri flags
-            sym.Core.Rec.Inv.[ri] <- 0
+            let _ = symEnsureRecCap sym (ri + 1)
+            let _ = symEnsureRecFldCap sym (fldStart + fCnt)
+            gfInitRec sym ri flags fldStart fCnt tok headTok
             let mutable f = 0
             while f < fCnt do
                 // Distinct token spellings while they last, then empty names (slots are only ever addressed by index).
                 let nt = if f < picked then names.[f] else -1
                 let fo = fldStart + f
-                sym.Core.RecFld.NameOff.[fo] <- if nt >= 0 then tokStart tok nt else 0
-                sym.Core.RecFld.NameLen.[fo] <- if nt >= 0 then tokLen tok nt else 0
-                sym.Core.RecFld.Ty.[fo] <- compTy
-                sym.Core.RecFld.Flags.[fo] <- ri
+                let ns = if nt >= 0 then tokStart tok nt else 0
+                let nl = if nt >= 0 then tokLen tok nt else 0
+                initRecField sym fo ns nl compTy ri
                 f <- f + 1
+            sym.Core.RecFld.Used <- fldStart + fCnt
+            sym.Core.Rec.Used <- ri + 1
             (int TypeRange.RecBase) + ri
 
 /// Existing record with flag word `flags`, or `-1` (a packed tensor type is identified by its flag word alone).
 let sbFindByFlags (flags: int) (sym: SymStore) (st: int array) : int =
-    let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let cnt = sym.Core.Rec.Used
     let mutable found = -1
     let mutable i = 0
     while found < 0 && i < cnt && i < sym.Core.Rec.Flags.Length do

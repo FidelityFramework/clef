@@ -42,7 +42,7 @@ open Clef.Compiler.Service.Verification.Contracts.DContContractVerifier
 /// The DU case of `duId` spelled `name`, or `-1`.
 let dkFindCase (duId: int) (name: string) (src: int array) (sym: SymStore) (st: int array) : int =
     let cases = sym.Core.DuCase
-    let lim = st.[(stSlotIdx StateSlot.DuCaseCnt)]
+    let lim = sym.Core.DuCase.Used
     let n = if lim < 0 then 0 elif lim > cases.DuId.Length then cases.DuId.Length else lim
     let mutable found = -1
     let mutable c = 0
@@ -305,7 +305,7 @@ let dkSetElidedTurn (o: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
 
 /// First identifier token spelling `name` (the `Clef.Core.Actors` prelude declares every field it needs), or `-1`.
 let dkFindIdentTok (name: string) (src: int array) (tok: TokenSoA) (st: int array) : int =
-    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let nRaw = tok.Count.[0]
     let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
     let mutable found = -1
     let mutable t = 0
@@ -382,7 +382,7 @@ let dkIsCaptureFreeLam (lam: int) (ast: AstSoA) (sym: SymStore) (st: int array) 
     if lam < 0 || lam >= ast.Kind.Length || (int ast.Kind.[lam]) <> (int NodeKind.Lambda) || ast.F5.[lam] < 0 then false
     else
         let lfi = ast.F5.[lam]
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         let lid = if lfi >= 0 && lfi < fnCnt && lfi < sym.Core.Fn.Aux.Length then sym.Core.Fn.Aux.[lfi] else -1
         let capCnt = if lid >= 0 && lid < sym.Ext.LamMeta.CapCnt.Length then sym.Ext.LamMeta.CapCnt.[lid] else 0
         capCnt = 0
@@ -399,7 +399,7 @@ let dkSetLambdaCall (o: int) (lam: int) (ast: AstSoA) (sym: SymStore) (st: int a
 
 /// Finds `DContRuntime.dcrtSite` function index in `sym`, or `-1`.
 let dkFindDcrtSiteFn (src: int array) (sym: SymStore) (st: int array) : int =
-    let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
+    let mcRaw = sym.Core.Mod.Used.[0]
     let mc = if mcRaw > 0 && mcRaw <= sym.Core.Mod.NameOff.Length then mcRaw else 0
     let mutable rtMod = -1
     let mutable m = 0
@@ -410,7 +410,7 @@ let dkFindDcrtSiteFn (src: int array) (sym: SymStore) (st: int array) : int =
         m <- m + 1
     if rtMod < 0 then -1
     else
-        let fcRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fcRaw = sym.Core.Fn.Used.[0]
         let fc = if fcRaw > 0 && fcRaw <= sym.Core.Fn.Flags.Length then fcRaw else 0
         let want = rtMod + 1
         let mutable found = -1
@@ -677,10 +677,10 @@ let bakeDContFrames (limRaw: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
 /// rewritten nodes are no longer intrinsic calls, so a repeated run is a no-op on them. A call left
 /// unelaborated (a non-elidable turn fuel check) is reported when the program is otherwise clean.
 let bakeDContAndActors (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let rawCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    let rawCnt = (astStatedCount ast)
     let lim = if rawCnt > ast.Kind.Length then ast.Kind.Length elif rawCnt < 0 then 0 else rawCnt
     let fieldToks : int array = Array.create 2 (-1)
-    let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntRaw = sym.Core.Fn.Used.[0]
     let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
     // Fuel-elision scratch, allocated once per bake and reused by every turn.
     let ok : int array = Array.zeroCreate 1

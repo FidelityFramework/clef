@@ -158,8 +158,13 @@ let classifyReplInput (line: string) : ReplInputKind =
     else
         ReplInputKind.Expr
 
-let findReplItType (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) : int =
-    let cnt = st.[(stSlotIdx StateSlot.AstCnt)]
+let replResetBuilders (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) : unit =
+    tok.Count.[0] <- 0
+    astUnfreezeForSuffix ast 0
+    symStoreReset sym
+
+let findReplItType (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
+    let cnt = (astStatedCount ast)
     let mutable found = (int PrimType.Int)
     let mutable i = 0
     while i < cnt do
@@ -194,15 +199,14 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: 
         let st : int array = Array.zeroCreate 64
         st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
         st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
-        astUnfreezeForSuffix ast 0
-        symWorkResetForSuffix sym 0 0 0
+        replResetBuilders tok ast sym
         lexAll probe tok st
         parseFile probe tok ast ex stk st
         checkFile probe tok ast ex sym strBuf st
         let phgHdr : int array = Array.zeroCreate 32
         let userAstCnt = preparePhgAst probe tok ast ex sym st
         phgFreezeStated false ast ex sym st
-        let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
+        let phgN = (astStatedCount ast) + 1
         let phgNodes = phgNodesSoaCreate (phgN + 2)
         let phgObs = phgObsSoaCreate (if phgN > 256 then phgN else 256)
         let phgCts = phgCtsSoaCreate (if phgN > 256 then phgN else 256)
@@ -218,7 +222,6 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: 
         Console.writeln (bufToString abuf apos.[0])
 
 let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) : unit =
-    let _sFn = sym.Core.Fn
     if defsLen = 0 then
         Console.writeln "(no definitions in session)"
     else
@@ -229,12 +232,12 @@ let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: Ast
         let st : int array = Array.zeroCreate 64
         st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
         st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
-        astUnfreezeForSuffix ast 0
-        symWorkResetForSuffix sym 0 0 0
+        replResetBuilders tok ast sym
         lexAll probe tok st
         parseFile probe tok ast ex stk st
         checkFile probe tok ast ex sym strBuf st
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let _sFn = sym.Core.Fn
+        let fnCnt = _sFn.Used.[0]
         let tbuf : int array = Array.zeroCreate 512
         let tpos : int array = Array.zeroCreate 1
         let mutable fi = 0
@@ -293,15 +296,14 @@ let replEvalProbeExpr
     bufEmitStr probe ppos ")\n    0\n"
     stProbe.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
     stProbe.[(stSlotIdx StateSlot.SilentDiags)] <- 2
-    astUnfreezeForSuffix ast 0
-    symWorkResetForSuffix sym 0 0 0
+    replResetBuilders tok ast sym
     lexAll probe tok stProbe
     parseFile probe tok ast ex stk stProbe
     checkFile probe tok ast ex sym strBuf stProbe
     let phgHdr1 : int array = Array.zeroCreate 32
     let probeAstCnt = preparePhgAst probe tok ast ex sym stProbe
     phgFreezeStated false ast ex sym stProbe
-    let phgN1 = stProbe.[(stSlotIdx StateSlot.AstCnt)] + 1
+    let phgN1 = (astStatedCount ast) + 1
     let phgNodes1 = phgNodesSoaCreate (phgN1 + 2)
     let phgObs1 = phgObsSoaCreate (if phgN1 > 256 then phgN1 else 256)
     let phgCts1 = phgCtsSoaCreate (if phgN1 > 256 then phgN1 else 256)
@@ -313,7 +315,7 @@ let replEvalProbeExpr
         metaOut.[0] <- 1
         probe
     else
-        let itTy = findReplItType probe tok ast stProbe
+        let itTy = findReplItType probe tok ast
         let tbuf : int array = Array.zeroCreate 256
         let tpos : int array = Array.zeroCreate 1
         formatTypeToBuf itTy probe sym tbuf tpos
@@ -360,8 +362,7 @@ let replEvalPrepareRun
         bufEmitStr runSrc rpos tyName
         bufEmitStr runSrc rpos "\"\n"
     bufEmitStr runSrc rpos "    0\n"
-    astUnfreezeForSuffix ast 0
-    symWorkResetForSuffix sym 0 0 0
+    replResetBuilders tok ast sym
     st2.[(stSlotIdx StateSlot.SrcLen)] <- rpos.[0]
     lexAll runSrc tok st2
     parseFile runSrc tok ast ex stk st2
@@ -374,7 +375,7 @@ let replEvalPrepareRun
         let phgHdr2 : int array = Array.zeroCreate 32
         let userAstCnt = preparePhgAst runSrc tok ast ex sym st2
         phgFreezeStated false ast ex sym st2
-        let phgN2 = st2.[(stSlotIdx StateSlot.AstCnt)] + 1
+        let phgN2 = (astStatedCount ast) + 1
         let phgNodes2 = phgNodesSoaCreate (phgN2 + 2)
         let phgObs2 = phgObsSoaCreate (if phgN2 > 256 then phgN2 else 256)
         let phgCts2 = phgCtsSoaCreate (if phgN2 > 256 then phgN2 else 256)
@@ -404,6 +405,7 @@ let replCheckScriptSrc
     (src: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (target: CompileTarget) (emitIr: bool) (checkOnly: bool)
     (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : int =
     require (st.Length >= 64)
+    replResetBuilders tok ast sym
     let fileCnt = st.[(stSlotIdx StateSlot.FileCnt)]
     st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
     // Run lexical directives (`#if`/`#else`/`#endif`, `#line`, `#nowarn`) with `COMPILED` = false (script mode) and `FIDELITY` = (target <> jsir)
@@ -445,8 +447,6 @@ let replCheckScriptSrc
             recordTypeDiag scrErrs.Code.[ei] scrErrs.Off.[ei] scrErrs.Len.[ei] sym st
             st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             ei <- ei + 1
-    astUnfreezeForSuffix ast 0
-    symWorkResetForSuffix sym 0 0 0
     lexAll src tok st
     parseFile src tok ast ex stk st
     checkFile src tok ast ex sym strBuf st
@@ -457,7 +457,7 @@ let replCheckScriptSrc
     if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
         let userAstCnt = preparePhgAst src tok ast ex sym st
         phgFreezeStated false ast ex sym st
-        let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
+        let phgN = (astStatedCount ast) + 1
         phgNodes <- phgNodesSoaCreate (phgN + 2)
         phgObs <- phgObsSoaCreate (if phgN > 1024 then phgN else 1024)
         phgCts <- phgCtsSoaCreate (if phgN > 1024 then phgN else 1024)
@@ -568,7 +568,6 @@ let replStepInputLine
     (line: string) (defsBuf: int array) (defsPos: int array) (valBuf: int array) (valPos: int array)
     (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (flags: int array) : int =
     require (defsPos.Length >= 1 && valPos.Length >= 1 && flags.Length >= 4)
-    let _sFn = sym.Core.Fn
     if line.Length = 0 then
         0
     elif line = "#quit" || line = "#exit" then
@@ -591,6 +590,7 @@ let replStepInputLine
         Console.writeln (if flags.[2] <> 0 then "check-only: on" else "check-only: off")
         0
     elif line = "#reset" then
+        replResetBuilders tok ast sym
         defsPos.[0] <- 0
         valPos.[0] <- 0
         Console.writeln "Session reset."
@@ -626,15 +626,14 @@ let replStepInputLine
             let st : int array = Array.zeroCreate 64
             st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
             st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
-            astUnfreezeForSuffix ast 0
-            symWorkResetForSuffix sym 0 0 0
+            replResetBuilders tok ast sym
             lexAll probe tok st
             parseFile probe tok ast ex stk st
             checkFile probe tok ast ex sym strBuf st
             let phgHdrD : int array = Array.zeroCreate 32
             let userAstCnt = preparePhgAst probe tok ast ex sym st
             phgFreezeStated false ast ex sym st
-            let phgND = st.[(stSlotIdx StateSlot.AstCnt)] + 1
+            let phgND = (astStatedCount ast) + 1
             let phgNodesD = phgNodesSoaCreate (phgND + 2)
             let phgObsD = phgObsSoaCreate (if phgND > 256 then phgND else 256)
             let phgCtsD = phgCtsSoaCreate (if phgND > 256 then phgND else 256)
@@ -646,7 +645,8 @@ let replStepInputLine
                 replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st phgHdrD phgObsD phgCtsD (flags.[3] <> 0)
                 Console.ewriteln "clefx: definition rejected"
             else
-                let mutable lastFi = st.[(stSlotIdx StateSlot.FnCnt)] - 1
+                let _sFn = sym.Core.Fn
+                let mutable lastFi = _sFn.Used.[0] - 1
                 while lastFi >= 0 && (hasFnFlag _sFn.Flags.[lastFi] FnFlag.Lambda || hasFnFlag _sFn.Flags.[lastFi] FnFlag.LocalErased) do
                     lastFi <- lastFi - 1
                 if lastFi >= 0 then

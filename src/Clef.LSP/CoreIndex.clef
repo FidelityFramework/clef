@@ -250,8 +250,8 @@ let lspCoreIndexLoad () : LspCoreIndex =
                 // 1. Index all functions, intrinsics, pure-Clef helpers, and compiler attributes
                 let _sFn = sym.Core.Fn
                 let _sMod = sym.Core.Mod
-                let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-                let modCnt = st.[(stSlotIdx StateSlot.ModCnt)]
+                let fnCnt = sym.Core.Fn.Used.[0]
+                let modCnt = sym.Core.Mod.Used.[0]
                 let mutable iFn = 0
                 while iFn < fnCnt && iFn < _sFn.Flags.Length do
                     let flags = _sFn.Flags.[iFn]

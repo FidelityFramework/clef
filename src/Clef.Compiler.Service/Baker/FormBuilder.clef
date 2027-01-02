@@ -683,7 +683,7 @@ let rec formLowerType (ctx: FormBuildCtx) (tyId: int) (depth: int) : int =
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 0 sc 1
             elif tyId >= (int TypeRange.OptBase) && tyId < (int TypeRange.ResBase) then
                 let oi = tyId - (int TypeRange.OptBase)
-                let elem = if oi >= 0 && oi < ctx.Sym.Aux.Opt.Length then ctx.Sym.Aux.Opt.[oi] else int PrimType.Int
+                let elem = if oi >= 0 && oi < ctx.Sym.Aux.Opt.Data.Length then ctx.Sym.Aux.Opt.Data.[oi] else int PrimType.Int
                 let e0 = formLowerType ctx elem (depth - 1)
                 sc.[0] <- e0
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 1 sc 1
@@ -2807,8 +2807,8 @@ let rec formMarkCoreUsedType (sym: SymStore) (tyId: int) (coreUsedRec: bool arra
             formMarkCoreUsedType sym sym.Aux.List.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.OptBase) && tyId < (int TypeRange.ResBase) then
         let idx = tyId - (int TypeRange.OptBase)
-        if idx >= 0 && idx < sym.Aux.Opt.Length then
-            formMarkCoreUsedType sym sym.Aux.Opt.[idx] coreUsedRec coreUsedDu (depth - 1)
+        if idx >= 0 && idx < sym.Aux.Opt.Data.Length then
+            formMarkCoreUsedType sym sym.Aux.Opt.Data.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.ResBase) && tyId < (int TypeRange.FnBase) then
         let ri = tyId - (int TypeRange.ResBase)
         if ri >= 0 && ri < sym.Core.Res.OkTy.Length && ri < sym.Core.Res.ErrTy.Length then
@@ -2854,9 +2854,9 @@ let formDeclaredMetrics (ast: AstSoA) (ex: int array) (dn: int) : int =
 
 let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (order: int array) (dCnt: int) (fileSpans: FileSpanSoA) (fileCnt: int) : unit =
     require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.St.Length >= 64 && dCnt >= 0)
-    let recCnt = ctx.St.[stSlotIdx StateSlot.RecCnt]
+    let recCnt = ctx.Sym.Core.Rec.Used
     let recLim = if recCnt <= 0 then 0 elif recCnt <= ctx.Sym.Core.Rec.NameOff.Length && recCnt <= ctx.RecToDecl.Length then recCnt else 0
-    let duCnt = ctx.St.[stSlotIdx StateSlot.DuCnt]
+    let duCnt = ctx.Sym.Core.Du.Used
     let duLim = if duCnt <= 0 then 0 elif duCnt <= ctx.Sym.Core.Du.NameOff.Length && duCnt <= ctx.DuToDecl.Length then duCnt else 0
     let enumCntSlot = symSlot SymRegion.EnumCnt
     let rawEnumCnt = if enumCntSlot < ctx.Sym.Raw.Length then ctx.Sym.Raw.[enumCntSlot] else 0
@@ -3101,7 +3101,7 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (order: int array) (dCnt
 
 let formFindFnForDecl (sym: SymStore) (st: int array) (dn: int) : int =
     require (st.Length >= 64)
-    let fnCnt = st.[stSlotIdx StateSlot.FnCnt]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let lim = if fnCnt <= 0 then 0 elif fnCnt <= sym.Core.Fn.DeclNode.Length then fnCnt else 0
     let mutable found = -1
     let mutable i = 0
@@ -3172,7 +3172,7 @@ let formAttachOneDeclMembers (ctx: FormBuildCtx) (declRow: int) (ownerTy: int) (
 
 let formAttachUnitDeclMembers (ctx: FormBuildCtx) (unitId: int) : unit =
     require (ctx.Form.Counts.Length = FC_COUNTS_LEN && ctx.St.Length >= 64)
-    let rawFn = ctx.St.[stSlotIdx StateSlot.FnCnt]
+    let rawFn = ctx.Sym.Core.Fn.Used.[0]
     let fnLim =
         if rawFn <= 0 then 0
         elif rawFn <= ctx.Sym.Core.Fn.Flags.Length && rawFn <= ctx.Sym.Core.Fn.DeclNode.Length &&
@@ -3180,7 +3180,7 @@ let formAttachUnitDeclMembers (ctx: FormBuildCtx) (unitId: int) : unit =
         else 0
     if fnLim > 0 && fnLim <= ctx.Sym.Core.Fn.Flags.Length && fnLim <= ctx.Sym.Core.Fn.DeclNode.Length &&
        fnLim <= ctx.Sym.Core.Fn.NameOff.Length && fnLim <= ctx.Sym.Core.Fn.NameLen.Length then
-        let rawRec = ctx.St.[stSlotIdx StateSlot.RecCnt]
+        let rawRec = ctx.Sym.Core.Rec.Used
         let recLim = if rawRec <= 0 then 0 elif rawRec <= ctx.RecToDecl.Length then rawRec else 0
         let mutable ri = 0
         while ri < recLim do
@@ -3190,7 +3190,7 @@ let formAttachUnitDeclMembers (ctx: FormBuildCtx) (unitId: int) : unit =
             if dr >= 0 && dr < ctx.Form.Decl.FileId.Length && ctx.Form.Decl.FileId.[dr].Idx = unitId then
                 formAttachOneDeclMembers ctx dr ((int TypeRange.RecBase) + ri) fnLim
             ri <- ri + 1
-        let rawDu = ctx.St.[stSlotIdx StateSlot.DuCnt]
+        let rawDu = ctx.Sym.Core.Du.Used
         let duLim = if rawDu <= 0 then 0 elif rawDu <= ctx.DuToDecl.Length then rawDu else 0
         let mutable di = 0
         while di < duLim do
@@ -3634,7 +3634,7 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
                              (astCntAfterParse: int) (isNoHeap: bool) (ranEntryCheck: bool) : FormSoA =
     require (st.Length >= 64)
     ensure fun r -> r.Counts.Length = FC_COUNTS_LEN && r.TargetInfo.Length = FT_TARGET_LEN && r.FrontChecksMask.Length = 1 && r.FreezeDigest.Length = FREEZE_DIGEST_WORDS && r.Counts.[FC_FROZEN] = 1
-    let astCnt = st.[stSlotIdx StateSlot.AstCnt]
+    let astCnt = (astStatedCount ast)
     let f = formSoaCreate astCnt
     // N7: Populate `FrontChecksMask` and `TargetInfo` BEFORE Unit 0 closes so Unit 0's digest binds them deterministically.
     if st.[stSlotIdx StateSlot.ErrCnt] = 0 then
@@ -3672,11 +3672,11 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
     f.TargetInfo.[FT_WORD_SIZE] <- wordSz
     f.Counts.[FC_DEP_UNIT_CNT] <- if depUnitCnt >= 1 then depUnitCnt else 1
     let coreParsedAstEnd = formFindCoreParsedAstEnd ast tok astCntAfterParse corePreludeLimit
-    let recCap = if st.[stSlotIdx StateSlot.RecCnt] > 0 then st.[stSlotIdx StateSlot.RecCnt] + 1 else 1
-    let duCap = if st.[stSlotIdx StateSlot.DuCnt] > 0 then st.[stSlotIdx StateSlot.DuCnt] + 1 else 1
+    let recCap = if sym.Core.Rec.Used > 0 then sym.Core.Rec.Used + 1 else 1
+    let duCap = if sym.Core.Du.Used > 0 then sym.Core.Du.Used + 1 else 1
     let enumCntSlot = symSlot SymRegion.EnumCnt
     let enumCnt = if enumCntSlot < sym.Raw.Length && sym.Raw.[enumCntSlot] > 0 then sym.Raw.[enumCntSlot] + 1 else 1
-    let fnCap = if st.[stSlotIdx StateSlot.FnCnt] > 0 then st.[stSlotIdx StateSlot.FnCnt] + 1 else 1
+    let fnCap = if sym.Core.Fn.Used.[0] > 0 then sym.Core.Fn.Used.[0] + 1 else 1
 
     let fLim = if fileCnt <= 0 then 0 elif fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then fileCnt else 0
     let mutable totalUnits = 0
@@ -3731,7 +3731,7 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
             decreases (coreAstLim - ai)
             formMarkCoreUsedType sym ast.Ty.[ai].Idx coreUsedRec coreUsedDu 8
             ai <- ai + 1
-        let rawRec0 = st.[stSlotIdx StateSlot.RecCnt]
+        let rawRec0 = sym.Core.Rec.Used
         let recLim0 = if rawRec0 <= 0 then 0 elif rawRec0 <= sym.Core.Rec.NameOff.Length then rawRec0 else 0
         let mutable r0 = 0
         while r0 < recLim0 do
@@ -3741,7 +3741,7 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
                sym.Core.Rec.NameOff.[r0] < corePreludeLimit then
                 formMarkCoreUsedType sym ((int TypeRange.RecBase) + r0) coreUsedRec coreUsedDu 8
             r0 <- r0 + 1
-        let rawDu0 = st.[stSlotIdx StateSlot.DuCnt]
+        let rawDu0 = sym.Core.Du.Used
         let duLim0 = if rawDu0 <= 0 then 0 elif rawDu0 <= sym.Core.Du.NameOff.Length then rawDu0 else 0
         let mutable d0 = 0
         while d0 < duLim0 do
@@ -3750,7 +3750,7 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
             if (d0 >= isMonoDu.Length || not isMonoDu.[d0]) && sym.Core.Du.NameOff.[d0] < corePreludeLimit then
                 formMarkCoreUsedType sym ((int TypeRange.DuBase) + d0) coreUsedRec coreUsedDu 8
             d0 <- d0 + 1
-        let rawFn0 = st.[stSlotIdx StateSlot.FnCnt]
+        let rawFn0 = sym.Core.Fn.Used.[0]
         let fnLim0 = if rawFn0 <= 0 then 0 elif rawFn0 <= sym.Core.Fn.RetTy.Length then rawFn0 else 0
         let mutable f0 = 0
         while f0 < fnLim0 do

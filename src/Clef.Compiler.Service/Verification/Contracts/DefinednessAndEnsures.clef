@@ -1404,7 +1404,7 @@ let ccFindFnByDeclNode (dn: int) (sym: SymStore) (st: int array) : int =
     let _sFn = sym.Core.Fn
     if dn < 0 then -1
     else
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         if fnCnt <= 0 then -1
         else
             let mutable fi = 0
@@ -1526,7 +1526,7 @@ let ccVerifyRefinedHofArg (rfnId: int) (argN: int) (ownerNid: int) (src: int arr
                 ccLookupOwnerParamRfnId callback.Symbol ownerNid src tok ast ex
             else -1
 
-        if gFi >= 0 && gFi < st.[(stSlotIdx StateSlot.FnCnt)] then
+        if gFi >= 0 && gFi < sym.Core.Fn.Used.[0] then
             let gfo = gFi
             let gpStart = _sFn.ParamStart.[gfo]
             let gpCnt = _sFn.ParamCnt.[gfo]

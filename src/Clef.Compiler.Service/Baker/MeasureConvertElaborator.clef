@@ -34,7 +34,7 @@ let mbLoadMeasVec (dimId: int) (sym: SymStore) (out: int array) : unit =
     let off = dimId * SYM_DIM_STRIDE
     let mutable j = 0
     while j < MS_VEC_STRIDE do
-        out.[j] <- if dimId > 0 && j < SYM_DIM_STRIDE && off + j < sym.Aux.Dim.Length then sym.Aux.Dim.[off + j] else 0
+        out.[j] <- if dimId > 0 && j < SYM_DIM_STRIDE && off + j < sym.Aux.Dim.Data.Length then sym.Aux.Dim.Data.[off + j] else 0
         j <- j + 1
 
 /// Allocates an immediate `int` constant node (`Var` / `VarKind.ConstLit`, value in `Aux`).
@@ -145,8 +145,8 @@ let mbExpectedDim (g: MeasureGraphStore) (start: int) (cnt: int) (tpStart: int) 
         elif tk = (int TokenKind.Ident) && not (i + 1 < cnt && tokKind tok (t + 1) = (int TokenKind.Dot)) then
             let mi = findMeasure src sym st (tokStart tok t) (tokLen tok t)
             ok <- false
-            if mi >= 0 && mi * 4 + 2 < sym.Aux.Meas.Length && e >= 0 - MS_EXP_LIM && e <= MS_EXP_LIM then
-                mbLoadMeasVec sym.Aux.Meas.[mi * 4 + 2] sym u
+            if mi >= 0 && mi * 4 + 2 < sym.Aux.Meas.Data.Length && e >= 0 - MS_EXP_LIM && e <= MS_EXP_LIM then
+                mbLoadMeasVec sym.Aux.Meas.Data.[mi * 4 + 2] sym u
                 if mgEvalDimOfMeasVec g u 0 g.ScrD1 0 then ok <- mgVecAxpy e g.ScrD1 0 out 0
         i <- i + 1
     ok
@@ -175,7 +175,7 @@ let mbCheckFnBoundsAtCalls (g: MeasureGraphStore) (fnDecl: int) (tpStart: int) (
                             if callee >= 0 && (int ast.Kind.[callee]) = (int NodeKind.Var) && ast.F1.[callee].Idx >= 0 && mbTokSame src tok ast.F1.[callee].Idx nameT then
                                 let an = ex.[ast.F2.[c].Idx + j]
                                 let aId = if an >= 0 then measuredTypeDimId ast.Ty.[an].Idx else -1
-                                if aId >= 0 && aId * SYM_DIM_STRIDE < sym.Aux.Dim.Length then
+                                if aId >= 0 && aId * SYM_DIM_STRIDE < sym.Aux.Dim.Data.Length then
                                     mbLoadMeasVec aId sym u
                                     if mgEvalDimOfMeasVec g u 0 g.ScrD2 0 && not (mgVecEq expected 0 g.ScrD2 0) then
                                         let at = tcAstTok ast an 0
@@ -205,7 +205,7 @@ let rec mbCheckDimensionBounds (g: MeasureGraphStore) (dStart: int) (dCnt: int) 
 /// @spec-rule: rule.measure-conversion.same-dimension@0129, rule.measure-conversion.ratio-exists@0130, rule.measure-conversion.integer-whole@0129, rule.measure-conversion.value@0129
 /// @spec-diag: CLEF3050@0132, CLEF3057@0130, CLEF3058@0129
 let bakeMeasureConverts (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let astCnt0 = st.[(stSlotIdx StateSlot.AstCnt)]
+    let astCnt0 = (astStatedCount ast)
     let astCnt = if astCnt0 > ast.Kind.Length then ast.Kind.Length else astCnt0
     let mutable any = false
     let mutable p = 0
@@ -238,7 +238,7 @@ let bakeMeasureConverts (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                 let dstTy = ast.Ty.[o].Idx
                 let uId = measuredTypeDimId srcTy
                 let vId = measuredTypeDimId dstTy
-                if uId >= 0 && vId >= 0 && uId * SYM_DIM_STRIDE < sym.Aux.Dim.Length && vId * SYM_DIM_STRIDE < sym.Aux.Dim.Length then
+                if uId >= 0 && vId >= 0 && uId * SYM_DIM_STRIDE < sym.Aux.Dim.Data.Length && vId * SYM_DIM_STRIDE < sym.Aux.Dim.Data.Length then
                     let isInt = not (isFloatTy srcTy)
                     mbLoadMeasVec uId sym u
                     mbLoadMeasVec vId sym v

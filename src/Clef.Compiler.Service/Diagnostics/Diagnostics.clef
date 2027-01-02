@@ -447,7 +447,7 @@ let diagResolveKernelOutcome (sym: SymStore) (st: int array) (phgHdr: int array)
     let ctErr = if st.Length >= 64 then st.[stSlotIdx StateSlot.ContractErr] else 0
     let satCnt = phgHdr.[phgHdrSlot PhgHdrSlot.SatCnt]
     let obViol = phgHdr.[phgHdrSlot PhgHdrSlot.ObViolated]
-    let dCnt = if st.Length >= 64 then st.[stSlotIdx StateSlot.DiagCnt] else 0
+    let dCnt = if st.Length >= 64 then sym.Ext.Diag.Used else 0
     // Find first non-warning recorded diagnostic (if any)
     let mutable firstKind = 0
     let mutable firstAux = 0
@@ -1261,7 +1261,7 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
         diagPushDedup st.[(stSlotIdx StateSlot.ParseErrOff)] st.[(stSlotIdx StateSlot.ParseErrLen)] baseCode expTok 0 keys diags cntRef cap
     // 1b. Multi-parse / multi-lex error recovery nodes (zero overhead when ErrCnt = 0)
     if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 then
-        let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+        let astCnt = (astStatedCount ast)
         let aLim = if astCnt <= ast.Kind.Length then astCnt else ast.Kind.Length
         let mutable ai = 0
         while ai < aLim do
@@ -1272,7 +1272,7 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
                 diagPushDedup ast.F1.[ai].Idx ast.F2.[ai].Idx baseCode expTok 0 keys diags cntRef cap
             ai <- ai + 1
     // 2. Recorded type / obligation / access / foreign / boundary diagnostics (filtered by file-scoped `#nowarn` for warnings only)
-    let dCnt = st.[(stSlotIdx StateSlot.DiagCnt)]
+    let dCnt = sym.Ext.Diag.Used
     let mutable di = 0
     while di < dCnt && di < sym.Ext.Diag.Off.Length do
         let o = di
@@ -1498,7 +1498,7 @@ let diagComputeAnalysisStats (ast: AstSoA) (phgHdr: int array) (phgObs: PhgObsSo
         | ContractDischarge.Unsettled -> outStats.[7] <- outStats.[7] + 1
         | _ -> ()
         ci <- ci + 1
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     outStats.[8] <- fnCnt
     let mutable fi = 0
     while fi < fnCnt do
@@ -1593,7 +1593,7 @@ let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int
         let mutable bestOff = -1
         let mutable bestLen = 0
         if diagId = (int DiagKind.UndefIdent) || diagId = (int DiagKind.UndefFn) then
-            let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+            let fnCnt = sym.Core.Fn.Used.[0]
             let mutable fi = 0
             while fi < fnCnt do
                 let fo = fi
@@ -1608,7 +1608,7 @@ let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int
                             bestOff <- cOff
                             bestLen <- cLen
                 fi <- fi + 1
-            let cCnt = st.[(stSlotIdx StateSlot.ConstCnt)]
+            let cCnt = sym.Core.Const.Used
             let mutable ci = 0
             while ci < cCnt do
                 let co = ci
@@ -1622,7 +1622,7 @@ let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int
                         bestLen <- cLen
                 ci <- ci + 1
         elif diagId = (int DiagKind.UndefType) then
-            let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+            let recCnt = sym.Core.Rec.Used
             let mutable ri = 0
             while ri < recCnt do
                 let ro = ri
@@ -1635,7 +1635,7 @@ let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int
                         bestOff <- cOff
                         bestLen <- cLen
                 ri <- ri + 1
-            let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+            let duCnt = sym.Core.Du.Used
             let mutable di = 0
             while di < duCnt do
                 let duO = di
@@ -1649,7 +1649,7 @@ let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int
                         bestLen <- cLen
                 di <- di + 1
         elif diagId = (int DiagKind.UndefField) then
-            let fldCnt = st.[(stSlotIdx StateSlot.RecFldCnt)]
+            let fldCnt = sym.Core.RecFld.Used
             let mutable fi = 0
             while fi < fldCnt do
                 let fo = fi

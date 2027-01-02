@@ -1302,7 +1302,7 @@ and ccEvalPredLeaf (local: CcPredScratch) (nid: int) (src: int array) (tok: Toke
                                 outU <- int ProofOutcome.Proved
                             elif fv.Lo.[row] = 0 then outU <- int ProofOutcome.Refuted
                         // Compositional `ensure` biconditional goal discharge (`ensure (myForall ...)`, `prove (Array.forall ...)`, `prove (List.forall ...)`):
-                        if outU = int ProofOutcome.Unsettled && fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] &&
+                        if outU = int ProofOutcome.Unsettled && fi >= 0 && fi < sym.Core.Fn.Used.[0] &&
                            ccFnHasEnsureSummary fi sym && isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st then
                             let ensQ : int array = Array.create 1 (-1)
                             let ensNeg : int array = Array.zeroCreate 1
@@ -1333,7 +1333,7 @@ and ccEvalPredLeaf (local: CcPredScratch) (nid: int) (src: int array) (tok: Toke
             elif call.Effect = SdPredicateEffect.Exit && ast.Ty.[o].Idx = int PrimType.Bool then
                 let fi = call.Target
                 let mutable outL = int ProofOutcome.Unsettled
-                if fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] && ccFnHasEnsureSummary fi sym && isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st then
+                if fi >= 0 && fi < sym.Core.Fn.Used.[0] && ccFnHasEnsureSummary fi sym && isObservationallyPureFn fi sym && ccCallHofArgsObsPure o ast ex sym st then
                     let ensQ : int array = Array.create 1 (-1)
                     let ensNeg : int array = Array.zeroCreate 1
                     if ccPredicateExit fi o src tok ast ex sym ensQ ensNeg then
@@ -2400,7 +2400,7 @@ and ccRefineScalarExit (node: int) (bounds: int array) (src: int array) (tok: To
         let application = sdPredicateCall ast ex node
         let fi = application.Target
         let fn = sym.Core.Fn
-        if application.Named && fi >= 0 && fi < st.[stSlotIdx StateSlot.FnCnt] &&
+        if application.Named && fi >= 0 && fi < sym.Core.Fn.Used.[0] &&
            fi < fn.Flags.Length && (fn.Flags.[fi] &&& (1 ||| 4 ||| 8)) = 0 then
             let decl = fn.DeclNode.[fi]
             let frame = sdApplicationFrame node fi false meta meta 0 src tok ast ex sym env rel meta
@@ -3852,18 +3852,17 @@ let ccReportDiagAtAux (code: string) (tok: TokenSoA) (ast: AstSoA) (aid: int) (d
     let ti = tcAstTok ast aid 0
     let off = if ti >= 0 then tokStart tok ti else 0
     let len = if ti >= 0 then tokLen tok ti else 1
-    let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
+    let cnt = sym.Ext.Diag.Used
     let mutable recorded = false
     if cnt >= 0 then
-        symEnsureDiagCap sym (cnt + 1)
-        let _sDiagNow = sym.Ext.Diag
+        let _sDiagNow = symEnsureDiagCap sym (cnt + 1)
         if cnt < _sDiagNow.Off.Length then
             let o = cnt
             _sDiagNow.Off.[o] <- if off >= 0 then off else 0
             _sDiagNow.Len.[o] <- if len > 0 then len else 1
             _sDiagNow.CodeId.[o] <- diagId
             _sDiagNow.Aux.[o] <- aux
-            st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
+            sym.Ext.Diag.Used <- cnt + 1
             recorded <- true
     let prevSilent = st.[(stSlotIdx StateSlot.SilentDiags)]
     if recorded && prevSilent = 2 then st.[(stSlotIdx StateSlot.SilentDiags)] <- 1

@@ -52,8 +52,8 @@ let internDimVec (vec: int array) (sym: SymStore) (st: int array) : int =
         z <- z + 1
     if allZero then 0
     else
-        let cnt = st.[(stSlotIdx StateSlot.DimCnt)]
-        let dimArr0 = sym.Aux.Dim
+        let cnt = sym.Aux.Dim.Used
+        let dimArr0 = sym.Aux.Dim.Data
         let maxStored = if dimArr0.Length >= SYM_DIM_STRIDE then dimArr0.Length / SYM_DIM_STRIDE - 1 else 0
         let lim =
             if cnt <= 0 then 0
@@ -81,19 +81,21 @@ let internDimVec (vec: int array) (sym: SymStore) (st: int array) : int =
         elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE - 1 then
             let nid = cnt + 1
             symEnsureDimCap sym (nid + 1)
-            let dimArr = sym.Aux.Dim
-            st.[(stSlotIdx StateSlot.DimCnt)] <- nid
-            let baseOff = nid * SYM_DIM_STRIDE
-            let mutable j = 0
-            while j < SYM_DIM_STRIDE do
-                invariant (0 <= j && j <= SYM_DIM_STRIDE)
-                decreases (SYM_DIM_STRIDE - j)
-                dimArr.[baseOff + j] <- vec.[j]
-                j <- j + 1
-            nid
+            let dimArr = sym.Aux.Dim.Data
+            if nid + 1 > dimArr.Length / SYM_DIM_STRIDE then 0
+            else
+                let baseOff = nid * SYM_DIM_STRIDE
+                let mutable j = 0
+                while j < SYM_DIM_STRIDE do
+                    invariant (0 <= j && j <= SYM_DIM_STRIDE)
+                    decreases (SYM_DIM_STRIDE - j)
+                    dimArr.[baseOff + j] <- vec.[j]
+                    j <- j + 1
+                sym.Aux.Dim.Used <- nid
+                nid
         else 0
 
-// ---- RFC 0011 measure registry (`sym.Aux.Meas`, 4 ints per entry) ----------------
+// ---- RFC 0011 measure registry (`sym.Aux.Meas.Data`, 4 ints per entry) ----------------
 // [nameOff; nameLen; interned M-vector id; kind]. Generator `j` owns M-vector slot `j`, which is
 // also generator `j` of the per-file `MeasureGraphStore` replayed in the same declaration order.
 prove registry_matches_graph_measure_width =
@@ -190,8 +192,8 @@ let ratExpMulPacked (a: int) (b: int) : int =
     else packRatExp (ratExpNum a * ratExpNum b) (ratExpDen a * ratExpDen b)
 
 let findRegistryEntry (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) (wantDim: bool) : int =
-    let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
-    let measArr = sym.Aux.Meas
+    let cnt = sym.Aux.Meas.Used
+    let measArr = sym.Aux.Meas.Data
     let mutable i = 0
     let mutable found = -1
     while i < cnt && found < 0 do
@@ -209,8 +211,8 @@ let findDimensionName (src: int array) (sym: SymStore) (st: int array) (ns: int)
 
 /// Number of measure generators registered so far (the next free M-vector slot).
 let measureGenCount (sym: SymStore) (st: int array) : int =
-    let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
-    let measArr = sym.Aux.Meas
+    let cnt = sym.Aux.Meas.Used
+    let measArr = sym.Aux.Meas.Data
     let mutable n = 0
     let mutable i = 0
     while i < cnt do
@@ -219,18 +221,20 @@ let measureGenCount (sym: SymStore) (st: int array) : int =
     n
 
 let addRegistryEntry (sym: SymStore) (st: int array) (ns: int) (nl: int) (dimId: int) (kind: int) : bool =
-    let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
-    if cnt < 0 then false
+    let cnt = sym.Aux.Meas.Used
+    if cnt < 0 || cnt >= 9223372036854775807 / 4 then false
     else
         symEnsureMeasCap sym (cnt + 1)
-        let measArr = sym.Aux.Meas
-        let mo = cnt * 4
-        measArr.[mo] <- ns
-        measArr.[mo + 1] <- nl
-        measArr.[mo + 2] <- dimId
-        measArr.[mo + 3] <- kind
-        st.[(stSlotIdx StateSlot.MeasCnt)] <- cnt + 1
-        true
+        let measArr = sym.Aux.Meas.Data
+        if cnt >= measArr.Length / 4 then false
+        else
+            let mo = cnt * 4
+            measArr.[mo] <- ns
+            measArr.[mo + 1] <- nl
+            measArr.[mo + 2] <- dimId
+            measArr.[mo + 3] <- kind
+            sym.Aux.Meas.Used <- cnt + 1
+            true
 
 /// Reads an optional `^[-]k` or `^([-]p / [-]q)` exponent after token `mStart + i`;
 /// writes `[num; den; nextIdx]` into `outRat` (`den = 0` signals `CLEF3051` zero-denominator error).
@@ -399,7 +403,7 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
             sign <- 1
             let binding = lookupTypeSub src sym (tokStart tok ti) (tokLen tok ti)
             let dim = if isFloatTy binding then binding - (int TypeRange.FloatDimBase) elif isIntDimType binding then binding - (int TypeRange.IntDimBase) else -1
-            let dimArr = sym.Aux.Dim
+            let dimArr = sym.Aux.Dim.Data
             if binding <> (int PrimType.Unknown) && dim < 0 then
                 markBad MSP_FLAG_DIMNAME ti
             elif dim < 0 || dim * SYM_DIM_STRIDE + SYM_DIM_STRIDE > dimArr.Length then
@@ -433,10 +437,10 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
                 let nl = tokLen tok ti
                 let mi = findMeasure src sym st ns nl
                 if mi >= 0 then
-                    let mDim = sym.Aux.Meas.[mi * 4 + 2]
+                    let mDim = sym.Aux.Meas.Data.[mi * 4 + 2]
                     if mDim < 0 then markBad MSP_FLAG_DEFERRED ti
                     elif mDim > 0 then
-                        let dimArr2 = sym.Aux.Dim
+                        let dimArr2 = sym.Aux.Dim.Data
                         let dOff = mDim * SYM_DIM_STRIDE
                         let mutable j = 0
                         while j < SYM_DIM_STRIDE do
@@ -491,7 +495,7 @@ let combineNumericDim (t1: int) (t2: int) (sign: int) (sym: SymStore) (st: int a
     let d1 = if t1 = int PrimType.Int then 0 else t1 - baseTag
     let d2 = if t2 = int PrimType.Int then 0 else t2 - baseTag
     let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
-    let dimArr = sym.Aux.Dim
+    let dimArr = sym.Aux.Dim.Data
     let o1 = d1 * SYM_DIM_STRIDE
     let o2 = d2 * SYM_DIM_STRIDE
     let mutable j = 0
@@ -512,7 +516,7 @@ let scaleNumericDimRat (t1: int) (num: int) (den: int) (sym: SymStore) (st: int 
     if d1 = 0 || (num = 1 && den = 1) then t1
     else
         let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
-        let dimArr = sym.Aux.Dim
+        let dimArr = sym.Aux.Dim.Data
         let o1 = d1 * SYM_DIM_STRIDE
         let mutable j = 0
         while j < SYM_DIM_STRIDE do
@@ -675,7 +679,7 @@ let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (s
     elif phase = MC_PH_REG_ABBREV then
         let mi = findMeasure src sym st ns nl
         if not isDim && mi >= 0 then
-            let measArr = sym.Aux.Meas
+            let measArr = sym.Aux.Meas.Data
             let mo = mi * 4
             if measArr.[mo + 2] < 0 && measArr.[mo] = ns then
                 mcParseMeasureSpan rStart rCnt src tok sym st vec info
@@ -1389,7 +1393,7 @@ let rec evalRealConstExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
 
 /// Format a single-rounded real constant into `strBuf` (17-digit IEEE-754 round-trip exact) and intern it, returning `sid`.
 let formatRealConstToStrBuf (outInfo: int array) (fVal: float) (sym: SymStore) (strBuf: int array) (st: int array) : int =
-    let rawOff = st.[(stSlotIdx StateSlot.StrBytes)]
+    let rawOff = sym.Core.Str.ByteCount
     let mutable outLen = 0
     let pushCh (c: int) =
         if rawOff + outLen < strBuf.Length then

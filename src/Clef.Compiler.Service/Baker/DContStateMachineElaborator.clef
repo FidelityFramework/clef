@@ -206,7 +206,7 @@ let dsmEmitting (c: DsmCtx) : bool =
 
 /// First identifier token spelling `name`, or `-1`.
 let dsmFindIdentTok (name: string) (src: int array) (tok: TokenSoA) (st: int array) : int =
-    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let nRaw = tok.Count.[0]
     let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
     let mutable found = -1
     let mutable t = 0
@@ -219,7 +219,7 @@ let dsmFindIdentTok (name: string) (src: int array) (tok: TokenSoA) (st: int arr
 
 /// Records the first `Int` literal token of every value in `[0, DSM_LIT_CAP)` into `c.Lit`.
 let dsmFindLits (c: DsmCtx) (src: int array) (tok: TokenSoA) (st: int array) : unit =
-    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let nRaw = tok.Count.[0]
     let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
     let mutable t = 0
     while t < n do
@@ -232,7 +232,7 @@ let dsmFindLits (c: DsmCtx) (src: int array) (tok: TokenSoA) (st: int array) : u
 
 /// Module id of the prelude runtime module `DContRuntime`, or `-1`.
 let dsmRuntimeMod (src: int array) (sym: SymStore) (st: int array) : int =
-    let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
+    let mcRaw = sym.Core.Mod.Used.[0]
     let mc = if mcRaw > 0 && mcRaw <= sym.Core.Mod.NameOff.Length then mcRaw else 0
     let mutable found = -1
     let mutable mi = 0
@@ -248,7 +248,7 @@ let dsmRuntimeMod (src: int array) (sym: SymStore) (st: int array) : int =
 
 /// Non-lambda function named `name` owned by module `modId`, or `-1`.
 let dsmModFn (modId: int) (name: string) (src: int array) (sym: SymStore) (st: int array) : int =
-    let fcRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fcRaw = sym.Core.Fn.Used.[0]
     let fc = if fcRaw > 0 && fcRaw <= sym.Core.Fn.Flags.Length then fcRaw else 0
     let want = modId + 1
     let mutable found = -1
@@ -508,7 +508,7 @@ let dsmBlockOk (c: DsmCtx) (stmts: int array) (cnt: int) (ast: AstSoA) (ex: int 
 
 /// First identifier token whose bytes equal `src.[off .. off + len - 1]`, or `-1`.
 let dsmFindTokBytes (off: int) (len: int) (src: int array) (tok: TokenSoA) (st: int array) : int =
-    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let nRaw = tok.Count.[0]
     let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
     let mutable found = -1
     let mutable t = 0
@@ -529,7 +529,7 @@ let dsmPreludeRecKind (ty: int) (src: int array) (sym: SymStore) (st: int array)
     if ty < (int TypeRange.RecBase) || ty >= (int TypeRange.DuBase) then 0
     else
         let ro = ty - (int TypeRange.RecBase)
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length then 0
         else
             let fc = sym.Core.Rec.FldCnt.[ro]
@@ -546,7 +546,7 @@ let rec dsmTypeWords (ty: int) (rem: int) (src: int array) (tok: TokenSoA) (sym:
     elif rem = 0 then -1
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ro = ty - (int TypeRange.RecBase)
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length then -1
         else
             let pk = dsmPreludeRecKind ty src sym st
@@ -575,7 +575,7 @@ let rec dsmTypeWords (ty: int) (rem: int) (src: int array) (tok: TokenSoA) (sym:
                     total
     elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
         let ti = ty - (int TypeRange.TupBase)
-        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        let tupCnt = sym.Core.Tup.Used
         if ti < 0 || ti >= tupCnt || ti >= sym.Core.Tup.Arity.Length then -1
         else
             let arRaw = sym.Core.Tup.Arity.[ti]
@@ -626,7 +626,7 @@ let rec dsmLoadValAt (c: DsmCtx) (off: int array) (ty: int) (rem: int) (src: int
         -1
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ro = ty - (int TypeRange.RecBase)
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length then
             dsmFail c
             -1
@@ -674,7 +674,7 @@ let rec dsmLoadValAt (c: DsmCtx) (off: int array) (ty: int) (rem: int) (src: int
                         r
     elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
         let ti = ty - (int TypeRange.TupBase)
-        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        let tupCnt = sym.Core.Tup.Used
         let arRaw = if ti >= 0 && ti < tupCnt && ti < sym.Core.Tup.Arity.Length then sym.Core.Tup.Arity.[ti] else 0
         let ar = if arRaw > 0 then arRaw else 0
         let items : int array = Array.create (if ar > 0 then ar else 1) (-1)
@@ -734,7 +734,7 @@ let rec dsmStorePathAt (c: DsmCtx) (off: int array) (ty: int) (rootTok: int) (st
     elif rem = 0 then dsmFail c
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ro = ty - (int TypeRange.RecBase)
-        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = sym.Core.Rec.Used
         if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length || depth < 0 || depth >= steps.Length then dsmFail c
         else
             let fStart = sym.Core.Rec.FldStart.[ro]
@@ -755,7 +755,7 @@ let rec dsmStorePathAt (c: DsmCtx) (off: int array) (ty: int) (rootTok: int) (st
                 i <- i + 1
     elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
         let ti = ty - (int TypeRange.TupBase)
-        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        let tupCnt = sym.Core.Tup.Used
         let arRaw = if ti >= 0 && ti < tupCnt && ti < sym.Core.Tup.Arity.Length then sym.Core.Tup.Arity.[ti] else 0
         let ar = if arRaw > 0 then arRaw else 0
         let names : int array = Array.create (if ar > 0 then ar else 1) (-1)

@@ -1,5 +1,6 @@
+param([string]$ClefExe = 'C:\wk\ClefWorkspace\Composer\.artifacts\clef.exe')
 $ErrorActionPreference = 'Stop'
-$clef = 'C:\wk\ClefWorkspace\Composer\.artifacts\clef.exe'
+$clef = $ClefExe
 $alexProj = 'C:\wk\ClefWorkspace\Alex\src\Alex\Alex.fidproj'
 $alexSrcDir = 'C:\wk\ClefWorkspace\Alex\src'
 $phgProj = 'C:\wk\ClefWorkspace\PHG\src\PHG\PHG.fidproj'

@@ -31,16 +31,16 @@ prove cs_engine_budget_bounds =
 /// Report a closed-set diagnostic into `sym.Ext.Diag` (mirroring `TypeChecker.recordTypeDiag`).
 let csRecordDiag (off: int) (len: int) (diagId: int) (sym: SymStore) (st: int array) : unit =
     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-    let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
-    st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
-    if cnt >= 0 then
-        symEnsureDiagCap sym (cnt + 1)
-        if cnt < sym.Ext.Diag.Off.Length then
+    let cnt = sym.Ext.Diag.Used
+    if cnt >= 0 && cnt < 9223372036854775807 then
+        let rows = symEnsureDiagCap sym (cnt + 1)
+        if cnt < rows.Off.Length then
             let o = cnt
-            sym.Ext.Diag.Off.[o] <- off
-            sym.Ext.Diag.Len.[o] <- len
-            sym.Ext.Diag.CodeId.[o] <- diagId
-            sym.Ext.Diag.Aux.[o] <- 0
+            rows.Off.[o] <- off
+            rows.Len.[o] <- len
+            rows.CodeId.[o] <- diagId
+            rows.Aux.[o] <- 0
+            rows.Used <- cnt + 1
 
 // =========================================================================
 // Shared Container Interners & RFC 0005 Pure Helpers
@@ -184,7 +184,7 @@ let isUnresolvedEmptyContainer (ty: int) (sym: SymStore) : bool =
         idx >= 0 && idx < sym.Aux.List.Length && sym.Aux.List.[idx] = (int PrimType.Unknown)
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
         let idx = ty - (int TypeRange.OptBase)
-        idx >= 0 && idx < sym.Aux.Opt.Length && sym.Aux.Opt.[idx] = (int PrimType.Unknown)
+        idx >= 0 && idx < sym.Aux.Opt.Data.Length && sym.Aux.Opt.Data.[idx] = (int PrimType.Unknown)
     else false
 
 /// Normalize octet containers to their canonical `int` container equivalents strictly for closed-set equality checks.

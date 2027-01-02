@@ -255,7 +255,7 @@ let rec rxImpureAt (nid: int) (rem: int) (predScope: int) (visited: int array) (
                         if f5 >= 0 then f5
                         elif c >= 0 && c < ast.Kind.Length && (int ast.Kind.[c]) = (int NodeKind.Field) then acCallTargetFn nid src tok ast sym st
                         else -1
-                    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+                    let fnCnt = sym.Core.Fn.Used.[0]
                     if fi < 0 || fi >= fnCnt || fi >= sym.Core.Fn.Flags.Length || fi >= sym.Core.Fn.DeclNode.Length then
                         impure <- true
                     else
@@ -266,7 +266,7 @@ let rec rxImpureAt (nid: int) (rem: int) (predScope: int) (visited: int array) (
         elif (k = (int NodeKind.Var) && toVarKind ast.F4.[nid].Idx = VarKind.ZeroArgFn)
             || (k = (int NodeKind.Field) && toFieldKind ast.F4.[nid].Idx = FieldKind.ModZeroArgFn) then
             let fi = ast.F5.[nid]
-            let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+            let fnCnt = sym.Core.Fn.Used.[0]
             if fi < 0 || fi >= fnCnt || fi >= sym.Core.Fn.Flags.Length then impure <- true
             else
                 let flags = sym.Core.Fn.Flags.[fi]
@@ -299,7 +299,7 @@ let rxCutoffPredImpure (predArg: int) (fnBody: int) (inProveLet: bool) (visited:
         elif (pk = (int NodeKind.Var) && toVarKind ast.F4.[pred].Idx = VarKind.FnRef)
             || (pk = (int NodeKind.Field) && toFieldKind ast.F4.[pred].Idx = FieldKind.ModFnRef) then
             let fi = ast.F5.[pred]
-            let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+            let fnCnt = sym.Core.Fn.Used.[0]
             if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length then
                 let flags = sym.Core.Fn.Flags.[fi]
                 if hasAnyForeignFnFlag flags || hasFnFlag flags FnFlag.JsBridge then impure <- true
@@ -430,7 +430,7 @@ let rxCheckedDeclBody (fi: int) (isProveOut: int array) (ast: AstSoA) (sym: SymS
 /// specialization is checked.
 let rxCheckReactorPhaseB (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if acActorSurfacePresent src sym st then
-        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCntRaw = sym.Core.Fn.Used.[0]
         let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
         let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
         let ok : int array = Array.zeroCreate 1
@@ -653,7 +653,7 @@ let rxSetCombinePair (o: int) (ast: AstSoA) (ex: int array) (st: int array) : bo
 /// The DU case of `duId` spelled `name`, or `-1`.
 let rxFindCase (duId: int) (name: string) (src: int array) (sym: SymStore) (st: int array) : int =
     let cases = sym.Core.DuCase
-    let lim = st.[(stSlotIdx StateSlot.DuCaseCnt)]
+    let lim = sym.Core.DuCase.Used
     let n = if lim < 0 then 0 elif lim > cases.DuId.Length then cases.DuId.Length else lim
     let mutable found = -1
     let mutable c = 0
@@ -691,7 +691,7 @@ let rxSetNullary (o: int) (caseName: string) (src: int array) (ast: AstSoA) (ex:
 
 /// First identifier token spelling `name` (the `Clef.Core.Actors` prelude declares every field it needs), or `-1`.
 let rxFindIdentTok (name: string) (src: int array) (tok: TokenSoA) (st: int array) : int =
-    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let nRaw = tok.Count.[0]
     let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
     let mutable found = -1
     let mutable t = 0
@@ -764,7 +764,7 @@ let rxElabOne (o: int) (code: int) (fieldToks: int array) (src: int array) (tok:
 /// Elaborates every checked Phase B intrinsic call in the AST arena (runs before `bakeDContAndActors`). A call
 /// left unelaborated is reported when the program is otherwise clean, so none ever reaches the Alex boundary.
 let rxBakePhaseB (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let rawCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    let rawCnt = (astStatedCount ast)
     let lim = if rawCnt > ast.Kind.Length then ast.Kind.Length elif rawCnt < 0 then 0 else rawCnt
     let fieldToks : int array = Array.create 2 (-1)
     let mutable o = 0
