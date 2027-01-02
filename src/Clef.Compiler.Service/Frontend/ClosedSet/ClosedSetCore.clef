@@ -54,8 +54,8 @@ let internArrType (sym: SymStore) (elemTy: int) : int =
     if elemTy = (int PrimType.Int) then (int PrimType.IntArr)
     elif elemTy = (int PrimType.Str) then (int PrimType.StrArr)
     else
-        let cnt = sym.Raw.[(symSlot SymRegion.ArrCnt)]
-        let arr = sym.Aux.Arr
+        let cnt = sym.Aux.Arr.Used
+        let arr = sym.Aux.Arr.Data
         let lim0 = if cnt < 0 then 0 elif cnt > arr.Length then arr.Length else cnt
         let lim = if lim0 > TYPE_RANGE_STRIDE then TYPE_RANGE_STRIDE else lim0
         let mutable i = 0
@@ -76,10 +76,10 @@ let internArrType (sym: SymStore) (elemTy: int) : int =
         if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.ArrBase) + found
         elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
             symEnsureArrCap sym (cnt + 1)
-            let a2 = sym.Aux.Arr
+            let a2 = sym.Aux.Arr.Data
             if cnt < a2.Length then
                 a2.[cnt] <- elemTy
-                sym.Raw.[(symSlot SymRegion.ArrCnt)] <- cnt + 1
+                sym.Aux.Arr.Used <- cnt + 1
                 (int TypeRange.ArrBase) + cnt
             else (int PrimType.Unknown)
         else
@@ -91,8 +91,8 @@ let internArrType (sym: SymStore) (elemTy: int) : int =
 let internViewType (sym: SymStore) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.ViewBase) && r <= (int TypeRangeMax.ViewMax)))
     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-    let cnt = sym.Raw.[(symSlot SymRegion.ViewCnt)]
-    let arr = sym.Aux.View
+    let cnt = sym.Aux.View.Used
+    let arr = sym.Aux.View.Data
     let lim0 = if cnt < 0 then 0 elif cnt > arr.Length then arr.Length else cnt
     let lim = if lim0 > TYPE_RANGE_STRIDE then TYPE_RANGE_STRIDE else lim0
     let mutable i = 0
@@ -105,10 +105,10 @@ let internViewType (sym: SymStore) (elemTy: int) : int =
     if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.ViewBase) + found
     elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
         symEnsureViewCap sym (cnt + 1)
-        let a2 = sym.Aux.View
+        let a2 = sym.Aux.View.Data
         if cnt < a2.Length then
             a2.[cnt] <- elemTy
-            sym.Raw.[(symSlot SymRegion.ViewCnt)] <- cnt + 1
+            sym.Aux.View.Used <- cnt + 1
             (int TypeRange.ViewBase) + cnt
         else (int PrimType.Unknown)
     else
@@ -120,8 +120,8 @@ let internViewType (sym: SymStore) (elemTy: int) : int =
 let internRoViewType (sym: SymStore) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.RoViewBase) && r <= (int TypeRangeMax.RoViewMax)))
     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-    let cnt = sym.Raw.[(symSlot SymRegion.RoViewCnt)]
-    let arr = sym.Aux.RoView
+    let cnt = sym.Aux.RoView.Used
+    let arr = sym.Aux.RoView.Data
     let lim0 = if cnt < 0 then 0 elif cnt > arr.Length then arr.Length else cnt
     let lim = if lim0 > TYPE_RANGE_STRIDE then TYPE_RANGE_STRIDE else lim0
     let mutable i = 0
@@ -134,10 +134,10 @@ let internRoViewType (sym: SymStore) (elemTy: int) : int =
     if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.RoViewBase) + found
     elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
         symEnsureRoViewCap sym (cnt + 1)
-        let a2 = sym.Aux.RoView
+        let a2 = sym.Aux.RoView.Data
         if cnt < a2.Length then
             a2.[cnt] <- elemTy
-            sym.Raw.[(symSlot SymRegion.RoViewCnt)] <- cnt + 1
+            sym.Aux.RoView.Used <- cnt + 1
             (int TypeRange.RoViewBase) + cnt
         else (int PrimType.Unknown)
     else
@@ -149,8 +149,8 @@ let internRoViewType (sym: SymStore) (elemTy: int) : int =
 let internListType (sym: SymStore) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.ListBase) && r <= (int TypeRangeMax.ListMax)))
     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 1
-    let cnt = sym.Raw.[(symSlot SymRegion.ListCnt)]
-    let arr = sym.Aux.List
+    let cnt = sym.Aux.List.Used
+    let arr = sym.Aux.List.Data
     let lim0 = if cnt < 0 then 0 elif cnt > arr.Length then arr.Length else cnt
     let lim = if lim0 > TYPE_RANGE_STRIDE then TYPE_RANGE_STRIDE else lim0
     let mutable i = 0
@@ -163,10 +163,10 @@ let internListType (sym: SymStore) (elemTy: int) : int =
     if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.ListBase) + found
     elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
         symEnsureListCap sym (cnt + 1)
-        let a2 = sym.Aux.List
+        let a2 = sym.Aux.List.Data
         if cnt < a2.Length then
             a2.[cnt] <- elemTy
-            sym.Raw.[(symSlot SymRegion.ListCnt)] <- cnt + 1
+            sym.Aux.List.Used <- cnt + 1
             (int TypeRange.ListBase) + cnt
         else (int PrimType.Unknown)
     else
@@ -178,10 +178,10 @@ let internListType (sym: SymStore) (elemTy: int) : int =
 let isUnresolvedEmptyContainer (ty: int) (sym: SymStore) : bool =
     if ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
         let idx = ty - (int TypeRange.ArrBase)
-        idx >= 0 && idx < sym.Aux.Arr.Length && sym.Aux.Arr.[idx] = (int PrimType.Unknown)
+        idx >= 0 && idx < sym.Aux.Arr.Data.Length && sym.Aux.Arr.Data.[idx] = (int PrimType.Unknown)
     elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
         let idx = ty - (int TypeRange.ListBase)
-        idx >= 0 && idx < sym.Aux.List.Length && sym.Aux.List.[idx] = (int PrimType.Unknown)
+        idx >= 0 && idx < sym.Aux.List.Data.Length && sym.Aux.List.Data.[idx] = (int PrimType.Unknown)
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
         let idx = ty - (int TypeRange.OptBase)
         idx >= 0 && idx < sym.Aux.Opt.Data.Length && sym.Aux.Opt.Data.[idx] = (int PrimType.Unknown)

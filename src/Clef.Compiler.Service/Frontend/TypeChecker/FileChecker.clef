@@ -449,7 +449,7 @@ let tcDocScanAbove (src: int array) (srcLen: int) (anchorOff: int) (mode: int) :
 /// `tcRegisterDocAttrDecls` (doc metadata never feeds type checking or proofs, §1.4.3).
 let tcDocAttrMerge (itemKind: int) (itemId: int) (flags: int) (grpSlot: int) (lifeSlot: int) (sym: SymStore) : unit =
     require (itemKind > 0 && itemId >= 0)
-    let cnt = sym.Raw.[(symSlot SymRegion.DocAttrCnt)]
+    let cnt = sym.Ext.DocAttr.Used
     let lim = if cnt < 0 then 0 elif cnt < sym.Ext.DocAttr.ItemKind.Length then cnt else sym.Ext.DocAttr.ItemKind.Length
     let mutable hit = -1
     let mutable i = 0
@@ -470,7 +470,7 @@ let tcDocAttrMerge (itemKind: int) (itemId: int) (flags: int) (grpSlot: int) (li
         sym.Ext.DocAttr.DocGroupTok.[cnt] <- grpSlot
         sym.Ext.DocAttr.LifeMsgTok.[cnt] <- lifeSlot
         sym.Ext.DocAttr.MustUseMsgTok.[cnt] <- -1
-        sym.Raw.[(symSlot SymRegion.DocAttrCnt)] <- cnt + 1
+        sym.Ext.DocAttr.Used <- cnt + 1
 
 /// Pass 1a-doc (`source-documentation.md` §1.4): for each documentable declaration in `ex.[dStart .. dStart+dCnt-1]`, run the
 /// lightweight `/// @tag:` scan and merge `@group:` / `@deprecated:` / `@experimental:` / `@unlisted` / `@advanced` into
@@ -519,7 +519,7 @@ let tcScanDeclDocTags (dStart: int) (dCnt: int) (srcLen: int) (src: int array) (
                             itemId <- ast.F4.[dn].Idx
                         elif ast.Aux.[dn] > 0 then
                             itemKind <- int DocItemKind.GenericType
-                            let gTot = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+                            let gTot = sym.Ext.GType.Used
                             let mutable gi = 0
                             while gi < gTot && itemId < 0 do
                                 invariant (0 <= gi && itemId >= -1)
@@ -654,7 +654,7 @@ let rec tcFenceOpenDecls (dStart: int) (dCnt: int) (userOff: int) (rem: int) (sr
                             let nl = tokLen tok first
                             let local = if first = last then findMod src sym st ns nl else -1
                             let known = first = last && (isBuiltinModName src ns nl || (local >= 0 && sym.Core.Mod.NameOff.[local] < ns))
-                            if not known && not (tcOpenPathExists first last st.[stSlotIdx StateSlot.DeclStart] st.[stSlotIdx StateSlot.DeclCnt] tok.Kind.Length src tok ast ex) then
+                            if not known && not (tcOpenPathExists first last (astDeclStart ast) (astDeclCount ast) tok.Kind.Length src tok ast ex) then
                                 reportOblDiagAt "CLEF4050 [ModuleNotInScope]: no module is in scope for this import" ns (tokStart tok last + tokLen tok last - ns) (int DiagKind.ModuleNotInScope) sym st
                 elif dk = (int NodeKind.DeclMod) && rem > 0 then
                     tcFenceOpenDecls ast.F2.[dn].Idx ast.F3.[dn].Idx userOff (rem - 1) src tok ast ex sym st
@@ -675,15 +675,15 @@ let tcMaterializeModuleCells (first: int) (limit: int) (ast: AstSoA) (ex: int ar
         decreases (limit - fi)
         if fi >= 0 && fi < fns.Flags.Length && hasFnFlag fns.Flags.[fi] FnFlag.ModuleMutable then
             let dn = fns.DeclNode.[fi]
-            let pos = st.[stSlotIdx StateSlot.ExCnt]
+            let pos = reserveExSpan ast ex 2 1
             let elemTy = fns.RetTy.[fi]
             let cellTy = internRefRecType elemTy sym st
-            if dn >= 0 && dn < ast.Kind.Length && pos >= 0 && pos <= ex.Length - 2 && isRefRecTy sym cellTy then
+            if dn >= 0 && dn < ast.Kind.Length && pos >= 0 && isRefRecTy sym cellTy then
                 let initN = ast.F5.[dn]
                 tcCheckNoCopyImplicit initN elemTy fns.NameOff.[fi] fns.NameLen.[fi] ast sym st
                 ex.[pos] <- -1
                 ex.[pos + 1] <- initN
-                st.[stSlotIdx StateSlot.ExCnt] <- pos + 2
+                let _ = publishExSpan ast ex pos 2 1
                 let cell = allocAst ast st (int NodeKind.Record) (-1) pos 1 (cellTy - int TypeRange.RecBase) ast.F1.[dn].Idx
                 ast.Ty.[cell] <- nodeIndex cellTy
                 ast.Aux.[cell] <- fi + 1
@@ -720,20 +720,20 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         // inherits the retained prefix's settled layout bits from its snapshot.
         symIntMapClear sym.Zi
         openModInitAll sym
-        sym.Raw.[(symSlot SymRegion.JsRefCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.CHandleCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.FnPtrCnt)] <- 0
+        sym.Aux.JsRef.Used <- 0
+        sym.Aux.CHandle.Used <- 0
+        sym.Aux.FnPtr.Used <- 0
         let mutable fpu = 0
         while fpu < sym.Aux.FnPtrUsed.Length do
             invariant (0 <= fpu && fpu <= sym.Aux.FnPtrUsed.Length)
             decreases (sym.Aux.FnPtrUsed.Length - fpu)
             sym.Aux.FnPtrUsed.[fpu] <- 0
             fpu <- fpu + 1
-        sym.Raw.[(symSlot SymRegion.CapCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.ArrCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.ViewCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.RoViewCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.ListCnt)] <- 0
+        sym.Ext.Cap.Used <- 0
+        sym.Aux.Arr.Used <- 0
+        sym.Aux.View.Used <- 0
+        sym.Aux.RoView.Used <- 0
+        sym.Aux.List.Used <- 0
         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView] <- 0
         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 0
         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <- 0
@@ -742,28 +742,28 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] <- 0
         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFfiViewMask] <- 0
         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFnPtr] <- 0
-        sym.Raw.[(symSlot SymRegion.GTypeCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.TParamCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.MonoTypeCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.MonoFnCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.EnumCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.EnumCaseCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.RfnCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.MutualGrpCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.CeOpCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.CeSeqCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.CeExtCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.CeOpenCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.AbbrevCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.CsConstrCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.CsMemCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.CsLawCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.CsMonoArgCnt)] <- 0
-        sym.Raw.[(symSlot SymRegion.CsAblawCnt)] <- 0
+        sym.Ext.GType.Used <- 0
+        sym.Ext.TParam.Used <- 0
+        sym.Ext.MonoType.Used <- 0
+        sym.Ext.TSub.Used <- 0
+        sym.Ext.MonoFn.Used <- 0
+        sym.Ext.Enum.Used <- 0
+        sym.Ext.EnumCase.Used <- 0
+        sym.Ext.Rfn.Used <- 0
+        sym.Core.Fn.GroupCount <- 0
+        sym.Ext.CeOp.Used <- 0
+        sym.Ext.CeSeq.Used <- 0
+        sym.Ext.CeExt.Used <- 0
+        sym.Ext.CeOpen.Used <- 0
+        sym.Cs.Abbrev.Used <- 0
+        sym.Cs.CsConstr.Used <- 0
+        sym.Cs.CsMem.Used.[0] <- 0
+        sym.Cs.CsLaw.Used <- 0
+        sym.Aux.CsMonoArg.Used <- 0
+        sym.Cs.CsAblaw.Used <- 0
         st.[(stSlotIdx StateSlot.EntryFn)] <- -1
     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
-    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- 0
+    sym.Raw.[symSlot SymRegion.CsScopeModule] <- 0
     openModReset sym
     sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] <- 0
@@ -774,12 +774,12 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF] <- userOffPre
     sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY] <- (int PrimType.Unknown)
     sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- -1
-    let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
-    let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let dStart = (astDeclStart ast)
+    let dCnt = (astDeclCount ast)
     let dSufStart = dStart + dSkip
     let dSufCnt = if dCnt > dSkip then dCnt - dSkip else 0
     st.[(stSlotIdx StateSlot.CurMod)] <- -1
-    st.[(stSlotIdx StateSlot.LocFloor)] <- 0
+    symLocReset sym.Core.Loc
     // Pass 0a: register all measures, ALL type abbreviations (top-level `0`, module `modId + 1`, signature `-(sigDn + 1)`), validate abbrev cycles & constraints,
     // then register nested modules, inline signatures, and type names (records, DUs, enums).
     registerMeasureDecls dSufStart dSufCnt src tok ast ex sym st
@@ -823,7 +823,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         if (int ast.Kind.[dnAb]) = (int NodeKind.DeclSig) then registerSigAbbrevs dnAb
         elif (int ast.Kind.[dnAb]) = (int NodeKind.DeclMod) && ast.F4.[dnAb].Idx >= 0 then registerSigAbbrevs ast.F4.[dnAb].Idx
         miAb <- miAb + 1
-    if not isSuffix || sym.Raw.[(symSlot SymRegion.AbbrevCnt)] > abSkip then
+    if not isSuffix || sym.Cs.Abbrev.Used > abSkip then
         csValidateAbbrevCycles src tok ast ex sym st
         csValidateAbbrevConstraints src tok ast ex sym st
     openModReset sym
@@ -902,7 +902,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 // nominal slots BEFORE `tcRegisterSigElems` validates the signature's closed sets (§6.4), so `type Handle = int` never leaks into `S`!
                 let seStartPre = ast.F2.[sigNode].Idx
                 let seCntPre = ast.F3.[sigNode].Idx
-                let abTotS = sym.Raw.[(symSlot SymRegion.AbbrevCnt)]
+                let abTotS = sym.Cs.Abbrev.Used
                 let abLimS = if abTotS < 0 then 0 elif abTotS > sym.Cs.Abbrev.Owner.Length then sym.Cs.Abbrev.Owner.Length else abTotS
                 let mutable abiS = 0
                 while abiS < abLimS do
@@ -936,7 +936,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 else
                                     csRecordDiag sym.Cs.Abbrev.C0.[aboS] sym.Cs.Abbrev.C1.[aboS] (int DiagKind.CsResourceBudget) sym st
                             elif sym.Cs.Abbrev.C4.[aboS] > 0 && hasAbs then
-                                let gCntAbs = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+                                let gCntAbs = sym.Ext.GType.Used
                                 if gCntAbs >= 0 then
                                     symEnsureGTypeCap sym (gCntAbs + 1)
                                     let goAbs = gCntAbs
@@ -948,7 +948,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     sym.Ext.GType.TpCnt.[goAbs] <- sym.Cs.Abbrev.C4.[aboS]
                                     sym.Ext.GType.OwnerMod.[goAbs] <- modId
                                     sym.Ext.GType.NameHash.[goAbs] <- 0
-                                    sym.Raw.[(symSlot SymRegion.GTypeCnt)] <- gCntAbs + 1
+                                    sym.Ext.GType.Key.[goAbs] <- 0
+                                    sym.Ext.GType.Used <- gCntAbs + 1
                     abiS <- abiS + 1
                 tcRegisterSigElems sigNode sigIdx src tok ast ex sym st
             if modId >= 0 then insertModHash src sym modId (tokStart tok mNameTok) (tokLen tok mNameTok)
@@ -1039,7 +1040,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     if diP >= 0 && diP < sym.Core.Du.Flags.Length then
                         sym.Core.Du.Flags.[diP] <- sym.Core.Du.Flags.[diP] ||| (int DuFlag.Abstract)
                 diP <- diP + 1
-            let gtCntP = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+            let gtCntP = sym.Ext.GType.Used
             let gtLimP = if gtCntP < 0 then 0 elif gtCntP > sym.Ext.GType.OwnerMod.Length then sym.Ext.GType.OwnerMod.Length else gtCntP
             let mutable giP = 0
             while giP < gtLimP do
@@ -1087,7 +1088,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 if csDuOwnerMod sym diA = m0 && sigHasElem sigIdx SigElemKind.AbstractType src sym st sym.Core.Du.NameOff.[dooA] sym.Core.Du.NameLen.[dooA] then
                     sym.Core.Du.OwnerMod.[dooA] <- m0 ||| 1048576
                 diA <- diA + 1
-            let enCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
+            let enCnt = sym.Ext.Enum.Used
             let enLim = if enCnt < 0 then 0 elif enCnt > sym.Ext.Enum.MetaWord.Length then sym.Ext.Enum.MetaWord.Length else enCnt
             let mutable eiA = 0
             while eiA < enLim do
@@ -1166,9 +1167,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     let isParamSigL = sigNodeL >= 0 && (int ast.Kind.[sigNodeL]) = (int NodeKind.DeclSig) && ast.F5.[sigNodeL] > 0
                                     let sigScL = if sigNodeL >= 0 then -(sigNodeL + 1) else 0
                                     let dummyPL : int array = Array.create 1 (-1)
-                                    let savedSmL = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                    let savedSmL = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScL
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- m1 + 1
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- m1 + 1
                                     let sigRetAstL = tcSigValExtractParamAndRetAst sigElL 0 dummyPL src tok ast ex sym st
                                     if not isParamSigL && sigRetAstL >= 0 then
                                         let srExpL = csExpandAbbrevTypeNode sigRetAstL src tok ast ex sym st 0
@@ -1177,7 +1178,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                         let sigRetTyL = resolveTypeNode srNormL src tok ast ex sym st
                                         if sigRetTyL <> (int PrimType.Unknown) && litTy <> (int PrimType.Unknown) && not (tcTypesTupleCompat sigRetTyL litTy true sym 0) then
                                             reportOblDiagAt "CCS8460 [SignatureConformance]: literal val type does not match signature" ens enl (int DiagKind.SigConform) sym st
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmL
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmL
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScL
                         elif fi >= 0 then
                             tcCheckSigValConformance sigIdx m1 ei fi ens enl src tok ast ex sym st
@@ -1196,7 +1197,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         let hasDu = di >= 0
                         let hasEnum = eni >= 0
                         let mutable implGtId = -1
-                        let gTotC = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+                        let gTotC = sym.Ext.GType.Used
                         let mutable gci = 0
                         while gci < gTotC && implGtId < 0 do
                             invariant (0 <= gci && implGtId >= -1)
@@ -1236,13 +1237,13 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 reportOblDiagAt "CCS8460 [SignatureConformance]: module type abbreviation arity mismatches signature" ens enl (int DiagKind.SigConform) sym st
                             elif sigTpC = 0 then
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScope
-                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- implScope
+                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- implScope
                                 let expSigRhs = csExpandAbbrevTypeNode sigAbRhs src tok ast ex sym st 0
                                 let normSigRhs = csExpandSigAbsInImpl expSigRhs sigIdx implScope src tok ast ex sym st 0
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- implScope
                                 let expModRhs = csExpandAbbrevTypeNode ast.F2.[modAbDn].Idx src tok ast ex sym st 0
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
-                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- 0
+                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- 0
                                 if not (csTyAstEq normSigRhs expModRhs src tok ast ex 0) then
                                     reportOblDiagAt "CCS8460 [SignatureConformance]: module type abbreviation definition mismatches signature" ens enl (int DiagKind.SigConform) sym st
                             elif sigTpC > 0 && sigTpC <= CS_MAX_TP then
@@ -1264,13 +1265,13 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     tai <- tai + 1
                                 let renamedSig = csSubstTypeAst sigAbRhs sOffsA sLensA mArgNodesA sigTpC src tok ast ex st 0
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScope
-                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- implScope
+                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- implScope
                                 let expSigRhs = csExpandAbbrevTypeNode renamedSig src tok ast ex sym st 0
                                 let normSigRhs = csExpandSigAbsInImpl expSigRhs sigIdx implScope src tok ast ex sym st 0
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- implScope
                                 let expModRhs = csExpandAbbrevTypeNode ast.F2.[modAbDn].Idx src tok ast ex sym st 0
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
-                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- 0
+                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- 0
                                 if not (csTyAstEq normSigRhs expModRhs src tok ast ex 0) then
                                     reportOblDiagAt "CCS8460 [SignatureConformance]: module type abbreviation definition mismatches signature" ens enl (int DiagKind.SigConform) sym st
                                 else
@@ -1327,9 +1328,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 ei <- ei + 1
         m1 <- m1 + 1
     // Pass 1a-ce: register lexical `open` scopes (clamped to module/file boundaries) and apply `ceExtends` & `ceExtension`
-    ceRegisterOpenDecls dSufStart dSufCnt st.[(stSlotIdx StateSlot.SrcLen)] src tok ast ex sym st
+    ceRegisterOpenDecls dSufStart dSufCnt (tokenSourceEnd tok) src tok ast ex sym st
     if modCnt > mSkip then
-        let modEnds : int array = Array.create modCnt st.[(stSlotIdx StateSlot.SrcLen)]
+        let modEnds : int array = Array.create modCnt (tokenSourceEnd tok)
         let mutable mdi = dSkip
         while mdi < dCnt do
             let mdn = ex.[dStart + mdi]
@@ -1350,7 +1351,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         ceApplyInheritanceAndExtensions src tok ex sym st
     // Pass 1a-doc: register `[<MustUse>]` (and transitional bootstrap `@unlisted`/`@advanced`/`@group`/`@experimental`/`@deprecated`)
     // attributes, then merge the `/// @group:` / `@deprecated:` / `@experimental:` / `@unlisted` / `@advanced` side channel (§1.4).
-    let docSrcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let docSrcLen = (tokenSourceEnd tok)
     tcRegisterDocAttrDecls dSufStart dSufCnt ast ex sym st
     if dSufStart >= 0 && dSufCnt >= 0 && docSrcLen >= 0 && docSrcLen <= src.Length then
         tcScanDeclDocTags dSufStart dSufCnt docSrcLen src tok ast ex sym st
@@ -1362,7 +1363,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             tcScanDeclDocTags sym.Core.Mod.C4.[moD] sym.Core.Mod.C5.[moD] docSrcLen src tok ast ex sym st
         mDoc <- mDoc + 1
     // Pass 1b: type-check refined function type `require`/`ensure` predicates under `ST_IN_CONTRACT = 1`
-    let rfnTot = sym.Raw.[(symSlot SymRegion.RfnCnt)]
+    let rfnTot = sym.Ext.Rfn.Used
     let rfnLim = if rfnTot < sym.Ext.Rfn.FnTyId.Length then rfnTot else sym.Ext.Rfn.FnTyId.Length
     let mutable rfi = rfnSkip
     while rfi < rfnLim do
@@ -1381,8 +1382,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             let p1 = if pCnt >= 2 then sym.Core.FnSig.P1.[so] else (int PrimType.Int)
             let prevInC = st.[(stSlotIdx StateSlot.InContract)]
             st.[(stSlotIdx StateSlot.InContract)] <- 1
-            st.[(stSlotIdx StateSlot.LocCnt)] <- 0
-            st.[(stSlotIdx StateSlot.LocFloor)] <- 0
+            symLocReset sym.Core.Loc
             if pName0 >= 0 then
                 pushLocalToken tok sym st pName0 p0 0
             if pName1 >= 0 then
@@ -1397,7 +1397,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let eTyR = checkExpr ensPredN (int PrimType.Bool) src tok ast ex sym strBuf st
                 let etokR = tcAstTok ast ensPredN 0
                 checkForeignCompat (int PrimType.Bool) eTyR (if etokR >= 0 then tokStart tok etokR else 0) (if etokR >= 0 then tokLen tok etokR else 1) sym st
-            st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+            symLocReset sym.Core.Loc
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
         rfi <- rfi + 1
     // Pass 1b (RFC 0007): settle declaration-local LayoutKind.BitPacked bit maps, carriers, and logical-zero ZeroInhabited BEFORE function bodies!
@@ -1432,8 +1432,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 st.[(stSlotIdx StateSlot.CurMod)] <- if ownerTag > 0 then ownerTag - 1 else -1
                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- ownerTag
                 openModLoadFn fi sym
-                st.[(stSlotIdx StateSlot.LocCnt)] <- 0
-                st.[(stSlotIdx StateSlot.LocFloor)] <- 0
+                symLocReset sym.Core.Loc
                 st.[(stSlotIdx StateSlot.CurFn)] <- fi
                 let mutable pi = 0
                 while pi < pCnt do
@@ -1521,9 +1520,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     let sigPNR : int array = Array.create (if arR > 0 then arR else 1) (-1)
                                     let sigNodeR = ast.Ty.[sigElR].Idx
                                     let sigScR = if sigNodeR >= 0 then -(sigNodeR + 1) else 0
-                                    let savedSmR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                    let savedSmR = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScR
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- mIdR + 1
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- mIdR + 1
                                     let sigRetAstR = tcSigValExtractParamAndRetAst sigElR arR sigPNR src tok ast ex sym st
                                     if sigRetAstR >= 0 then
                                         let srExpR = csExpandAbbrevTypeNode sigRetAstR src tok ast ex sym st 0
@@ -1533,7 +1532,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                         if sigRetTyR <> (int PrimType.Unknown) && not (tcTypesTupleCompat sigRetTyR sym.Core.Fn.RetTy.[fo] true sym 0) then
                                             reportOblDiagAt "CCS8460 [SignatureConformance]: inferred function return type does not match signature" sym.Core.Fn.NameOff.[fo] sym.Core.Fn.NameLen.[fo] (int DiagKind.SigConform) sym st
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- ownerTag
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmR
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmR
                 elif (int ast.Kind.[dn]) = (int NodeKind.DeclDo) then
                     if bodyTy <> (int PrimType.Unit) && bodyTy <> (int PrimType.Unknown) then
                         let dt = tcAstTok ast bodyNode 0
@@ -1550,7 +1549,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 if pCnt = 0 then
                     noteBoxNeed sym sym.Core.Fn.RetTy.[fo] st
                 st.[(stSlotIdx StateSlot.InContract)] <- prevInC
-                st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+                symLocReset sym.Core.Loc
                 st.[(stSlotIdx StateSlot.CurMod)] <- -1
                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
                 openModReset sym
@@ -1663,8 +1662,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     openModLoadFn fi sym
                     let pStart = sym.Core.Fn.ParamStart.[fo]
                     let pCnt = sym.Core.Fn.ParamCnt.[fo]
-                    st.[(stSlotIdx StateSlot.LocCnt)] <- 0
-                    st.[(stSlotIdx StateSlot.LocFloor)] <- 0
+                    symLocReset sym.Core.Loc
                     st.[(stSlotIdx StateSlot.CurFn)] <- fi
                     let mutable pi = 0
                     while pi < pCnt do
@@ -1682,7 +1680,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     st.[(stSlotIdx StateSlot.InContract)] <- 1
                     let _ = checkExpr ctBlk (int PrimType.Unit) src tok ast ex sym strBuf st
                     st.[(stSlotIdx StateSlot.InContract)] <- prevInC
-                    st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+                    symLocReset sym.Core.Loc
                     openModReset sym
             fi <- fi + 1
         p2Sweep <- p2Sweep + 1
@@ -1701,7 +1699,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let eo2 = sei2
                 let sigIdx2 = symSigElemSigIdx sym eo2
                 let ownerMod = if sigIdx2 >= 0 then tcFindSigOwnerMod sigIdx2 sym st else -1
-                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if ownerMod >= 0 then ownerMod + 1 else 0
+                sym.Raw.[symSlot SymRegion.CsScopeModule] <- if ownerMod >= 0 then ownerMod + 1 else 0
                 if ownerMod >= 0 then openModLoadMod ownerMod sym else openModReset sym
                 let implFi2 =
                     if ownerMod >= 0 then findFnInMod src sym st ownerMod (symSigElemC2 sym eo2) (symSigElemC3 sym eo2)
@@ -1725,7 +1723,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let sTpCnt2 = symSigCsTpCnt sym sei2
                 if sHasCs || sHasTm then
                     if sHasTm then
-                        let savedLocSigTm = st.[(stSlotIdx StateSlot.LocCnt)]
+                        let savedLocSigTm = symLocCheckpoint sym.Core.Loc
                         let mutable spiTm = 0
                         while spiTm < spCnt do
                             let pnTm = ex.[spStart + spiTm]
@@ -1739,29 +1737,25 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         if revExprN >= 0 then
                             csScanTypeMatchesInBody revExprN CsOwnerKind.SigElem sei2 sTpStart2 sTpCnt2 src tok ast ex sym st 0
                             csCheckUntouchableOuterEmptyContainers revExprN src tok ast ex sym st 0
-                        st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocSigTm
+                        symLocRestore sym.Core.Loc savedLocSigTm st
                     let sRows : int array = Array.zeroCreate (CS_MAX_ROWS * CS_MAX_TP)
                     let sRowCnt = if sHasCs then csBuildFactorizedWitnessRows CsOwnerKind.SigElem sei2 (if ctBlk >= 0 then ctBlk else revExprN) sTpStart2 sTpCnt2 sRows src tok ast ex sym st else 0
                     if sRowCnt > 0 then tcEnsureOpaqueWitnesses sigWTys sym st
                     let sRowConc : int array = Array.create CS_MAX_TP (int PrimType.Int)
                     let mutable sr = 0
                     while sr < sRowCnt do
-                        let savedSubS = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                        let savedSubS = sym.Ext.TSub.Used
                         symEnsureTSubCap sym (savedSubS + sTpCnt2)
                         if true then
                             // Pass 1: push opaque distinct witnesses for unconstrained outer typars FIRST (so `Option<'U>` resolves cleanly!)
                             let mutable tiS = 0
                             while tiS < sTpCnt2 && tiS < CS_MAX_TP do
                                 if sRows.[sr * CS_MAX_TP + tiS] < 0 then
-                                    let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                     let tpo = sTpStart2 + tiS
                                     let sortS1 = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
                                     let witS1 = tcWitnessForSort sortS1 tiS sigWTys sym st
-                                    sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                    sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                    sym.Ext.TSub.ConcreteTy.[so] <- witS1
                                     sRowConc.[tiS] <- witS1
-                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                    pushTParamSub tpo witS1 sym st
                                 tiS <- tiS + 1
                             // Pass 2: resolve & push constrained typars with unconstrained outer typars already in `SYM_TSUB`!
                             tiS <- 0
@@ -1769,13 +1763,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 let mAst = sRows.[sr * CS_MAX_TP + tiS]
                                 if mAst >= 0 then
                                     let rM = resolveTypeNode mAst src tok ast ex sym st
-                                    let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                     let tpo = sTpStart2 + tiS
-                                    sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                    sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                    sym.Ext.TSub.ConcreteTy.[so] <- rM
                                     sRowConc.[tiS] <- rM
-                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                    pushTParamSub tpo rM sym st
                                 tiS <- tiS + 1
                             let mutable effRetNode1 = sRetNode
                             if ek = SigElemKind.Val && spCnt = 0 && effRetNode1 >= 0 then
@@ -1794,8 +1784,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 elif effRetNode1 >= 0 then resolveTypeNode effRetNode1 src tok ast ex sym st
                                 else (int PrimType.Int)
                             if hasCheckBody then
-                                st.[(stSlotIdx StateSlot.LocCnt)] <- 0
-                                st.[(stSlotIdx StateSlot.LocFloor)] <- 0
+                                symLocReset sym.Core.Loc
                                 st.[(stSlotIdx StateSlot.CurMod)] <- ownerMod
                                 st.[(stSlotIdx StateSlot.CurFn)] <- -2
                                 sym.Raw.[tcFlagIdx TcFlagSlot.CurSynthRetTy] <- sRetTy
@@ -1819,28 +1808,24 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     let _ = checkExpr cRev sRetTy src tok ast ex sym strBuf st
                                     ()
                                 st.[(stSlotIdx StateSlot.InContract)] <- prevInC
-                                st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+                                symLocReset sym.Core.Loc
                                 st.[(stSlotIdx StateSlot.CurMod)] <- -1
                                 st.[(stSlotIdx StateSlot.CurFn)] <- -1
-                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubS
+                            sym.Ext.TSub.Used <- savedSubS
                             // Discharge direct carried `with law-list` obligations on signature val/prove (`CsOwnerKind.SigElem`, §2.1.4, §6.4)!
                             tcDischargeOwnerLawsOnRow CsOwnerKind.SigElem sei2 sTpStart2 sTpCnt2 sRowConc (sr = 0) sigWTys src tok ast ex sym strBuf st
                         sr <- sr + 1
-                elif hasCheckBody || sym.Raw.[(symSlot SymRegion.AbbrevCnt)] > 0 then
-                    let savedSubS2 = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                elif hasCheckBody || sym.Cs.Abbrev.Used > 0 then
+                    let savedSubS2 = sym.Ext.TSub.Used
                     let mutable pushedSigW = false
                     if (implFi2 < 0 || not hasCheckBody) && sTpCnt2 > 0 && sTpCnt2 <= CS_MAX_TP then
                         symEnsureTSubCap sym (savedSubS2 + sTpCnt2)
                         tcEnsureOpaqueWitnesses sigWTys sym st
                         let mutable tiS2 = 0
                         while tiS2 < sTpCnt2 do
-                            let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                             let tpo = sTpStart2 + tiS2
                             let sortS2 = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
-                            sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                            sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                            sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortS2 tiS2 sigWTys sym st
-                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                            pushTParamSub tpo (tcWitnessForSort sortS2 tiS2 sigWTys sym st) sym st
                             tiS2 <- tiS2 + 1
                         pushedSigW <- true
                     let mutable effRetNode2 = sRetNode
@@ -1864,8 +1849,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             sym.Core.Fn.RetTy.[implFi2]
                         else rawRetTy
                     if hasCheckBody then
-                        st.[(stSlotIdx StateSlot.LocCnt)] <- 0
-                        st.[(stSlotIdx StateSlot.LocFloor)] <- 0
+                        symLocReset sym.Core.Loc
                         st.[(stSlotIdx StateSlot.CurMod)] <- ownerMod
                         st.[(stSlotIdx StateSlot.CurFn)] <- -2
                         sym.Raw.[tcFlagIdx TcFlagSlot.CurSynthRetTy] <- sRetTy
@@ -1894,10 +1878,10 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             let _ = checkExpr revExprN sRetTy src tok ast ex sym strBuf st
                             ()
                         st.[(stSlotIdx StateSlot.InContract)] <- prevInC
-                        st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+                        symLocReset sym.Core.Loc
                         st.[(stSlotIdx StateSlot.CurMod)] <- -1
                         st.[(stSlotIdx StateSlot.CurFn)] <- -1
-                    if pushedSigW then sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubS2
+                    if pushedSigW then sym.Ext.TSub.Used <- savedSubS2
             elif (ek = SigElemKind.TypeDef || ek = SigElemKind.AbstractType) && sigTypeInvBlk ast.Aux.[elN] >= 0 then
                 let sigInvBlk = sigTypeInvBlk ast.Aux.[elN]
                 let eo2 = sei2
@@ -1917,7 +1901,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         if gTpCntSig <= 0 then
                             reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: signature type invariant target must be a nominal record or discriminated union" (symSigElemC2 sym eo2) (symSigElemC3 sym eo2) (int DiagKind.TypeInvInvalid) sym st
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
-            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- 0
+            sym.Raw.[symSlot SymRegion.CsScopeModule] <- 0
             openModReset sym
         sei2 <- sei2 + 1
     // Pass 2a-bis: Zero-Bypass Parametric Witness Verification for ALL generic `prove [rec]` AND uninstantiated generic `let` templates!
@@ -1953,7 +1937,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 // Closed-set / `match 'T with` definition-site verification (§4, §6):
                 // 1. Validate all `NK_TYPE_MATCH` exhaustiveness/overlap/guards/patterns (CCS8503/8507/8508/8509/8511/8512/8514)
                 if pHasTm then
-                    let savedLocFnTm = st.[(stSlotIdx StateSlot.LocCnt)]
+                    let savedLocFnTm = symLocCheckpoint sym.Core.Loc
                     let fpS = sym.Core.Fn.ParamStart.[pfo]
                     let fpC = sym.Core.Fn.ParamCnt.[pfo]
                     let mutable fpiTm = 0
@@ -1965,7 +1949,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         fpiTm <- fpiTm + 1
                     csScanTypeMatchesInBody pBodyN CsOwnerKind.Fn pfi tpStartW tpCntW src tok ast ex sym st 0
                     csCheckUntouchableOuterEmptyContainers pBodyN src tok ast ex sym st 0
-                    st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocFnTm
+                    symLocRestore sym.Core.Loc savedLocFnTm st
                 // 2. Enumerate factorized finite instantiation space & specialize every concrete witness row (zero Cartesian blowup on orthogonal phantoms!)
                 let rowsW : int array = Array.zeroCreate (CS_MAX_ROWS * CS_MAX_TP)
                 let rowCntW = if pHasCs then csBuildFactorizedWitnessRows CsOwnerKind.Fn pfi pBodyN tpStartW tpCntW rowsW src tok ast ex sym st else 0
@@ -1979,7 +1963,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let canReclaimWitness = not pHasTm && not isLawSchema && (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) && tcAstSimpleWitnessOk pBodyN ast ex 0
                 let mutable rw = 0
                 while rw < rowCntW do
-                    let savedSubW = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                    let savedSubW = sym.Ext.TSub.Used
                     symEnsureTSubCap sym (savedSubW + tpCntW)
                     if true then
                         // First bind unconstrained outer typars to distinct opaque witnesses `wTys.[0..CS_MAX_TP-1]`
@@ -1987,13 +1971,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         let mutable tiU = 0
                         while tiU < tpCntW && tiU < CS_MAX_TP do
                             if rowsW.[rw * CS_MAX_TP + tiU] < 0 then
-                                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                 let tpo = tpStartW + tiU
-                                sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
                                 let wSlot = if owIdx < CS_MAX_TP then owIdx else CS_MAX_TP - 1
-                                sym.Ext.TSub.ConcreteTy.[so] <- wTys.[wSlot]
-                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                pushTParamSub tpo wTys.[wSlot] sym st
                                 owIdx <- owIdx + 1
                             tiU <- tiU + 1
                         // Resolve each row slot (in declaration order) into concrete NTU types!
@@ -2009,21 +1989,17 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 rowConcrete.[tiR] <- wTys.[wSlot2]
                                 owIdx2 <- owIdx2 + 1
                             tiR <- tiR + 1
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubW
+                        sym.Ext.TSub.Used <- savedSubW
                         // Push all `tpCntW` bindings in exact declared order for monomorphizer
                         let mutable tiP = 0
                         while tiP < tpCntW && tiP < CS_MAX_TP do
-                            let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                             let tpo = tpStartW + tiP
-                            sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                            sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                            sym.Ext.TSub.ConcreteTy.[so] <- rowConcrete.[tiP]
-                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                            pushTParamSub tpo rowConcrete.[tiP] sym st
                             tiP <- tiP + 1
                         let prevFnCntW = sym.Core.Fn.Used.[0]
-                        let prevMonoCntW = sym.Raw.[(symSlot SymRegion.MonoFnCnt)]
+                        let prevMonoCntW = sym.Ext.MonoFn.Used
                         let prevAstCntW = (astStatedCount ast)
-                        let prevExCntW = st.[(stSlotIdx StateSlot.ExCnt)]
+                        let prevExCntW = astCurExCnt ast st
                         let mutable witnessHasTypeInv = false
                         if isLawSchema then
                             tcCheckLawSchemaWitness pfi pdn pflags src tok ast ex sym strBuf st
@@ -2037,10 +2013,10 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     elif rTy <> (int PrimType.Unknown) && rTy <> firstRowRet then depRetMismatch <- true
                                     tcCheckSealedGenericRetConformance pfi wCfi tpCntW rowConcrete src tok ast ex sym st
                         if canReclaimWitness && not witnessHasTypeInv && rw > 0 then
-                            sym.Raw.[(symSlot SymRegion.MonoFnCnt)] <- prevMonoCntW
+                            sym.Ext.MonoFn.Used <- prevMonoCntW
                             sym.Core.Fn.Used.[0] <- prevFnCntW
                             astSetWorkAstCnt ast st prevAstCntW
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- prevExCntW
+                            let _ = restoreExPrefix ast prevExCntW
                         elif (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) then
                             let mutable kfi = prevFnCntW
                             while kfi < sym.Core.Fn.Used.[0] do
@@ -2052,16 +2028,15 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         // `Platform.is64Bit` world (`altWs`) so BOTH TypeChecker AND ContractChecker/ProofKernel verify it!
                         if hasGuardedTm then
                             st.[(stSlotIdx StateSlot.WordSize)] <- altWs
-                            let prevMonoAlt = sym.Raw.[(symSlot SymRegion.MonoFnCnt)]
+                            let prevMonoAlt = sym.Ext.MonoFn.Used
                             let prevFnAlt = sym.Core.Fn.Used.[0]
-                            let savedLocAlt = st.[(stSlotIdx StateSlot.LocCnt)]
-                            let savedFloorAlt = st.[(stSlotIdx StateSlot.LocFloor)]
+                            let savedLocAlt = symLocCheckpoint sym.Core.Loc
                             let savedInCAlt = st.[(stSlotIdx StateSlot.InContract)]
                             let savedModAlt = st.[(stSlotIdx StateSlot.CurMod)]
                             let savedFnAlt = st.[(stSlotIdx StateSlot.CurFn)]
                             let ownerTagAlt = (pflags >>> 16) &&& 4095
                             st.[(stSlotIdx StateSlot.CurMod)] <- if ownerTagAlt > 0 then ownerTagAlt - 1 else -1
-                            st.[(stSlotIdx StateSlot.LocFloor)] <- savedLocAlt
+                            sym.Core.Loc.Floor <- savedLocAlt.Used
                             st.[(stSlotIdx StateSlot.InContract)] <-
                                 if (pflags &&& 32) <> 0 then
                                     if (int ast.Kind.[pdn]) = (int NodeKind.DeclRequireLet) then (int ContractTier.Check)
@@ -2069,13 +2044,12 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 else (int ContractTier.Runtime)
                             let tpStartP = sym.Core.Fn.ParamStart.[pfo]
                             let tpCntP = sym.Core.Fn.ParamCnt.[pfo]
-                            if ((astStatedCount ast) + tpCntP + 4) > ast.Kind.Length || st.[(stSlotIdx StateSlot.ExCnt)] + tpCntP + 1 > ex.Length then
+                            if ((astStatedCount ast) + tpCntP + 4) > ast.Kind.Length || reserveExSpan ast ex (tpCntP + 1) 1 < 0 then
                                 csRecordDiag sym.Core.Fn.NameOff.[pfo] sym.Core.Fn.NameLen.[pfo] (int DiagKind.CsResourceBudget) sym st
                             else
                                 let altCfi = reserveFnSlot sym.Core.Fn.NameOff.[pfo] sym.Core.Fn.NameLen.[pfo] sym st
                                 if altCfi >= 0 then
-                                    let cPStartAlt = st.[(stSlotIdx StateSlot.ExCnt)]
-                                    if tpCntP > 0 then st.[(stSlotIdx StateSlot.ExCnt)] <- cPStartAlt + tpCntP
+                                    let cPStartAlt = beginExChildren ast ex tpCntP 1
                                     let mutable piAlt = 0
                                     while piAlt < tpCntP do
                                         let pnAlt = ex.[tpStartP + piAlt]
@@ -2087,6 +2061,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                         ex.[cPStartAlt + piAlt] <- cpAlt
                                         if pntAlt >= 0 then pushLocalToken tok sym st pntAlt ptyAlt 0
                                         piAlt <- piAlt + 1
+                                    finishExChildren ast cPStartAlt
                                     let initRetAlt =
                                         let rNAlt = ast.F4.[pdn].Idx
                                         if rNAlt >= 0 then resolveTypeNode rNAlt src tok ast ex sym st
@@ -2123,14 +2098,13 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                         if (sym.Core.Fn.Flags.[kAlt] &&& 32) = 0 then
                                             sym.Core.Fn.Flags.[kAlt] <- sym.Core.Fn.Flags.[kAlt] ||| (int FnFlag.Unreachable)
                                         kAlt <- kAlt + 1
-                            sym.Raw.[(symSlot SymRegion.MonoFnCnt)] <- prevMonoAlt
-                            st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocAlt
-                            st.[(stSlotIdx StateSlot.LocFloor)] <- savedFloorAlt
+                            sym.Ext.MonoFn.Used <- prevMonoAlt
+                            symLocRestore sym.Core.Loc savedLocAlt st
                             st.[(stSlotIdx StateSlot.InContract)] <- savedInCAlt
                             st.[(stSlotIdx StateSlot.CurMod)] <- savedModAlt
                             st.[(stSlotIdx StateSlot.CurFn)] <- savedFnAlt
                             st.[(stSlotIdx StateSlot.WordSize)] <- savedHostWs
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubW
+                        sym.Ext.TSub.Used <- savedSubW
                         // 3. Discharge carried `with law-list` obligations on `(CsOwnerKind.Fn, pfi)` for this concrete row (CCS8510)!
                         tcDischargeOwnerLawsOnRow CsOwnerKind.Fn pfi tpStartW tpCntW rowConcrete (rw = 0) wTys src tok ast ex sym strBuf st
                     rw <- rw + 1
@@ -2139,15 +2113,12 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 if pHasTm then
                     tcDisableTemplateTypeMatchTrack pBodyN ast ex 0
             else
-                let savedSubW = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                let savedSubW = sym.Ext.TSub.Used
                 symEnsureTSubCap sym (savedSubW + tpCntW)
                 if true then
                     let mutable tiW = 0
                     while tiW < tpCntW && tiW < SYM_DIM_WIT_SLOTS do
-                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                         let tpo = tpStartW + tiW
-                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                        sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
                         let sortW = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
                         if tiW < witnessRow.Length && tiW >= 0 then
                             if structural && traits.[tiW] = 3 then
@@ -2157,8 +2128,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 tcEnsureNominalWitnesses eqTys true false sym st
                                 witnessRow.[tiW] <- eqTys.[tiW]
                             else witnessRow.[tiW] <- wTys.[tiW]
-                        sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortW tiW witnessRow sym st
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                        pushTParamSub tpo (tcWitnessForSort sortW tiW witnessRow sym st) sym st
                         tiW <- tiW + 1
                     let prevFnCntW = sym.Core.Fn.Used.[0]
                     if isLawSchema then
@@ -2173,13 +2143,13 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             if (sym.Core.Fn.Flags.[kfi] &&& 32) = 0 then
                                 sym.Core.Fn.Flags.[kfi] <- sym.Core.Fn.Flags.[kfi] ||| (int FnFlag.Unreachable)
                             kfi <- kfi + 1
-                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubW
+                    sym.Ext.TSub.Used <- savedSubW
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
             openModReset sym
         pfi <- pfi + 1
     // Pass 2a-ter: Discharge carried `with law-list` obligations on generic record/DU templates (`ownerKind = 2`, CCS8510)
     // AND concrete/closed-member type abbreviation instantiations carrying `with law-list`!
-    let gTypeTot = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+    let gTypeTot = sym.Ext.GType.Used
     let mutable gti = gtSkip
     while gti < gTypeTot do
         let gOwnerMod = sym.Ext.GType.OwnerMod.[gti]
@@ -2199,7 +2169,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             let gRowCnt = csBuildFactorizedWitnessRows CsOwnerKind.GenericType gti gInv0 gTpStart gTpCnt gRows src tok ast ex sym st
             let mutable gr = 0
             while gr < gRowCnt do
-                let savedSubG2 = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                let savedSubG2 = sym.Ext.TSub.Used
                 symEnsureTSubCap sym (savedSubG2 + gTpCnt)
                 if true then
                     // First bind unconstrained outer typars to distinct opaque witnesses `wTys.[0..CS_MAX_TP-1]` (mirroring Pass 2a-bis!)
@@ -2207,14 +2177,10 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     let mutable gu = 0
                     while gu < gTpCnt && gu < CS_MAX_TP do
                         if gRows.[gr * CS_MAX_TP + gu] < 0 then
-                            let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                             let tpo = gTpStart + gu
-                            sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                            sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
                             let wSlotG = if owG < CS_MAX_TP then owG else CS_MAX_TP - 1
                             let sortG = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
-                            sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortG wSlotG wTys sym st
-                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                            pushTParamSub tpo (tcWitnessForSort sortG wSlotG wTys sym st) sym st
                             owG <- owG + 1
                         gu <- gu + 1
                     let gRowConc : int array = Array.create CS_MAX_TP (int PrimType.Int)
@@ -2229,25 +2195,21 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             gRowConc.[gtj] <- wTys.[wSlotG2]
                             owG2 <- owG2 + 1
                         gtj <- gtj + 1
-                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubG2
+                    sym.Ext.TSub.Used <- savedSubG2
                     // Resolve generic record fields / DU case payloads on each witness row so constructed/chained abbrevs (`LawOpt<Option<'X>>`) are checked & record carried laws!
-                    if sym.Raw.[(symSlot SymRegion.AbbrevCnt)] > 0 then
+                    if sym.Cs.Abbrev.Used > 0 then
                         let gKindF = toGenericTypeKind sym.Ext.GType.Kind.[gto]
                         let gDnF = sym.Ext.GType.DeclNode.[gto]
                         if gDnF >= 0 then
-                            let savedSubGF = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                            let savedSubGF = sym.Ext.TSub.Used
                             if gTpCnt > CS_MAX_TP then
                                 csRecordDiag sym.Ext.GType.NameOff.[gto] sym.Ext.GType.NameLen.[gto] (int DiagKind.CsResourceBudget) sym st
                             else
                                 symEnsureTSubCap sym (savedSubGF + gTpCnt)
                                 let mutable gfi = 0
                                 while gfi < gTpCnt && gfi < CS_MAX_TP do
-                                    let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                     let tpo = gTpStart + gfi
-                                    sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                    sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                    sym.Ext.TSub.ConcreteTy.[so] <- gRowConc.[gfi]
-                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                    pushTParamSub tpo gRowConc.[gfi] sym st
                                     gfi <- gfi + 1
                                 if gKindF = GenericTypeKind.Record then
                                     let tfS = ast.F2.[gDnF].Idx
@@ -2269,10 +2231,10 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                             let _ = resolveTypeNode ex.[cpS + cpi] src tok ast ex sym st
                                             cpi <- cpi + 1
                                         tci <- tci + 1
-                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubGF
+                                sym.Ext.TSub.Used <- savedSubGF
                     tcDischargeOwnerLawsOnRow CsOwnerKind.GenericType gti gTpStart gTpCnt gRowConc (gr = 0) wTys src tok ast ex sym strBuf st
                 gr <- gr + 1
-        elif sym.Raw.[(symSlot SymRegion.AbbrevCnt)] > 0 then
+        elif sym.Cs.Abbrev.Used > 0 then
             // Unconstrained generic record/DU with law-carrying abbrev fields (e.g. `type Box<'U> = { V: PairLaw<int, 'U> }`): resolve under witness typars!
             tcEnsureOpaqueWitnesses wTys sym st
             let gtoU = gti
@@ -2281,17 +2243,13 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             let gTpStartU = sym.Ext.GType.TpStart.[gtoU]
             let gTpCntU = sym.Ext.GType.TpCnt.[gtoU]
             if gDnU >= 0 && gTpCntU > 0 && gTpCntU <= CS_MAX_TP then
-                let savedSubGU = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                let savedSubGU = sym.Ext.TSub.Used
                 symEnsureTSubCap sym (savedSubGU + gTpCntU)
                 if true then
                     let mutable gui = 0
                     while gui < gTpCntU do
-                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                         let tpo = gTpStartU + gui
-                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                        sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                        sym.Ext.TSub.ConcreteTy.[so] <- wTys.[gui]
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                        pushTParamSub tpo wTys.[gui] sym st
                         gui <- gui + 1
                     if gKindU = GenericTypeKind.Record then
                         let tfS = ast.F2.[gDnU].Idx
@@ -2313,16 +2271,16 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 let _ = resolveTypeNode ex.[cpS + cpi] src tok ast ex sym st
                                 cpi <- cpi + 1
                             tci <- tci + 1
-                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubGU
+                    sym.Ext.TSub.Used <- savedSubGU
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
         openModReset sym
         gti <- gti + 1
     // Record concrete carried-law obligations on (a) raw `closed-member` ASTs that ACTUALLY mention an abbreviation
     // (using factorized subset instantiation space so unrelated independent phantoms NEVER blow up, §5.5.4)
     // and (b) 0-typar / parameterized type abbreviation RHSs & direct carried laws on standalone constrained abbreviations (`ownerKind = 4`, §3.3.1)!
-    if sym.Raw.[(symSlot SymRegion.AbbrevCnt)] > 0 then
+    if sym.Cs.Abbrev.Used > 0 then
         tcEnsureOpaqueWitnesses wTys sym st
-        let cCntM = sym.Raw.[(symSlot SymRegion.CsConstrCnt)]
+        let cCntM = sym.Cs.CsConstr.Used
         if cCntM > 0 then
             let mRows : int array = Array.zeroCreate (CS_MAX_ROWS * CS_MAX_TP)
             let mutable ciM = 0
@@ -2365,26 +2323,23 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         let mRowCnt = csBuildSubsetInstantiationSpace okM oidM oTpStart oTpCnt needMask mRows src tok ast ex sym st
                         let mutable mr = 0
                         while mr < mRowCnt do
-                            let savedSubM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                            let savedSubM = sym.Ext.TSub.Used
                             symEnsureTSubCap sym (savedSubM + oTpCnt)
                             if true then
                                 let mutable mti = 0
                                 while mti < oTpCnt do
                                     if mRows.[mr * CS_MAX_TP + mti] < 0 then
-                                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                         let tpo = oTpStart + mti
                                         let sortM1 = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
-                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortM1 mti wTys sym st
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                        pushTParamSub tpo (tcWitnessForSort sortM1 mti wTys sym st) sym st
                                     mti <- mti + 1
                                 mti <- 0
                                 while mti < oTpCnt do
                                     let mAst = mRows.[mr * CS_MAX_TP + mti]
                                     if mAst >= 0 then
-                                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                        let resolved = resolveTypeNode mAst src tok ast ex sym st
                                         let tpo = oTpStart + mti
-                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- resolveTypeNode mAst src tok ast ex sym st
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                        pushTParamSub tpo resolved sym st
                                     mti <- mti + 1
                                 let mutable miM = 0
                                 while miM < mcM do
@@ -2393,11 +2348,11 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                         let _ = resolveTypeNode rawM src tok ast ex sym st
                                         ()
                                     miM <- miM + 1
-                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM
+                                sym.Ext.TSub.Used <- savedSubM
                             mr <- mr + 1
                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
                 ciM <- ciM + 1
-        let abCntL = sym.Raw.[(symSlot SymRegion.AbbrevCnt)]
+        let abCntL = sym.Cs.Abbrev.Used
         let abRows : int array = Array.zeroCreate (CS_MAX_ROWS * CS_MAX_TP)
         let abRowConc : int array = Array.create CS_MAX_TP (int PrimType.Int)
         let mutable abL = abSkip
@@ -2416,50 +2371,44 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         let abRowCnt = csBuildFactorizedWitnessRows CsOwnerKind.Abbrev abL (-1) tpSL tpCL abRows src tok ast ex sym st
                         let mutable ar = 0
                         while ar < abRowCnt do
-                            let savedSubAr = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                            let savedSubAr = sym.Ext.TSub.Used
                             symEnsureTSubCap sym (savedSubAr + tpCL)
                             if true then
                                 let mutable ati = 0
                                 while ati < tpCL do
                                     if abRows.[ar * CS_MAX_TP + ati] < 0 then
-                                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                         let tpo = tpSL + ati
                                         let sortA1 = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
                                         let witA1 = tcWitnessForSort sortA1 ati wTys sym st
-                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- witA1
                                         abRowConc.[ati] <- witA1
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                        pushTParamSub tpo witA1 sym st
                                     ati <- ati + 1
                                 ati <- 0
                                 while ati < tpCL do
                                     let mAst = abRows.[ar * CS_MAX_TP + ati]
                                     if mAst >= 0 then
                                         let rMA = resolveTypeNode mAst src tok ast ex sym st
-                                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                         let tpo = tpSL + ati
-                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- rMA
                                         abRowConc.[ati] <- rMA
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                        pushTParamSub tpo rMA sym st
                                     ati <- ati + 1
                                 let _ = resolveTypeNode rhsL src tok ast ex sym st
-                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubAr
+                                sym.Ext.TSub.Used <- savedSubAr
                                 // Discharge direct carried `with law-list` obligations on standalone constrained abbreviations (`CsOwnerKind.Abbrev`, §2.1.4, §3.3.1)!
                                 tcDischargeOwnerLawsOnRow CsOwnerKind.Abbrev abL tpSL tpCL abRowConc (ar = 0) wTys src tok ast ex sym strBuf st
                             ar <- ar + 1
                     else
-                        let savedSubAu = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                        let savedSubAu = sym.Ext.TSub.Used
                         symEnsureTSubCap sym (savedSubAu + tpCL)
                         if true then
                             let mutable ati = 0
                             while ati < tpCL do
-                                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                 let tpo = tpSL + ati
                                 let sortA2 = if tpo >= 0 && tpo < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[tpo] else (int TyparSort.Type)
-                                sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]; sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]; sym.Ext.TSub.ConcreteTy.[so] <- tcWitnessForSort sortA2 ati wTys sym st
-                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                pushTParamSub tpo (tcWitnessForSort sortA2 ati wTys sym st) sym st
                                 ati <- ati + 1
                             let _ = resolveTypeNode rhsL src tok ast ex sym st
-                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubAu
+                            sym.Ext.TSub.Used <- savedSubAu
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
             abL <- abL + 1
     // Discharge EVERY recorded concrete carried-law obligation on type abbreviation instantiations (`SYM_CS_ABLAW_BASE`, §3.3.1) to fixed point!
@@ -2478,8 +2427,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let _ = openModApplyDecl dn2 src tok ast sym st
                 ()
         elif dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.Prove) then
-            st.[(stSlotIdx StateSlot.LocCnt)] <- 0
-            st.[(stSlotIdx StateSlot.LocFloor)] <- 0
+            symLocReset sym.Core.Loc
             st.[(stSlotIdx StateSlot.CurMod)] <- -1
             // A module assertion has no enclosing function.
             st.[stSlotIdx StateSlot.CurFn] <- -1
@@ -2489,7 +2437,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             let ptok2 = tcAstTok ast ast.F2.[dn2].Idx 0
             checkForeignCompat (int PrimType.Bool) pTy2 (if ptok2 >= 0 then tokStart tok ptok2 else 0) (if ptok2 >= 0 then tokLen tok ptok2 else 1) sym st
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC2
-            st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+            symLocReset sym.Core.Loc
         di2 <- di2 + 1
     openModReset sym
     // Drain any new carried-law abbreviation obligations recorded during Pass 2b bare `prove` assertions!
@@ -2898,8 +2846,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
 let tcCheckEntryMode (mode: EntryMode) (prelude: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let fi = st.[stSlotIdx StateSlot.EntryFn]
     let exported = mode = EntryMode.Library || mode = EntryMode.ModuleExport
-    let first = st.[stSlotIdx StateSlot.DeclStart]
-    let count = st.[stSlotIdx StateSlot.DeclCnt]
+    let first = (astDeclStart ast)
+    let count = (astDeclCount ast)
     let files = sym.Dir.FileCnt.[0]
     let fns = sym.Core.Fn
     if fi >= 0 && fi < fns.Flags.Length then
@@ -2949,11 +2897,11 @@ let tcPreInternOctetOptTypes (sym: SymStore) (st: int array) : unit =
         let elem = sym.Aux.Opt.Data.[i]
         if elem >= (int TypeRange.ViewBase) && elem <= (int TypeRangeMax.ViewMax) then
             let vi = elem - (int TypeRange.ViewBase)
-            if vi >= 0 && vi < sym.Aux.View.Length && sym.Aux.View.[vi] = (int PrimType.Int) then
+            if vi >= 0 && vi < sym.Aux.View.Data.Length && sym.Aux.View.Data.[vi] = (int PrimType.Int) then
                 needOctView <- true
         elif elem >= (int TypeRange.RoViewBase) && elem <= (int TypeRangeMax.RoViewMax) then
             let rvi = elem - (int TypeRange.RoViewBase)
-            if rvi >= 0 && rvi < sym.Aux.RoView.Length && sym.Aux.RoView.[rvi] = (int PrimType.Int) then
+            if rvi >= 0 && rvi < sym.Aux.RoView.Data.Length && sym.Aux.RoView.Data.[rvi] = (int PrimType.Int) then
                 needOctRoView <- true
         i <- i + 1
     if needOctView && findOptType sym st (int PrimType.OctetView) = (int PrimType.Unknown) then
@@ -2966,10 +2914,10 @@ let tcPreInternOctetOptTypes (sym: SymStore) (st: int array) : unit =
 let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let zeroPfx : int array = Array.zeroCreate 10
     checkFileCore false zeroPfx src tok ast ex sym strBuf st
-    bakeMeasureConverts st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
-    bakeNamedTensors st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
-    bakeStaticBasis st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
-    bakeGeometricFrames st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
+    bakeMeasureConverts (astDeclStart ast) (astDeclCount ast) src tok ast ex sym st
+    bakeNamedTensors (astDeclStart ast) (astDeclCount ast) src tok ast ex sym st
+    bakeStaticBasis (astDeclStart ast) (astDeclCount ast) src tok ast ex sym st
+    bakeGeometricFrames (astDeclStart ast) (astDeclCount ast) src tok ast ex sym st
     tcPreInternOctetOptTypes sym st
     if sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <> 0 || sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <> 0 then
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
@@ -2977,10 +2925,10 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
 let checkFileSuffix (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (pfx.Length >= 10)
     checkFileCore true pfx src tok ast ex sym strBuf st
-    bakeMeasureConverts st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
-    bakeNamedTensors st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
-    bakeStaticBasis st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
-    bakeGeometricFrames st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
+    bakeMeasureConverts (astDeclStart ast) (astDeclCount ast) src tok ast ex sym st
+    bakeNamedTensors (astDeclStart ast) (astDeclCount ast) src tok ast ex sym st
+    bakeStaticBasis (astDeclStart ast) (astDeclCount ast) src tok ast ex sym st
+    bakeGeometricFrames (astDeclStart ast) (astDeclCount ast) src tok ast ex sym st
     tcPreInternOctetOptTypes sym st
     if sym.Work.State.[SYM_WORK_INTERN_OVERFLOW] <> 0 || sym.Raw.[tcFlagIdx TcFlagSlot.InternOverflow] <> 0 then
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
@@ -3008,47 +2956,47 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
     else
         if ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax) then
             bufEmitStr buf pos "JsRef<"
-            formatTypeToBuf sym.Aux.JsRef.[ty - (int TypeRange.JsRefBase)] src sym buf pos
+            formatTypeToBuf sym.Aux.JsRef.Data.[ty - (int TypeRange.JsRefBase)] src sym buf pos
             bufEmitStr buf pos ">"
         elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-            let et = sym.Aux.Arr.[ty - (int TypeRange.ArrBase)]
+            let et = sym.Aux.Arr.Data.[ty - (int TypeRange.ArrBase)]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T array"
             else
                 formatTypeToBuf et src sym buf pos
                 bufEmitStr buf pos " array"
         elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then
             bufEmitStr buf pos "View<"
-            let et = sym.Aux.View.[ty - (int TypeRange.ViewBase)]
+            let et = sym.Aux.View.Data.[ty - (int TypeRange.ViewBase)]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
             bufEmitStr buf pos ">"
         elif ty >= (int TypeRange.RoViewBase) && ty <= (int TypeRangeMax.RoViewMax) then
             bufEmitStr buf pos "ReadOnlyView<"
-            let et = sym.Aux.RoView.[ty - (int TypeRange.RoViewBase)]
+            let et = sym.Aux.RoView.Data.[ty - (int TypeRange.RoViewBase)]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
             bufEmitStr buf pos ">"
         elif ty >= (int TypeRange.WoViewBase) && ty <= (int TypeRangeMax.WoViewMax) then
             bufEmitStr buf pos "WriteOnlyView<"
-            let et = sym.Aux.WoView.[ty - (int TypeRange.WoViewBase)]
+            let et = sym.Aux.WoView.Data.[ty - (int TypeRange.WoViewBase)]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
             bufEmitStr buf pos ">"
         elif ty >= (int TypeRange.InRefBase) && ty <= (int TypeRangeMax.InRefMax) then
             bufEmitStr buf pos "inref<"
-            let et = sym.Aux.InRef.[ty - (int TypeRange.InRefBase)]
+            let et = sym.Aux.InRef.Data.[ty - (int TypeRange.InRefBase)]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
             bufEmitStr buf pos ">"
         elif ty >= (int TypeRange.OutRefBase) && ty <= (int TypeRangeMax.OutRefMax) then
             bufEmitStr buf pos "outref<"
-            let et = sym.Aux.OutRef.[ty - (int TypeRange.OutRefBase)]
+            let et = sym.Aux.OutRef.Data.[ty - (int TypeRange.OutRefBase)]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
             bufEmitStr buf pos ">"
         elif ty >= (int TypeRange.ByRefBase) && ty <= (int TypeRangeMax.ByRefMax) then
             bufEmitStr buf pos "byref<"
-            let et = sym.Aux.ByRef.[ty - (int TypeRange.ByRefBase)]
+            let et = sym.Aux.ByRef.Data.[ty - (int TypeRange.ByRefBase)]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
             bufEmitStr buf pos ">"
         elif ty >= (int TypeRange.RoJsRefBase) && ty <= (int TypeRangeMax.RoJsRefMax) then
             bufEmitStr buf pos "ReadOnlyJsRef<"
-            let et = sym.Aux.RoJsRef.[ty - (int TypeRange.RoJsRefBase)]
+            let et = sym.Aux.RoJsRef.Data.[ty - (int TypeRange.RoJsRefBase)]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
             bufEmitStr buf pos ">"
         elif isCHandleTy ty then
@@ -3062,7 +3010,7 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'F" else formatTypeToBuf et src sym buf pos
             bufEmitStr buf pos ">"
         elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
-            let et = sym.Aux.List.[ty - (int TypeRange.ListBase)]
+            let et = sym.Aux.List.Data.[ty - (int TypeRange.ListBase)]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T list"
             else
                 formatTypeToBuf et src sym buf pos
@@ -3071,7 +3019,7 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
             let cid = ty - (int TypeRange.RecBase)
             let ro = cid
             bufEmitSlice buf pos src sym.Core.Rec.NameOff.[ro] sym.Core.Rec.NameLen.[ro]
-            let mCnt = sym.Raw.[(symSlot SymRegion.MonoTypeCnt)]
+            let mCnt = sym.Ext.MonoType.Used
             let mutable mi = 0
             let mutable foundM = -1
             while mi < mCnt && foundM < 0 do
@@ -3088,7 +3036,7 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
                     if ai > 0 then bufEmitStr buf pos ", "
                     let aTy =
                         if ac <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mo ai
-                        elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Length then sym.Aux.CsMonoArg.[extraOff + ai]
+                        elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Data.Length then sym.Aux.CsMonoArg.Data.[extraOff + ai]
                         else (int PrimType.Int)
                     formatTypeToBuf aTy src sym buf pos
                     ai <- ai + 1
@@ -3097,7 +3045,7 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
             let cid = ty - (int TypeRange.DuBase)
             let doo = cid
             bufEmitSlice buf pos src sym.Core.Du.NameOff.[doo] sym.Core.Du.NameLen.[doo]
-            let mCnt = sym.Raw.[(symSlot SymRegion.MonoTypeCnt)]
+            let mCnt = sym.Ext.MonoType.Used
             let mutable mi = 0
             let mutable foundM = -1
             while mi < mCnt && foundM < 0 do
@@ -3114,7 +3062,7 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
                     if ai > 0 then bufEmitStr buf pos ", "
                     let aTy =
                         if ac <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mo ai
-                        elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Length then sym.Aux.CsMonoArg.[extraOff + ai]
+                        elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Data.Length then sym.Aux.CsMonoArg.Data.[extraOff + ai]
                         else (int PrimType.Int)
                     formatTypeToBuf aTy src sym buf pos
                     ai <- ai + 1
@@ -3158,7 +3106,7 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
             bufEmitStr buf pos "float"
         elif isEnumTy ty then
             let ei = ty - (int TypeRange.EnumBase)
-            if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < sym.Ext.Enum.NameOff.Length then
+            if ei >= 0 && ei < sym.Ext.Enum.Used && ei < sym.Ext.Enum.NameOff.Length then
                 bufEmitSlice buf pos src sym.Ext.Enum.NameOff.[ei] sym.Ext.Enum.NameLen.[ei]
             else
                 bufEmitStr buf pos "enum"
