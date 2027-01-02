@@ -18,7 +18,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 
 /// Column count of the FactEnv variable table (`Hash`, `Flags`, `Lo`, `Hi`, `EqBase`, `EqOff`, `Version`).
-let literal FE_STRIDE = 7
+let literal FE_STRIDE = 8
 
 /// Local keys are PHG declaration offsets plus one. Negative keys are globals.
 /// @spec-rule: rule.saturation.identity@0239

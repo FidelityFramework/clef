@@ -223,18 +223,20 @@ let sdExtentStride (q: SdExtentContext) (ast: AstSoA) (node: int) (key: int) (up
 let rec sdExtentProducer (q: SdExtentContext) (ast: AstSoA) (node: int) (key: int) (receiver: int) (remaining: int) : int =
     if key = 0 || remaining <= 0 || node < 0 || node >= ast.Kind.Length then -1
     else
-        let parts = sdOperands ast node
-        if receiver >= 0 && receiver < ast.Kind.Length && parts.Kind = NodeKind.Var &&
+        let kind = ast.Kind.[node]
+        let pair = sdBinary ast node
+        if receiver >= 0 && receiver < ast.Kind.Length && kind = NodeKind.Var &&
            ast.Ty.[node].Idx = ast.Ty.[receiver].Idx && ast.Owner.[node] = ast.Owner.[receiver] &&
            phgSameBinding ast q.Tokens node receiver && sdAtomKey ast (sdExtentValue q ast node 0 0) = key then node
         elif receiver < 0 && ast.Ty.[node].Idx = int PrimType.Int && sdAtomKey ast (sdExtentValue q ast node 0 0) = key then node
-        elif not parts.Ordered then -1
+        elif kind = NodeKind.Binop && not pair.Ordered then -1
         else
-            let call = parts.Kind = NodeKind.Call
+            let call = kind = NodeKind.Call
             let start = if call then phgValueArgs ast node else -1
+            let arity = if call then (sdSequence ast node).Count else -1
             let count =
-                if call && start >= 0 && parts.Second <= q.Extra.Length - start then parts.Second
-                elif parts.Kind = NodeKind.Binop then 2
+                if call && start >= 0 && arity <= q.Extra.Length - start then arity
+                elif kind = NodeKind.Binop then 2
                 else phgValueOperandCount ast node
             let mutable i = 0
             let mutable found = -1
@@ -242,7 +244,7 @@ let rec sdExtentProducer (q: SdExtentContext) (ast: AstSoA) (node: int) (key: in
                 decreases (count - i)
                 let n =
                     if call then q.Extra.[start + i]
-                    elif parts.Kind = NodeKind.Binop then (if i = 0 then parts.First else parts.Second)
+                    elif kind = NodeKind.Binop then (if i = 0 then pair.Left else pair.Right)
                     else phgValueOperand ast q.Extra node i
                 found <- sdExtentProducer q ast n key receiver (remaining - 1)
                 i <- i + 1
@@ -258,13 +260,16 @@ type SdIndexRule =
     | Binding = 3
 
 let sdExtentIndexRule (ast: AstSoA) (node: int) : SdIndexRule =
-    let parts = sdOperands ast node
-    if parts.Kind = NodeKind.Var then SdIndexRule.Binding
-    elif parts.Kind = NodeKind.If then SdIndexRule.Join
-    elif parts.Kind = NodeKind.Binop && parts.Ordered &&
-         (parts.Operation = int TokenKind.Plus || parts.Operation = int TokenKind.Minus ||
-          parts.Operation = int TokenKind.Star) then SdIndexRule.Transfer
-    else SdIndexRule.Unknown
+    if node < 0 || node >= ast.Kind.Length then SdIndexRule.Unknown
+    else
+        let kind = ast.Kind.[node]
+        if kind = NodeKind.Var then SdIndexRule.Binding
+        elif kind = NodeKind.If then SdIndexRule.Join
+        else
+            let pair = sdBinary ast node
+            if pair.Ordered && (pair.Symbol = int TokenKind.Plus || pair.Symbol = int TokenKind.Minus ||
+                                pair.Symbol = int TokenKind.Star) then SdIndexRule.Transfer
+            else SdIndexRule.Unknown
 
 /// A choice joins two independently established nonnegative intervals.
 /// For arithmetic, pass both intervals and their distinct occurrence keys
@@ -272,18 +277,20 @@ let sdExtentIndexRule (ast: AstSoA) (node: int) : SdIndexRule =
 /// @spec-rule: rule.index.required@0062, rule.width-inference.no-silent-overflow@0234
 let sdExtentIndexUpper (q: SdExtentContext) (ast: AstSoA) (node: int)
                        (left: int) (leftExact: bool) (right: int) (rightExact: bool) : int =
-    let parts = sdOperands ast node
-    if left < 0 || right < 0 || not parts.Ordered || parts.First < 0 || parts.Second < 0 then -1
-    elif sdExtentIndexRule ast node = SdIndexRule.Join then max left right
-    elif sdExtentIndexRule ast node <> SdIndexRule.Transfer then -1
+    let pair = sdBinary ast node
+    if node < 0 || node >= ast.Kind.Length || left < 0 || right < 0 then -1
+    elif ast.Kind.[node] = NodeKind.If then
+        let branch = sdConditional ast node
+        if branch.WhenTrue < 0 || branch.WhenFalse < 0 then -1 else max left right
+    elif pair.Left < 0 || pair.Right < 0 || sdExtentIndexRule ast node <> SdIndexRule.Transfer then -1
     else
         let t = q.Relations.Summaries
-        let a = if leftExact then sdConstant ast left else sdAtom ast (pkSkolemKey parts.First)
-        let b = if rightExact then sdConstant ast right else sdAtom ast (pkSkolemKey parts.Second)
+        let a = if leftExact then sdConstant ast left else sdAtom ast (pkSkolemKey pair.Left)
+        let b = if rightExact then sdConstant ast right else sdAtom ast (pkSkolemKey pair.Right)
         t.Safety <- SdSafety.Safe
         sdWrite t 0 a (if leftExact then left else 0) left
         sdWrite t SD_ARG b (if rightExact then right else 0) right
-        sdArithmetic t ast 0 parts.Operation false
+        sdArithmetic t ast 0 pair.Symbol false
         if t.Safety = SdSafety.Safe && t.Args.Length >= SD_ARG && t.Args.[0] <> 0 && t.Args.[1] >= 0 then t.Args.[2]
         else -1
 
@@ -354,16 +361,17 @@ let sdReturnProjection (origins: int array) (ast: AstSoA) (ex: int array) (body:
     while remaining > 0 && n >= 0 && n < ast.Kind.Length do
         decreases remaining
         remaining <- remaining - 1
-        let parts = sdOperands ast n
-        if parts.Kind = NodeKind.Block then
-            let start = parts.Operation
-            let count = parts.First
+        let kind = ast.Kind.[n]
+        if kind = NodeKind.Block then
+            let block = sdSequence ast n
+            let start = block.Start
+            let count = block.Count
             n <- if count > 0 && start >= 0 && count <= ex.Length - start then sdStoredOrigin origins ast ex.[start + count - 1] else -1
-        elif parts.Kind = NodeKind.Call && ast.F4.[n].Idx = int CallKind.CastInt then
+        elif kind = NodeKind.Call && ast.F4.[n].Idx = int CallKind.CastInt then
             n <- sdStoredOrigin origins ast ast.F5.[n]
         else
-            let branch = parts.Kind = NodeKind.If && isContiguousTy ast.Ty.[n].Idx
-            let read = if branch then sdStoredOrigin origins ast parts.Operation else n
+            let branch = kind = NodeKind.If && isContiguousTy ast.Ty.[n].Idx
+            let read = if branch then sdStoredOrigin origins ast (sdConditional ast n).Guard else n
             let decl = sdStorageDecl ast read
             if decl >= 0 && ast.Kind.[decl] = NodeKind.Param then
                 if branch && ast.Ty.[read].Idx = int PrimType.Bool && ast.FirstWrite.[decl] < 0 then
@@ -380,29 +388,30 @@ let sdMemberProducer (origins: int array) (ast: AstSoA) (ex: int array) (src: in
                      (sym: SymStore) (dest: int) (producer: int) : int =
     let mutable found = -1
     if producer >= 0 && producer < ast.Kind.Length && dest >= 0 && dest < ast.Kind.Length then
-        let shape = sdOperands ast producer
-        let useSite = sdOperands ast dest
-        if shape.Kind = NodeKind.Tuple && useSite.Kind = NodeKind.Var then
+        let shape = ast.Kind.[producer]
+        let useSite = ast.Kind.[dest]
+        let items = sdSequence ast producer
+        if shape = NodeKind.Tuple && useSite = NodeKind.Var then
             let decl = sdStorageDecl ast dest
-            let ti = useSite.Operation
+            let ti = sdVariableToken ast dest
             if decl >= 0 && ast.Kind.[decl] = NodeKind.LetTup && ti >= 0 && ti < tok.Binder.Length && tok.Binder.[ti] > 0 then
                 let start = ast.F1.[decl].Idx
-                let count = min ast.F2.[decl].Idx shape.First
+                let count = min ast.F2.[decl].Idx items.Count
                 let mutable i = 0
-                while i < count && found < 0 && start >= 0 && count <= ex.Length - start && shape.Operation >= 0 && count <= ex.Length - shape.Operation do
+                while i < count && found < 0 && start >= 0 && count <= ex.Length - start && items.Start >= 0 && count <= ex.Length - items.Start do
                     decreases (count - i)
                     let binder = ex.[start + i]
-                    if binder >= 0 && binder < tok.Binder.Length && tok.Binder.[binder] = tok.Binder.[ti] then found <- ex.[shape.Operation + i]
+                    if binder >= 0 && binder < tok.Binder.Length && tok.Binder.[binder] = tok.Binder.[ti] then found <- ex.[items.Start + i]
                     i <- i + 1
-        elif useSite.Kind = NodeKind.Field && ast.F4.[dest].Idx = int FieldKind.RecordField then
-            let receiver = useSite.Operation
+        elif useSite = NodeKind.Field && ast.F4.[dest].Idx = int FieldKind.RecordField then
+            let receiver = sdInput ast dest
             let ty = if receiver >= 0 && receiver < ast.Ty.Length then ast.Ty.[receiver].Idx else -1
             let ordinal = ast.F5.[dest]
             let ri = ty - int TypeRange.RecBase
-            if shape.Kind = NodeKind.Tuple && classifyType ty = TypeKind.Record && ast.Ty.[producer].Idx = ty &&
-               ordinal >= 0 && ordinal < shape.First && shape.Operation >= 0 && ordinal < ex.Length - shape.Operation then
-                found <- ex.[shape.Operation + ordinal]
-            elif shape.Kind = NodeKind.Record && classifyType ty = TypeKind.Record && ri >= 0 && ri < sym.Core.Rec.FldCnt.Length &&
+            if shape = NodeKind.Tuple && classifyType ty = TypeKind.Record && ast.Ty.[producer].Idx = ty &&
+               ordinal >= 0 && ordinal < items.Count && items.Start >= 0 && ordinal < ex.Length - items.Start then
+                found <- ex.[items.Start + ordinal]
+            elif shape = NodeKind.Record && classifyType ty = TypeKind.Record && ri >= 0 && ri < sym.Core.Rec.FldCnt.Length &&
                  ordinal >= 0 && ordinal < sym.Core.Rec.FldCnt.[ri] then
                 let slot = sym.Core.Rec.FldStart.[ri] + ordinal
                 let mutable current = producer
@@ -422,8 +431,8 @@ let sdMemberProducer (origins: int array) (ast: AstSoA) (ex: int array) (src: in
                         i <- i + 1
                     if found < 0 then current <- sdStoredOrigin origins ast ast.F1.[current].Idx
                     remaining <- remaining - 1
-        elif useSite.Kind = NodeKind.PatVar && shape.Kind = NodeKind.Call && shape.Second = 1 &&
-             shape.First >= 0 && shape.First < ex.Length then found <- ex.[shape.First]
+        elif useSite = NodeKind.PatVar && shape = NodeKind.Call && items.Count = 1 &&
+             items.Start >= 0 && items.Start < ex.Length then found <- ex.[items.Start]
     found
 
 type SdExtentSource =
@@ -477,10 +486,14 @@ let sdRequestDecl (ast: AstSoA) (rows: PkVisitTable) (binders: PkVisitTable) (no
 /// of its inputs are evaluated. Value operations demand their own result.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.conditional.is-match@0030
 let sdControlGuard (ast: AstSoA) (site: int) : int =
-    let parts = sdOperands ast site
-    if parts.Kind = NodeKind.If || parts.Kind = NodeKind.While then parts.Operation
-    elif parts.Kind = NodeKind.Binop && (parts.Operation = int TokenKind.And || parts.Operation = int TokenKind.Or) then parts.First
-    else -1
+    if site < 0 || site >= ast.Kind.Length then -1
+    else
+        let kind = ast.Kind.[site]
+        if kind = NodeKind.If || kind = NodeKind.While then ast.F1.[site].Idx
+        elif kind = NodeKind.Binop then
+            let demand = sdBinaryDemand ast site
+            if demand.Shortcut <> 0 then demand.Left else -1
+        else -1
 
 type SdExtentAction =
     | Forward = 0
@@ -497,8 +510,7 @@ type SdExtentAction =
 /// member already carries the selected value and is forwarded unchanged.
 /// @spec-rule: rule.saturation.projection@0239, rule.saturation.dependencies@0239
 let sdExtentAction (ast: AstSoA) (dest: int) (source: int) : SdExtentAction =
-    let parts = sdOperands ast dest
-    let kind = parts.Kind
+    let kind = ast.Kind.[dest]
     if kind = NodeKind.Call then
         let ck = ast.F4.[dest].Idx
         if ck = int CallKind.ArrLen || ck = int CallKind.ViewLength then SdExtentAction.ReadLength
@@ -510,7 +522,7 @@ let sdExtentAction (ast: AstSoA) (dest: int) (source: int) : SdExtentAction =
     elif kind = NodeKind.ArrLength then SdExtentAction.ReadLength
     elif kind = NodeKind.Binop && isFloatTy ast.Ty.[dest].Idx then SdExtentAction.Envelope
     elif kind = NodeKind.Binop || kind = NodeKind.Unary then SdExtentAction.Compute
-    elif (kind = NodeKind.Field && source = parts.Operation) || kind = NodeKind.PatVar then SdExtentAction.Member
+    elif (kind = NodeKind.Field && source = sdInput ast dest) || kind = NodeKind.PatVar then SdExtentAction.Member
     else
         let decl = sdStorageDecl ast dest
         if decl >= 0 && ast.Kind.[decl] = NodeKind.LetTup then SdExtentAction.Member else SdExtentAction.Forward
@@ -761,9 +773,11 @@ let sdByteExtent (ast: AstSoA) (sym: SymStore) (count: int) (arg: int) : int =
     else -1
 
 let sdMaskForward (ast: AstSoA) (node: int) : bool =
-    let op = sdOperands ast node
-    op.Kind = NodeKind.TyAnnot || op.Kind = NodeKind.Block || op.Kind = NodeKind.Var ||
-    (op.Kind = NodeKind.Let && op.First = 0)
+    if node < 0 || node >= ast.Kind.Length then false
+    else
+        let kind = ast.Kind.[node]
+        kind = NodeKind.TyAnnot || kind = NodeKind.Block || kind = NodeKind.Var ||
+        (kind = NodeKind.Let && ast.F2.[node].Idx = 0)
 
 let sdMinimumJoin (ast: AstSoA) (site: int) : bool =
     let kind = ast.Kind.[site]

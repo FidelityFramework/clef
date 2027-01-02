@@ -631,9 +631,9 @@ prove cc_add_sub_monotonicity_sound (a: int) (b: int) (loA: int) (hiA: int) (loB
             a <= s2 - loB && s2 <= a + hiB && d1 <= a - loB && a <= d1 + hiB)
 
 /// @spec-rule: rule.arithmetic.integer-exact@0044, rule.saturation.projection@0239
-let ccRecordAddSubMonotonicity (vh: int) (pair: SdAffinePair) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+let ccRecordAddSubMonotonicity (store: FeWrite) (vh: int) (pair: SdAffinePair) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    if vh <> 0 && pair.Sign <> 0 && pair.Left <> vh && pair.Right <> vh then
+    if vh <> 0 && pair.Sign <> 0 && feSurvivesWrite store vh pair.Left fEnv fMeta && feSurvivesWrite store vh pair.Right fEnv fMeta then
         let mutable side = 0
         let count = if pair.Sign = 1 then 2 else 1
         while side < count do
@@ -1089,11 +1089,13 @@ let rec ccJoinBranches (prior: BranchRelations) (vh: int) (exprN: int) (allowAri
             if not okLeaf then empty
             else ccBranchLeaf prior vh bounds fEnv relEnv fMeta
 
-let ccPublishBranchRelations (rows: BranchRelations) (vh: int) (relEnv: RelEnvStore) (fMeta: int array) : unit =
-    require (relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+let ccPublishBranchRelations (rows: BranchRelations) (store: FeWrite) (vh: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let mutable i = 0
-    while i < rows.Count do
-        if rows.Connected.[i] <> 0 then
+    while i >= 0 && i < rows.Count && i < rows.Keys.Length && i < rows.Connected.Length &&
+          i < rows.Upper.Length && i < rows.Lower.Length do
+        decreases (rows.Count - i)
+        if rows.Connected.[i] <> 0 && feSurvivesWrite store vh rows.Keys.[i] fEnv fMeta then
             if rows.Upper.[i] <> CC_NO_DISTANCE then feAddRelLe relEnv fMeta vh rows.Keys.[i] rows.Upper.[i]
             if rows.Lower.[i] <> CC_NO_DISTANCE then feAddRelLe relEnv fMeta rows.Keys.[i] vh rows.Lower.[i]
         i <- i + 1

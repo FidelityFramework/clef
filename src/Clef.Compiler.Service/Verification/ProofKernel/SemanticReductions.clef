@@ -31,15 +31,14 @@ let rec sdReductionValue (node: int) (src: int array) (tok: TokenSoA) (ast: AstS
     if node < 0 || node >= ast.Kind.Length || remaining <= 0 || env.Raw.Length < CC_POOL_FENV_LEN ||
        phgMayWrite ast node || ast.Ty.[node].Idx <> int PrimType.Int then 0
     else
-        let parts = sdOperands ast node
         let plan = sdScalarPlan ast node
-        let intrinsic = if parts.Kind = NodeKind.Call then ast.F4.[node].Idx else -1
-        if not parts.Ordered then 0
+        let intrinsic = if ast.Kind.[node] = NodeKind.Call then ast.F4.[node].Idx else -1
+        if plan.Arity = 2 && not (sdBinary ast node).Ordered then 0
         elif intrinsic = int CallKind.SimdMatchEq4 || intrinsic = int CallKind.BitsPopcount then
             let start = phgValueArgs ast node
             let mask = intrinsic = int CallKind.SimdMatchEq4
             let count = if mask then 3 else 1
-            if start < 0 || parts.Second <> count || count > ex.Length - start then 0
+            if start < 0 || (sdSequence ast node).Count <> count || count > ex.Length - start then 0
             elif mask then
                 let receiver = sdAtomKey ast (sdEvaluate ex.[start] src tok ast ex sym env rel meta false)
                 let index = sdAtomKey ast (sdEvaluate ex.[start + 1] src tok ast ex sym env rel meta false)

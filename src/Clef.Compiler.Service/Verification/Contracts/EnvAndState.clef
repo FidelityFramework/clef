@@ -369,7 +369,7 @@ prove cc_pool_layout_slots =
 prove fe_layout_slots_a =
     ensure (int FeRegion.BmEqCnt = 0 && int FeRegion.BmEqCnt + 1 = int FeRegion.FldCnt && int FeRegion.FldCnt + 1 = int FeRegion.Ovf && int FeRegion.Ovf + 1 = int FeRegion.FreshCnt && int FeRegion.FreshCnt + 1 = int FeRegion.IdxCnt && int FeRegion.IdxCnt + 1 = int FeRegion.ArrEgCnt)
 prove fe_layout_slots_b =
-    ensure (int FeRegion.ArrEgCnt + 1 = int FeRegion.SatCnt && int FeRegion.SatCnt + 1 = int FeRegion.SatMask && int FeRegion.SatMask + 1 = int FeRegion.EgEnabled && int FeRegion.EgEnabled + 1 = int FeRegion.OrCnt && int FeRegion.OrCnt < CC_POOL_FENV_LEN && FE_STRIDE = 7 && FE_CLAUSE_STRIDE = 5 && FE_BMEQ_STRIDE = 4 && FE_IDX_STRIDE = 6 && FE_QBND_STRIDE = 8)
+    ensure (int FeRegion.ArrEgCnt + 1 = int FeRegion.SatCnt && int FeRegion.SatCnt + 1 = int FeRegion.SatMask && int FeRegion.SatMask + 1 = int FeRegion.EgEnabled && int FeRegion.EgEnabled + 1 = int FeRegion.OrCnt && int FeRegion.OrCnt < CC_POOL_FENV_LEN && FE_STRIDE = 8 && FE_CLAUSE_STRIDE = 5 && FE_BMEQ_STRIDE = 4 && FE_IDX_STRIDE = 6 && FE_QBND_STRIDE = 8)
 prove fe_ovf_bits_disjoint =
     ensure (((int FeOvfBit.Mut) &&& (int FeOvfBit.Fld)) = 0 && ((int FeOvfBit.Mut) &&& (int FeOvfBit.Idx)) = 0 && ((int FeOvfBit.Fld) &&& (int FeOvfBit.Idx)) = 0 && REL_ENV_LEN >= EG_TOTAL_LEN)
 // Proof-first Phase 2B-1 soundness laws (QF_LRA strict open bounds, array frame disjointness, for-loop exit bound):
@@ -2336,6 +2336,7 @@ let feFindOrAdd (fEnv: FEnvStore) (fMeta: int array) (h: int) : int =
                 fv.EqBase.[cnt] <- 0
                 fv.EqOff.[cnt] <- 0
                 fv.Version.[cnt] <- 0
+                fv.Dropped.[cnt] <- 0
                 sdAdvance fEnv.Eval.Clock
                 fMeta.[fmSlot FMetaSlot.VarCnt] <- cnt + 1
                 fEnv.VarHint.[slot] <- cnt
@@ -2377,6 +2378,7 @@ let feRecordModulo (fEnv: FEnvStore) (fMeta: int array) (baseKey: int) (modulus:
         fv.EqBase.[cnt] <- baseKey
         fv.EqOff.[cnt] <- modulus
         fv.Version.[cnt] <- 0
+        fv.Dropped.[cnt] <- 0
         fMeta.[fmSlot FMetaSlot.VarCnt] <- cnt + 1
     else feRecordSat fEnv (int SatMaskBit.FEnv)
 
@@ -2388,6 +2390,15 @@ let feBoundChanged (fEnv: FEnvStore) (idx: int) : unit =
     let next = fEnv.Raw.[feSlot FeRegion.BoundSeq] + 1
     fEnv.Raw.[feSlot FeRegion.BoundSeq] <- next
     fEnv.Var.Version.[idx] <- next
+
+/// Tightening a bound changes proof evidence but leaves the location intact.
+/// Only storage invalidation advances Dropped, in the same rollback frame.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
+let feStorageDropped (fEnv: FEnvStore) (idx: int) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && idx >= 0)
+    feBoundChanged fEnv idx
+    if idx < fEnv.Var.Dropped.Length then fEnv.Var.Dropped.[idx] <- fEnv.Raw.[feSlot FeRegion.BoundSeq]
+    else feRecordSat fEnv (int SatMaskBit.FEnv)
 
 let feAddLo (fEnv: FEnvStore) (fMeta: int array) (h: int) (lo: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -3765,6 +3776,8 @@ let feDropKeyRelations (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array
     let rNeq = relEnv.Neq
     if h <> 0 then
         let fv = fEnv.Var
+        let dropped = feFind fEnv fMeta h
+        if dropped >= 0 then feStorageDropped fEnv dropped
         let mutable alias = 0
         while alias >= 0 && alias < fMeta.[fmSlot FMetaSlot.VarCnt] do
             if fv.EqBase.[alias] = h then
@@ -4074,35 +4087,39 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
                 feSetHasLo fv (hIdx) (0)
                 feSetHasHi fv (hIdx) (0)
                 feSetNeq0 fv (hIdx) (0)
+                feStorageDropped fEnv hIdx
                 fv.EqBase.[hIdx] <- 0
                 fv.EqOff.[hIdx] <- 0
             let mutable j = 0
-            while j + 4 <= fCnt do
+            while j >= 0 && j <= fCnt - 4 do
                 let mutable mEq = Simd.matchEq4 fv.EqBase j h
                 if idxOvf then mEq <- mEq ||| Simd.matchEq4 fv.EqBase j (-2)
                 while mEq <> 0 do
                     let lane = Bits.ctz mEq
                     mEq <- mEq &&& (mEq - 1)
                     let k = j + lane
-                    if idxOvf && fv.EqBase.[k] = -2 then
+                    if k >= 0 && idxOvf && fv.EqBase.[k] = -2 then
                         feSetHasLo fv (k) (0)
                         feSetHasHi fv (k) (0)
                         feSetNeq0 fv (k) (0)
+                        feStorageDropped fEnv k
                         fv.EqBase.[k] <- 0
                         fv.EqOff.[k] <- 0
-                    elif fv.EqBase.[k] = h then
+                    elif k >= 0 && fv.EqBase.[k] = h then
                         if (feNeq0 fv (k)) = 2 || (feNeq0 fv (k)) = 3 then
                             feSetHasLo fv (k) (0)
                             feSetHasHi fv (k) (0)
                             feSetNeq0 fv (k) (0)
+                        feBoundChanged fEnv k
                         fv.EqBase.[k] <- 0
                         fv.EqOff.[k] <- 0
                 j <- j + 4
-            while j < fCnt do
+            while j >= 0 && j < fCnt do
                 if idxOvf && fv.EqBase.[j] = -2 then
                     feSetHasLo fv (j) (0)
                     feSetHasHi fv (j) (0)
                     feSetNeq0 fv (j) (0)
+                    feStorageDropped fEnv j
                     fv.EqBase.[j] <- 0
                     fv.EqOff.[j] <- 0
                 elif fv.EqBase.[j] = h then
@@ -4110,6 +4127,7 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
                         feSetHasLo fv (j) (0)
                         feSetHasHi fv (j) (0)
                         feSetNeq0 fv (j) (0)
+                    feBoundChanged fEnv j
                     fv.EqBase.[j] <- 0
                     fv.EqOff.[j] <- 0
                 j <- j + 1
@@ -4201,10 +4219,11 @@ let feDropAllEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) 
     let fv = fEnv.Var
     let fCnt = fMeta.[fmSlot FMetaSlot.VarCnt]
     let mutable j = 0
-    while j < fCnt do
+    while j >= 0 && j < fCnt do
         feSetHasLo fv (j) (0)
         feSetHasHi fv (j) (0)
         feSetNeq0 fv (j) (0)
+        feStorageDropped fEnv j
         fv.EqBase.[j] <- 0
         fv.EqOff.[j] <- 0
         j <- j + 1
@@ -4556,6 +4575,7 @@ let feDropCapturedMut (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
 let feAddFld (fEnv: FEnvStore) (keyH: int) (nameH: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     if keyH <> 0 && nameH <> 0 then
+        if keyH = nameH then fEnv.Raw.[feSlot FeRegion.HasRef] <- 1
         let ft = fEnv.FldTrk
         let fldCnt = fEnv.Raw.[(feSlot FeRegion.FldCnt)]
         let mutable found = false
@@ -4584,6 +4604,7 @@ let feIsAnyTargetRef (fEnv: FEnvStore) (h: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     if h = 0 then false
     elif (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Fld)) <> 0 then true
+    elif fEnv.Raw.[feSlot FeRegion.HasRef] = 0 then false
     else
         let ft = fEnv.FldTrk
         let fldCnt = fEnv.Raw.[(feSlot FeRegion.FldCnt)]
@@ -4600,6 +4621,88 @@ let feIsAnyTargetRef (fEnv: FEnvStore) (h: int) : bool =
             if ft.Keys.[i] = h && ft.Names.[i] = h then hit <- true
             i <- i + 1
         hit
+
+/// The reverse direction matters too: a direct write can change the value
+/// read through a previously bound reference. Retire those reads before
+/// publishing the store, even when the destination has no unary row.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
+let feDropRefReads (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if (fEnv.Raw.[feSlot FeRegion.Ovf] &&& int FeOvfBit.Fld) <> 0 then feDropAllEntries fEnv relEnv fMeta
+    elif fEnv.Raw.[feSlot FeRegion.HasRef] <> 0 then
+        let ft = fEnv.FldTrk
+        let count = fEnv.Raw.[feSlot FeRegion.FldCnt]
+        feRetireMutableClauses false fEnv
+        let mutable i = 0
+        while i >= 0 && i < count && i < ft.Keys.Length && i < ft.Names.Length do
+            decreases (count - i)
+            let key = ft.Keys.[i]
+            if key = ft.Names.[i] then
+                feDropVarCore fEnv relEnv fMeta key
+                feDropVarCore fEnv relEnv fMeta (pkProjection fEnv.Values key ".Length")
+            i <- i + 1
+        if i <> count then feDropAllEntries fEnv relEnv fMeta
+
+/// A fact captured before a store may name a place without a unary row.
+/// Check both its projection and the generation of any tracked row. A new
+/// binder has no storage aliases. A write via an unknown reference may hit
+/// any place. Numeric endpoints carry no place identity.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239
+type FeWrite : struct = {
+    Generation: int
+    Storage: int
+    Allowed: bool
+    ImmutableField: int
+}
+
+let feCaptureWrite (fEnv: FEnvStore) (ast: AstSoA) (rhs: int) (storage: int) (target: int) (immutableField: int) : FeWrite =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    let effects = if rhs >= 0 && rhs < ast.StorageEffects.Length then ast.StorageEffects.[rhs] else -1
+    let resolved = if rhs >= 0 && rhs < ast.ResolvedWrites.Length then ast.ResolvedWrites.[rhs] else 0
+    let writes = if resolved >= STORAGE_RESOLVED && resolved <= STORAGE_RESOLVED + STORAGE_ALL then resolved &&& STORAGE_ALL else (effects >>> STORAGE_WRITE_SHIFT) &&& STORAGE_ALL
+    let indirect = storage = STORAGE_CELL && feIsAnyTargetRef fEnv target
+    let overlap = effects &&& (storage &&& (STORAGE_FIELD ||| STORAGE_INDEX))
+    { Generation = fEnv.Raw.[feSlot FeRegion.BoundSeq]
+      Storage = storage
+      Allowed = not indirect && overlap = 0 && writes = 0
+      ImmutableField = immutableField }
+
+let feSurvivesWrite (write: FeWrite) (target: int) (key: int) (fEnv: FEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    if key = 0 || key = target || not write.Allowed || fEnv.Values.Length = 0 then false
+    elif write.Storage <> 0 && feIsAnyTargetRef fEnv key then false
+    else
+        let row = feFind fEnv fMeta key
+        if row >= 0 && (row >= fEnv.Var.Dropped.Length || fEnv.Var.Dropped.[row] > write.Generation) then false
+        elif write.Storage = 0 then true
+        elif write.Storage = STORAGE_CELL then
+            let table = fEnv.Values.[0]
+            pkKeyIndependentOfVar table key target table.Rows.Length
+        else
+            key = write.ImmutableField ||
+            pkStableProjection fEnv.Values.[0] key write.Storage fEnv.Mut 0 fEnv.Eval.Projection
+
+let feCommitOffset (write: FeWrite) (target: int) (key: int) (delta: int) (bind: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if feSurvivesWrite write target key fEnv fMeta then
+        if bind then feAddEq fEnv fMeta target key delta
+        feAddRelLe relEnv fMeta target key delta
+        feAddRelLe relEnv fMeta key target (-delta)
+
+let feCommitBound (write: FeWrite) (target: int) (bound: int array) (bind: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (bound.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    feCommitOffset write target bound.[abSlot ArithBoundSlot.BaseH] bound.[abSlot ArithBoundSlot.BaseOff] bind fEnv relEnv fMeta
+
+/// Slot zero is the new value. Every other term must still denote its input.
+let feSurvivingTerms (write: FeWrite) (target: int) (keys: int array) (count: int) (fEnv: FEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    let mutable valid = count > 0 && count < keys.Length && keys.[0] = target
+    let mutable i = 1
+    while valid && i <= count && i < keys.Length do
+        decreases (keys.Length - i)
+        valid <- feSurvivesWrite write target keys.[i] fEnv fMeta
+        i <- i + 1
+    valid && i > count
 
 require let fieldTrackIdxValid (ft: FieldTrackSoA) (i: int) : bool =
     0 <= i && i < ft.Keys.Length
@@ -5494,6 +5597,7 @@ let ccHavocWrittenFields (summary: PhgFunctionEffects) (fi: int) (fEnv: FEnvStor
 /// Missing or unknown PHG summaries conservatively invalidate all heap facts.
 let ccHavocCalleeByEff (sym: SymStore) (fi: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    feDropRefReads fEnv relEnv fMeta
     sdAdvance fEnv.Eval.Clock
     if fi >= 0 && fi < sym.Writes.Summary.Bits.Length && (sym.Writes.Summary.Bits.[fi] &&& 512) <> 0 then
         let eff = sym.Writes.Summary.Bits.[fi]
@@ -5521,6 +5625,7 @@ let ccHavocReachableCells (sym: SymStore) (fi: int) (fEnv: FEnvStore) (relEnv: R
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     sdAdvance fEnv.Eval.Clock
     let eff = if fi >= 0 && fi < sym.Writes.Summary.Bits.Length then sym.Writes.Summary.Bits.[fi] else 0
+    if (eff &&& 512) = 0 || (eff &&& 143) <> 0 then feDropRefReads fEnv relEnv fMeta
     if (eff &&& 512) = 0 || (eff &&& 132) <> 0 then
         if (fEnv.Raw.[feSlot FeRegion.Ovf] &&& int FeOvfBit.Mut) <> 0 then
             feDropAllEntries fEnv relEnv fMeta
@@ -5664,6 +5769,11 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
     let fIdx = fEnv.Idx
     let fQb = fEnv.QBnd
     let fv = fEnv.Var
+    // Popping the arm restores the incoming frame, including reference
+    // reads. Replay the write footprint before joining its exit facts.
+    if fEnv.Raw.[feSlot FeRegion.HasRef] <> 0 && nid >= 0 &&
+       (nid >= ast.StorageEffects.Length || (ast.StorageEffects.[nid] >>> STORAGE_WRITE_SHIFT) <> 0) then
+        feDropRefReads fEnv relEnv fMeta
     if nid >= 0 then
         if depth >= ast.Kind.Length || nid >= ast.Kind.Length then
             feDropAllMut fEnv relEnv fMeta

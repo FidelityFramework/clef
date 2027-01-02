@@ -845,6 +845,8 @@ type RelEnvStore =
       Summaries: SdFnSummaryTable
       DomTrail: DomTrailSoA
       EgEpochs: int array
+      BlankKeys: int array
+      BlankNodes: int array
       mutable PotTry: int array
       mutable PotStrictTry: int array
       mutable ExplainSeen: bool array
@@ -988,6 +990,8 @@ let relEnvStoreWithJournal (journal: PhgJournal) (_cap: int) : RelEnvStore =
                     Visits = pkNewVisits (); Results = Array.zeroCreate 0 }
       DomTrail = domTrailCreate ()
       EgEpochs = Array.zeroCreate 4
+      BlankKeys = Array.zeroCreate 4096
+      BlankNodes = Array.create 4096 (-1)
       PotTry = Array.zeroCreate 64
       PotStrictTry = Array.zeroCreate 64
       ExplainSeen = Array.zeroCreate 64
@@ -1246,13 +1250,19 @@ let egEnsureSnapshotTables (eg: RelEnvStore) (egCnt: int) (hypCnt: int) (wlCnt: 
 
 let egClearHash (eg: RelEnvStore) (slots: int) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN && slots >= 0 && slots <= eg.EgHash.HashKey.Length && slots <= eg.EgHash.HashNode.Length)
-    let mutable i = 0
-    while i < slots do
-        invariant (0 <= i && i <= slots)
-        decreases (slots - i)
-        eg.EgHash.HashKey.[i] <- 0
-        eg.EgHash.HashNode.[i] <- -1
-        i <- i + 1
+    // Reset warm tables from the worker's empty bucket image. Larger
+    // tables retain the full scalar clear with the same two sentinels.
+    if slots <= eg.BlankKeys.Length && slots <= eg.BlankNodes.Length then
+        Array.blit eg.BlankKeys 0 eg.EgHash.HashKey 0 slots
+        Array.blit eg.BlankNodes 0 eg.EgHash.HashNode 0 slots
+    else
+        let mutable i = 0
+        while i < slots do
+            invariant (0 <= i && i <= slots)
+            decreases (slots - i)
+            eg.EgHash.HashKey.[i] <- 0
+            eg.EgHash.HashNode.[i] <- -1
+            i <- i + 1
     eg.Raw.[(egHdrIdx EgHeaderSlot.HashCap)] <- slots
 
 let egDomActive (eg: RelEnvStore) : bool =

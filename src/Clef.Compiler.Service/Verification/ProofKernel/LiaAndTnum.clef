@@ -274,6 +274,7 @@ type FeVarSlot =
     | EqBase = 4
     | EqOff = 5
     | Version = 6
+    | Dropped = 7
 
 let feVarSlotOff (s: FeVarSlot) : int =
     require (int s >= 0 && int s < FE_STRIDE)
@@ -300,6 +301,7 @@ type FeVarSoA : struct(alignment = CacheLine) = {
     EqBase : View<int>
     EqOff  : View<int>
     Version: View<int>
+    Dropped: View<int>
 } invariant (
     Flags.Length = Hash.Length && Lo.Length = Hash.Length && Hi.Length = Hash.Length &&
     EqBase.Length = Hash.Length && EqOff.Length = Hash.Length &&
@@ -308,7 +310,10 @@ type FeVarSoA : struct(alignment = CacheLine) = {
     View.disjoint Lo Hi && View.disjoint Lo EqBase && View.disjoint Lo EqOff &&
     View.disjoint Hi EqBase && View.disjoint Hi EqOff && View.disjoint EqBase EqOff &&
     Version.Length = Hash.Length && View.disjoint Version Hash && View.disjoint Version Flags &&
-    View.disjoint Version Lo && View.disjoint Version Hi && View.disjoint Version EqBase && View.disjoint Version EqOff
+    View.disjoint Version Lo && View.disjoint Version Hi && View.disjoint Version EqBase && View.disjoint Version EqOff &&
+    Dropped.Length = Hash.Length && View.disjoint Dropped Hash && View.disjoint Dropped Flags &&
+    View.disjoint Dropped Lo && View.disjoint Dropped Hi && View.disjoint Dropped EqBase &&
+    View.disjoint Dropped EqOff && View.disjoint Dropped Version
 )
 
 let feHasLo (fv: FeVarSoA) (idx: int) : int =
@@ -374,8 +379,9 @@ type FeRegion =
     | ClosedRelSeq = 12
     | RuntimeAssume = 13
     | RuntimeSkip = 14
+    | HasRef = 15
 
-/// Length of the compact `FEnvStore.Raw` scalar header (slot `15` reserved, zero).
+/// Length of the compact FEnvStore.Raw scalar header.
 let literal CC_POOL_FENV_LEN = 16
 
 let feSlot (r: FeRegion) : int =
@@ -408,7 +414,7 @@ let literal FE_DEF_SCRATCH = 2048
 
 prove fe_vspace_layout_valid =
     ensure (
-        FE_STRIDE = 7 && int FeVarSlot.Version + 1 = FE_STRIDE && FE_WARM_ELEMS = VM_PAGE_ELEMS
+        FE_STRIDE = 8 && int FeVarSlot.Version + 1 = int FeVarSlot.Dropped && int FeVarSlot.Dropped + 1 = FE_STRIDE && FE_WARM_ELEMS = VM_PAGE_ELEMS
         && FE_CLAUSE_STRIDE = 5 && FE_CLAUSE_STRIDE * FE_OR_VSPACE <= 16777216
         && FE_VAR_VSPACE >= VM_GROW_MIN_ELEMS && FE_VAR_VSPACE % VM_GROW_MIN_ELEMS = 0 && FE_STRIDE * FE_VAR_VSPACE <= 16777216
         && FE_DEF_VSPACE >= VM_GROW_MIN_ELEMS && FE_DEF_VSPACE % VM_GROW_MIN_ELEMS = 0
@@ -492,8 +498,9 @@ let feVarSoaOfTbl (t: VmSoaTable) : FeVarSoA =
         let c3 = View.slice (3 * FE_VAR_VSPACE) (4 * FE_VAR_VSPACE - 1) t.Backing
         let c4 = View.slice (4 * FE_VAR_VSPACE) (5 * FE_VAR_VSPACE - 1) t.Backing
         let c5 = View.slice (5 * FE_VAR_VSPACE) (6 * FE_VAR_VSPACE - 1) t.Backing
-        let version = View.slice (6 * FE_VAR_VSPACE) (FE_STRIDE * FE_VAR_VSPACE - 1) t.Backing
-        { Hash = c0; Flags = c1; Lo = c2; Hi = c3; EqBase = c4; EqOff = c5; Version = version }
+        let version = View.slice (6 * FE_VAR_VSPACE) (7 * FE_VAR_VSPACE - 1) t.Backing
+        let dropped = View.slice (7 * FE_VAR_VSPACE) (FE_STRIDE * FE_VAR_VSPACE - 1) t.Backing
+        { Hash = c0; Flags = c1; Lo = c2; Hi = c3; EqBase = c4; EqOff = c5; Version = version; Dropped = dropped }
     else
         let e0 : int array = Array.zeroCreate 0
         let e1 : int array = Array.zeroCreate 0
@@ -502,7 +509,8 @@ let feVarSoaOfTbl (t: VmSoaTable) : FeVarSoA =
         let e4 : int array = Array.zeroCreate 0
         let e5 : int array = Array.zeroCreate 0
         let e6 : int array = Array.zeroCreate 0
-        { Hash = View.ofArray e0; Flags = View.ofArray e1; Lo = View.ofArray e2; Hi = View.ofArray e3; EqBase = View.ofArray e4; EqOff = View.ofArray e5; Version = View.ofArray e6 }
+        let e7 : int array = Array.zeroCreate 0
+        { Hash = View.ofArray e0; Flags = View.ofArray e1; Lo = View.ofArray e2; Hi = View.ofArray e3; EqBase = View.ofArray e4; EqOff = View.ofArray e5; Version = View.ofArray e6; Dropped = View.ofArray e7 }
 
 /// Slices the 3 `FeDefSoA` columns ONCE from a `3`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
 let feDefSoaOfTbl (t: VmSoaTable) : FeDefSoA =

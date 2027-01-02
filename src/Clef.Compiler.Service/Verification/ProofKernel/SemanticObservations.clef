@@ -123,17 +123,21 @@ type SdRealConstant : struct =
 /// value. Keep the independent validity bits for each representation.
 /// @spec-rule: rule.literal.float-rounded@0107, rule.real-constant.value@0107
 let sdRealConstant (ast: AstSoA) (n: int) : SdRealConstant =
-    let token = sdDecimalToken ast n
-    let folded = token <= -2
-    let flags = if folded then ast.F4.[n].Idx else 0
-    let hasAtto = (flags &&& 16) <> 0
-    { Token = if folded then -1 else token
-      Grid = (flags &&& 1) <> 0
-      Lower = if folded then ast.F2.[n].Idx else 0
-      Upper = if folded then ast.F3.[n].Idx else 0
-      LowerStrict = (flags &&& 2) <> 0; UpperStrict = (flags &&& 4) <> 0
-      HasAtto = hasAtto; Atto = if hasAtto then ast.F5.[n] else -1
-      HasScaled = (flags &&& 64) <> 0; Dyadic = (flags &&& 8) <> 0 }
+    if n < 0 || n >= ast.Kind.Length then
+        { Token = -1; Grid = false; Lower = 0; Upper = 0; LowerStrict = false; UpperStrict = false
+          HasAtto = false; Atto = -1; HasScaled = false; Dyadic = false }
+    else
+        let token = sdDecimalToken ast n
+        let folded = token <= -2
+        let flags = if folded then ast.F4.[n].Idx else 0
+        let hasAtto = (flags &&& 16) <> 0
+        { Token = if folded then -1 else token
+          Grid = (flags &&& 1) <> 0
+          Lower = if folded then ast.F2.[n].Idx else 0
+          Upper = if folded then ast.F3.[n].Idx else 0
+          LowerStrict = (flags &&& 2) <> 0; UpperStrict = (flags &&& 4) <> 0
+          HasAtto = hasAtto; Atto = if hasAtto then ast.F5.[n] else -1
+          HasScaled = (flags &&& 64) <> 0; Dyadic = (flags &&& 8) <> 0 }
 
 /// Preserve the distinction between expressions worth saving for
 /// substitution and values that can wake the store congruence table.
@@ -252,22 +256,24 @@ let sdRealDemand (ast: AstSoA) (ex: int array) (n: int) : SdRealDemand =
                  Arity = 0; Reads = 0; Valid = true; Pi = false; Name = -1 }
     if n < 0 || n >= ast.Kind.Length then { none with Valid = false }
     else
-        let pair = sdOperands ast n
-        match pair.Kind with
+        match ast.Kind.[n] with
         | NodeKind.Int -> { none with Transfer = SdRealTransfer.IntegerConstant }
         | NodeKind.Float -> { none with Transfer = SdRealTransfer.DecimalConstant }
         | NodeKind.Var when ast.F4.[n].Idx = int VarKind.ConstLit && ast.Ty.[n].Idx = int PrimType.Int ->
             { none with Transfer = SdRealTransfer.IntegerConstant }
         | NodeKind.Var ->
-            { none with Transfer = SdRealTransfer.Observation; Name = pair.Operation
+            { none with Transfer = SdRealTransfer.Observation; Name = sdVariableToken ast n
                         Pi = ast.F4.[n].Idx = int VarKind.BuiltinPi }
         | NodeKind.Field | NodeKind.Index | NodeKind.Forall | NodeKind.Param | NodeKind.Invariant ->
             { none with Transfer = SdRealTransfer.Observation }
-        | NodeKind.Unary when pair.Operation = int TokenKind.Minus ->
-            { none with Transfer = SdRealTransfer.Negated; Left = pair.First; Reads = 1; Valid = pair.First >= 0 }
+        | NodeKind.Unary ->
+            let unary = sdUnary ast n
+            if unary.Symbol <> int TokenKind.Minus then none
+            else { none with Transfer = SdRealTransfer.Negated; Left = unary.Argument; Reads = 1; Valid = unary.Argument >= 0 }
         | NodeKind.Binop ->
-            { none with Transfer = SdRealTransfer.Arithmetic; Operation = pair.Operation; Left = pair.First
-                        Right = pair.Second; Reads = 2; Valid = pair.First >= 0 && pair.Second >= 0 }
+            let pair = sdBinary ast n
+            { none with Transfer = SdRealTransfer.Arithmetic; Operation = pair.Symbol; Left = pair.Left
+                        Right = pair.Right; Reads = 2; Valid = pair.Left >= 0 && pair.Right >= 0 }
         | NodeKind.Call ->
             let intrinsic = ast.F4.[n].Idx
             let need =
@@ -275,8 +281,9 @@ let sdRealDemand (ast: AstSoA) (ex: int array) (n: int) : SdRealDemand =
                 | CallKind.Min | CallKind.Max | CallKind.Clamp -> 2
                 | CallKind.Abs | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Sqrt -> 1
                 | _ -> 0
-            let count = pair.Second
-            let start = pair.First
+            let args = sdSequence ast n
+            let count = args.Count
+            let start = args.Start
             let reads = if count >= need then need else 0
             let left = if count > 0 && start >= 0 && start < ex.Length then ex.[start] else -1
             let right = if reads = 2 && start >= 0 && start < ex.Length - 1 then ex.[start + 1] else -1
@@ -366,29 +373,36 @@ let sdLengthDemand (ast: AstSoA) (ex: int array) (node: int) : SdLengthDemand =
     let none = { Receiver = -1; Limited = false; A = -1; B = -1; C = -1 }
     if node < 0 || node >= ast.Kind.Length then none
     else
-        let op = sdOperands ast node
-        match op.Kind with
+        match ast.Kind.[node] with
         | NodeKind.ArrLength ->
-            let r = op.Operation
+            let r = sdInput ast node
             let ty = if r >= 0 && r < ast.Ty.Length then ast.Ty.[r].Idx else -1
             { none with Receiver = r; Limited = isAnyArrTyPhg ty || ty = int PrimType.Str }
         | NodeKind.Call ->
             let tag = ast.F4.[node].Idx
-            let start = op.First
+            let args = sdSequence ast node
+            let start = args.Start
             if start < 0 || start >= ex.Length then none
-            elif (tag = int CallKind.ArrLen || tag = int CallKind.ViewLength) && op.Second >= 1 then
+            elif (tag = int CallKind.ArrLen || tag = int CallKind.ViewLength) && args.Count >= 1 then
                 let r = ex.[start]
                 { none with Receiver = r; Limited = tag = int CallKind.ArrLen ||
                                (r >= 0 && r < ast.Ty.Length && isAnyArrTyPhg ast.Ty.[r].Idx) }
-            elif (tag = int CallKind.Min || tag = int CallKind.Max) && op.Second = 2 && start < ex.Length - 1 then
+            elif (tag = int CallKind.Min || tag = int CallKind.Max) && args.Count = 2 && start < ex.Length - 1 then
                 { none with A = ex.[start]; B = ex.[start + 1] }
             else none
-        | NodeKind.Binop -> { none with A = op.First; B = op.Second }
-        | NodeKind.Unary -> { none with A = op.First }
-        | NodeKind.If -> { none with A = op.Operation; B = op.First; C = op.Second }
-        | NodeKind.TyAnnot -> { none with A = op.Operation }
-        | NodeKind.Block when op.Operation >= 0 && op.First > 0 && op.First <= ex.Length - op.Operation ->
-            { none with A = ex.[op.Operation + op.First - 1] }
+        | NodeKind.Binop ->
+            let pair = sdBinary ast node
+            { none with A = pair.Left; B = pair.Right }
+        | NodeKind.Unary -> { none with A = (sdUnary ast node).Argument }
+        | NodeKind.If ->
+            let branch = sdConditional ast node
+            { none with A = branch.Guard; B = branch.WhenTrue; C = branch.WhenFalse }
+        | NodeKind.TyAnnot -> { none with A = sdInput ast node }
+        | NodeKind.Block ->
+            let block = sdSequence ast node
+            if block.Start >= 0 && block.Count > 0 && block.Count <= ex.Length - block.Start then
+                { none with A = ex.[block.Start + block.Count - 1] }
+            else none
         | _ -> none
 
 /// A saved premise can be replayed only through immutable observations.
@@ -401,11 +415,7 @@ let sdGuardInputs (ast: AstSoA) (entry: int) (saved: bool) : SdGuardInputs =
     let stop = { Allowed = false; A = -1; B = -1; C = -1 }
     if entry < 0 || entry >= ast.Kind.Length then stop
     else
-        let op = sdOperands ast entry
-        let a = op.Operation
-        let b = op.First
-        let c = op.Second
-        match op.Kind with
+        match ast.Kind.[entry] with
         | NodeKind.Int | NodeKind.Bool -> { stop with Allowed = true }
         | NodeKind.Var ->
             let decl = ast.Definition.[entry].Idx - 1
@@ -414,13 +424,24 @@ let sdGuardInputs (ast: AstSoA) (entry: int) (saved: bool) : SdGuardInputs =
                              (ast.Kind.[decl] = NodeKind.Let && ast.F2.[decl].Idx = 0))
             { stop with Allowed = ast.F4.[entry].Idx = int VarKind.ConstLit ||
                                   (ast.F4.[entry].Idx = int VarKind.Local && (not saved || immutable)) }
-        | NodeKind.Field when saved && ast.F4.[entry].Idx = int FieldKind.RecordField && ast.StorageEffects.[entry] = 0 && a < entry ->
-            { stop with Allowed = a >= 0; A = a }
-        | NodeKind.ArrLength -> { stop with Allowed = a >= 0; A = a }
-        | NodeKind.Unary when a = int TokenKind.Not || (a = int TokenKind.Minus && sdHasLiteralMagnitude ast b) ->
-            { stop with Allowed = b >= 0; A = b }
-        | NodeKind.Binop -> { stop with Allowed = b >= 0 && c >= 0; A = b; B = c }
-        | NodeKind.If -> { Allowed = a >= 0 && b >= 0 && c >= 0; A = a; B = b; C = c }
+        | NodeKind.Field when saved && ast.F4.[entry].Idx = int FieldKind.RecordField && ast.StorageEffects.[entry] = 0 ->
+            let receiver = sdInput ast entry
+            if receiver < entry then { stop with Allowed = receiver >= 0; A = receiver } else stop
+        | NodeKind.ArrLength ->
+            let receiver = sdInput ast entry
+            { stop with Allowed = receiver >= 0; A = receiver }
+        | NodeKind.Unary ->
+            let unary = sdUnary ast entry
+            if unary.Symbol = int TokenKind.Not || (unary.Symbol = int TokenKind.Minus && sdHasLiteralMagnitude ast unary.Argument) then
+                { stop with Allowed = unary.Argument >= 0; A = unary.Argument }
+            else stop
+        | NodeKind.Binop ->
+            let pair = sdBinary ast entry
+            { stop with Allowed = pair.Left >= 0 && pair.Right >= 0; A = pair.Left; B = pair.Right }
+        | NodeKind.If ->
+            let branch = sdConditional ast entry
+            { Allowed = branch.Guard >= 0 && branch.WhenTrue >= 0 && branch.WhenFalse >= 0
+              A = branch.Guard; B = branch.WhenTrue; C = branch.WhenFalse }
         | _ -> stop
 
 /// Keep the same orientation in premise registration, cycle detection

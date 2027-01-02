@@ -108,19 +108,69 @@ let sdCarrierDomain (ast: AstSoA) (node: int) (erased: bool) : SdDomain =
         elif ty = int PrimType.Unknown || isTyVarTy ty then SdDomain.Unknown
         else SdDomain.Aggregate
 
-type SdOperands : struct =
-    { Kind: NodeKind; Operation: int; First: int; Second: int; Ordered: bool }
+type SdBinary : struct =
+    { Symbol: int; Left: int; Right: int; Ordered: bool }
 
-/// Source order matters even when the arithmetic is commutative.
+/// Source order matters even when the arithmetic is commutative. Keep
+/// both dependencies when a write prevents a joint value conclusion.
 /// @spec-rule: rule.read.evaluated-where-passed@0063, rule.saturation.dependencies@0239
-let sdOperands (ast: AstSoA) (node: int) : SdOperands =
-    let kind = ast.Kind.[node]
-    let first = ast.F2.[node].Idx
-    let second = ast.F3.[node].Idx
-    let ordered = kind <> NodeKind.Binop || (ast.StorageEffects.[node] >>> STORAGE_WRITE_SHIFT) = 0 ||
-                  (first >= 0 && first < ast.StorageEffects.Length && second >= 0 && second < ast.StorageEffects.Length &&
-                   (((ast.StorageEffects.[second] >>> STORAGE_WRITE_SHIFT) &&& ast.StorageEffects.[first] &&& STORAGE_ALL) = 0))
-    { Kind = kind; Operation = ast.F1.[node].Idx; First = first; Second = second; Ordered = ordered }
+let sdBinary (ast: AstSoA) (node: int) : SdBinary =
+    if node < 0 || node >= ast.Kind.Length || ast.Kind.[node] <> NodeKind.Binop then
+        { Symbol = -1; Left = -1; Right = -1; Ordered = false }
+    else
+        let left = ast.F2.[node].Idx
+        let right = ast.F3.[node].Idx
+        let ordered = (ast.StorageEffects.[node] >>> STORAGE_WRITE_SHIFT) = 0 ||
+                      (left >= 0 && left < ast.StorageEffects.Length && right >= 0 && right < ast.StorageEffects.Length &&
+                       (((ast.StorageEffects.[right] >>> STORAGE_WRITE_SHIFT) &&& ast.StorageEffects.[left] &&& STORAGE_ALL) = 0))
+        { Symbol = ast.F1.[node].Idx; Left = left; Right = right; Ordered = ordered }
+
+type SdUnary : struct =
+    { Symbol: int; Argument: int }
+
+let sdUnary (ast: AstSoA) (node: int) : SdUnary =
+    if node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Unary then
+        { Symbol = ast.F1.[node].Idx; Argument = ast.F2.[node].Idx }
+    else { Symbol = -1; Argument = -1 }
+
+type SdSequence : struct =
+    { Start: int; Count: int }
+
+/// Source arguments can differ from the settled actuals in phgValueArgs.
+/// Record counts enumerate fields, each with a name and a value.
+/// @spec-rule: rule.saturation.dependencies@0239
+let sdSequence (ast: AstSoA) (node: int) : SdSequence =
+    if node < 0 || node >= ast.Kind.Length then { Start = -1; Count = -1 }
+    else
+        match ast.Kind.[node] with
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.LetTup ->
+            { Start = ast.F1.[node].Idx; Count = ast.F2.[node].Idx }
+        | NodeKind.Call | NodeKind.Record | NodeKind.Match ->
+            { Start = ast.F2.[node].Idx; Count = ast.F3.[node].Idx }
+        | _ -> { Start = -1; Count = -1 }
+
+type SdConditional : struct =
+    { Guard: int; WhenTrue: int; WhenFalse: int }
+
+let sdConditional (ast: AstSoA) (node: int) : SdConditional =
+    if node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.If then
+        { Guard = ast.F1.[node].Idx; WhenTrue = ast.F2.[node].Idx; WhenFalse = ast.F3.[node].Idx }
+    else { Guard = -1; WhenTrue = -1; WhenFalse = -1 }
+
+/// The input being projected or forwarded, independent of the selector.
+let sdInput (ast: AstSoA) (node: int) : int =
+    if node < 0 || node >= ast.Kind.Length then -1
+    else
+        match ast.Kind.[node] with
+        | NodeKind.EnumCast -> ast.F3.[node].Idx
+        | NodeKind.TyAnnot | NodeKind.Field | NodeKind.ArrLength | NodeKind.Index -> ast.F1.[node].Idx
+        | _ -> -1
+
+let sdVariableToken (ast: AstSoA) (node: int) : int =
+    if node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Var then ast.F1.[node].Idx else -1
+
+let sdIndexArgument (ast: AstSoA) (node: int) : int =
+    if node >= 0 && node < ast.Kind.Length && ast.Kind.[node] = NodeKind.Index then ast.F2.[node].Idx else -1
 
 type SdBinaryDuty =
     | Total
@@ -140,8 +190,8 @@ let sdBinaryDemand (ast: AstSoA) (n: int) : SdBinaryDemand =
     if n < 0 || n >= ast.Kind.Length || ast.Kind.[n] <> NodeKind.Binop then
         { Left = -1; Right = -1; Duty = SdBinaryDuty.Total; Shortcut = 0; Prefix = false; Ordered = false }
     else
-        let pair = sdOperands ast n
-        let op = pair.Operation
+        let pair = sdBinary ast n
+        let op = pair.Symbol
         let duty =
             if op = int TokenKind.Shl then SdBinaryDuty.LeftShift
             elif op = int TokenKind.Shr then SdBinaryDuty.RightShift
@@ -149,7 +199,7 @@ let sdBinaryDemand (ast: AstSoA) (n: int) : SdBinaryDemand =
             elif op = int TokenKind.Mod then SdBinaryDuty.Remainder
             elif op = int TokenKind.Pow then SdBinaryDuty.Power
             else SdBinaryDuty.Total
-        { Left = pair.First; Right = pair.Second; Duty = duty; Prefix = tcArithmeticSite op
+        { Left = pair.Left; Right = pair.Right; Duty = duty; Prefix = tcArithmeticSite op
           Shortcut = if op = int TokenKind.And then 1 elif op = int TokenKind.Or then -1 else 0
           Ordered = pair.Ordered }
 
@@ -166,11 +216,13 @@ type SdScalarPlan : struct =
 
 /// @spec-rule: rule.saturation.dependencies@0239, rule.read.evaluated-where-passed@0063
 let sdScalarPlan (ast: AstSoA) (node: int) : SdScalarPlan =
-    let args = sdOperands ast node
-    let op = args.Operation
-    let binary = args.Kind = NodeKind.Binop
-    let unary = args.Kind = NodeKind.Unary
-    let ready = binary && args.Ordered
+    let kind = ast.Kind.[node]
+    let binary = kind = NodeKind.Binop
+    let unary = kind = NodeKind.Unary
+    let pair = sdBinary ast node
+    let single = sdUnary ast node
+    let op = if binary then pair.Symbol else single.Symbol
+    let ready = binary && pair.Ordered
     let ty = ast.Ty.[node].Idx
     let scalar = ty = int PrimType.Int
     let integer = (unary && op = int TokenKind.Minus) ||
@@ -185,12 +237,12 @@ let sdScalarPlan (ast: AstSoA) (node: int) : SdScalarPlan =
     let supported = ((integer || bitwise) && (scalar || isIntDimType ty)) ||
                     (predicate && ty = int PrimType.Bool)
     { Arity = if binary then 2 elif unary then 1 else 0
-      First = args.First
-      Second = if unary then args.First else args.Second
+      First = if unary then single.Argument else pair.Left
+      Second = if unary then single.Argument else pair.Right
       Arithmetic = if scalar && integer then op else -1
       SafetyOp = if supported then op else -1
       Signs = signs
-      Literal = if args.Kind = NodeKind.Bool then op else -1
+      Literal = if kind = NodeKind.Bool then ast.F1.[node].Idx else -1
       RoundedProduct = ready && isFloatTy ty && (op = int TokenKind.Star || op = int TokenKind.Slash)
       Mask = ready && op = int TokenKind.Band }
 
@@ -261,21 +313,25 @@ let sdLiteralInteger (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (in
     require (outV.Length > 0)
     if n < 0 || n >= ast.Kind.Length then false
     else
-        let op = sdOperands ast n
-        if op.Kind = NodeKind.Int then
+        let kind = ast.Kind.[n]
+        if kind = NodeKind.Int then
             outV.[0] <- sdIntegerLiteralValue ast src tok n
             true
-        elif op.Kind = NodeKind.Field && ast.F4.[n].Idx = int FieldKind.EnumMember then
+        elif kind = NodeKind.Field && ast.F4.[n].Idx = int FieldKind.EnumMember then
             outV.[0] <- ast.F5.[n]
             true
-        elif op.Kind = NodeKind.Var &&
+        elif kind = NodeKind.Var &&
              ((ast.F4.[n].Idx = int VarKind.ConstLit && (ast.Ty.[n].Idx = int PrimType.Int || ast.Ty.[n].Idx = int PrimType.Char)) ||
               (index && ast.F4.[n].Idx = int VarKind.NullaryDu)) then
             outV.[0] <- ast.Aux.[n]
             true
-        elif op.Kind = NodeKind.Unary && op.Operation = int TokenKind.Minus && op.First >= 0 && op.First < n && ast.Kind.[op.First] = NodeKind.Int then
-            outV.[0] <- phgNegatedLiteral (parseIntVal src tok ast.F1.[op.First].Idx)
-            true
+        elif kind = NodeKind.Unary then
+            let unary = sdUnary ast n
+            let arg = unary.Argument
+            if unary.Symbol = int TokenKind.Minus && arg >= 0 && arg < n && ast.Kind.[arg] = NodeKind.Int then
+                outV.[0] <- phgNegatedLiteral (parseIntVal src tok ast.F1.[arg].Idx)
+                true
+            else false
         else false
 
 /// The memo table belongs to this fold. Never reuse a result across
@@ -288,10 +344,10 @@ let sdClosedInteger (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
     if root < 0 || root >= ast.Kind.Length || count > params.Length || count > args.Length then false
     elif sdLiteralInteger root src tok ast index outV then true
     else
-        let initial = sdOperands ast root
-        let mutable ok = initial.Kind = NodeKind.Unary || initial.Kind = NodeKind.Binop ||
-                         initial.Kind = NodeKind.EnumCast || initial.Kind = NodeKind.TyAnnot ||
-                         (index && (initial.Kind = NodeKind.Call || (initial.Kind = NodeKind.Var && count > 0)))
+        let initial = ast.Kind.[root]
+        let mutable ok = initial = NodeKind.Unary || initial = NodeKind.Binop ||
+                         initial = NodeKind.EnumCast || initial = NodeKind.TyAnnot ||
+                         (index && (initial = NodeKind.Call || (initial = NodeKind.Var && count > 0)))
         if not ok then false
         else
             let scratch = ast.Values.[0].Scratch
@@ -317,21 +373,22 @@ let sdClosedInteger (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 elif saved > 0 then outV.[0] <- results.[saved - 1]
                 elif phase = 0 && sdLiteralInteger n src tok ast index outV then ()
                 else
-                    let op = sdOperands ast n
+                    let kind = ast.Kind.[n]
+                    let token = sdVariableToken ast n
                     let plan = sdScalarPlan ast n
                     if phase = 0 then
-                        if op.Kind = NodeKind.Var && sc > 0 && op.Operation >= 0 && op.Operation < tok.Binder.Length then
-                            let binder = tok.Binder.[op.Operation]
+                        if kind = NodeKind.Var && sc > 0 && token >= 0 && token < tok.Binder.Length then
+                            let binder = tok.Binder.[token]
                             let mutable i = 0
                             while i < sc && i < params.Length && i < args.Length && binder > 0 && child < 0 do
                                 decreases (sc - i)
                                 if params.[i] = binder then child <- args.[i]
                                 i <- i + 1
                             bindings <- 0
-                        elif op.Kind = NodeKind.EnumCast then child <- op.Second
-                        elif op.Kind = NodeKind.TyAnnot then child <- op.Operation
-                        elif index && op.Kind = NodeKind.Call && ast.F4.[n].Idx = int CallKind.CastInt then child <- ast.F5.[n]
-                        elif plan.Arithmetic >= 0 || (op.Kind = NodeKind.Unary && op.Operation = int TokenKind.Bnot) then child <- op.First
+                        elif kind = NodeKind.EnumCast then child <- sdInput ast n
+                        elif kind = NodeKind.TyAnnot then child <- sdInput ast n
+                        elif index && kind = NodeKind.Call && ast.F4.[n].Idx = int CallKind.CastInt then child <- ast.F5.[n]
+                        elif plan.Arithmetic >= 0 || (kind = NodeKind.Unary && (sdUnary ast n).Symbol = int TokenKind.Bnot) then child <- plan.First
                         ok <- child >= 0
                     elif plan.Arity = 2 && phase = 1 then
                         stack.[at + 3] <- outV.[0]
@@ -346,7 +403,7 @@ let sdClosedInteger (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                         elif not point.Overflow && y < 0 && plan.Arithmetic = int TokenKind.Mod then outV.[0] <- x % y
                         else ok <- false
                     elif plan.Arity = 1 then
-                        if op.Operation = int TokenKind.Bnot then outV.[0] <- ~~~outV.[0]
+                        if (sdUnary ast n).Symbol = int TokenKind.Bnot then outV.[0] <- ~~~outV.[0]
                         elif outV.[0] >= -9223372036854775807 then outV.[0] <- 0 - outV.[0]
                         else ok <- false
                 if ok && child >= 0 then
@@ -377,29 +434,39 @@ type SdBranchPlan : struct =
 /// Branch consumers keep evaluation order and the original guard occurrence.
 /// @spec-rule: rule.saturation.dependencies@0239, rule.read.evaluated-where-passed@0063
 let sdBranchPlan (ast: AstSoA) (node: int) : SdBranchPlan =
-    if node < 0 || node >= ast.Kind.Length then
+    let absent =
         { Guarded = false; Guard = -1; First = -1; Second = -1; Start = -1; Order = 0; Leaf = false
           Eager = false; Clamped = false; Patterns = false; Application = false; Intrinsic = -1; BlockSize = 0 }
+    if node < 0 || node >= ast.Kind.Length then absent
     else
-        let op = sdOperands ast node
-        let conditional = op.Kind = NodeKind.If
-        let intrinsic = if op.Kind = NodeKind.Call then ast.F4.[node].Idx else -1
-        let fn = if ast.Ty.[node].Idx = int PrimType.Int && op.Second = 2 then intrinsic else -1
-        let order = if fn = int CallKind.Min then 1 elif fn = int CallKind.Max then -1 else 0
-        { Guarded = conditional && op.Second >= 0; Guard = op.Operation; First = op.First; Second = op.Second
-          Start = op.First; Order = order; Leaf = not conditional && order = 0
-          Eager = intrinsic = int CallKind.BitsSelect && op.Second = 3
-          Clamped = intrinsic = int CallKind.Clamp && op.Second = 3 && ast.Ty.[node].Idx = int PrimType.Int
-          Patterns = op.Kind = NodeKind.Match
-          Application = intrinsic = int CallKind.User || intrinsic = int CallKind.FnLambda
-          Intrinsic = intrinsic
-          BlockSize = if op.Kind = NodeKind.Block then op.First else 0 }
+        match ast.Kind.[node] with
+        | NodeKind.If ->
+            let branch = sdConditional ast node
+            { absent with Guarded = branch.WhenFalse >= 0; Guard = branch.Guard
+                          First = branch.WhenTrue; Second = branch.WhenFalse }
+        | NodeKind.Block ->
+            let block = sdSequence ast node
+            { absent with Leaf = true; Guard = block.Start; BlockSize = block.Count }
+        | NodeKind.Match ->
+            let arms = sdSequence ast node
+            { absent with Leaf = true; Patterns = true; Guard = ast.F1.[node].Idx
+                          Start = arms.Start; Second = arms.Count }
+        | NodeKind.Call ->
+            let args = sdSequence ast node
+            let intrinsic = ast.F4.[node].Idx
+            let fn = if ast.Ty.[node].Idx = int PrimType.Int && args.Count = 2 then intrinsic else -1
+            let order = if fn = int CallKind.Min then 1 elif fn = int CallKind.Max then -1 else 0
+            { absent with Start = args.Start; Second = args.Count; Order = order; Leaf = order = 0
+                          Eager = intrinsic = int CallKind.BitsSelect && args.Count = 3
+                          Clamped = intrinsic = int CallKind.Clamp && args.Count = 3 && ast.Ty.[node].Idx = int PrimType.Int
+                          Application = intrinsic = int CallKind.User || intrinsic = int CallKind.FnLambda
+                          Intrinsic = intrinsic }
+        | _ -> { absent with Leaf = true }
 
 let sdShortCircuit (ast: AstSoA) (node: int) : int =
-    let parts = sdOperands ast node
-    if parts.Kind <> NodeKind.Binop then -1
-    elif parts.Operation = int TokenKind.And then 0
-    elif parts.Operation = int TokenKind.Or then 1
+    let symbol = (sdBinary ast node).Symbol
+    if symbol = int TokenKind.And then 0
+    elif symbol = int TokenKind.Or then 1
     else -1
 
 let sdNumericPlan (ast: AstSoA) (node: int) : SdScalarPlan =
@@ -467,13 +534,17 @@ let sdRoundedOperation (ast: AstSoA) (n: int) : SdAlgebra =
     let mutable left = -1
     let mutable right = -1
     if n >= 0 && n < ast.Ty.Length && isFloatTy ast.Ty.[n].Idx then
-        let pair = sdOperands ast n
-        if pair.Ordered && pair.First >= 0 && pair.First < ast.Ty.Length &&
-           ((pair.Kind = NodeKind.Binop && pair.Second >= 0 && pair.Second < ast.Ty.Length) ||
-            (pair.Kind = NodeKind.Unary && pair.Operation = int TokenKind.Minus)) then
-            op <- pair.Operation
-            left <- pair.First
-            if pair.Kind = NodeKind.Binop then right <- pair.Second
+        if ast.Kind.[n] = NodeKind.Binop then
+            let pair = sdBinary ast n
+            if pair.Ordered && pair.Left >= 0 && pair.Left < ast.Ty.Length && pair.Right >= 0 && pair.Right < ast.Ty.Length then
+                op <- pair.Symbol
+                left <- pair.Left
+                right <- pair.Right
+        else
+            let unary = sdUnary ast n
+            if unary.Symbol = int TokenKind.Minus && unary.Argument >= 0 && unary.Argument < ast.Ty.Length then
+                op <- unary.Symbol
+                left <- unary.Argument
     { Domain = (if op < 0 then 0 else SD_ROUNDED); Op = op; Left = left; Right = right
       Width = if n >= 0 && n < ast.Ty.Length && ast.Ty.[n].Idx = int PrimType.Float then 64 else 32
       Signed = true }
@@ -518,9 +589,9 @@ let sdParityOperand (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : 
 let sdAbsoluteArgument (ast: AstSoA) (ex: int array) (node: int) : int =
     if node < 0 || node >= ast.Kind.Length then -1
     else
-        let parts = sdOperands ast node
-        if parts.Kind = NodeKind.Call && ast.F4.[node].Idx = int CallKind.Abs &&
-           parts.Second >= 1 && parts.First >= 0 && parts.First < ex.Length then ex.[parts.First]
+        let parts = sdSequence ast node
+        if ast.Kind.[node] = NodeKind.Call && ast.F4.[node].Idx = int CallKind.Abs &&
+           parts.Count >= 1 && parts.Start >= 0 && parts.Start < ex.Length then ex.[parts.Start]
         else -1
 
 /// A literal mask survives an intervening write, but a prior read does not.
@@ -560,26 +631,28 @@ let sdRuntimeInputs (ast: AstSoA) (n: int) (guard: bool) : SdRuntimeInputs =
     let stop = { Count = -1; First = -1; Second = -1; Third = -1; CheckArithmetic = false }
     if n < 0 || n >= ast.Kind.Length then stop
     else
-        let args = sdOperands ast n
-        match args.Kind with
+        match ast.Kind.[n] with
         | NodeKind.Binop ->
-            if guard && (sdBinaryDemand ast n).Duty <> SdBinaryDuty.Total then stop
-            else { stop with Count = 2; First = args.First; Second = args.Second; CheckArithmetic = true }
+            let args = sdBinaryDemand ast n
+            if guard && args.Duty <> SdBinaryDuty.Total then stop
+            else { stop with Count = 2; First = args.Left; Second = args.Right; CheckArithmetic = true }
         | NodeKind.Unary ->
-            let negate = args.Operation = int TokenKind.Minus
-            if not guard && not negate && args.Operation <> int TokenKind.Not && args.Operation <> int TokenKind.Bnot then stop
+            let args = sdUnary ast n
+            let negate = args.Symbol = int TokenKind.Minus
+            if not guard && not negate && args.Symbol <> int TokenKind.Not && args.Symbol <> int TokenKind.Bnot then stop
             else
-                let literalMagnitude = not guard && negate && sdHasLiteralMagnitude ast args.First
+                let literalMagnitude = not guard && negate && sdHasLiteralMagnitude ast args.Argument
                 { stop with Count = if literalMagnitude then 0 else 1
-                            First = args.First; CheckArithmetic = negate }
-        | NodeKind.ArrLength | NodeKind.Field -> { stop with Count = 1; First = args.Operation }
+                            First = args.Argument; CheckArithmetic = negate }
+        | NodeKind.ArrLength | NodeKind.Field -> { stop with Count = 1; First = sdInput ast n }
         | NodeKind.If when not guard ->
-            { stop with Count = if args.Second >= 0 then 3 else 2
-                        First = args.Operation; Second = args.First; Third = args.Second }
-        | NodeKind.Index when not guard -> { stop with Count = 2; First = args.Operation; Second = args.First }
+            let branch = sdConditional ast n
+            { stop with Count = if branch.WhenFalse >= 0 then 3 else 2
+                        First = branch.Guard; Second = branch.WhenTrue; Third = branch.WhenFalse }
+        | NodeKind.Index when not guard -> { stop with Count = 2; First = sdInput ast n; Second = sdIndexArgument ast n }
         | NodeKind.Let when not guard -> { stop with Count = 1; First = ast.F4.[n].Idx }
-        | NodeKind.EnumCast when not guard -> { stop with Count = 1; First = args.Second }
-        | NodeKind.TyAnnot when not guard -> { stop with Count = 1; First = args.Operation }
+        | NodeKind.EnumCast when not guard -> { stop with Count = 1; First = sdInput ast n }
+        | NodeKind.TyAnnot when not guard -> { stop with Count = 1; First = sdInput ast n }
         | NodeKind.Call when not guard && ast.F4.[n].Idx = int CallKind.CastInt && ast.F5.[n] >= 0 ->
             { stop with Count = 1; First = ast.F5.[n] }
         | _ ->
@@ -734,13 +807,15 @@ let sdCongruence (ast: AstSoA) (ex: int array) (node: int) (unfold: bool) : SdCo
                                    Count = if plan.Right < 0 then 1 else 2
                                    Carrier = ty }
             else
-                let pair = sdOperands ast node
-                if not pair.Ordered then unknown
-                elif pair.Kind = NodeKind.Unary then
-                    { unknown with Role = SdTermRole.Unary; Symbol = pair.Operation; First = pair.First; Count = 1; Carrier = ty }
+                if ast.Kind.[node] = NodeKind.Unary then
+                    let unary = sdUnary ast node
+                    { unknown with Role = SdTermRole.Unary; Symbol = unary.Symbol; First = unary.Argument; Count = 1; Carrier = ty }
                 else
-                    { unknown with Role = SdTermRole.Binary; Symbol = pair.Operation; First = pair.First; Second = pair.Second
-                                   Count = 2; Carrier = ty; Associative = sdAssociates ast node pair.Operation }
+                    let pair = sdBinary ast node
+                    if not pair.Ordered then unknown
+                    else
+                        { unknown with Role = SdTermRole.Binary; Symbol = pair.Symbol; First = pair.Left; Second = pair.Right
+                                       Count = 2; Carrier = ty; Associative = sdAssociates ast node pair.Symbol }
         | _ -> unknown
 
 /// The polarity of a short-circuit expression determines whether both

@@ -44,7 +44,7 @@ prove pk_cutsat_layout_valid =
             VM_VSPACE_STD <= 16777216 && VM_VSPACE_LARGE <= 16777216)
 
 type CutSatScratch =
-    { mutable Links: int array; mutable Affected: int array; Finished: int array; Variables: int array; Coefficients: int array; Budget: int array }
+    { mutable Zeros: int array; mutable Links: int array; mutable Affected: int array; Finished: int array; Variables: int array; Coefficients: int array; Budget: int array }
 
 type CutSatStore : struct =
     { Hdr: int array
@@ -220,7 +220,7 @@ let pkCutSatStoreCreate () : CutSatStore =
             View.slice (0 * VM_VSPACE_LARGE) (1 * VM_VSPACE_LARGE - 1) origCoeffTbl.Backing
         else View.ofArray (Array.zeroCreate 0)
     { Hdr = Array.zeroCreate PK_CS_HDR_LEN
-      Scratch = { Links = Array.zeroCreate 0; Affected = Array.zeroCreate 0; Finished = Array.zeroCreate 1; Variables = Array.zeroCreate 8; Coefficients = Array.zeroCreate 8; Budget = Array.zeroCreate 2 }
+      Scratch = { Zeros = Array.zeroCreate 0; Links = Array.zeroCreate 0; Affected = Array.zeroCreate 0; Finished = Array.zeroCreate 1; Variables = Array.zeroCreate 8; Coefficients = Array.zeroCreate 8; Budget = Array.zeroCreate 2 }
       VarTbl = varTbl
       HasAssign = hasAssign
       Reason = reason
@@ -360,12 +360,7 @@ let pkCutSatInit (s: CutSatStore) (nVars: int) : bool =
 let pkCutSatCopyColumn (dst: View<int>) (src: View<int>) (count: int) : bool =
     if count < 0 || count > src.Length || count > dst.Length then false
     else
-        let mutable i = 0
-        while i < count do
-            invariant (0 <= i && i <= count)
-            decreases (count - i)
-            dst.[i] <- src.[i]
-            i <- i + 1
+        if count > 0 then Array.blit src 0 dst 0 count
         true
 
 let pkCutSatClone (dst: CutSatStore) (src: CutSatStore) : bool =
@@ -439,13 +434,10 @@ let pkCutSatAddLe (cs: CutSatStore) (varIds: int array) (coeffs: int array) (tCn
         else
             cs.RowOff.[nLe] <- nLe * stride
             let ro = cs.RowOff.[nLe]
-            let mutable z = 0
-            while z < stride do
-                invariant (0 <= z && z <= stride)
-                decreases (stride - z)
-                cs.Coeffs.[ro + z] <- 0
-                z <- z + 1
-            let mutable ok = true
+            let zeros = pkAuditEnsureInt cs.Scratch.Zeros stride
+            cs.Scratch.Zeros <- zeros
+            let mutable ok = ro >= 0 && ro <= cs.Coeffs.Length - stride
+            if ok then Array.blit zeros 0 cs.Coeffs ro stride
             let mutable i = 0
             while i < tCnt && ok do
                 let vid = varIds.[i]
@@ -469,14 +461,10 @@ let pkCutSatAddLe (cs: CutSatStore) (varIds: int array) (coeffs: int array) (tCn
                     let oRo = origIdx * stride
                     cs.OrigRowOff.[origIdx] <- oRo
                     cs.OrigRhs.[origIdx] <- rhs
-                    let mutable oz = 0
-                    while oz < stride do
-                        invariant (0 <= oz && oz <= stride)
-                        decreases (stride - oz)
-                        cs.OrigCoeffs.[oRo + oz] <- cs.Coeffs.[ro + oz]
-                        oz <- oz + 1
-                    cs.Hdr.[PK_CS_HDR_ORIG_NLE] <- origIdx + 1
-                    inStep <- pkCutSatDagPush cs CS_DAG_INPUT origIdx 0 0 0 originMask
+                    if oRo >= 0 && oRo <= cs.OrigCoeffs.Length - stride && ro >= 0 && ro <= cs.Coeffs.Length - stride then
+                        Array.blit cs.Coeffs ro cs.OrigCoeffs oRo stride
+                        cs.Hdr.[PK_CS_HDR_ORIG_NLE] <- origIdx + 1
+                        inStep <- pkCutSatDagPush cs CS_DAG_INPUT origIdx 0 0 0 originMask
                 // Repeated input ids have already been summed. Visiting
                 // their final coefficient twice leaves the gcd unchanged.
                 let mutable g = 0
@@ -558,13 +546,10 @@ let pkCutSatAddNeq (cs: CutSatStore) (varIds: int array) (coeffs: int array) (tC
         else
             cs.NeqRowOff.[nNeq] <- nNeq * stride
             let ro = cs.NeqRowOff.[nNeq]
-            let mutable z = 0
-            while z < stride do
-                invariant (0 <= z && z <= stride)
-                decreases (stride - z)
-                cs.NeqCoeffs.[ro + z] <- 0
-                z <- z + 1
-            let mutable ok = true
+            let zeros = pkAuditEnsureInt cs.Scratch.Zeros stride
+            cs.Scratch.Zeros <- zeros
+            let mutable ok = ro >= 0 && ro <= cs.NeqCoeffs.Length - stride
+            if ok then Array.blit zeros 0 cs.NeqCoeffs ro stride
             let mutable i = 0
             while i < tCnt && ok do
                 let vid = varIds.[i]
@@ -1162,7 +1147,7 @@ let pkCutSatSubstUnitEqs (cs: CutSatStore) (nVars: int) (outCoreMask: int array)
                         while rk < nLe && safeAll do
                             if rk <> ri && rk <> eqPair then
                                 let okO = cs.RowOff.[rk]
-                                if cs.Active.[rk] <> 0 && cs.Coeffs.[okO + piv] <> 0 then
+                                if cs.Active.[rk] <> 0 && cs.MaxVar.[rk] >= piv && cs.Coeffs.[okO + piv] <> 0 then
                                     affected.[touched] <- rk
                                     touched <- touched + 1
                                     let a = cs.Coeffs.[okO + piv]
@@ -1219,19 +1204,26 @@ let pkCutSatSubstUnitEqs (cs: CutSatStore) (nVars: int) (outCoreMask: int array)
                                     if cs.StepId.[target] >= 0 && cancelStep >= 0 then
                                         pkCutSatDagPush cs CS_DAG_COMB cs.StepId.[target] cancelStep 1 absA nMask
                                     else -1
+                                // Apply exactly the prechecked support. Descending order
+                                // finds the new maximum first. Further coefficients cannot
+                                // change a gcd of one.
+                                let mutable q = 0
+                                while q < terms do
+                                    let col = cs.Order.[q]
+                                    cs.Coeffs.[okO + col] <- cs.Coeffs.[okO + col] - a * (sgn * cs.Coeffs.[o1 + col])
+                                    q <- q + 1
                                 let mutable g = 0
                                 let mutable nMaxV = -1
-                                let mutable j = 0
-                                let last = max rMaxV cs.MaxVar.[target]
-                                while j <= last do
-                                    if j <> piv && cs.Coeffs.[o1 + j] <> 0 then
-                                        cs.Coeffs.[okO + j] <- cs.Coeffs.[okO + j] - a * (sgn * cs.Coeffs.[o1 + j])
+                                let mutable j = max rMaxV cs.MaxVar.[target]
+                                while j >= 0 && g <> 1 do
                                     let cj = cs.Coeffs.[okO + j]
                                     if cj <> 0 then
                                         let ac = pkAbs cj
-                                        g <- if g = 0 then ac elif g = 1 then 1 else pkGcd g ac
-                                        nMaxV <- j
-                                    j <- j + 1
+                                        if g = 0 then
+                                            nMaxV <- j
+                                            g <- ac
+                                        else g <- pkGcd g ac
+                                    j <- j - 1
                                 cs.SrcMask.[target] <- nMask
                                 if g = 0 then
                                     if nr < 0 then
@@ -1263,19 +1255,23 @@ let pkCutSatSubstUnitEqs (cs: CutSatStore) (nVars: int) (outCoreMask: int array)
                                     cs.NeqCoeffs.[nO + piv] <- 0
                                     let nr = cs.NeqRhs.[nk] - a * pivRhs
                                     let nMask = cs.NeqSrcMask.[nk] ||| eqMask
+                                    let mutable q = 0
+                                    while q < terms do
+                                        let col = cs.Order.[q]
+                                        cs.NeqCoeffs.[nO + col] <- cs.NeqCoeffs.[nO + col] - a * (sgn * cs.Coeffs.[o1 + col])
+                                        q <- q + 1
                                     let mutable g = 0
                                     let mutable nMaxV = -1
-                                    let mutable j = 0
-                                    let last = max rMaxV cs.NeqMaxVar.[nk]
-                                    while j <= last do
-                                        if j <> piv && cs.Coeffs.[o1 + j] <> 0 then
-                                            cs.NeqCoeffs.[nO + j] <- cs.NeqCoeffs.[nO + j] - a * (sgn * cs.Coeffs.[o1 + j])
+                                    let mutable j = max rMaxV cs.NeqMaxVar.[nk]
+                                    while j >= 0 && g <> 1 do
                                         let cj = cs.NeqCoeffs.[nO + j]
                                         if cj <> 0 then
                                             let ac = pkAbs cj
-                                            g <- if g = 0 then ac elif g = 1 then 1 else pkGcd g ac
-                                            nMaxV <- j
-                                        j <- j + 1
+                                            if g = 0 then
+                                                nMaxV <- j
+                                                g <- ac
+                                            else g <- pkGcd g ac
+                                        j <- j - 1
                                     cs.NeqSrcMask.[nk] <- nMask
                                     if g = 0 then
                                         if nr = 0 then

@@ -3244,6 +3244,7 @@ let feRecordArrayWrite (wArrH: int) (wIdxN: int) (wValB: int array) (isFloatVal:
         if elemKey <> 0 && idxKind <> 0 then
             let fIdx = feFindOrAdd fEnv fMeta elemKey
             if fIdx >= 0 then
+                feStorageDropped fEnv fIdx
                 feSetHasLo fv (fIdx) (0)
                 feSetHasHi fv (fIdx) (0)
                 feSetNeq0 fv (fIdx) (0)
