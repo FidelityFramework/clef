@@ -305,8 +305,8 @@ let pkArrHasScalarElem (sym: SymStore) (ty: int) : bool =
     if ty = (int PrimType.IntArr) || ty = (int PrimType.OctetArr) || ty = (int PrimType.StrArr) then true
     elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
         let idx = ty - (int TypeRange.ArrBase)
-        if idx >= 0 && idx < sym.Aux.Arr.Length then
-            not (pkTyIsMutContainer sym sym.Aux.Arr.[idx])
+        if idx >= 0 && idx < sym.Aux.Arr.Data.Length then
+            not (pkTyIsMutContainer sym sym.Aux.Arr.Data.[idx])
         else false
     else false
 

@@ -1080,7 +1080,7 @@ let rec findDeclLitValNodeIn (dStart: int) (dCnt: int) (src: int array) (tok: To
         found
 
 let findDeclLitValNode (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (ns: int) (nl: int) : int =
-    findDeclLitValNodeIn st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex ns nl 0
+    findDeclLitValNodeIn (astDeclStart ast) (astDeclCount ast) src tok ast ex ns nl 0
 
 /// Evaluate a constant integer expression (for `**` integer exponents and Set 0134 no-value detection).
 /// Sets `outSt.[0]`: `1` = valid constant int, `0` = non-constant, `-1` = constant with NO VALUE (`1/0`, `2**-1`).

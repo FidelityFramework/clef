@@ -38,14 +38,13 @@ let internAccessArr (arr: int array) (cnt: int) (elemTy: int) : int =
 
 let internInRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.InRefBase) && r <= (int TypeRangeMax.InRefMax)))
-    let cntSlot = symSlot SymRegion.InRefCnt
-    let cnt = sym.Raw.[cntSlot]
-    let found = internAccessArr sym.Aux.InRef cnt elemTy
+    let cnt = sym.Aux.InRef.Used
+    let found = internAccessArr sym.Aux.InRef.Data cnt elemTy
     if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.InRefBase) + found
     elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
         symEnsureInRefCap sym (cnt + 1)
-        sym.Aux.InRef.[cnt] <- elemTy
-        sym.Raw.[cntSlot] <- cnt + 1
+        sym.Aux.InRef.Data.[cnt] <- elemTy
+        sym.Aux.InRef.Used <- cnt + 1
         (int TypeRange.InRefBase) + cnt
     else
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
@@ -53,14 +52,13 @@ let internInRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
 
 let internOutRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.OutRefBase) && r <= (int TypeRangeMax.OutRefMax)))
-    let cntSlot = symSlot SymRegion.OutRefCnt
-    let cnt = sym.Raw.[cntSlot]
-    let found = internAccessArr sym.Aux.OutRef cnt elemTy
+    let cnt = sym.Aux.OutRef.Used
+    let found = internAccessArr sym.Aux.OutRef.Data cnt elemTy
     if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.OutRefBase) + found
     elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
         symEnsureOutRefCap sym (cnt + 1)
-        sym.Aux.OutRef.[cnt] <- elemTy
-        sym.Raw.[cntSlot] <- cnt + 1
+        sym.Aux.OutRef.Data.[cnt] <- elemTy
+        sym.Aux.OutRef.Used <- cnt + 1
         (int TypeRange.OutRefBase) + cnt
     else
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
@@ -68,14 +66,13 @@ let internOutRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
 
 let internByRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.ByRefBase) && r <= (int TypeRangeMax.ByRefMax)))
-    let cntSlot = symSlot SymRegion.ByRefCnt
-    let cnt = sym.Raw.[cntSlot]
-    let found = internAccessArr sym.Aux.ByRef cnt elemTy
+    let cnt = sym.Aux.ByRef.Used
+    let found = internAccessArr sym.Aux.ByRef.Data cnt elemTy
     if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.ByRefBase) + found
     elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
         symEnsureByRefCap sym (cnt + 1)
-        sym.Aux.ByRef.[cnt] <- elemTy
-        sym.Raw.[cntSlot] <- cnt + 1
+        sym.Aux.ByRef.Data.[cnt] <- elemTy
+        sym.Aux.ByRef.Used <- cnt + 1
         (int TypeRange.ByRefBase) + cnt
     else
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
@@ -84,14 +81,13 @@ let internByRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
 let internWoViewType (sym: SymStore) (st: int array) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.WoViewBase) && r <= (int TypeRangeMax.WoViewMax)))
     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-    let cntSlot = symSlot SymRegion.WoViewCnt
-    let cnt = sym.Raw.[cntSlot]
-    let found = internAccessArr sym.Aux.WoView cnt elemTy
+    let cnt = sym.Aux.WoView.Used
+    let found = internAccessArr sym.Aux.WoView.Data cnt elemTy
     if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.WoViewBase) + found
     elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
         symEnsureWoViewCap sym (cnt + 1)
-        sym.Aux.WoView.[cnt] <- elemTy
-        sym.Raw.[cntSlot] <- cnt + 1
+        sym.Aux.WoView.Data.[cnt] <- elemTy
+        sym.Aux.WoView.Used <- cnt + 1
         (int TypeRange.WoViewBase) + cnt
     else
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
@@ -99,14 +95,13 @@ let internWoViewType (sym: SymStore) (st: int array) (elemTy: int) : int =
 
 let internRoJsRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.RoJsRefBase) && r <= (int TypeRangeMax.RoJsRefMax)))
-    let cntSlot = symSlot SymRegion.RoJsRefCnt
-    let cnt = sym.Raw.[cntSlot]
-    let found = internAccessArr sym.Aux.RoJsRef cnt elemTy
+    let cnt = sym.Aux.RoJsRef.Used
+    let found = internAccessArr sym.Aux.RoJsRef.Data cnt elemTy
     if found >= 0 && found < TYPE_RANGE_STRIDE then (int TypeRange.RoJsRefBase) + found
     elif cnt >= 0 && cnt < TYPE_RANGE_STRIDE then
         symEnsureRoJsRefCap sym (cnt + 1)
-        sym.Aux.RoJsRef.[cnt] <- elemTy
-        sym.Raw.[cntSlot] <- cnt + 1
+        sym.Aux.RoJsRef.Data.[cnt] <- elemTy
+        sym.Aux.RoJsRef.Used <- cnt + 1
         (int TypeRange.RoJsRefBase) + cnt
     else
         csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
@@ -181,15 +176,15 @@ let rec tcTypeContainsTvar (ty: int) (sym: SymStore) (depth: int) : bool =
         let ro = ty - (int TypeRange.ResBase)
         tcTypeContainsTvar sym.Core.Res.OkTy.[ro] sym (depth + 1) || tcTypeContainsTvar sym.Core.Res.ErrTy.[ro] sym (depth + 1)
     elif ty >= (int TypeRange.ArrBase) && ty < (int TypeRange.EnumBase) then
-        tcTypeContainsTvar sym.Aux.Arr.[ty - (int TypeRange.ArrBase)] sym (depth + 1)
+        tcTypeContainsTvar sym.Aux.Arr.Data.[ty - (int TypeRange.ArrBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then
-        tcTypeContainsTvar sym.Aux.View.[ty - (int TypeRange.ViewBase)] sym (depth + 1)
+        tcTypeContainsTvar sym.Aux.View.Data.[ty - (int TypeRange.ViewBase)] sym (depth + 1)
     elif ty >= (int TypeRange.RoViewBase) && ty <= (int TypeRangeMax.RoViewMax) then
-        tcTypeContainsTvar sym.Aux.RoView.[ty - (int TypeRange.RoViewBase)] sym (depth + 1)
+        tcTypeContainsTvar sym.Aux.RoView.Data.[ty - (int TypeRange.RoViewBase)] sym (depth + 1)
     elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
-        tcTypeContainsTvar sym.Aux.List.[ty - (int TypeRange.ListBase)] sym (depth + 1)
+        tcTypeContainsTvar sym.Aux.List.Data.[ty - (int TypeRange.ListBase)] sym (depth + 1)
     elif ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax) then
-        tcTypeContainsTvar sym.Aux.JsRef.[ty - (int TypeRange.JsRefBase)] sym (depth + 1)
+        tcTypeContainsTvar sym.Aux.JsRef.Data.[ty - (int TypeRange.JsRefBase)] sym (depth + 1)
     elif isCHandleTy ty then
         tcTypeContainsTvar (chandleInnerTy sym ty) sym (depth + 1)
     elif isFnPtrTy ty then
@@ -236,7 +231,7 @@ let rec tcTypeContainsTvar (ty: int) (sym: SymStore) (depth: int) : bool =
     elif (ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase)) || (ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase)) then
         let wantKind = if ty < (int TypeRange.DuBase) then GenericTypeKind.Record else GenericTypeKind.Union
         let targetId = if wantKind = GenericTypeKind.Record then ty - (int TypeRange.RecBase) else ty - (int TypeRange.DuBase)
-        let mCnt = sym.Raw.[(symSlot SymRegion.MonoTypeCnt)]
+        let mCnt = sym.Ext.MonoType.Used
         let mutable hit = false
         let mutable mi = 0
         while mi < mCnt && not hit do
@@ -253,7 +248,7 @@ let rec tcTypeContainsTvar (ty: int) (sym: SymStore) (depth: int) : bool =
                     decreases (CS_MAX_TP - ai)
                     let aTy =
                         if mac <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mmo ai
-                        elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Length then sym.Aux.CsMonoArg.[extraOff + ai]
+                        elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Data.Length then sym.Aux.CsMonoArg.Data.[extraOff + ai]
                         else (int PrimType.Unknown)
                     if tcTypeContainsTvar aTy sym (depth + 1) then hit <- true
                     ai <- ai + 1
@@ -422,7 +417,7 @@ let rec resolveSortNonTypeArg (sort: int) (argNode: int) (src: int array) (tok: 
                     (int PrimType.Unknown)
                 else (int PrimType.Unknown)
             else
-                let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+                let g = mcBuildScaleGraph (astDeclStart ast) (astDeclCount ast) false src tok ast ex sym st
                 if mcEvalDimSpan g sStart sCnt false src tok sym st then
                     let did = internDimVec g.ScrD1 sym st
                     if did >= 0 && did < SORT_TAG_STRIDE - 1 then makeSortTag SORT_TAG_DIM (did + 1) else (int PrimType.Unknown)
@@ -446,7 +441,7 @@ let tcCheckMeasureDimBounds (tpStart: int) (tpCnt: int) (inferred: int array) (e
             hasBound <- true
         j0 <- j0 + 1
     if hasBound then
-        let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+        let g = mcBuildScaleGraph (astDeclStart ast) (astDeclCount ast) false src tok ast ex sym st
         let dimVarBound : int array = Array.zeroCreate lim
         let mutable di0 = 0
         while di0 < lim do
@@ -629,7 +624,7 @@ let tcCheckGenericMeasureConvert (srcTy: int) (dstTy: int) (errOff: int) (errLen
             if curFi >= 0 && curFi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[curFi] FnFlag.GenericTmpl then
                 tmplFi <- curFi
             elif curFi >= 0 then
-                let mCntC = sym.Raw.[(symSlot SymRegion.MonoFnCnt)]
+                let mCntC = sym.Ext.MonoFn.Used
                 if mCntC > 0 then
                     let mutable mci = mCntC - 1
                     while mci >= 0 && tmplFi < 0 do
@@ -643,7 +638,7 @@ let tcCheckGenericMeasureConvert (srcTy: int) (dstTy: int) (errOff: int) (errLen
                 let tpStart = tpAux >>> 8
                 let tpCnt = tpAux &&& 255
                 if tpCnt > 0 then
-                    let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+                    let g = mcBuildScaleGraph (astDeclStart ast) (astDeclCount ast) false src tok ast ex sym st
                     let srcD : int array = Array.zeroCreate MS_VEC_STRIDE
                     let dstD : int array = Array.zeroCreate MS_VEC_STRIDE
                     let okS = if sOff >= 0 && sOff <= sym.Aux.Dim.Data.Length && sOff + SYM_DIM_STRIDE <= sym.Aux.Dim.Data.Length then tcAccumAbstractDim g sOff tpStart tpCnt srcD src tok sym st else false
@@ -669,7 +664,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
         let rawArgs : int array = Array.create argBufLen (int PrimType.Unknown)
         let args : int array = Array.create argBufLen 0
         if mode = 2 then
-            let subTopM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+            let subTopM = sym.Ext.TSub.Used
             let mutable aiM = 0
             while aiM < ac do
                 let rt = if subTopM >= ac then sym.Ext.TSub.ConcreteTy.[subTopM - ac + aiM] else (int PrimType.Unknown)
@@ -725,27 +720,24 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                     missingG <- true
                 gi <- gi + 1
             if not missingG && csGtTpCnt > 0 && csGtTpCnt <= CS_MAX_TP then
-                let savedSubG = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                let savedSubG = sym.Ext.TSub.Used
                 if savedSubG >= 0 then symEnsureTSubCap sym (savedSubG + csGtTpCnt)
                 let savedScGt = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                let savedSigModGt = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                let savedSigModGt = sym.Raw.[symSlot SymRegion.CsScopeModule]
                 if useSigGt then
                     let elGt = if symSigNode1 sym sigEiGt > 0 then symSigNode1 sym sigEiGt - 1 else -1
                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if elGt >= 0 && ast.Ty.[elGt].Idx >= 0 then -(ast.Ty.[elGt].Idx + 1) else 0
-                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if ownerModId >= 0 then ownerModId + 1 else 0
+                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- if ownerModId >= 0 then ownerModId + 1 else 0
                 else
                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if ownerModId >= 0 then ownerModId + 1 else 0
                 let mutable uiG = 0
                 while uiG < csGtTpCnt && uiG < ac do
-                    let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                    let so = sym.Ext.TSub.Used
                     if so >= 0 && so < sym.Ext.TSub.Off.Length then
                         let tpo = csGtTpStart + uiG
-                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                        sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                        sym.Ext.TSub.ConcreteTy.[so] <- args.[uiG]
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so + 1
+                        pushTParamSub tpo args.[uiG] sym st
                     uiG <- uiG + 1
-                let cCntG = sym.Raw.[(symSlot SymRegion.CsConstrCnt)]
+                let cCntG = sym.Cs.CsConstr.Used
                 let mutable allOkG = true
                 let mutable ciG = 0
                 while ciG < cCntG && allOkG do
@@ -768,13 +760,13 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                             if not hitG then allOkG <- false
                     ciG <- ciG + 1
                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScGt
-                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSigModGt
-                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubG
+                sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSigModGt
+                sym.Ext.TSub.Used <- savedSubG
                 if not allOkG then
                     csRecordDiag errOffG errLenG (int DiagKind.CsEmptyMeet) sym st
         let key = if ac <= 3 then packMonoTypeKey gtId ac a0 a1 a2 else csPackArbitraryMonoKey ((int kind <<< 16) ||| gtId) args ac
         // 4-wide SIMD probe on `sym.Ext.MonoType.Key` with exact arbitrary-arity verification!
-        let mCnt = sym.Raw.[(symSlot SymRegion.MonoTypeCnt)]
+        let mCnt = sym.Ext.MonoType.Used
         let mtKeys = sym.Ext.MonoType.Key
         let wantTag = (int kind <<< 16) ||| gtId
         let mutable mi = 0
@@ -809,27 +801,24 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 (int PrimType.Int)
             else
                 // Pre-register concrete record/DU ID BEFORE resolving fields/cases (breaks recursion for `List<'T>`, `Tree<'T>`!)
-                let savedSub = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                let savedSub = sym.Ext.TSub.Used
                 if savedSub >= 0 && tpCnt > 0 then symEnsureTSubCap sym (savedSub + tpCnt)
                 symEnsureMonoTypeCap sym (mCnt + 1)
                 let savedScMono = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if ownerModId >= 0 then ownerModId + 1 else 0
                 let mutable ti = 0
                 while ti < tpCnt && ti < ac do
-                    let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                    let so = sym.Ext.TSub.Used
                     if so >= 0 && so < sym.Ext.TSub.Off.Length then
                         let tpo = tpStart + ti
-                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                        sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                        sym.Ext.TSub.ConcreteTy.[so] <- args.[ti]
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so + 1
+                        pushTParamSub tpo args.[ti] sym st
                     ti <- ti + 1
                 if kind = GenericTypeKind.Record && dn < 0 then
                     let ri = sym.Core.Rec.Used
                     if ri < 0 || ri >= TYPE_RANGE_STRIDE then
                         csRecordDiag sym.Ext.GType.NameOff.[go] sym.Ext.GType.NameLen.[go] (int DiagKind.CsResourceBudget) sym st
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+                        sym.Ext.TSub.Used <- savedSub
                         (int PrimType.Int)
                     else
                         let _ = symEnsureRecCap sym (ri + 1)
@@ -843,7 +832,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         sym.Ext.MonoType.A1.[mo] <- a1
                         sym.Ext.MonoType.A2.[mo] <- extraArgOff
                         sym.Ext.MonoType.ConcreteId.[mo] <- ri
-                        sym.Raw.[(symSlot SymRegion.MonoTypeCnt)] <- mCnt + 1
+                        sym.Ext.MonoType.Used <- mCnt + 1
                         let abIdAbs = -(dn + 1)
                         if abIdAbs >= 0 && abIdAbs < sym.Cs.Abbrev.C2.Length then
                             let abRhsAbs = sym.Cs.Abbrev.C2.[abIdAbs]
@@ -853,7 +842,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                 noteBoxNeed sym cleanUnder st
                                 sym.Core.Rec.OwnerMod.[ri] <- 2 + cleanUnder
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+                        sym.Ext.TSub.Used <- savedSub
                         (int TypeRange.RecBase) + ri
                 elif kind = GenericTypeKind.Record then
                     let fExStart = ast.F2.[dn].Idx
@@ -863,7 +852,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                     if ri < 0 || ri >= TYPE_RANGE_STRIDE || fldStart < 0 || fCnt < 0 || fCnt > ARENA_MAX_WORDS - fldStart then
                         csRecordDiag sym.Ext.GType.NameOff.[go] sym.Ext.GType.NameLen.[go] (int DiagKind.CsResourceBudget) sym st
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+                        sym.Ext.TSub.Used <- savedSub
                         (int PrimType.Unknown)
                     else
                         let _ = symEnsureRecCap sym (ri + 1)
@@ -894,7 +883,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         sym.Ext.MonoType.A1.[mo] <- a1
                         sym.Ext.MonoType.A2.[mo] <- extraArgOff
                         sym.Ext.MonoType.ConcreteId.[mo] <- ri
-                        sym.Raw.[(symSlot SymRegion.MonoTypeCnt)] <- mCnt + 1
+                        sym.Ext.MonoType.Used <- mCnt + 1
                         tcCopyDocAttrs 6 gtId 3 ri sym
                         let mutable fi = 0
                         while fi < fCnt do
@@ -906,7 +895,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                             sym.Core.RecFld.Ty.[fo] <- fTy
                             fi <- fi + 1
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+                        sym.Ext.TSub.Used <- savedSub
                         (int TypeRange.RecBase) + ri
                 else
                     let cExStart = ast.F2.[dn].Idx
@@ -916,7 +905,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                     if di < 0 || di >= TYPE_RANGE_STRIDE || caseStart < 0 || cCnt < 0 || cCnt > ARENA_MAX_WORDS / 6 - caseStart then
                         csRecordDiag sym.Ext.GType.NameOff.[go] sym.Ext.GType.NameLen.[go] (int DiagKind.CsResourceBudget) sym st
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+                        sym.Ext.TSub.Used <- savedSub
                         (int PrimType.Unknown)
                     else
                         let _ = symEnsureDuCap sym (di + 1)
@@ -953,7 +942,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         sym.Ext.MonoType.A1.[mo] <- a1
                         sym.Ext.MonoType.A2.[mo] <- extraArgOff
                         sym.Ext.MonoType.ConcreteId.[mo] <- di
-                        sym.Raw.[(symSlot SymRegion.MonoTypeCnt)] <- mCnt + 1
+                        sym.Ext.MonoType.Used <- mCnt + 1
                         tcCopyDocAttrs 6 gtId 4 di sym
                         let mutable maxPay = 1
                         let mutable anyPayG = false
@@ -973,16 +962,14 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                             if pCnt = 3 then noteBoxNeed sym p2OrOff st
                             elif pCnt > 3 then
                                 let extraC = pCnt - 2
-                                let exBase = sym.Raw.[(symSlot SymRegion.CsMonoArgCnt)]
+                                let exBase = initDeclaredPayload sym extraC
                                 if exBase >= 0 then
-                                    symEnsureCsMonoArgCap sym (exBase + extraC)
-                                    sym.Raw.[(symSlot SymRegion.CsMonoArgCnt)] <- exBase + extraC
                                     p2OrOff <- exBase
                                     let mutable pj = 2
                                     while pj < pCnt do
                                         let pjt = resolveTypeNodeRec 0 ex.[pExStart + pj] 0 0 0 0 src tok ast ex sym st
                                         noteBoxNeed sym pjt st
-                                        sym.Aux.CsMonoArg.[exBase + (pj - 2)] <- pjt
+                                        sym.Aux.CsMonoArg.Data.[exBase + (pj - 2)] <- pjt
                                         pj <- pj + 1
                                 else
                                     p2OrOff <- -1
@@ -1004,7 +991,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         if not anyPayG && cCnt > 0 then
                             sym.Core.Du.Flags.[di] <- sym.Core.Du.Flags.[di] ||| (int DuFlag.TagOnly)
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+                        sym.Ext.TSub.Used <- savedSub
                         (int TypeRange.DuBase) + di
     elif tnidOrGt < 0 then
         if tnidOrGt = -2 then (int PrimType.Unit)
@@ -1152,17 +1139,14 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                             if rTy = (int PrimType.Unknown) || tcTypeContainsTvar rTy sym 0 then anyTvar <- true
                             aiA <- aiA + 1
                         if anyArgHasTypar && not anyTvar then
-                            let savedSubAb = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                            let savedSubAb = sym.Ext.TSub.Used
                             if savedSubAb >= 0 && abTpCnt > 0 then symEnsureTSubCap sym (savedSubAb + abTpCnt)
                             let mutable tiAb = 0
                             while tiAb < abTpCnt do
-                                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                let so = sym.Ext.TSub.Used
                                 if so >= 0 && so < sym.Ext.TSub.Off.Length then
                                     let tpo = abTpStart + tiAb
-                                    sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                    sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                    sym.Ext.TSub.ConcreteTy.[so] <- resolvedArgs.[tiAb]
-                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so + 1
+                                    pushTParamSub tpo resolvedArgs.[tiAb] sym st
                                 tiAb <- tiAb + 1
                             let savedScAb = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csAbbrevLexScope sym.Cs.Abbrev.Owner.[abId]
@@ -1185,7 +1169,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                         csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsEmptyMeet) sym st
                                 ciAb <- ciAb + 1
                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScAb
-                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubAb
+                            sym.Ext.TSub.Used <- savedSubAb
                         // Record concrete carried-law obligations for Pass 2a-ter (handles ground, mixed ground+outer, chained wrappers, generic records/DUs, and narrowed `match 'T` arms exactly; Â§3.3.1)!
                         let mutable ciLaw = 0
                         while ciLaw < abCsCnt do
@@ -1196,7 +1180,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                 if abIdxL >= 0 && abIdxL < abTpCnt then
                                     let mainTy = resolvedArgs.[abIdxL]
                                     if mainTy <> (int PrimType.Unknown) && not (tcTypeContainsTvar mainTy sym 0) then
-                                        let abLawCnt = sym.Raw.[(symSlot SymRegion.CsAblawCnt)]
+                                        let abLawCnt = sym.Cs.CsAblaw.Used
                                         let mutable dupL = false
                                         let mutable dl = 0
                                         while dl < abLawCnt && dl < sym.Cs.CsAblaw.Head.C0.Length && not dupL do
@@ -1218,7 +1202,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                             while ak < CS_MAX_TP do
                                                 phgCsAblawSetArg (sym.Cs.CsAblaw) nlo ak resolvedArgs.[ak]
                                                 ak <- ak + 1
-                                            sym.Raw.[(symSlot SymRegion.CsAblawCnt)] <- abLawCnt + 1
+                                            sym.Cs.CsAblaw.Used <- abLawCnt + 1
                             ciLaw <- ciLaw + 1
                     // Hygienic capture-free abbreviation expansion: resolve caller args in caller's scope FIRST,
                     // push onto `sym.Ext.TSub`, then resolve `abRhs` in `abLexSc` (prevents `M1`'s private abbrevs from capturing `M2`'s args; Â§3.3.1, Â§6.4)!
@@ -1243,12 +1227,12 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         if effRhs < 0 then (int PrimType.Int)
                         elif effTpCnt = 0 then
                             let savedScStep = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                            let savedSigModStep = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                            let savedSigModStep = sym.Raw.[symSlot SymRegion.CsScopeModule]
                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- abExpSc
-                            if abExpSigMod > 0 then sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- abExpSigMod
+                            if abExpSigMod > 0 then sym.Raw.[symSlot SymRegion.CsScopeModule] <- abExpSigMod
                             let resStep = resolveTypeNodeRec 0 effRhs 0 0 0 0 src tok ast ex sym st
                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScStep
-                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSigModStep
+                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSigModStep
                             resStep
                         elif effTpCnt <= CS_MAX_TP && aCnt = effTpCnt then
                             let argTysAb : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
@@ -1258,26 +1242,23 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                 argTysAb.[siA] <- if sAbE = (int TyparSort.Type) then resolveTypeNodeRec 0 ex.[aStart + siA] 0 0 0 0 src tok ast ex sym st else resolveSortNonTypeArg sAbE ex.[aStart + siA] src tok ast ex sym st 0
                                 siA <- siA + 1
                             tcCheckMeasureDimBounds effTpStart effTpCnt argTysAb (tokStart tok nt) (tokLen tok nt) src tok ast ex sym st
-                            let savedSubStep = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                            let savedSubStep = sym.Ext.TSub.Used
                             if savedSubStep >= 0 && effTpCnt > 0 then symEnsureTSubCap sym (savedSubStep + effTpCnt)
                             let mutable siP = 0
                             while siP < effTpCnt do
-                                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                let so = sym.Ext.TSub.Used
                                 if so >= 0 && so < sym.Ext.TSub.Off.Length then
                                     let tpo = effTpStart + siP
-                                    sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                    sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                    sym.Ext.TSub.ConcreteTy.[so] <- argTysAb.[siP]
-                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so + 1
+                                    pushTParamSub tpo argTysAb.[siP] sym st
                                 siP <- siP + 1
                             let savedScStep = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                            let savedSigModStep = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                            let savedSigModStep = sym.Raw.[symSlot SymRegion.CsScopeModule]
                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- abExpSc
-                            if abExpSigMod > 0 then sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- abExpSigMod
+                            if abExpSigMod > 0 then sym.Raw.[symSlot SymRegion.CsScopeModule] <- abExpSigMod
                             let resStep = resolveTypeNodeRec 0 effRhs 0 0 0 0 src tok ast ex sym st
                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScStep
-                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSigModStep
-                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubStep
+                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSigModStep
+                            sym.Ext.TSub.Used <- savedSubStep
                             resStep
                         else (int PrimType.Int)
                 else
@@ -1322,21 +1303,18 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                     fullArgs.[aiG] <- if sG = (int TyparSort.Type) then resolveTypeNodeRec 0 ex.[aStart + aiG] 0 0 0 0 src tok ast ex sym st else resolveSortNonTypeArg sG ex.[aStart + aiG] src tok ast ex sym st 0
                                 aiG <- aiG + 1
                             tcCheckMeasureDimBounds gTpStartN effAc fullArgs (tokStart tok nt) (tokLen tok nt) src tok ast ex sym st
-                            let savedSubM2 = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                            let savedSubM2 = sym.Ext.TSub.Used
                             if savedSubM2 >= 0 then symEnsureTSubCap sym (savedSubM2 + effAc + gTpCnt)
                             let gTpStart = sym.Ext.GType.TpStart.[gtId]
                             let mutable tiM2 = 0
                             while tiM2 < effAc do
-                                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                let so = sym.Ext.TSub.Used
                                 if so >= 0 && so < sym.Ext.TSub.Off.Length then
                                     let tpo = gTpStart + tiM2
-                                    sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                    sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                    sym.Ext.TSub.ConcreteTy.[so] <- fullArgs.[tiM2]
-                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so + 1
+                                    pushTParamSub tpo fullArgs.[tiM2] sym st
                                 tiM2 <- tiM2 + 1
                             let resTyM2 = resolveTypeNodeRec 2 gtId tiM2 0 0 0 src tok ast ex sym st
-                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM2
+                            sym.Ext.TSub.Used <- savedSubM2
                             resTyM2
                         else
                             let s0 = if gTpStartN < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[gTpStartN] else (int TyparSort.Type)
@@ -1507,7 +1485,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
             let baseFn = ast.F1.[o].Idx
             let fnTy = resolveTypeNodeRec 0 baseFn 0 0 0 0 src tok ast ex sym st
             if ast.Ty.[o].Idx <= 0 then
-                let rfnId = sym.Raw.[(symSlot SymRegion.RfnCnt)]
+                let rfnId = sym.Ext.Rfn.Used
                 if rfnId >= 0 then
                     symEnsureRfnCap sym (rfnId + 1)
                     let ro = rfnId
@@ -1520,7 +1498,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                     sym.Ext.Rfn.RfnNode.[ro] <- tnid
                     sym.Ext.Rfn.Flags.[ro] <- 0
                     ast.Ty.[o] <- nodeIndex (rfnId + 1)
-                    sym.Raw.[(symSlot SymRegion.RfnCnt)] <- rfnId + 1
+                    sym.Ext.Rfn.Used <- rfnId + 1
             fnTy
         | _ ->
             (int PrimType.Int)
@@ -1552,23 +1530,20 @@ let instantiateGenericTypeArr (gtId: int) (tpCnt: int) (inferred: int array) (er
     if effCnt <= 3 then
         resolveTypeNodeRec 1 gtId effCnt args.[0] args.[1] args.[2] src tok ast ex sym st
     else
-        let savedSub = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+        let savedSub = sym.Ext.TSub.Used
         if savedSub >= 0 then symEnsureTSubCap sym (savedSub + effCnt * 2)
         let gTpStart = sym.Ext.GType.TpStart.[gtId]
         let mutable j = 0
         while j < effCnt do
             invariant (0 <= j && j <= effCnt)
             decreases (effCnt - j)
-            let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+            let so = sym.Ext.TSub.Used
             if so >= 0 && so < sym.Ext.TSub.Off.Length then
                 let tpo = gTpStart + j
-                sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                sym.Ext.TSub.ConcreteTy.[so] <- args.[j]
-                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so + 1
+                pushTParamSub tpo args.[j] sym st
             j <- j + 1
         let resTy = resolveTypeNodeRec 2 gtId j 0 0 0 src tok ast ex sym st
-        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+        sym.Ext.TSub.Used <- savedSub
         resTy
 
 /// Bind typar token `tokIdx` into `inferred.[j]` if unbound (or refine `SORT_TAG_EFFDIM` with concrete `FloatDim`/`IntDim`).
@@ -1710,7 +1685,7 @@ let tcUnifyMvEffDimArg (ma1: int) (effTag: int) (tpStart: int) (tpCnt: int) (inf
         if sCnt = 1 && sStart >= 0 && sStart < tok.Kind.Length then
             tcBindTyparTok sStart (makeSortTag SORT_TAG_EFFDIM effTag) tpStart tpCnt inferred src tok sym
         elif sCnt > 1 && st.Length >= 64 then
-            let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+            let g = mcBuildScaleGraph (astDeclStart ast) (astDeclCount ast) false src tok ast ex sym st
             let powers = mcFactorPowers sStart sCnt src tok
             let knownD : int array = Array.zeroCreate MS_VEC_STRIDE
             let tmpD : int array = Array.zeroCreate MS_VEC_STRIDE
@@ -1918,7 +1893,7 @@ let rec tcUnifyTypePatternSt (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: i
             elif tokEqLit src tok nt "ReadOnlyJsRef" && aCnt = 1 && (isRoJsRefTy actTy || classifyType actTy = TypeKind.JsRef) then
                 tcUnifyTypePatternSt ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "JsRef" && aCnt >= 1 && actTy >= (int TypeRange.JsRefBase) && actTy <= (int TypeRangeMax.JsRefMax) then
-                tcUnifyTypePatternSt ex.[aStart] sym.Aux.JsRef.[actTy - (int TypeRange.JsRefBase)] tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
+                tcUnifyTypePatternSt ex.[aStart] sym.Aux.JsRef.Data.[actTy - (int TypeRange.JsRefBase)] tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "CHandle" && aCnt = 1 && isCHandleTy actTy then
                 tcUnifyTypePatternSt ex.[aStart] (chandleInnerTy sym actTy) tpStart tpCnt inferred src tok ast ex sym st (depth + 1)
             elif tokEqLit src tok nt "FnPtr" && aCnt = 1 && isFnPtrTy actTy then
@@ -1956,7 +1931,7 @@ let rec tcUnifyTypePatternSt (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: i
                     if hasExactModU then qModU
                     elif curScU > 0 then curScU - 1
                     elif curScU < 0 then
-                        if sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] > 0 then sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] - 1
+                        if sym.Raw.[symSlot SymRegion.CsScopeModule] > 0 then sym.Raw.[symSlot SymRegion.CsScopeModule] - 1
                         else
                             let sigNodeU = -(curScU + 1)
                             let modLimSU = sym.Core.Mod.C2.Length
@@ -1988,7 +1963,7 @@ let rec tcUnifyTypePatternSt (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: i
                 if gtId >= 0 then
                     let wantKind = toGenericTypeKind sym.Ext.GType.Kind.[gtId]
                     let cid = if wantKind = GenericTypeKind.Record then actTy - (int TypeRange.RecBase) else actTy - (int TypeRange.DuBase)
-                    let mCnt = sym.Raw.[(symSlot SymRegion.MonoTypeCnt)]
+                    let mCnt = sym.Ext.MonoType.Used
                     let mutable mi = 0
                     let mutable hit = -1
                     while mi < mCnt && hit < 0 do
@@ -2009,7 +1984,7 @@ let rec tcUnifyTypePatternSt (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: i
                             decreases (unifyLim - ai)
                             let aTy =
                                 if mac <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mo ai
-                                elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Length then sym.Aux.CsMonoArg.[extraOff + ai]
+                                elif extraOff >= 0 && extraOff + ai < sym.Aux.CsMonoArg.Data.Length then sym.Aux.CsMonoArg.Data.[extraOff + ai]
                                 else (int PrimType.Unknown)
                             let gSortU = if gTpStartU + ai < sym.Ext.TParam.Sort.Length then sym.Ext.TParam.Sort.[gTpStartU + ai] else (int TyparSort.Type)
                             if gSortU = (int TyparSort.Measure) then
@@ -2127,7 +2102,7 @@ let tcTryRefinePartialResCtor (argN: int) (actTy: int) (expArgTy: int) (ast: Ast
 /// Find a generic DU template containing constructor name `(ns, nl)`. Writes `(gtId, caseNode)` into `outPair`.
 let findGenericDuCaseTemplate (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (ns: int) (nl: int) (outPair: int array) : bool =
     require (outPair.Length >= 2)
-    let gCnt = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+    let gCnt = sym.Ext.GType.Used
     let mutable gi = 0
     let mutable found = false
     while gi < gCnt && not found do
@@ -2156,7 +2131,7 @@ let findGenericDuCaseTemplate (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
 /// Find a generic record template containing field name `(ns, nl)`. Returns `gtId` or `-1`.
 let findGenericRecTemplateByField (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (ns: int) (nl: int) : int =
     ensure (fun r -> r >= -1)
-    let gCnt = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+    let gCnt = sym.Ext.GType.Used
     let mutable gi = 0
     let mutable found = -1
     while gi < gCnt && found < 0 do
@@ -2182,7 +2157,7 @@ let findGenericRecTemplateByField (src: int array) (tok: TokenSoA) (ast: AstSoA)
 /// Find a generic record template containing ALL provided literal fields, preferring an exact field-count match.
 let findGenericRecTemplateByAllFields (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fStart: int) (fCnt: int) : int =
     ensure (fun r -> r >= -1)
-    let gCnt = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+    let gCnt = sym.Ext.GType.Used
     let mutable exact = -1
     let mutable partial = -1
     let mutable gi = 0
@@ -3138,11 +3113,11 @@ let tcGroupTuplePayload (site: int) (caseId: int) (ast: AstSoA) (ex: int array) 
     if count > 1 && sym.Core.DuCase.PayCnt.[caseId] = 1 then
         let ty = phgDuCasePayloadTy sym caseId 0
         if ty >= int TypeRange.TupBase && ty < int TypeRange.OptBase then
-            let slot = st.[stSlotIdx StateSlot.ExCnt]
+            let slot = reserveExSpan ast ex 1 1
             let tuple = allocAst ast st (int NodeKind.PatTup) ast.F2.[site].Idx count 0 0 0
-            if tuple >= 0 && slot >= 0 && slot < ex.Length then
+            if tuple >= 0 && slot >= 0 then
                 ex.[slot] <- tuple
-                st.[stSlotIdx StateSlot.ExCnt] <- slot + 1
+                let _ = publishExSpan ast ex slot 1 1
                 ast.F2.[site] <- nodeIndex slot
                 ast.F3.[site] <- nodeIndex 1
             else
@@ -3447,9 +3422,8 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                         else
                             slots.[matchSlot] <- subP
                         piN <- piN + 1
-                    let newStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                    if newStart >= 0 && newStart + payCnt <= ex.Length then
-                        st.[(stSlotIdx StateSlot.ExCnt)] <- newStart + payCnt
+                    let newStart = reserveExSpan ast ex payCnt 1
+                    if newStart >= 0 then
                         let mutable wi = 0
                         while wi < payCnt do
                             if slots.[wi] >= 0 then
@@ -3457,6 +3431,7 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                             else
                                 ex.[newStart + wi] <- astAppendRow ast NodeKind.PatWild 0 0 0 0 0 0 0
                             wi <- wi + 1
+                        let _ = publishExSpan ast ex newStart payCnt 1
                         ast.F2.[o] <- nodeIndex newStart
                         ast.F3.[o] <- nodeIndex payCnt
                         ast.F4.[o] <- nodeIndex (int PatCtorKind.DuCase)
@@ -3866,17 +3841,13 @@ let tcCheckFnMemConstrs (tmplFi: int) (tpStart: int) (tpCnt: int) (args: int arr
             let cmFn = enc - 1
             let csStart = ast.F4.[cmFn].Idx
             let csCnt = ast.F5.[cmFn]
-            let savedSub = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+            let savedSub = sym.Ext.TSub.Used
             if savedSub >= 0 then
                 if tpCnt > 0 then symEnsureTSubCap sym (savedSub + tpCnt)
                 let mutable ti = 0
                 while ti < tpCnt && ti < args.Length do
-                    let so = savedSub + ti
-                    sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpStart + ti]
-                    sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpStart + ti]
-                    sym.Ext.TSub.ConcreteTy.[so] <- args.[ti]
+                    pushTParamSub (tpStart + ti) args.[ti] sym st
                     ti <- ti + 1
-                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub + tpCnt
                 let mutable ci = 0
                 while ci < csCnt do
                     let cn = ex.[csStart + ci]
@@ -3905,7 +3876,7 @@ let tcCheckFnMemConstrs (tmplFi: int) (tpStart: int) (tpCnt: int) (args: int arr
                             if not sat then
                                 reportOblDiagAt "CLEF3030 [MemberConstraintNotMet]: type does not declare the member required by its member constraint" errOff errLen (int DiagKind.MemberConstraintNotMet) sym st
                     ci <- ci + 1
-                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+                sym.Ext.TSub.Used <- savedSub
 
 
 /// Extract declaration-local finite bounds `[lo, hi]` for field `(fnOff, fnLen)` from a record's own `invariant` clauses.
