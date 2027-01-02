@@ -111,7 +111,7 @@ let rec tcTypeDisallowsFracAlloc (ty: int) (src: int array) (sym: SymStore) (dep
         (tcTypeDisallowsFracAlloc sym.Core.Res.OkTy.[ri] src sym (depth + 1) || tcTypeDisallowsFracAlloc sym.Core.Res.ErrTy.[ri] src sym (depth + 1))
     elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
         let li = ty - (int TypeRange.ListBase)
-        li >= 0 && li < sym.Aux.List.Length && tcTypeDisallowsFracAlloc sym.Aux.List.[li] src sym (depth + 1)
+        li >= 0 && li < sym.Aux.List.Data.Length && tcTypeDisallowsFracAlloc sym.Aux.List.Data.[li] src sym (depth + 1)
     else false
 
 /// True iff `modId` is an internal compiler runtime module declared inside the auto-prepended `Clef.Core` prelude
@@ -426,7 +426,7 @@ let tcSynthesizeCaseAsFn (o: int) (dci: int) (caseTok: int) (ast: AstSoA) (ex: i
     let fnTy = internFnSig sym st 1 duTy paramTy 0 0 0
     let lamId = sym.Ext.LamMeta.Used
     let astN0 = (astStatedCount ast)
-    let exN0 = st.[(stSlotIdx StateSlot.ExCnt)]
+    let exN0 = reserveExSpan ast ex 0 1
     // A tuple payload needs Param, Var, LetTup, Call, Block and one Var per field.
     let fits =
         if astN0 < 0 || exN0 < 0 || astN0 > ast.Kind.Length || exN0 > ex.Length then false
@@ -447,42 +447,38 @@ let tcSynthesizeCaseAsFn (o: int) (dci: int) (caseTok: int) (ast: AstSoA) (ex: i
     else
         // 1. Parameter node (`caseTok` is a valid source identifier token for both MLIR and JSIR!)
         let pn = astAppendRow ast NodeKind.Param caseTok (-1) 0 0 0 paramTy 0
-        let pExStart = st.[(stSlotIdx StateSlot.ExCnt)]
-        st.[(stSlotIdx StateSlot.ExCnt)] <- pExStart + 1
+        let pExStart = exN0
         ex.[pExStart] <- pn
         // 2. Body expression
         let bodyN =
             if payCnt <= 1 then
                 let vArg = astAppendRow ast NodeKind.Var caseTok 0 0 (int VarKind.Local) 0 paramTy 0
-                let aStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                st.[(stSlotIdx StateSlot.ExCnt)] <- aStart + 1
+                let aStart = pExStart + 1
                 ex.[aStart] <- vArg
                 let cn = astAppendRow ast NodeKind.Call (-1) aStart 1 (int CallKind.CtorDu) dci duTy tag
                 cn
             else
                 let vTup = astAppendRow ast NodeKind.Var caseTok 0 0 (int VarKind.Local) 0 paramTy 0
-                let letNStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                st.[(stSlotIdx StateSlot.ExCnt)] <- letNStart + payCnt
+                let letNStart = pExStart + 1
                 let baseSynth = lamId * 8 + 100
                 let mutable pi = 0
                 while pi < payCnt do
                     ex.[letNStart + pi] <- -2 - (baseSynth + pi)
                     pi <- pi + 1
                 let ltN = astAppendRow ast NodeKind.LetTup letNStart payCnt vTup 0 paramTy (int PrimType.Unit) 0
-                let aStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                st.[(stSlotIdx StateSlot.ExCnt)] <- aStart + payCnt
+                let aStart = letNStart + payCnt
                 let mutable pi2 = 0
                 while pi2 < payCnt do
                     let vP = astAppendRow ast NodeKind.Var (-2 - (baseSynth + pi2)) 0 0 (int VarKind.Local) 0 (phgDuCasePayloadTy sym dci pi2) 0
                     ex.[aStart + pi2] <- vP
                     pi2 <- pi2 + 1
                 let cn = astAppendRow ast NodeKind.Call (-1) aStart payCnt (int CallKind.CtorDu) dci duTy tag
-                let bStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                st.[(stSlotIdx StateSlot.ExCnt)] <- bStart + 2
+                let bStart = aStart + payCnt
                 ex.[bStart] <- ltN
                 ex.[bStart + 1] <- cn
                 let blkN = astAppendRow ast NodeKind.Block bStart 2 0 0 0 duTy 0
                 blkN
+        let _ = publishExSpan ast ex pExStart (if payCnt <= 1 then 2 else payCnt * 2 + 3) 1
         // 3. Populate function table & lambda metadata
         sym.Core.Fn.NameOff.[fi] <- 0
         sym.Core.Fn.NameLen.[fi] <- 0
@@ -527,18 +523,19 @@ let tcBuildActivePatCall (apFn: int) (extraStart: int) (extraCnt: int) (scrutExp
     let apDeclN = sym.Core.Fn.DeclNode.[apFn]
     let apNameTok = if apDeclN >= 0 then ast.F1.[apDeclN].Idx else -1
     let calleeN = allocAst ast st (int NodeKind.Var) apNameTok 0 0 0 0
-    let aStart = st.[(stSlotIdx StateSlot.ExCnt)]
     let totalA = extraCnt + 1
-    if aStart >= 0 && aStart + totalA <= ex.Length then
-        st.[(stSlotIdx StateSlot.ExCnt)] <- aStart + totalA
+    let aStart = reserveExSpan ast ex totalA 1
+    if aStart < 0 || extraCnt < 0 then exCapacityError st
+    else
         let mutable i = 0
         while i < extraCnt do
             ex.[aStart + i] <- tcPatAtomToExpr ex.[extraStart + i] ast ex st
             i <- i + 1
         ex.[aStart + extraCnt] <- scrutExpr
-    let callN = allocAst ast st (int NodeKind.Call) calleeN aStart totalA 0 0
-    ast.Aux.[callN] <- apFn + 1
-    callN
+        let _ = publishExSpan ast ex aStart totalA 1
+        let callN = allocAst ast st (int NodeKind.Call) calleeN aStart totalA 0 0
+        ast.Aux.[callN] <- apFn + 1
+        callN
 
 /// Inspect pattern `patN` and return active pattern index `>= 0` if it references a single-case/partial/multi-case active pattern, else `-1`.
 let rec tcFindActivePatInPat (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
@@ -601,47 +598,30 @@ let rec tcDesugarActivePatArm (patN: int) (scrutExpr: int) (guardN: int) (thenBo
                 let callN = tcBuildActivePatCall apFn extraStart extraCnt scrutExpr ast ex sym st
                 if isPart then
                     // Partial active pattern returns `Option<'T>`: match against `Some payPat`
-                    let sEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                    if sEx < ex.Length then
-                        ex.[sEx] <- payPat
-                        st.[(stSlotIdx StateSlot.ExCnt)] <- sEx + 1
+                    let sEx = appendEx1 ast ex st payPat
                     let somePat = allocAst ast st (int NodeKind.PatCtor) (-2) sEx 1 0 0
                     let arm1 = allocAst ast st (int NodeKind.MatchArm) somePat guardN thenBody 0 0
                     let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
                     let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
-                    let aEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                    if aEx + 2 <= ex.Length then
-                        ex.[aEx] <- arm1
-                        ex.[aEx + 1] <- arm2
-                        st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 2
+                    let aEx = appendEx2 ast ex st arm1 arm2
                     allocAst ast st (int NodeKind.Match) callN aEx 2 nt 0
                 else
                     // Single-case total active pattern: match `callN` directly against `payPat`
                     let arm1 = allocAst ast st (int NodeKind.MatchArm) payPat guardN thenBody 0 0
                     let needFallback = guardN >= 0 || ((int ast.Kind.[payPat]) <> (int NodeKind.PatWild) && (int ast.Kind.[payPat]) <> (int NodeKind.PatVar) && (int ast.Kind.[payPat]) <> (int NodeKind.PatTup))
-                    let aEx = st.[(stSlotIdx StateSlot.ExCnt)]
                     if needFallback && elseBody >= 0 then
                         let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
                         let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
-                        if aEx + 2 <= ex.Length then
-                            ex.[aEx] <- arm1
-                            ex.[aEx + 1] <- arm2
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 2
+                        let aEx = appendEx2 ast ex st arm1 arm2
                         allocAst ast st (int NodeKind.Match) callN aEx 2 nt 0
                     else
-                        if aEx < ex.Length then
-                            ex.[aEx] <- arm1
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 1
+                        let aEx = appendEx1 ast ex st arm1
                         allocAst ast st (int NodeKind.Match) callN aEx 1 nt 0
             else
                 let arm1 = allocAst ast st (int NodeKind.MatchArm) patN guardN thenBody 0 0
                 let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
                 let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
-                let aEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                if aEx + 2 <= ex.Length then
-                    ex.[aEx] <- arm1
-                    ex.[aEx + 1] <- arm2
-                    st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 2
+                let aEx = appendEx2 ast ex st arm1 arm2
                 allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
         | NodeKind.PatWild ->
             if guardN < 0 then thenBody
@@ -649,21 +629,13 @@ let rec tcDesugarActivePatArm (patN: int) (scrutExpr: int) (guardN: int) (thenBo
                 let arm1 = allocAst ast st (int NodeKind.MatchArm) patN guardN thenBody 0 0
                 let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
                 let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
-                let aEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                if aEx + 2 <= ex.Length then
-                    ex.[aEx] <- arm1
-                    ex.[aEx + 1] <- arm2
-                    st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 2
+                let aEx = appendEx2 ast ex st arm1 arm2
                 allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
         | _ ->
             let arm1 = allocAst ast st (int NodeKind.MatchArm) patN guardN thenBody 0 0
             let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
             let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
-            let aEx = st.[(stSlotIdx StateSlot.ExCnt)]
-            if aEx + 2 <= ex.Length then
-                ex.[aEx] <- arm1
-                ex.[aEx + 1] <- arm2
-                st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 2
+            let aEx = appendEx2 ast ex st arm1 arm2
             allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
 
 // =========================================================================
@@ -731,31 +703,19 @@ let tcBuildPreludeCall (modName: string) (fnName: string) (args: int array) (arg
         let fnTok = if dn >= 0 then ast.F1.[dn].Idx else 0
         let unitLhs = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
         let fldN = allocAst ast st (int NodeKind.Field) unitLhs fnTok 0 0 0
-        let aStart = st.[(stSlotIdx StateSlot.ExCnt)]
-        if argCnt > 0 && aStart + argCnt <= ex.Length then
-            let mutable i = 0
-            while i < argCnt && i < args.Length do
-                ex.[aStart + i] <- args.[i]
-                i <- i + 1
-            st.[(stSlotIdx StateSlot.ExCnt)] <- aStart + argCnt
+        let aStart = appendExRange ast ex st args 0 argCnt 1
         let callN = allocAst ast st (int NodeKind.Call) fldN aStart argCnt 0 0
         ast.Aux.[callN] <- fi + 1
         callN
 
 let tcBuildThunk (bodyN: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     let pN = allocAst ast st (int NodeKind.Param) (-1) (-2) 0 0 0
-    let pStart = st.[(stSlotIdx StateSlot.ExCnt)]
-    if pStart < ex.Length then
-        ex.[pStart] <- pN
-        st.[(stSlotIdx StateSlot.ExCnt)] <- pStart + 1
+    let pStart = appendEx1 ast ex st pN
     allocAst ast st (int NodeKind.Lambda) pStart 1 bodyN (-1) 0
 
 let tcBuildUnaryLam (pTok: int) (bodyN: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     let pN = allocAst ast st (int NodeKind.Param) pTok (-1) 0 0 0
-    let pStart = st.[(stSlotIdx StateSlot.ExCnt)]
-    if pStart < ex.Length then
-        ex.[pStart] <- pN
-        st.[(stSlotIdx StateSlot.ExCnt)] <- pStart + 1
+    let pStart = appendEx1 ast ex st pN
     allocAst ast st (int NodeKind.Lambda) pStart 1 bodyN (-1) 0
 
 let tcIsGenZeroArgModField (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
@@ -813,11 +773,7 @@ let rec tcElabSeqExprNode (nid: int) (src: int array) (ast: AstSoA) (ex: int arr
                     let sn = ex.[bs + bi]
                     let sk = if sn >= 0 then (int ast.Kind.[sn]) else -1
                     if tcIsSeqUnitOnlyStmt sn ast then
-                        let exS = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if exS + 2 <= ex.Length then
-                            ex.[exS] <- sn
-                            ex.[exS + 1] <- acc
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- exS + 2
+                        let exS = appendEx2 ast ex st sn acc
                         acc <- tcMakeSeqDelayCall (allocAst ast st (int NodeKind.Block) exS 2 0 0 0) src ast ex sym st
                     elif sk = (int NodeKind.CeYield) || sk = (int NodeKind.If) || sk = (int NodeKind.Match) || sk = (int NodeKind.While) || sk = (int NodeKind.For) || sk = (int NodeKind.Block) then
                         let firstS = tcElabSeqExprNode sn src ast ex sym st (depth + 1)
@@ -850,15 +806,15 @@ let rec tcElabSeqExprNode (nid: int) (src: int array) (ast: AstSoA) (ex: int arr
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
             let kwT = ast.F4.[o].Idx
-            let nStart = st.[(stSlotIdx StateSlot.ExCnt)]
-            if aCnt > 0 && nStart + aCnt <= ex.Length then
-                st.[(stSlotIdx StateSlot.ExCnt)] <- nStart + aCnt
+            let nStart = beginExChildren ast ex aCnt 1
+            if nStart >= 0 && aCnt > 0 then
                 let mutable ai = 0
                 while ai < aCnt do
                     let armN = ex.[aStart + ai]
                     let newBody = tcElabSeqExprNode ast.F3.[armN].Idx src ast ex sym st (depth + 1)
                     ex.[nStart + ai] <- allocAst ast st (int NodeKind.MatchArm) ast.F1.[armN].Idx ast.F2.[armN].Idx newBody 0 0
                     ai <- ai + 1
+                finishExChildren ast nStart
             let mN = allocAst ast st (int NodeKind.Match) scrutN nStart aCnt kwT 0
             tcMakeSeqDelayCall mN src ast ex sym st
         | NodeKind.While ->
@@ -903,35 +859,19 @@ let rec tcElabSeqExprNode (nid: int) (src: int array) (ast: AstSoA) (ex: int arr
                 let letUserV = allocAst ast st (int NodeKind.Let) varTok 0 (-1) (allocAst ast st (int NodeKind.Var) iTok 0 0 0 0) 0
                 let nextI = allocAst ast st (int NodeKind.Binop) (int TokenKind.Plus) (allocAst ast st (int NodeKind.Var) iTok 0 0 0 0) (allocAst ast st (int NodeKind.Var) stTok 0 0 0 0) 0 0
                 let incI = allocAst ast st (int NodeKind.AssignVar) iTok nextI 0 0 0
-                let stepBlkS = st.[(stSlotIdx StateSlot.ExCnt)]
-                if stepBlkS + 3 <= ex.Length then
-                    ex.[stepBlkS] <- letUserV
-                    ex.[stepBlkS + 1] <- incI
-                    ex.[stepBlkS + 2] <- bodySeq
-                    st.[(stSlotIdx StateSlot.ExCnt)] <- stepBlkS + 3
+                let stepBlkS = appendEx3 ast ex st letUserV incI bodySeq
                 let stepBlk = allocAst ast st (int NodeKind.Block) stepBlkS 3 0 0 0
                 let wArgs : int array = Array.zeroCreate 2
                 wArgs.[0] <- tcBuildThunk condW ast ex st
                 wArgs.[1] <- tcBuildThunk stepBlk ast ex st
                 let whileSeq = tcBuildPreludeCall "Seq" "__while" wArgs 2 src ast ex sym st
-                let outBlkS = st.[(stSlotIdx StateSlot.ExCnt)]
-                if outBlkS + 5 <= ex.Length then
-                    ex.[outBlkS] <- letHi
-                    ex.[outBlkS + 1] <- letSt
-                    ex.[outBlkS + 2] <- letI
-                    ex.[outBlkS + 3] <- letZ
-                    ex.[outBlkS + 4] <- whileSeq
-                    st.[(stSlotIdx StateSlot.ExCnt)] <- outBlkS + 5
+                let outBlkS = appendEx5 ast ex st letHi letSt letI letZ whileSeq
                 let outBlk = allocAst ast st (int NodeKind.Block) outBlkS 5 0 0 0
                 tcMakeSeqDelayCall outBlk src ast ex sym st
         | _ ->
             if tcIsSeqUnitOnlyStmt nid ast then
                 let emp = tcMakeSeqEmptyCall src ast ex sym st
-                let bs = st.[(stSlotIdx StateSlot.ExCnt)]
-                if bs + 2 <= ex.Length then
-                    ex.[bs] <- nid
-                    ex.[bs + 1] <- emp
-                    st.[(stSlotIdx StateSlot.ExCnt)] <- bs + 2
+                let bs = appendEx2 ast ex st nid emp
                 let blk = allocAst ast st (int NodeKind.Block) bs 2 0 0 0
                 tcMakeSeqDelayCall blk src ast ex sym st
             else
@@ -1158,7 +1098,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     checkAccessCompat tt et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                     ty <- tt
         | NodeKind.Block ->
-            let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+            let savedLoc = symLocCheckpoint sym.Core.Loc
             let bStart = ast.F1.[o].Idx
             let bCnt = ast.F2.[o].Idx
             let curFiBlk = st.[(stSlotIdx StateSlot.CurFn)]
@@ -1173,7 +1113,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let mutable useToks : int array = Array.zeroCreate (max 0 bCnt)
             let mutable useCnt = 0
             let mutable inHdr = isUnannotFnBody
-            let mutable hdrLocCnt = savedLoc
+            let mutable headerLoc = savedLoc
             let mutable lastTy = (int PrimType.Unit)
             let mutable i = 0
             while i < bCnt do
@@ -1278,7 +1218,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                            nxtN >= 0 && (int ast.Kind.[nxtN]) = (int NodeKind.Match) && ast.F1.[nxtN].Idx >= 0 && (int ast.Kind.[ast.F1.[nxtN].Idx]) = (int NodeKind.Var) then
                             let ltT = ast.F1.[stmtN].Idx
                             let scT = ast.F1.[ast.F1.[nxtN].Idx].Idx
-                            let liTop = st.[(stSlotIdx StateSlot.LocCnt)] - 1
+                            let liTop = sym.Core.Loc.Used - 1
                             if ltT >= 0 && scT >= 0 && liTop >= 0 && bytesEq src (tokStart tok ltT) (tokLen tok ltT) src (tokStart tok scT) (tokLen tok scT) then
                                 let curRT = sym.Core.Loc.Ty.[liTop]
                                 if curRT >= (int TypeRange.ResBase) && curRT < (int TypeRange.FnBase) then
@@ -1289,9 +1229,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         else internResType sym st sym.Core.Res.OkTy.[eRo] sym.Core.Res.ErrTy.[cRo]
                                     ast.Ty.[rhsL] <- nodeIndex (refRT)
                                     sym.Core.Loc.Ty.[liTop] <- refRT
-                    if inHdr then hdrLocCnt <- st.[(stSlotIdx StateSlot.LocCnt)]
+                    if inHdr then headerLoc <- symLocCheckpoint sym.Core.Loc
                     let mutable warnedMust = false
-                    if (i < bCnt - 1 || expectedTy = (int PrimType.Unit)) && lastTy <> (int PrimType.Unit) && sym.Raw.[(symSlot SymRegion.DocAttrCnt)] > 0 then
+                    if (i < bCnt - 1 || expectedTy = (int PrimType.Unit)) && lastTy <> (int PrimType.Unit) && sym.Ext.DocAttr.Used > 0 then
                         let notIgnore = not (sk = (int NodeKind.Call) && ast.F4.[stmtN].Idx = (int CallKind.Ignore))
                         let fnMust =
                             sk = (int NodeKind.Call) && ast.F4.[stmtN].Idx = (int CallKind.User) && (tcGetDocAttrFlags 1 ast.F5.[stmtN] sym &&& (int DocFlag.MustUse)) <> 0
@@ -1306,7 +1246,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             recordWarnDiag (if mt2 >= 0 then tokStart tok mt2 else 0) (if mt2 >= 0 then tokLen tok mt2 else 1) (int DiagKind.NonUnitDiscarded) 0 sym st
                 i <- i + 1
             if defEnsCnt > 0 && curFiBlk >= 0 && curFiBlk < sym.Core.Fn.Used.[0] then
-                st.[(stSlotIdx StateSlot.LocCnt)] <- hdrLocCnt
+                symLocRestore sym.Core.Loc headerLoc st
                 let prevRetTy = sym.Core.Fn.RetTy.[curFiBlk]
                 sym.Core.Fn.RetTy.[curFiBlk] <- lastTy
                 let mutable dei = 0
@@ -1325,7 +1265,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let rt = tcAstTok ast resStmtN 0
                         recordTypeDiag (if rt >= 0 then tokStart tok rt else tokStart tok ut) (if rt >= 0 then tokLen tok rt else tokLen tok ut) (int DiagKind.UseEscapesScope) sym st
                     ui <- ui + 1
-            st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+            symLocRestore sym.Core.Loc savedLoc st
             ty <- lastTy
         | NodeKind.Unary ->
             // Only the innermost not can have a non-Boolean operand. Run
@@ -1394,12 +1334,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
             | NodeKind.Block ->
                 let bs = ast.F1.[oY].Idx
                 let bc = ast.F2.[oY].Idx
-                let savedL = st.[(stSlotIdx StateSlot.LocCnt)]
+                let savedL = symLocCheckpoint sym.Core.Loc
                 let mutable i = 0
                 while i < bc do
                     ex.[bs + i] <- checkExpr (-1000000 - ex.[bs + i]) (yDepth + 1) src tok ast ex sym strBuf st
                     i <- i + 1
-                st.[(stSlotIdx StateSlot.LocCnt)] <- savedL
+                symLocRestore sym.Core.Loc savedL st
                 ast.Ty.[oY] <- nodeIndex (int PrimType.Unit)
                 sn
             | NodeKind.If ->
@@ -1418,14 +1358,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 let mutable ai = 0
                 while ai < aCnt do
                     let armN = ex.[aStart + ai]
-                    let savedL = st.[(stSlotIdx StateSlot.LocCnt)]
+                    let savedL = symLocCheckpoint sym.Core.Loc
                     let _ = checkPattern ast.F1.[armN].Idx scrTy src tok ast ex sym strBuf st
                     checkPatternNoDupVars ast.F1.[armN].Idx src tok ast ex sym st
                     if ast.F2.[armN].Idx >= 0 then
                         let _ = checkExpr ast.F2.[armN].Idx (int PrimType.Bool) src tok ast ex sym strBuf st
                         ()
                     ast.F3.[armN] <- nodeIndex (checkExpr (-1000000 - ast.F3.[armN].Idx) (yDepth + 1) src tok ast ex sym strBuf st)
-                    st.[(stSlotIdx StateSlot.LocCnt)] <- savedL
+                    symLocRestore sym.Core.Loc savedL st
                     ai <- ai + 1
                 ast.Ty.[oY] <- nodeIndex (int PrimType.Unit)
                 sn
@@ -1456,18 +1396,18 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         let arrDomN = tcBuildPreludeCall "Seq" "toArray" sa 1 src ast ex sym st
                         let _ = checkExpr arrDomN (int PrimType.Unknown) src tok ast ex sym strBuf st
                         ast.F2.[oY] <- nodeIndex arrDomN
-                        let savedL = st.[(stSlotIdx StateSlot.LocCnt)]
+                        let savedL = symLocCheckpoint sym.Core.Loc
                         if varTok >= 0 then pushLocalToken tok sym st varTok elemT 0
                         ast.F5.[oY] <- checkExpr (-1000000 - ast.F5.[oY]) (yDepth + 1) src tok ast ex sym strBuf st
-                        st.[(stSlotIdx StateSlot.LocCnt)] <- savedL
+                        symLocRestore sym.Core.Loc savedL st
                         ast.Ty.[oY] <- nodeIndex (int PrimType.Unit)
                         sn
                     else
                         let elemT = if isContiguousTy domTy then accessElemTy sym domTy elif domTy = (int PrimType.Str) then (int PrimType.Char) else (int PrimType.Int)
-                        let savedL = st.[(stSlotIdx StateSlot.LocCnt)]
+                        let savedL = symLocCheckpoint sym.Core.Loc
                         if varTok >= 0 then pushLocalToken tok sym st varTok elemT 0
                         ast.F5.[oY] <- checkExpr (-1000000 - ast.F5.[oY]) (yDepth + 1) src tok ast ex sym strBuf st
-                        st.[(stSlotIdx StateSlot.LocCnt)] <- savedL
+                        symLocRestore sym.Core.Loc savedL st
                         ast.Ty.[oY] <- nodeIndex (int PrimType.Unit)
                         sn
                 else
@@ -1477,10 +1417,10 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         let _ = checkExpr (forLoopStepNode fMode) expR src tok ast ex sym strBuf st
                         ()
                     let _ = checkExpr ast.F3.[oY].Idx expR src tok ast ex sym strBuf st
-                    let savedL = st.[(stSlotIdx StateSlot.LocCnt)]
+                    let savedL = symLocCheckpoint sym.Core.Loc
                     if varTok >= 0 then pushLocalToken tok sym st varTok expR 0
                     ast.F5.[oY] <- checkExpr (-1000000 - ast.F5.[oY]) (yDepth + 1) src tok ast ex sym strBuf st
-                    st.[(stSlotIdx StateSlot.LocCnt)] <- savedL
+                    symLocRestore sym.Core.Loc savedL st
                     ast.Ty.[oY] <- nodeIndex (int PrimType.Unit)
                     sn
             | NodeKind.CeYield ->
@@ -1516,26 +1456,22 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
             let tpStartM = sym.Core.Fn.Aux.[memFi] >>> 8
             let tpCntM = sym.Core.Fn.Aux.[memFi] &&& 255
             let macM = sym.Ext.MonoType.ArgCnt.[mmo]
-            let savedSubM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+            let savedSubM = sym.Ext.TSub.Used
             if tpCntM <= 0 || macM < tpCntM then -1
             else
                 symEnsureTSubCap sym (savedSubM + tpCntM)
                 let extraOffM = if macM > 3 then sym.Ext.MonoType.A2.[mmo] else -1
                 let mutable tiM = 0
                 while tiM < tpCntM do
-                    let soM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                     let tpoM = tpStartM + tiM
-                    sym.Ext.TSub.Off.[soM] <- sym.Ext.TParam.Off.[tpoM]
-                    sym.Ext.TSub.Len.[soM] <- sym.Ext.TParam.Len.[tpoM]
                     let argTM =
                         if macM <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mmo tiM
-                        elif extraOffM >= 0 && extraOffM + tiM < sym.Aux.CsMonoArg.Length then sym.Aux.CsMonoArg.[extraOffM + tiM]
+                        elif extraOffM >= 0 && extraOffM + tiM < sym.Aux.CsMonoArg.Data.Length then sym.Aux.CsMonoArg.Data.[extraOffM + tiM]
                         else (int PrimType.Int)
-                    sym.Ext.TSub.ConcreteTy.[soM] <- argTM
-                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- soM + 1
+                    pushTParamSub tpoM argTM sym st
                     tiM <- tiM + 1
                 let cfiM = checkExpr (-1000 - memFi) tiM src tok ast ex sym strBuf st
-                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM
+                sym.Ext.TSub.Used <- savedSubM
                 cfiM
     elif nid <= -1000 then
         // Phase C: 4-wide SIMD-cached arbitrary-arity generic function/lemma monomorphization!
@@ -1543,7 +1479,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
         let tmplFi = -1000 - nid
         let tfo = tmplFi
         let ac = if expectedTy < 0 then 0 else expectedTy
-        let subTop = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+        let subTop = sym.Ext.TSub.Used
         let argsCap = if ac > 0 then ac else 1
         let args : int array = Array.zeroCreate argsCap
         let mutable aiK = 0
@@ -1557,7 +1493,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
         let a1 = if ac >= 2 then args.[1] else 0
         let a2 = if ac >= 3 then args.[2] else 0
         let key = if ac <= 3 then packMonoFnKey tmplFi ac a0 a1 a2 else csPackArbitraryMonoKey tmplFi args ac
-        let mCnt = sym.Raw.[(symSlot SymRegion.MonoFnCnt)]
+        let mCnt = sym.Ext.MonoFn.Used
         let mutable mi = 0
         let mutable hit = -1
         let mutable isPolyRec = false
@@ -1617,9 +1553,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- ownerTag
                         openModLoadFn tmplFi sym
                         // Clone formal parameters & body AST subtree for this concrete specialization
-                        let cPStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if tpCntP > 0 && cPStart + tpCntP <= ex.Length then
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- cPStart + tpCntP
+                        let cPStart = beginExChildren ast ex tpCntP 1
+                        if cPStart >= 0 && tpCntP > 0 then
                             let mutable pi = 0
                             while pi < tpCntP do
                                 let cpn = tcCloneAstSubtree ex.[tpStart + pi] ast ex st 0
@@ -1631,6 +1566,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 setAccessParamType cpn pty ast tok sym st
                                 ex.[cPStart + pi] <- cpn
                                 pi <- pi + 1
+                            finishExChildren ast cPStart
                         let initRet =
                             if tRetTyNode >= 0 then resolveTypeNode tRetTyNode src tok ast ex sym st
                             elif (int ast.Kind.[tdn]) = (int NodeKind.DeclProve) then (int PrimType.Unit)
@@ -1662,20 +1598,19 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         sym.Ext.MonoFn.A3.[mo] <- extraArgOff
                         sym.Ext.MonoFn.ConcreteFi.[mo] <- cfi
                         sym.Ext.MonoFn.Flags.[mo] <- cFlags ||| (1 <<< 30)
-                        sym.Raw.[(symSlot SymRegion.MonoFnCnt)] <- mCnt + 1
+                        sym.Ext.MonoFn.Used <- mCnt + 1
                         tcCopyFnDocAttrs tmplFi cfi sym
                         if tmplFi >= 0 && tmplFi < sym.Core.Fn.OpenSnap.Length then
                             openModBindFn cfi sym.Core.Fn.OpenSnap.[tmplFi] sym
                         // Save caller lexical & contract state, push cloned params above caller locals, type-check body!
-                        let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
-                        let savedFloor = st.[(stSlotIdx StateSlot.LocFloor)]
+                        let savedLoc = symLocCheckpoint sym.Core.Loc
                         let savedInC = st.[(stSlotIdx StateSlot.InContract)]
                         let savedCurMod = st.[(stSlotIdx StateSlot.CurMod)]
                         let savedCurFn = st.[(stSlotIdx StateSlot.CurFn)]
                         let savedActorMsgM = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY]
                         sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY] <- (int PrimType.Unknown)
                         st.[(stSlotIdx StateSlot.CurMod)] <- if ownerTag > 0 then ownerTag - 1 else -1
-                        st.[(stSlotIdx StateSlot.LocFloor)] <- savedLoc
+                        sym.Core.Loc.Floor <- savedLoc.Used
                         st.[(stSlotIdx StateSlot.CurFn)] <- cfi
                         if hasFnFlag cFlags FnFlag.Erased then
                             let dkM = (int ast.Kind.[tdn])
@@ -1702,8 +1637,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             sym.Core.Fn.RetTy.[cfo] <- if bodyTy <> (int PrimType.Unknown) then bodyTy else (int PrimType.Int)
                         else
                             checkAccessCompat initRet bodyTy sym.Core.Fn.NameOff.[cfo] sym.Core.Fn.NameLen.[cfo] sym st
-                        st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
-                        st.[(stSlotIdx StateSlot.LocFloor)] <- savedFloor
+                        symLocRestore sym.Core.Loc savedLoc st
                         st.[(stSlotIdx StateSlot.InContract)] <- savedInC
                         st.[(stSlotIdx StateSlot.CurMod)] <- savedCurMod
                         st.[(stSlotIdx StateSlot.CurFn)] <- savedCurFn
@@ -1958,19 +1892,15 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                             vArgs.[taiV] <- resolveTypeNode ex.[expTaStartV + taiV] src tok ast ex sym st
                                             taiV <- taiV + 1
                                         tcCheckFnMemConstrs fi tpStartV tpCntV vArgs ns nl src tok ast ex sym st
-                                        let savedSubV = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                        let savedSubV = sym.Ext.TSub.Used
                                         symEnsureTSubCap sym (savedSubV + tpCntV)
                                         let mutable tiV = 0
                                         while tiV < tpCntV && tiV < CS_MAX_TP do
-                                            let soV = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                             let tpoV = tpStartV + tiV
-                                            sym.Ext.TSub.Off.[soV] <- sym.Ext.TParam.Off.[tpoV]
-                                            sym.Ext.TSub.Len.[soV] <- sym.Ext.TParam.Len.[tpoV]
-                                            sym.Ext.TSub.ConcreteTy.[soV] <- if vArgs.[tiV] <> (int PrimType.Unknown) then vArgs.[tiV] else (int PrimType.Int)
-                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                            pushTParamSub tpoV (if vArgs.[tiV] <> (int PrimType.Unknown) then vArgs.[tiV] else (int PrimType.Int)) sym st
                                             tiV <- tiV + 1
                                         let cfiV = checkExpr (-1000 - fi) tiV src tok ast ex sym strBuf st
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubV
+                                        sym.Ext.TSub.Used <- savedSubV
                                         if cfiV >= 0 then
                                             resolvedFiV <- cfiV
                             let sigEiEscV = tcFindSealedSigValElem resolvedFiV src sym st
@@ -2006,10 +1936,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 let pN = allocAst ast st (int NodeKind.Param) ti (-1) 0 0 0
                                 let vN = allocAst ast st (int NodeKind.Var) ti 0 0 0 0
                                 let bN = allocAst ast st (int NodeKind.Unary) (int TokenKind.Not) vN 0 0 0
-                                let pStartN = st.[(stSlotIdx StateSlot.ExCnt)]
-                                if pStartN < ex.Length then
-                                    ex.[pStartN] <- pN
-                                    st.[(stSlotIdx StateSlot.ExCnt)] <- pStartN + 1
+                                let pStartN = appendEx1 ast ex st pN
                                 ast.Kind.[o] <- NodeKind.Lambda
                                 ast.F1.[o] <- nodeIndex pStartN
                                 ast.F2.[o] <- nodeIndex 1
@@ -2038,11 +1965,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                         else (int PrimType.Float)
                                     let pN = allocAst ast st (int NodeKind.Param) ti (-1) 0 0 0
                                     let vN = allocAst ast st (int NodeKind.Var) ti 0 0 0 0
-                                    let exS = st.[(stSlotIdx StateSlot.ExCnt)]
-                                    if exS + 2 <= ex.Length then
-                                        ex.[exS] <- pN
-                                        ex.[exS + 1] <- vN
-                                        st.[(stSlotIdx StateSlot.ExCnt)] <- exS + 2
+                                    let exS = appendEx2 ast ex st pN vN
                                     let bN = allocAst ast st (int NodeKind.Call) (-1) (exS + 1) 1 cckV 0
                                     ast.Kind.[o] <- NodeKind.Lambda
                                     ast.F1.[o] <- nodeIndex exS
@@ -2175,18 +2098,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                         tcUnifyTypePattern ast.F4.[dnF].Idx expectedTy tpStart0 tpCnt0 inferred0 src tok ast ex sym 0
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedSc0
                                     tcCheckFnMemConstrs fi tpStart0 tpCnt0 inferred0 (tokStart tok fTok) (tokLen tok fTok) src tok ast ex sym st
-                                    let savedSub0 = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                    let savedSub0 = sym.Ext.TSub.Used
                                     symEnsureTSubCap sym (savedSub0 + tpCnt0)
                                     let mutable ti0 = 0
                                     while ti0 < tpCnt0 && ti0 < CS_MAX_TP do
-                                        let so0 = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-                                        sym.Ext.TSub.Off.[so0] <- sym.Ext.TParam.Off.[tpStart0 + ti0]
-                                        sym.Ext.TSub.Len.[so0] <- sym.Ext.TParam.Len.[tpStart0 + ti0]
-                                        sym.Ext.TSub.ConcreteTy.[so0] <- if inferred0.[ti0] <> (int PrimType.Unknown) then inferred0.[ti0] else (int PrimType.Int)
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so0 + 1
+                                        pushTParamSub (tpStart0 + ti0) (if inferred0.[ti0] <> (int PrimType.Unknown) then inferred0.[ti0] else (int PrimType.Int)) sym st
                                         ti0 <- ti0 + 1
                                     let cfi0 = checkExpr (-1000 - fi) ti0 src tok ast ex sym strBuf st
-                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub0
+                                    sym.Ext.TSub.Used <- savedSub0
                                     if cfi0 >= 0 then
                                         ast.F4.[o] <- nodeIndex (int FieldKind.ModZeroArgFn)
                                         ast.F5.[o] <- cfi0
@@ -2466,10 +2385,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         let propFi = findTypeMemberFn lhsTy false src ast sym st (tokStart tok fTok) (tokLen tok fTok)
                         if propFi >= 0 && hasFnFlag sym.Core.Fn.Flags.[propFi] FnFlag.PropMember then
                             tcCheckFnAccess propFi (tokStart tok fTok) (tokLen tok fTok) sym st
-                            let newExP = st.[(stSlotIdx StateSlot.ExCnt)]
-                            if newExP >= 0 && newExP < ex.Length then
-                                ex.[newExP] <- lhsN
-                                st.[(stSlotIdx StateSlot.ExCnt)] <- newExP + 1
+                            let newExP = appendEx1 ast ex st lhsN
                             ast.Kind.[o] <- NodeKind.Call
                             ast.F1.[o] <- nodeIndex (-1)
                             ast.F2.[o] <- nodeIndex newExP
@@ -2484,10 +2400,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     let propNonRecFi = findTypeMemberFn lhsTy false src ast sym st (tokStart tok fTok) (tokLen tok fTok)
                     if propNonRecFi >= 0 && hasFnFlag sym.Core.Fn.Flags.[propNonRecFi] FnFlag.PropMember then
                         tcCheckFnAccess propNonRecFi (tokStart tok fTok) (tokLen tok fTok) sym st
-                        let newExP2 = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if newExP2 >= 0 && newExP2 < ex.Length then
-                            ex.[newExP2] <- lhsN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- newExP2 + 1
+                        let newExP2 = appendEx1 ast ex st lhsN
                         ast.Kind.[o] <- NodeKind.Call
                         ast.F1.[o] <- nodeIndex (-1)
                         ast.F2.[o] <- nodeIndex newExP2
@@ -2773,7 +2686,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 if defFieldR.[fi1] <> 0 then
                                     let fTok = ex.[fStart + fi1 * 2]
                                     let vExpr = ex.[fStart + fi1 * 2 + 1]
-                                    let savedSubR = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                    let savedSubR = sym.Ext.TSub.Used
                                     let savedScGR2 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                     let grOwner2 = sym.Ext.GType.OwnerMod.[gtId]
                                     let mutable fExpR = (int PrimType.Unknown)
@@ -2781,12 +2694,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     let mutable tir = 0
                                     while tir < tpCnt && tir < CS_MAX_TP do
                                         if inferred.[tir] <> (int PrimType.Unknown) then
-                                            let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                             let tpo = tpStart + tir
-                                            sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                            sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                            sym.Ext.TSub.ConcreteTy.[so] <- inferred.[tir]
-                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                            pushTParamSub tpo inferred.[tir] sym st
                                         tir <- tir + 1
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if grOwner2 >= 0 then grOwner2 + 1 else 0
                                     let mutable ti0 = 0
@@ -2798,7 +2707,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                             if candF <> (int PrimType.Unknown) && not (tcTypeContainsTvar candF sym 0) then fExpR <- candF
                                         ti0 <- ti0 + 1
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScGR2
-                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubR
+                                    sym.Ext.TSub.Used <- savedSubR
                                     let vt = checkExpr vExpr fExpR src tok ast ex sym strBuf st
                                     if fExpR <> (int PrimType.Unknown) then
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if grOwner2 >= 0 then grOwner2 + 1 else 0
@@ -2980,10 +2889,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             if candU >= 0 && sym.Core.Fn.ParamCnt.[candU] = 1 && ast.Ty.[ex.[sym.Core.Fn.ParamStart.[candU]]].Idx = subTy then
                                 uOpMemFi <- candU
                     if uOpMemFi >= 0 then
-                        let uExStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if uExStart < ex.Length then
-                            ex.[uExStart] <- subN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- uExStart + 1
+                        let uExStart = appendEx1 ast ex st subN
                         ast.Kind.[o] <- NodeKind.Call
                         ast.F1.[o] <- nodeIndex (-1)
                         ast.F2.[o] <- nodeIndex uExStart
@@ -2996,10 +2902,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             let ut = tcAstTok ast ast.F2.[o].Idx 0
                             reportOblDiagAt "CCS0001 [TypeMismatch]: unary plus requires a numeric operand" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) (int DiagKind.TypeMismatch) sym st
                         // Rewrite built-in unary `+x` to `x` (via 1-stmt Block so no backend change needed!)
-                        let bExS = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if bExS < ex.Length then
-                            ex.[bExS] <- subN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- bExS + 1
+                        let bExS = appendEx1 ast ex st subN
                         ast.Kind.[o] <- NodeKind.Block
                         ast.F1.[o] <- nodeIndex bExS
                         ast.F2.[o] <- nodeIndex 1
@@ -3067,35 +2970,33 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     let isSimpleVar = pairN >= 0 && (int ast.Kind.[pairN]) = (int NodeKind.Var)
                     let fstArg = if isSimpleVar then pairN else allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
                     let sndArg = if isSimpleVar then pairN else allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
-                    let fsStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                    if fsStart + 2 <= ex.Length then
-                        ex.[fsStart] <- fstArg
-                        ex.[fsStart + 1] <- sndArg
-                        st.[(stSlotIdx StateSlot.ExCnt)] <- fsStart + 2
+                    let fsStart = appendEx2 ast ex st fstArg sndArg
                     let fstN = allocAst ast st (int NodeKind.Call) (-1) fsStart 1 (int CallKind.Fst) 0
                     let sndN = allocAst ast st (int NodeKind.Call) (-1) (fsStart + 1) 1 (int CallKind.Snd) 0
                     let mutable callCallee = fnN
-                    let mutable newAStart = st.[(stSlotIdx StateSlot.ExCnt)]
+                    let mutable newAStart = -1
                     let mutable newACnt = 2
                     if fnN >= 0 && (int ast.Kind.[fnN]) = (int NodeKind.Call) then
                         callCallee <- ast.F1.[fnN].Idx
                         let oldS = ast.F2.[fnN].Idx
                         let oldC = ast.F3.[fnN].Idx
                         newACnt <- oldC + 2
-                        if newAStart + newACnt <= ex.Length then
+                        newAStart <- reserveExSpan ast ex newACnt 1
+                        if newAStart >= 0 then
                             let mutable ai = 0
                             while ai < oldC do
                                 ex.[newAStart + ai] <- ex.[oldS + ai]
                                 ai <- ai + 1
                             ex.[newAStart + oldC] <- fstN
                             ex.[newAStart + oldC + 1] <- sndN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- newAStart + newACnt
+                            let _ = publishExSpan ast ex newAStart newACnt 1
+                            ()
                     else
-                        if newAStart + 2 <= ex.Length then
-                            ex.[newAStart] <- fstN
-                            ex.[newAStart + 1] <- sndN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- newAStart + 2
-                    if isSimpleVar then
+                        newAStart <- appendEx2 ast ex st fstN sndN
+                    if newAStart < 0 then
+                        let _ = exCapacityError st
+                        ()
+                    elif isSimpleVar then
                         ast.Kind.[o] <- NodeKind.Call
                         ast.F1.[o] <- nodeIndex callCallee
                         ast.F2.[o] <- nodeIndex newAStart
@@ -3108,22 +3009,18 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         ast.Ty.[letN] <- nodeIndex (int PrimType.Unit)
                         ast.F5.[letN] <- pairTy
                         let callN = allocAst ast st (int NodeKind.Call) callCallee newAStart newACnt 0 0
-                        let bStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if bStart + 2 <= ex.Length then
-                            ex.[bStart] <- letN
-                            ex.[bStart + 1] <- callN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- bStart + 2
+                        let bStart = appendEx2 ast ex st letN callN
                         ast.Kind.[o] <- NodeKind.Block
                         ast.F1.[o] <- nodeIndex bStart
                         ast.F2.[o] <- nodeIndex 2
                         ast.F3.[o] <- nodeIndex 0
                         ast.F4.[o] <- nodeIndex 0
                         ast.F5.[o] <- 0
-                        let savedLocP = st.[(stSlotIdx StateSlot.LocCnt)]
+                        let savedLocP = symLocCheckpoint sym.Core.Loc
                         if opTok >= 0 then
                             pushLocalToken tok sym st opTok pairTy 0
                         ty <- checkExpr callN expectedTy src tok ast ex sym strBuf st
-                        st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocP
+                        symLocRestore sym.Core.Loc savedLocP st
             elif op = (int TokenKind.ComposeR) || op = (int TokenKind.ComposeL) then
                 let opTok = ast.Aux.[o]
                 let firstN = if op = (int TokenKind.ComposeR) then lhsN else rhsN
@@ -3152,23 +3049,26 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             reportOblDiagAtAux "CCS0001 [TypeMismatch]: function composition output type does not match next function input type" eOff eLen (int DiagKind.TypeMismatch) tmAux sym st
                     let pN = allocAst ast st (int NodeKind.Param) opTok (-1) 0 0 0
                     let xN = allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
-                    let a1Start = st.[(stSlotIdx StateSlot.ExCnt)]
-                    if a1Start + 3 <= ex.Length then
+                    let a1Start = reserveExSpan ast ex 3 1
+                    if a1Start < 0 then
+                        let _ = exCapacityError st
+                        ()
+                    else
                         ex.[a1Start] <- pN
                         ex.[a1Start + 1] <- xN
-                        st.[(stSlotIdx StateSlot.ExCnt)] <- a1Start + 3
-                    let call1 = allocAst ast st (int NodeKind.Call) firstN (a1Start + 1) 1 0 0
-                    if a1Start + 2 < ex.Length then ex.[a1Start + 2] <- call1
-                    let call2 = allocAst ast st (int NodeKind.Call) secondN (a1Start + 2) 1 0 0
-                    ast.Kind.[o] <- NodeKind.Lambda
-                    ast.F1.[o] <- nodeIndex a1Start
-                    ast.F2.[o] <- nodeIndex 1
-                    ast.F3.[o] <- nodeIndex call2
-                    ast.F4.[o] <- nodeIndex (-1)
-                    ast.F5.[o] <- 0
-                    ast.Aux.[o] <- 0
-                    let compHint = internFnSig sym st 1 outTy inTy 0 0 0
-                    ty <- checkExpr o compHint src tok ast ex sym strBuf st
+                        let call1 = allocAst ast st (int NodeKind.Call) firstN (a1Start + 1) 1 0 0
+                        ex.[a1Start + 2] <- call1
+                        let _ = publishExSpan ast ex a1Start 3 1
+                        let call2 = allocAst ast st (int NodeKind.Call) secondN (a1Start + 2) 1 0 0
+                        ast.Kind.[o] <- NodeKind.Lambda
+                        ast.F1.[o] <- nodeIndex a1Start
+                        ast.F2.[o] <- nodeIndex 1
+                        ast.F3.[o] <- nodeIndex call2
+                        ast.F4.[o] <- nodeIndex (-1)
+                        ast.F5.[o] <- 0
+                        ast.Aux.[o] <- 0
+                        let compHint = internFnSig sym st 1 outTy inTy 0 0 0
+                        ty <- checkExpr o compHint src tok ast ex sym strBuf st
             elif op = (int TokenKind.Pow) then
                 let opTok = ast.Aux.[o]
                 let lt = checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
@@ -3238,11 +3138,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         ty <- lt
                     elif powL >= 0 || powR >= 0 then
                         powOpFi <- if powL >= 0 then powL else powR
-                        let pEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if pEx + 2 <= ex.Length then
-                            ex.[pEx] <- lhsN
-                            ex.[pEx + 1] <- rhsN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- pEx + 2
+                        let pEx = appendEx2 ast ex st lhsN rhsN
                         ast.Kind.[o] <- NodeKind.Call
                         ast.F1.[o] <- nodeIndex (-1)
                         ast.F2.[o] <- nodeIndex pEx
@@ -3352,11 +3248,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     let rawEq = findTypeStaticMemberLit ltE "=" src ast sym st
                     let eqFi = if rawEq >= 0 && hasFnFlag sym.Core.Fn.Flags.[rawEq] FnFlag.GenericTmpl then checkExpr (-500000 - rawEq) ltE src tok ast ex sym strBuf st else rawEq
                     if eqFi >= 0 then
-                        let cEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if cEx + 2 <= ex.Length then
-                            ex.[cEx] <- lhsN
-                            ex.[cEx + 1] <- rhsN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- cEx + 2
+                        let cEx = appendEx2 ast ex st lhsN rhsN
                         if op = (int TokenKind.Eq) then
                             ast.Kind.[o] <- NodeKind.Call
                             ast.F1.[o] <- nodeIndex (-1)
@@ -3375,11 +3267,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     let rawCmpE = findTypeStaticMemberLit ltE "CompareTo" src ast sym st
                     let cmpFi = if rawCmpE >= 0 && hasFnFlag sym.Core.Fn.Flags.[rawCmpE] FnFlag.GenericTmpl then checkExpr (-500000 - rawCmpE) ltE src tok ast ex sym strBuf st else rawCmpE
                     if cmpFi >= 0 then
-                        let cEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if cEx + 2 <= ex.Length then
-                            ex.[cEx] <- lhsN
-                            ex.[cEx + 1] <- rhsN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- cEx + 2
+                        let cEx = appendEx2 ast ex st lhsN rhsN
                         let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) cmpFi
                         ast.Ty.[callN] <- nodeIndex (int PrimType.Comparison)
                         let eqConstN = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) (-1)
@@ -3423,11 +3311,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     let rawCmpO = findTypeStaticMemberLit ltO "CompareTo" src ast sym st
                     let cmpFi = if rawCmpO >= 0 && hasFnFlag sym.Core.Fn.Flags.[rawCmpO] FnFlag.GenericTmpl then checkExpr (-500000 - rawCmpO) ltO src tok ast ex sym strBuf st else rawCmpO
                     if cmpFi >= 0 then
-                        let cEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if cEx + 2 <= ex.Length then
-                            ex.[cEx] <- lhsN
-                            ex.[cEx + 1] <- rhsN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- cEx + 2
+                        let cEx = appendEx2 ast ex st lhsN rhsN
                         let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) cmpFi
                         ast.Ty.[callN] <- nodeIndex (int PrimType.Comparison)
                         let tagWant = if op = (int TokenKind.Lt) || op = (int TokenKind.Ge) then 0 else 2 // Less=0, More=2
@@ -3490,11 +3374,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     ty <- lt
                 elif omL >= 0 || omR >= 0 then
                     let omFi = if omL >= 0 then omL else omR
-                    let cEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                    if cEx + 2 <= ex.Length then
-                        ex.[cEx] <- lhsN
-                        ex.[cEx + 1] <- rhsN
-                        st.[(stSlotIdx StateSlot.ExCnt)] <- cEx + 2
+                    let cEx = appendEx2 ast ex st lhsN rhsN
                     ast.Kind.[o] <- NodeKind.Call
                     ast.F1.[o] <- nodeIndex (-1)
                     ast.F2.[o] <- nodeIndex cEx
@@ -3620,8 +3500,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
             // An expected return that is still a type variable (an uninferred callee type parameter) carries no
             // information: the body's own type settles the signature, so the lambda joins its concrete closure set.
             let targetRet = if annotRet <> (int PrimType.Unknown) then annotRet elif isTyVarTy expRet then (int PrimType.Unknown) else expRet
-            let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
-            let savedFloor = st.[(stSlotIdx StateSlot.LocFloor)]
+            let savedLoc = symLocCheckpoint sym.Core.Loc
             let pcSafeL = if pCnt > 0 then pCnt else 0
             let psL : int array = Array.create (if pcSafeL > 0 then pcSafeL else 1) (int PrimType.Int)
             let mutable pi = 0
@@ -3706,11 +3585,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 let finalFnTy = internFnSigArr sym st pcSafeL finalRet psL
                 ast.Ty.[o] <- nodeIndex (finalFnTy)
                 if st.[(stSlotIdx StateSlot.InContract)] = 0 && lamId >= 0 && lamId < sym.Ext.LamMeta.CapStart.Length then
-                    let capStart = sym.Raw.[(symSlot SymRegion.CapCnt)]
+                    let capStart = sym.Ext.Cap.Used
                     let capCntRef : int array = Array.zeroCreate 1
-                    tcCollectCapturesRec bodyN savedLoc fi src tok ast ex sym st capStart capCntRef 0
+                    tcCollectCapturesRec bodyN savedLoc.Used fi src tok ast ex sym st capStart capCntRef 0
                     let capCnt = capCntRef.[0]
-                    sym.Raw.[(symSlot SymRegion.CapCnt)] <- capStart + capCnt
+                    sym.Ext.Cap.Used <- capStart + capCnt
                     let mo = lamId
                     sym.Ext.LamMeta.CapStart.[mo] <- capStart
                     sym.Ext.LamMeta.CapCnt.[mo] <- capCnt
@@ -3726,8 +3605,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         tcMarkEscapeExpr bodyN ast ex sym st 0
                     if isPassingRefTy finalRet then
                         tcCheckRefReturnNoLocal bodyN pStart pCnt src tok ast ex sym st
-                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
-                st.[(stSlotIdx StateSlot.LocFloor)] <- savedFloor
+                symLocRestore sym.Core.Loc savedLoc st
                 ty <- finalFnTy
         | NodeKind.Call ->
             let callee = ast.F1.[o].Idx
@@ -3971,13 +3849,13 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         if stepCapCntA <> 0 then
                             let capTokA = if anchorA >= 0 then anchorA else dcTokA
                             reportOblDiagAtAux "CCS0001 [TypeMismatch]: DCont.create step function unexpectedly captured an outer variable" (if capTokA >= 0 then tokStart tok capTokA else 0) (if capTokA >= 0 then tokLen tok capTokA else 1) (int DiagKind.TypeMismatch) (-6) sym st
-                        let at = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA && at >= 0 && at + 4 <= ex.Length then
+                        let at = reserveExSpan ast ex 4 1
+                        if st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA && at >= 0 then
                             ex.[at] <- ex.[argStart]
                             ex.[at + 1] <- ex.[argStart + 1]
                             ex.[at + 2] <- outA.[0]
                             ex.[at + 3] <- outA.[1]
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- at + 4
+                            let _ = publishExSpan ast ex at 4 1
                             ast.F2.[o] <- nodeIndex (at)
                             ast.Aux.[o] <- -1
                             if outA.[2] >= 0 then ast.Aux.[outA.[2]] <- -(o + 2)
@@ -3989,14 +3867,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         let psA : int array = Array.create 2 argTysA.[0]
                         if argCnt = 2 then psA.[1] <- argTysA.[1]
                         let _ = checkExpr helperA (internFnSigArr sym st argCnt (int PrimType.Unknown) psA) src tok ast ex sym strBuf st
-                        let at = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if at >= 0 && at + argCnt + 1 <= ex.Length then
+                        let at = reserveExSpan ast ex (argCnt + 1) 1
+                        if at >= 0 then
                             let mutable hiA = 0
                             while hiA < argCnt do
                                 ex.[at + hiA] <- ex.[argStart + hiA]
                                 hiA <- hiA + 1
                             ex.[at + argCnt] <- helperA
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- at + argCnt + 1
+                            let _ = publishExSpan ast ex at (argCnt + 1) 1
                             ast.F2.[o] <- nodeIndex (at)
                             ast.Aux.[o] <- -1
                 let incA = acIsIncremental laCodeA
@@ -4052,14 +3930,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             let _ = checkExpr laR laSig src tok ast ex sym strBuf st
                             ()
                         laMarkEscapes laR LA_DEPTH ast ex sym st
-                        let at = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if st.[(stSlotIdx StateSlot.ErrCnt)] = laErrA && at >= 0 && at + argCnt + 1 <= ex.Length then
+                        let at = reserveExSpan ast ex (argCnt + 1) 1
+                        if st.[(stSlotIdx StateSlot.ErrCnt)] = laErrA && at >= 0 then
                             let mutable lsi = 0
                             while lsi < argCnt do
                                 ex.[at + lsi] <- ex.[argStart + lsi]
                                 lsi <- lsi + 1
                             ex.[at + argCnt] <- laR
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- at + argCnt + 1
+                            let _ = publishExSpan ast ex at (argCnt + 1) 1
                             ast.F2.[o] <- nodeIndex (at)
                             ast.Aux.[o] <- -1
             elif naIntrinsicOf callee src tok ast sym st > 0 then
@@ -4799,7 +4677,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 outDuTy <- expectedTy
                             elif xsTy >= (int TypeRange.DuBase) && xsTy < (int TypeRange.TupBase) then
                                 let cid = xsTy - (int TypeRange.DuBase)
-                                let mCnt = sym.Raw.[(symSlot SymRegion.MonoTypeCnt)]
+                                let mCnt = sym.Ext.MonoType.Used
                                 let mutable mi = 0
                                 let mutable hitM = -1
                                 while mi < mCnt && hitM < 0 do
@@ -5394,18 +5272,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                         tcUnifyTypePattern ast.F2.[ex.[sPStartM + aiM]].Idx actM tpStartM tpCntM infM src tok ast ex sym 0
                                     aiM <- aiM + 1
                                 tcCheckFnMemConstrs statFi tpStartM tpCntM infM (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
-                                let savedSubM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                let savedSubM = sym.Ext.TSub.Used
                                 symEnsureTSubCap sym (savedSubM + tpCntM)
                                 let mutable tiM = 0
                                 while tiM < tpCntM && tiM < CS_MAX_TP do
-                                    let soM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-                                    sym.Ext.TSub.Off.[soM] <- sym.Ext.TParam.Off.[tpStartM + tiM]
-                                    sym.Ext.TSub.Len.[soM] <- sym.Ext.TParam.Len.[tpStartM + tiM]
-                                    sym.Ext.TSub.ConcreteTy.[soM] <- if infM.[tiM] <> (int PrimType.Unknown) then infM.[tiM] else (int PrimType.Int)
-                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                    pushTParamSub (tpStartM + tiM) (if infM.[tiM] <> (int PrimType.Unknown) then infM.[tiM] else (int PrimType.Int)) sym st
                                     tiM <- tiM + 1
                                 let cfiM = checkExpr (-1000 - statFi) tiM src tok ast ex sym strBuf st
-                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM
+                                sym.Ext.TSub.Used <- savedSubM
                                 if cfiM >= 0 then statFi <- cfiM
                                 ast.F1.[o] <- nodeIndex (-1)
                                 ast.F4.[o] <- nodeIndex (int CallKind.User)
@@ -5485,9 +5359,9 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                             tiI0 <- tiI0 + 1
                                         let mPStartI = sym.Core.Fn.ParamStart.[memFi]
                                         let mPCntI = sym.Core.Fn.ParamCnt.[memFi]
-                                        let newExStartI = st.[(stSlotIdx StateSlot.ExCnt)]
                                         let totalArgsI = 1 + argCnt
-                                        if newExStartI >= 0 && newExStartI + totalArgsI <= ex.Length then
+                                        let newExStartI = beginExChildren ast ex totalArgsI 1
+                                        if newExStartI >= 0 then
                                             ex.[newExStartI] <- lhsN
                                             let mutable aiI = 0
                                             while aiI < argCnt do
@@ -5497,20 +5371,16 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                     tcUnifyTypePattern ast.F2.[ex.[mPStartI + aiI + 1]].Idx actI tpStartI tpCntI infI src tok ast ex sym 0
                                                 ex.[newExStartI + 1 + aiI] <- argNI
                                                 aiI <- aiI + 1
-                                            st.[(stSlotIdx StateSlot.ExCnt)] <- newExStartI + totalArgsI
+                                            finishExChildren ast newExStartI
                                         tcCheckFnMemConstrs memFi tpStartI tpCntI infI (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
-                                        let savedSubI = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                        let savedSubI = sym.Ext.TSub.Used
                                         symEnsureTSubCap sym (savedSubI + tpCntI)
                                         let mutable tiI1 = 0
                                         while tiI1 < tpCntI && tiI1 < CS_MAX_TP do
-                                            let soI = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-                                            sym.Ext.TSub.Off.[soI] <- sym.Ext.TParam.Off.[tpStartI + tiI1]
-                                            sym.Ext.TSub.Len.[soI] <- sym.Ext.TParam.Len.[tpStartI + tiI1]
-                                            sym.Ext.TSub.ConcreteTy.[soI] <- if infI.[tiI1] <> (int PrimType.Unknown) then infI.[tiI1] else (int PrimType.Int)
-                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                            pushTParamSub (tpStartI + tiI1) (if infI.[tiI1] <> (int PrimType.Unknown) then infI.[tiI1] else (int PrimType.Int)) sym st
                                             tiI1 <- tiI1 + 1
                                         let cfiI = checkExpr (-1000 - memFi) tiI1 src tok ast ex sym strBuf st
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubI
+                                        sym.Ext.TSub.Used <- savedSubI
                                         if cfiI >= 0 then memFi <- cfiI
                                         ast.F1.[o] <- nodeIndex (-1)
                                         ast.F2.[o] <- nodeIndex newExStartI
@@ -5526,10 +5396,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     if mPCnt = 1 then
                                         if argCnt > 1 || (argCnt = 1 && (int ast.Kind.[ex.[argStart]]) <> (int NodeKind.Unit)) then
                                             recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
-                                        let newExStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                                        if newExStart >= 0 && newExStart < ex.Length then
-                                            ex.[newExStart] <- lhsN
-                                            st.[(stSlotIdx StateSlot.ExCnt)] <- newExStart + 1
+                                        let newExStart = appendEx1 ast ex st lhsN
                                         ast.F1.[o] <- nodeIndex (-1)
                                         ast.F2.[o] <- nodeIndex newExStart
                                         ast.F3.[o] <- nodeIndex 1
@@ -5540,9 +5407,9 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                         let extraNeed = mPCnt - 1
                                         if argCnt <> extraNeed then
                                             recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
-                                        let newExStart = st.[(stSlotIdx StateSlot.ExCnt)]
                                         let totalArgs = 1 + argCnt
-                                        if newExStart >= 0 && newExStart + totalArgs <= ex.Length then
+                                        let newExStart = beginExChildren ast ex totalArgs 1
+                                        if newExStart >= 0 then
                                             ex.[newExStart] <- lhsN
                                             let mutable aiM = 0
                                             while aiM < argCnt do
@@ -5553,7 +5420,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                 checkAccessCompat expMT actMT (if atMT >= 0 then tokStart tok atMT else tokStart tok memT) (if atMT >= 0 then tokLen tok atMT else tokLen tok memT) sym st
                                                 ex.[newExStart + 1 + aiM] <- argNM
                                                 aiM <- aiM + 1
-                                            st.[(stSlotIdx StateSlot.ExCnt)] <- newExStart + totalArgs
+                                            finishExChildren ast newExStart
                                         ast.F1.[o] <- nodeIndex (-1)
                                         ast.F2.[o] <- nodeIndex newExStart
                                         ast.F3.[o] <- nodeIndex totalArgs
@@ -5672,12 +5539,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             let sigRetAstDefM =
                                 if sigElDefM >= 0 then
                                     let savedScExM = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                    let savedSmExM = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                    let savedSmExM = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScM
                                     let rM = tcSigValExtractParamAndRetAst sigElDefM sigArDefM sigPNodesDefM src tok ast ex sym st
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScExM
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmExM
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmExM
                                     rM
                                 else -1
                             let deferredArg : int array = Array.zeroCreate (if argCnt > 0 then argCnt else 1)
@@ -5686,12 +5553,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             if expectedTy <> (int PrimType.Unknown) then
                                 if sigElDefM >= 0 && seTpCDefM = tpCntG && sigRetAstDefM >= 0 then
                                     let savedScUR0 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                    let savedSmUR0 = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                    let savedSmUR0 = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScM
                                     tcUnifyTypePatternSt sigRetAstDefM expectedTy seTpSDefM seTpCDefM inferred src tok ast ex sym st 0
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR0
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmUR0
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmUR0
                                 elif ast.F4.[tdn].Idx >= 0 then
                                     let savedScUR0 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScM
@@ -5733,41 +5600,37 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                     if (needM0 &&& (1 <<< k0)) <> 0 && (inferred.[k0] = (int PrimType.Unknown) || isUnresolvedEmptyContainer inferred.[k0] sym || isSortTagKind inferred.[k0] SORT_TAG_EFFDIM) then
                                                         allB0 <- false
                                                     k0 <- k0 + 1
-                                                let savedSub0M = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                                let savedSub0M = sym.Ext.TSub.Used
                                                 if allB0 then
                                                     symEnsureTSubCap sym (savedSub0M + tpCntG)
                                                     let mutable ti0 = 0
                                                     while ti0 < tpCntG && ti0 < CS_MAX_TP do
                                                         if inferred.[ti0] <> (int PrimType.Unknown) then
-                                                            let so0 = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-                                                            sym.Ext.TSub.Off.[so0] <- sym.Ext.TParam.Off.[subTpS0M + ti0]
-                                                            sym.Ext.TSub.Len.[so0] <- sym.Ext.TParam.Len.[subTpS0M + ti0]
-                                                            sym.Ext.TSub.ConcreteTy.[so0] <- inferred.[ti0]
-                                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so0 + 1
+                                                            pushTParamSub (subTpS0M + ti0) inferred.[ti0] sym st
                                                         ti0 <- ti0 + 1
                                                     let savedSc0M = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                                    let savedSm0M = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                                    let savedSm0M = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if useSigP0M then sigScDefM else calleeScM
-                                                    if useSigP0M then sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                                    if useSigP0M then sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScM
                                                     expArg1M <- resolveTypeNode pAst0M src tok ast ex sym st
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedSc0M
-                                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSm0M
-                                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub0M
+                                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSm0M
+                                                    sym.Ext.TSub.Used <- savedSub0M
                                     let at = checkExpr argN expArg1M src tok ast ex sym strBuf st
                                     argTys.[ai1] <- at
                                     if ai1 < pCnt && not (isUnresolvedEmptyContainer at sym) then
                                         let useSigP1M = sigElDefM >= 0 && seTpCDefM = tpCntG && ai1 < sigArDefM && sigPNodesDefM.[ai1] >= 0
                                         let savedScU = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                        let savedSmU = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                        let savedSmU = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                         if useSigP1M then
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScM
                                             tcUnifyCallArgPatternSt argN sigPNodesDefM.[ai1] at seTpSDefM seTpCDefM inferred src tok ast ex sym st
                                         else
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScM
                                             tcUnifyCallArgPatternSt argN ast.F2.[ex.[pStart + ai1]].Idx at tpStart tpCntG inferred src tok ast ex sym st
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU
-                                        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmU
+                                        sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmU
                                 elif isNullaryGenCtor || isCsDeferred then
                                     deferredArg.[ai1] <- 1
                                 ai1 <- ai1 + 1
@@ -5784,26 +5647,26 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     if atb <> (int PrimType.Unknown) && not (isUnresolvedEmptyContainer atb sym) then
                                         let useSigP1Mb = sigElDefM >= 0 && seTpCDefM = tpCntG && ai1b < sigArDefM && sigPNodesDefM.[ai1b] >= 0
                                         let savedScUb = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                        let savedSmUb = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                        let savedSmUb = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                         if useSigP1Mb then
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScM
                                             tcUnifyCallArgPatternSt ex.[argStart + ai1b] sigPNodesDefM.[ai1b] atb seTpSDefM seTpCDefM inferred src tok ast ex sym st
                                         else
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScM
                                             tcUnifyCallArgPatternSt ex.[argStart + ai1b] ast.F2.[ex.[pStart + ai1b]].Idx atb tpStart tpCntG inferred src tok ast ex sym st
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUb
-                                        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmUb
+                                        sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmUb
                                     ai1b <- ai1b + 1
                             if expectedTy <> (int PrimType.Unknown) then
                                 if sigElDefM >= 0 && seTpCDefM = tpCntG && sigRetAstDefM >= 0 then
                                     let savedScUR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                    let savedSmUR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                    let savedSmUR = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScM
                                     tcUnifyTypePatternSt sigRetAstDefM expectedTy seTpSDefM seTpCDefM inferred src tok ast ex sym st 0
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmUR
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmUR
                                 elif ast.F4.[tdn].Idx >= 0 then
                                     let savedScUR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScM
@@ -5813,9 +5676,9 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 tcInferRigidOuterClosedSetTypars csKindM csIdM csTpStartM csTpCntM inferred src tok ast ex sym st
                                 let hfNodeOut : int array = Array.create 1 (-1)
                                 let savedScH = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                let savedSmH = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                let savedSmH = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                 let csScopeM = csOwnerScope csKindM csIdM ast sym st
-                                if useSigCs then sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                if useSigCs then sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScM
                                 let mutable aiH = 0
                                 while aiH < argCnt && aiH < pCnt do
                                     let argN = ex.[argStart + aiH]
@@ -5829,7 +5692,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csScopeM
                                                 match csHeadFilterForArgOwner csKindM csIdM tpIdx argN hfNodeOut src tok ast ex sym st with
                                                 | CsHeadFilterStatus.Unique ->
-                                                    let savedSubH = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                                    let savedSubH = sym.Ext.TSub.Used
                                                     let hfTpStartM = if useSigCs then csTpStartM else tpStart
                                                     let needMaskM = csCollectTpMask hfNodeOut.[0] hfTpStartM csTpCntM src tok ast ex sym 0
                                                     let mutable allNeedBoundM = true
@@ -5843,15 +5706,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                         let mutable tiH = 0
                                                         while tiH < tpCntG && tiH < csTpCntM && tiH < CS_MAX_TP do
                                                             if inferred.[tiH] <> (int PrimType.Unknown) then
-                                                                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                                                 let tpo = hfTpStartM + tiH
-                                                                sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                                                sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                                                sym.Ext.TSub.ConcreteTy.[so] <- inferred.[tiH]
-                                                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                                                pushTParamSub tpo inferred.[tiH] sym st
                                                             tiH <- tiH + 1
                                                         inferred.[tpIdx] <- resolveTypeNode hfNodeOut.[0] src tok ast ex sym st
-                                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubH
+                                                        sym.Ext.TSub.Used <- savedSubH
                                                 | CsHeadFilterStatus.NoMatch ->
                                                     csRecordDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.CsEmptyMeet) sym st
                                                 | CsHeadFilterStatus.Ambiguous ->
@@ -5859,52 +5718,48 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                 | _ -> ()
                                     aiH <- aiH + 1
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScH
-                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmH
+                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmH
                             let mutable ai2 = 0
                             while ai2 < argCnt do
                                 let argN = ex.[argStart + ai2]
                                 if argN >= 0 && ((int ast.Kind.[argN]) = (int NodeKind.Lambda) || deferredArg.[ai2] <> 0) then
                                     let useSigParamM = sigElDefM >= 0 && seTpCDefM = tpCntG && ai2 < sigArDefM && sigPNodesDefM.[ai2] >= 0
-                                    let savedSubL = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                    let savedSubL = sym.Ext.TSub.Used
                                     symEnsureTSubCap sym (savedSubL + tpCntG)
                                     let expArgT =
                                         let subTpS = if useSigParamM then seTpSDefM else tpStart
                                         let mutable tiL = 0
                                         while tiL < tpCntG && tiL < CS_MAX_TP do
                                             if inferred.[tiL] <> (int PrimType.Unknown) then
-                                                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                                 let tpo = subTpS + tiL
-                                                sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                                sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                                sym.Ext.TSub.ConcreteTy.[so] <- inferred.[tiL]
-                                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                                pushTParamSub tpo inferred.[tiL] sym st
                                             tiL <- tiL + 1
                                         let savedScD = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                        let savedSmD = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                        let savedSmD = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if useSigParamM then sigScDefM else calleeScM
-                                        if useSigParamM then sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                        if useSigParamM then sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScM
                                         let r =
                                             if useSigParamM then resolveTypeNode sigPNodesDefM.[ai2] src tok ast ex sym st
                                             elif ai2 < pCnt then resolveTypeNode ast.F2.[ex.[pStart + ai2]].Idx src tok ast ex sym st
                                             else (int PrimType.Unknown)
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScD
-                                        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmD
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubL
+                                        sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmD
+                                        sym.Ext.TSub.Used <- savedSubL
                                         r
                                     let at = checkExpr argN expArgT src tok ast ex sym strBuf st
                                     argTys.[ai2] <- at
                                     if ai2 < pCnt && not (isUnresolvedEmptyContainer at sym) then
                                         let savedScU2 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                        let savedSmU2 = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                        let savedSmU2 = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                         if useSigParamM then
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefM
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScM
                                             tcUnifyTypePatternSt sigPNodesDefM.[ai2] at seTpSDefM seTpCDefM inferred src tok ast ex sym st 0
                                         else
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScM
                                             tcUnifyTypePatternSt ast.F2.[ex.[pStart + ai2]].Idx at tpStart tpCntG inferred src tok ast ex sym st 0
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU2
-                                        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmU2
+                                        sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmU2
                                 ai2 <- ai2 + 1
                             if modHasCs then
                                 tcInferRigidOuterClosedSetTypars csKindM csIdM csTpStartM csTpCntM inferred src tok ast ex sym st
@@ -5925,19 +5780,16 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 ty <- (int PrimType.Int)
                             else
                                 tcCheckFnMemConstrs modFi tpStart tpCntG inferred (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
-                                let savedSubG = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                let savedSubG = sym.Ext.TSub.Used
                                 symEnsureTSubCap sym (savedSubG + tpCntG)
                                 if true then
                                     let modOwnerM = if calleeScM > 0 then calleeScM - 1 else -1
                                     let mutable tiG = 0
                                     while tiG < tpCntG && tiG < inferred.Length do
-                                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-                                        let tpo = tpStart + tiG
-                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                        sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
                                         let rawArgT = if inferred.[tiG] <> (int PrimType.Unknown) then inferred.[tiG] else (int PrimType.Int)
-                                        sym.Ext.TSub.ConcreteTy.[so] <- if sigEi >= 0 && modOwnerM >= 0 then tcUnwrapModAbsAbbrevTy rawArgT modOwnerM src tok ast ex sym st 0 else rawArgT
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                        let concrete = if sigEi >= 0 && modOwnerM >= 0 then tcUnwrapModAbsAbbrevTy rawArgT modOwnerM src tok ast ex sym st 0 else rawArgT
+                                        let tpo = tpStart + tiG
+                                        pushTParamSub tpo concrete sym st
                                         tiG <- tiG + 1
                                     let prevMonoSiteM = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK]
                                     let userOffM = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF]
@@ -5945,7 +5797,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                         sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- memT
                                     let cfi = checkExpr (-1000 - modFi) tiG src tok ast ex sym strBuf st
                                     sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- prevMonoSiteM
-                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubG
+                                    sym.Ext.TSub.Used <- savedSubG
                                     if cfi >= 0 then
                                         if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 && cfi < sym.Core.Fn.Used.[0] then
                                             let cflP = sym.Core.Fn.Flags.[cfi]
@@ -5963,22 +5815,18 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                         let sigElG = if symSigNode1 sym sigEi > 0 then symSigNode1 sym sigEi - 1 else -1
                                         let mutable extRetG = (int PrimType.Unknown)
                                         if sigElG >= 0 then
-                                            let savedSubSE = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                            let savedSubSE = sym.Ext.TSub.Used
                                             let seTpS = symSigCsTpStart sym sigEi
                                             let seTpC = symSigCsTpCnt sym sigEi
                                             let savedScSE = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                            let savedSmSE = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                            let savedSmSE = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if ast.Ty.[sigElG].Idx >= 0 then -(ast.Ty.[sigElG].Idx + 1) else 0
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScM
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScM
                                             symEnsureTSubCap sym (savedSubSE + seTpC)
                                             let mutable tiSE = 0
                                             while tiSE < seTpC && tiSE < CS_MAX_TP do
-                                                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                                 let tpo = seTpS + tiSE
-                                                sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                                sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                                sym.Ext.TSub.ConcreteTy.[so] <- if inferred.[tiSE] <> (int PrimType.Unknown) then inferred.[tiSE] else (int PrimType.Int)
-                                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                                pushTParamSub tpo (if inferred.[tiSE] <> (int PrimType.Unknown) then inferred.[tiSE] else (int PrimType.Int)) sym st
                                                 tiSE <- tiSE + 1
                                             let sigArG = if cpCnt > 0 then cpCnt else 0
                                             let sigPNodesG : int array = Array.create (if sigArG > 0 then sigArG else 1) (-1)
@@ -6010,8 +5858,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                             if sigRetAstG >= 0 then
                                                 extRetG <- resolveTypeNode sigRetAstG src tok ast ex sym st
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScSE
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmSE
-                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubSE
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmSE
+                                            sym.Ext.TSub.Used <- savedSubSE
                                         else
                                             let mutable ci3 = 0
                                             while ci3 < argCnt && ci3 < cpCnt do
@@ -6055,12 +5903,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             let sigRetAstNG =
                                 if sigElNG >= 0 then
                                     let savedScNEX = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                    let savedSmNEX = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                    let savedSmNEX = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNG
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNG
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- sigModTagNG
                                     let rA = tcSigValExtractParamAndRetAst sigElNG sigArNG sigPNodesNG src tok ast ex sym st
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNEX
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNEX
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmNEX
                                     rA
                                 else -1
                             let mutable i = 0
@@ -6068,12 +5916,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 let expArgTy =
                                     if sigElNG >= 0 && i < sigArNG && sigPNodesNG.[i] >= 0 then
                                         let savedScNP = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                        let savedSmNP = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                        let savedSmNP = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNG
-                                        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNG
+                                        sym.Raw.[symSlot SymRegion.CsScopeModule] <- sigModTagNG
                                         let rtP = resolveTypeNode sigPNodesNG.[i] src tok ast ex sym st
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNP
-                                        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNP
+                                        sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmNP
                                         if rtP <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtP sym 0) then rtP
                                         elif i < pCnt then ast.Ty.[ex.[pStart + i]].Idx
                                         else (int PrimType.Unknown)
@@ -6095,12 +5943,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             let extRetNG =
                                 if sigElNG >= 0 && sigRetAstNG >= 0 then
                                     let savedScNR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                    let savedSmNR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                    let savedSmNR = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNG
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNG
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- sigModTagNG
                                     let rtR = resolveTypeNode sigRetAstNG src tok ast ex sym st
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNR
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNR
+                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmNR
                                     if rtR <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtR sym 0) then rtR else sym.Core.Fn.RetTy.[fo]
                                 else sym.Core.Fn.RetTy.[fo]
                             // RFC 0014: a row tail `..'Rest` bound by the arguments is substituted into the result shape.
@@ -6532,11 +6380,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 if refRecTy >= (int TypeRange.RecBase) && refRecTy < (int TypeRange.DuBase) then
                                     let refRi = refRecTy - (int TypeRange.RecBase)
                                     noteBoxNeed sym initTy st
-                                    let fExStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                                    if fExStart >= 0 && fExStart + 2 <= ex.Length then
-                                        ex.[fExStart] <- -1
-                                        ex.[fExStart + 1] <- initN
-                                        st.[(stSlotIdx StateSlot.ExCnt)] <- fExStart + 2
+                                    let fExStart = appendEx2 ast ex st (-1) initN
                                     ast.Kind.[o] <- NodeKind.Record
                                     ast.F1.[o] <- nodeIndex (-1)
                                     ast.F2.[o] <- nodeIndex fExStart
@@ -6638,7 +6482,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     let mutable ti1 = 0
                                     while ti1 < tCnt && ti1 < pCnt do
                                         if defArgD.[ti1] <> 0 then
-                                            let savedSubD = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                            let savedSubD = sym.Ext.TSub.Used
                                             let savedScGD2 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                             let mutable fExpD = (int PrimType.Unknown)
                                             symEnsureTSubCap sym (savedSubD + tpCnt)
@@ -6646,18 +6490,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                 let mutable tid = 0
                                                 while tid < tpCnt && tid < CS_MAX_TP do
                                                     if inferred.[tid] <> (int PrimType.Unknown) then
-                                                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                                         let tpo = tpStart + tid
-                                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                                        sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                                        sym.Ext.TSub.ConcreteTy.[so] <- inferred.[tid]
-                                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                                        pushTParamSub tpo inferred.[tid] sym st
                                                     tid <- tid + 1
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- duOwnerSc
                                                 let candD = resolveTypeNode ex.[pExStart + ti1] src tok ast ex sym st
                                                 if candD <> (int PrimType.Unknown) && not (tcTypeContainsTvar candD sym 0) then fExpD <- candD
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScGD2
-                                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubD
+                                                sym.Ext.TSub.Used <- savedSubD
                                             let at1 = checkExpr ex.[tStart + ti1] fExpD src tok ast ex sym strBuf st
                                             if fExpD <> (int PrimType.Unknown) then
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- duOwnerSc
@@ -6694,7 +6534,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     let mutable ti1 = 0
                                     while ti1 < argCnt && ti1 < pCnt do
                                         if defArgD.[ti1] <> 0 then
-                                            let savedSubD = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                            let savedSubD = sym.Ext.TSub.Used
                                             let savedScGD2 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                             let mutable fExpD = (int PrimType.Unknown)
                                             symEnsureTSubCap sym (savedSubD + tpCnt)
@@ -6702,18 +6542,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                 let mutable tid = 0
                                                 while tid < tpCnt && tid < CS_MAX_TP do
                                                     if inferred.[tid] <> (int PrimType.Unknown) then
-                                                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                                         let tpo = tpStart + tid
-                                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                                        sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                                        sym.Ext.TSub.ConcreteTy.[so] <- inferred.[tid]
-                                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                                        pushTParamSub tpo inferred.[tid] sym st
                                                     tid <- tid + 1
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- duOwnerSc
                                                 let candD = resolveTypeNode ex.[pExStart + ti1] src tok ast ex sym st
                                                 if candD <> (int PrimType.Unknown) && not (tcTypeContainsTvar candD sym 0) then fExpD <- candD
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScGD2
-                                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubD
+                                                sym.Ext.TSub.Used <- savedSubD
                                             let at1 = checkExpr ex.[argStart + ti1] fExpD src tok ast ex sym strBuf st
                                             if fExpD <> (int PrimType.Unknown) then
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- duOwnerSc
@@ -6847,12 +6683,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     let sigRetAstDefU =
                                         if sigElDefU >= 0 then
                                             let savedScExU = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                            let savedSmExU = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                            let savedSmExU = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- (fnFlags >>> 16) &&& 4095
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- (fnFlags >>> 16) &&& 4095
                                             let rU = tcSigValExtractParamAndRetAst sigElDefU sigArDefU sigPNodesDefU src tok ast ex sym st
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScExU
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmExU
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmExU
                                             rU
                                         else -1
                                     let deferredArg : int array = Array.zeroCreate (if argCnt > 0 then argCnt else 1)
@@ -6862,12 +6698,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     if expectedTy <> (int PrimType.Unknown) then
                                         if sigElDefU >= 0 && seTpCDefU = tpCntG && sigRetAstDefU >= 0 then
                                             let savedScUR0 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                            let savedSmUR0 = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                            let savedSmUR0 = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScU
                                             tcUnifyTypePatternSt sigRetAstDefU expectedTy seTpSDefU seTpCDefU inferred src tok ast ex sym st 0
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR0
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmUR0
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmUR0
                                         elif ast.F4.[tdn].Idx >= 0 then
                                             let savedScUR0 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScU
@@ -6909,41 +6745,37 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                             if (needU0 &&& (1 <<< k0)) <> 0 && (inferred.[k0] = (int PrimType.Unknown) || isUnresolvedEmptyContainer inferred.[k0] sym || isSortTagKind inferred.[k0] SORT_TAG_EFFDIM) then
                                                                 allB0 <- false
                                                             k0 <- k0 + 1
-                                                        let savedSub0U = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                                        let savedSub0U = sym.Ext.TSub.Used
                                                         if allB0 then
                                                             symEnsureTSubCap sym (savedSub0U + tpCntG)
                                                             let mutable ti0 = 0
                                                             while ti0 < tpCntG && ti0 < CS_MAX_TP do
                                                                 if inferred.[ti0] <> (int PrimType.Unknown) then
-                                                                    let so0 = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-                                                                    sym.Ext.TSub.Off.[so0] <- sym.Ext.TParam.Off.[subTpS0U + ti0]
-                                                                    sym.Ext.TSub.Len.[so0] <- sym.Ext.TParam.Len.[subTpS0U + ti0]
-                                                                    sym.Ext.TSub.ConcreteTy.[so0] <- inferred.[ti0]
-                                                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so0 + 1
+                                                                    pushTParamSub (subTpS0U + ti0) inferred.[ti0] sym st
                                                                 ti0 <- ti0 + 1
                                                             let savedSc0U = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                                            let savedSm0U = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                                            let savedSm0U = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if useSigP0U then sigScDefU else calleeScU
-                                                            if useSigP0U then sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
+                                                            if useSigP0U then sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScU
                                                             expArg1U <- resolveTypeNode pAst0U src tok ast ex sym st
                                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedSc0U
-                                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSm0U
-                                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub0U
+                                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSm0U
+                                                            sym.Ext.TSub.Used <- savedSub0U
                                             let at = checkExpr argN expArg1U src tok ast ex sym strBuf st
                                             argTys.[ai1] <- at
                                             if ai1 < pCnt && not (isUnresolvedEmptyContainer at sym) then
                                                 let useSigP1U = sigElDefU >= 0 && seTpCDefU = tpCntG && ai1 < sigArDefU && sigPNodesDefU.[ai1] >= 0
                                                 let savedScU1 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                                let savedSmU1 = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                                let savedSmU1 = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                                 if useSigP1U then
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
-                                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
+                                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScU
                                                     tcUnifyCallArgPatternSt argN sigPNodesDefU.[ai1] at seTpSDefU seTpCDefU inferred src tok ast ex sym st
                                                 else
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScU
                                                     tcUnifyCallArgPatternSt argN ast.F2.[ex.[pStart + ai1]].Idx at tpStart tpCntG inferred src tok ast ex sym st
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU1
-                                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmU1
+                                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmU1
                                         elif isNullaryGenCtor || isCsDeferred then
                                             deferredArg.[ai1] <- 1
                                         ai1 <- ai1 + 1
@@ -6960,27 +6792,27 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                             if atb <> (int PrimType.Unknown) && not (isUnresolvedEmptyContainer atb sym) then
                                                 let useSigP1Ub = sigElDefU >= 0 && seTpCDefU = tpCntG && ai1b < sigArDefU && sigPNodesDefU.[ai1b] >= 0
                                                 let savedScU1b = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                                let savedSmU1b = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                                let savedSmU1b = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                                 if useSigP1Ub then
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
-                                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
+                                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScU
                                                     tcUnifyCallArgPatternSt ex.[argStart + ai1b] sigPNodesDefU.[ai1b] atb seTpSDefU seTpCDefU inferred src tok ast ex sym st
                                                 else
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScU
                                                     tcUnifyCallArgPatternSt ex.[argStart + ai1b] ast.F2.[ex.[pStart + ai1b]].Idx atb tpStart tpCntG inferred src tok ast ex sym st
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU1b
-                                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmU1b
+                                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmU1b
                                             ai1b <- ai1b + 1
                                     // 3. Bidirectional return-first (§3.3): unify expected return type BEFORE deferred lambdas / nullary ctors!
                                     if expectedTy <> (int PrimType.Unknown) then
                                         if sigElDefU >= 0 && seTpCDefU = tpCntG && sigRetAstDefU >= 0 then
                                             let savedScUR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                            let savedSmUR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                            let savedSmUR = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScU
                                             tcUnifyTypePatternSt sigRetAstDefU expectedTy seTpSDefU seTpCDefU inferred src tok ast ex sym st 0
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScUR
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmUR
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmUR
                                         elif ast.F4.[tdn].Idx >= 0 then
                                             let savedScUR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScU
@@ -6991,9 +6823,9 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                         tcInferRigidOuterClosedSetTypars csKindU csIdU csTpStartU csTpCntU inferred src tok ast ex sym st
                                         let hfNodeOut : int array = Array.create 1 (-1)
                                         let savedScHU = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                        let savedSmHU = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                        let savedSmHU = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                         let csScopeU = csOwnerScope csKindU csIdU ast sym st
-                                        if useSigCsU then sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
+                                        if useSigCsU then sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScU
                                         let mutable aiH = 0
                                         while aiH < argCnt && aiH < pCnt do
                                             let argN = ex.[argStart + aiH]
@@ -7007,7 +6839,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csScopeU
                                                         match csHeadFilterForArgOwner csKindU csIdU tpIdx argN hfNodeOut src tok ast ex sym st with
                                                         | CsHeadFilterStatus.Unique ->
-                                                            let savedSubH = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                                            let savedSubH = sym.Ext.TSub.Used
                                                             let hfTpStartU = if useSigCsU then csTpStartU else tpStart
                                                             let needMaskU = csCollectTpMask hfNodeOut.[0] hfTpStartU csTpCntU src tok ast ex sym 0
                                                             let mutable allNeedBoundU = true
@@ -7021,15 +6853,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                                 let mutable tiH = 0
                                                                 while tiH < tpCntG && tiH < csTpCntU && tiH < CS_MAX_TP do
                                                                     if inferred.[tiH] <> (int PrimType.Unknown) then
-                                                                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                                                         let tpo = hfTpStartU + tiH
-                                                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                                                        sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                                                        sym.Ext.TSub.ConcreteTy.[so] <- inferred.[tiH]
-                                                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                                                        pushTParamSub tpo inferred.[tiH] sym st
                                                                     tiH <- tiH + 1
                                                                 inferred.[tpIdx] <- resolveTypeNode hfNodeOut.[0] src tok ast ex sym st
-                                                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubH
+                                                                sym.Ext.TSub.Used <- savedSubH
                                                         | CsHeadFilterStatus.NoMatch ->
                                                             csRecordDiag nns nnl (int DiagKind.CsEmptyMeet) sym st
                                                         | CsHeadFilterStatus.Ambiguous ->
@@ -7037,53 +6865,49 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                         | _ -> ()
                                             aiH <- aiH + 1
                                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScHU
-                                        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmHU
+                                        sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmHU
                                     // 4. Check lambda & deferred nullary-ctor arguments (with already-inferred type params pushed on SYM_TSUB_*) & unify!
                                     let mutable ai2 = 0
                                     while ai2 < argCnt do
                                         let argN = ex.[argStart + ai2]
                                         if argN >= 0 && ((int ast.Kind.[argN]) = (int NodeKind.Lambda) || deferredArg.[ai2] <> 0) then
                                             let useSigParamU = sigElDefU >= 0 && seTpCDefU = tpCntG && ai2 < sigArDefU && sigPNodesDefU.[ai2] >= 0
-                                            let savedSubL = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                            let savedSubL = sym.Ext.TSub.Used
                                             symEnsureTSubCap sym (savedSubL + tpCntG)
                                             let expArgT =
                                                 let subTpSU = if useSigParamU then seTpSDefU else tpStart
                                                 let mutable tiL = 0
                                                 while tiL < tpCntG && tiL < CS_MAX_TP do
                                                     if inferred.[tiL] <> (int PrimType.Unknown) then
-                                                        let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                                         let tpo = subTpSU + tiL
-                                                        sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                                        sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                                        sym.Ext.TSub.ConcreteTy.[so] <- inferred.[tiL]
-                                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                                        pushTParamSub tpo inferred.[tiL] sym st
                                                     tiL <- tiL + 1
                                                 let savedScDU = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                                let savedSmDU = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                                let savedSmDU = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if useSigParamU then sigScDefU else calleeScU
-                                                if useSigParamU then sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
+                                                if useSigParamU then sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScU
                                                 let r =
                                                     if useSigParamU then resolveTypeNode sigPNodesDefU.[ai2] src tok ast ex sym st
                                                     elif ai2 < pCnt then resolveTypeNode ast.F2.[ex.[pStart + ai2]].Idx src tok ast ex sym st
                                                     else (int PrimType.Unknown)
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScDU
-                                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmDU
-                                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubL
+                                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmDU
+                                                sym.Ext.TSub.Used <- savedSubL
                                                 r
                                             let at = checkExpr argN expArgT src tok ast ex sym strBuf st
                                             argTys.[ai2] <- at
                                             if ai2 < pCnt && not (isUnresolvedEmptyContainer at sym) then
                                                 let savedScU2 = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                                let savedSmU2 = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                                let savedSmU2 = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                                 if useSigParamU then
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScDefU
-                                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
+                                                    sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScU
                                                     tcUnifyTypePatternSt sigPNodesDefU.[ai2] at seTpSDefU seTpCDefU inferred src tok ast ex sym st 0
                                                 else
                                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- calleeScU
                                                     tcUnifyTypePatternSt ast.F2.[ex.[pStart + ai2]].Idx at tpStart tpCntG inferred src tok ast ex sym st 0
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScU2
-                                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmU2
+                                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmU2
                                         ai2 <- ai2 + 1
                                     if fnHasCs then
                                         tcInferRigidOuterClosedSetTypars csKindU csIdU csTpStartU csTpCntU inferred src tok ast ex sym st
@@ -7105,18 +6929,15 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                         ty <- (int PrimType.Int)
                                     else
                                         tcCheckFnMemConstrs fi tpStart tpCntG inferred nns nnl src tok ast ex sym st
-                                        let savedSubG = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                        let savedSubG = sym.Ext.TSub.Used
                                         symEnsureTSubCap sym (savedSubG + tpCntG)
                                         let modOwnerU = if calleeScU > 0 then calleeScU - 1 else -1
                                         let mutable tiG = 0
                                         while tiG < tpCntG && tiG < inferred.Length do
-                                            let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-                                            let tpo = tpStart + tiG
-                                            sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                            sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
                                             let rawArgTU = if inferred.[tiG] <> (int PrimType.Unknown) then inferred.[tiG] else (int PrimType.Int)
-                                            sym.Ext.TSub.ConcreteTy.[so] <- if sigEiU >= 0 && modOwnerU >= 0 then tcUnwrapModAbsAbbrevTy rawArgTU modOwnerU src tok ast ex sym st 0 else rawArgTU
-                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                            let concrete = if sigEiU >= 0 && modOwnerU >= 0 then tcUnwrapModAbsAbbrevTy rawArgTU modOwnerU src tok ast ex sym st 0 else rawArgTU
+                                            let tpo = tpStart + tiG
+                                            pushTParamSub tpo concrete sym st
                                             tiG <- tiG + 1
                                         let prevMonoSiteU = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK]
                                         let userOffU = sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF]
@@ -7125,7 +6946,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                             sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- callTokU
                                         let cfi = checkExpr (-1000 - fi) tiG src tok ast ex sym strBuf st
                                         sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- prevMonoSiteU
-                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubG
+                                        sym.Ext.TSub.Used <- savedSubG
                                         if cfi >= 0 then
                                             if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 && cfi < sym.Core.Fn.Used.[0] then
                                                 let cflPU = sym.Core.Fn.Flags.[cfi]
@@ -7143,22 +6964,18 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                             let sigElGU = if symSigNode1 sym sigEiU > 0 then symSigNode1 sym sigEiU - 1 else -1
                                             let mutable extRetGU = (int PrimType.Unknown)
                                             if sigElGU >= 0 then
-                                                let savedSubSEU = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                                let savedSubSEU = sym.Ext.TSub.Used
                                                 let seTpSU = symSigCsTpStart sym sigEiU
                                                 let seTpCU = symSigCsTpCnt sym sigEiU
                                                 let savedScSEU = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                                let savedSmSEU = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                                let savedSmSEU = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if ast.Ty.[sigElGU].Idx >= 0 then -(ast.Ty.[sigElGU].Idx + 1) else 0
-                                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- calleeScU
+                                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- calleeScU
                                                 symEnsureTSubCap sym (savedSubSEU + seTpCU)
                                                 let mutable tiSEU = 0
                                                 while tiSEU < seTpCU && tiSEU < CS_MAX_TP do
-                                                    let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                                     let tpo = seTpSU + tiSEU
-                                                    sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpo]
-                                                    sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpo]
-                                                    sym.Ext.TSub.ConcreteTy.[so] <- if inferred.[tiSEU] <> (int PrimType.Unknown) then inferred.[tiSEU] else (int PrimType.Int)
-                                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                                    pushTParamSub tpo (if inferred.[tiSEU] <> (int PrimType.Unknown) then inferred.[tiSEU] else (int PrimType.Int)) sym st
                                                     tiSEU <- tiSEU + 1
                                                 let sigArGU = if cpCnt > 0 then cpCnt else 0
                                                 let sigPNodesGU : int array = Array.create (if sigArGU > 0 then sigArGU else 1) (-1)
@@ -7190,8 +7007,8 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                                 if sigRetAstGU >= 0 then
                                                     extRetGU <- resolveTypeNode sigRetAstGU src tok ast ex sym st
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScSEU
-                                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmSEU
-                                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubSEU
+                                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmSEU
+                                                sym.Ext.TSub.Used <- savedSubSEU
                                             else
                                                 let mutable ci3 = 0
                                                 while ci3 < argCnt && ci3 < cpCnt do
@@ -7255,12 +7072,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     let sigRetAstNGU =
                                         if sigElNGU >= 0 then
                                             let savedScNEXU = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                            let savedSmNEXU = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                            let savedSmNEXU = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNGU
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNGU
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- sigModTagNGU
                                             let rAU = tcSigValExtractParamAndRetAst sigElNGU sigArNGU sigPNodesNGU src tok ast ex sym st
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNEXU
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNEXU
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmNEXU
                                             rAU
                                         else -1
                                     let fnDnU = sym.Core.Fn.DeclNode.[fo]
@@ -7285,12 +7102,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                             if isPolyBinopFn then (int PrimType.Unknown)
                                             elif sigElNGU >= 0 && i < sigArNGU && sigPNodesNGU.[i] >= 0 then
                                                 let savedScNPU = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                                let savedSmNPU = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                                let savedSmNPU = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNGU
-                                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNGU
+                                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- sigModTagNGU
                                                 let rtPU = resolveTypeNode sigPNodesNGU.[i] src tok ast ex sym st
                                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNPU
-                                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNPU
+                                                sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmNPU
                                                 if rtPU <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtPU sym 0) then rtPU
                                                 elif i < pCnt then ast.Ty.[ex.[pStart + i]].Idx
                                                 else (int PrimType.Unknown)
@@ -7334,12 +7151,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                     let rawRet =
                                         if sigElNGU >= 0 && sigRetAstNGU >= 0 then
                                             let savedScNRU = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                            let savedSmNRU = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                            let savedSmNRU = sym.Raw.[symSlot SymRegion.CsScopeModule]
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNGU
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNGU
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- sigModTagNGU
                                             let rtRU = resolveTypeNode sigRetAstNGU src tok ast ex sym st
                                             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNRU
-                                            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNRU
+                                            sym.Raw.[symSlot SymRegion.CsScopeModule] <- savedSmNRU
                                             if rtRU <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtRU sym 0) then rtRU else sym.Core.Fn.RetTy.[fo]
                                         else sym.Core.Fn.RetTy.[fo]
                                     ty <-
@@ -7373,19 +7190,15 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     csRecordDiag (tokStart tok nameTok) (tokLen tok nameTok) (int DiagKind.CsEmptyMeet) sym st
                     handledPolyLet <- true
                 elif meetCnt >= 1 && pRetNode.[0] >= 0 then
-                    let savedSubP = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                    let savedSubP = sym.Ext.TSub.Used
                     symEnsureTSubCap sym (savedSubP + 1)
                     if true then
-                        let soP = savedSubP
-                        sym.Ext.TSub.Off.[soP] <- sym.Ext.TParam.Off.[pTpInfo.[0]]
-                        sym.Ext.TSub.Len.[soP] <- sym.Ext.TParam.Len.[pTpInfo.[0]]
-                        sym.Ext.TSub.ConcreteTy.[soP] <- pMeetTys.[0]
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubP + 1
+                        pushTParamSub pTpInfo.[0] pMeetTys.[0] sym st
                         let savedScP = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- pTpInfo.[1]
                         let witRetTy = resolveTypeNode pRetNode.[0] src tok ast ex sym st
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScP
-                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubP
+                        sym.Ext.TSub.Used <- savedSubP
                         if witRetTy <> (int PrimType.Unknown) then
                             if meetCnt = 1 then
                                 // §3.1.3 singleton meet collapse
@@ -7395,7 +7208,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                                 let witClone = tcCloneAstSubtree rhsN ast ex st 0
                                 let _ = checkExpr witClone witRetTy src tok ast ex sym strBuf st
                                 pushLocalToken tok sym st nameTok witRetTy 0
-                                let liP = st.[(stSlotIdx StateSlot.LocCnt)] - 1
+                                let liP = sym.Core.Loc.Used - 1
                                 if liP >= 0 then
                                     sym.Core.Loc.Kind.[liP] <- int LocKind.PolyPhantomLet
                                     sym.Core.Loc.AuxVal.[liP] <- rhsN
@@ -7516,14 +7329,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     let callN = tcBuildActivePatCall apFn exSt exCn rhsOrig ast ex sym st
                     if subCnt >= 2 then
                         // `let (Pair (p1, p2)) = 5` -> `LetTup (p1, p2) = (|Pair|) 5`
-                        let nEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if nEx + subCnt <= ex.Length then
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- nEx + subCnt
+                        let nEx = reserveExSpan ast ex subCnt 1
+                        if nEx >= 0 then
                             let mutable k = 0
                             while k < subCnt do
                                 let sp = ex.[subStart + k]
                                 ex.[nEx + k] <- if sp >= 0 && (int ast.Kind.[sp]) = (int NodeKind.PatVar) then ast.F1.[sp].Idx else -1
                                 k <- k + 1
+                        let _ = publishExSpan ast ex nEx subCnt 1
                         ast.F1.[o] <- nodeIndex nEx
                         ast.F2.[o] <- nodeIndex subCnt
                         ast.F3.[o] <- nodeIndex callN
@@ -7533,14 +7346,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     elif subPat >= 0 && (int ast.Kind.[subPat]) = (int NodeKind.PatTup) then
                         let tSt = ast.F1.[subPat].Idx
                         let tCn = ast.F2.[subPat].Idx
-                        let nEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if nEx + tCn <= ex.Length then
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- nEx + tCn
+                        let nEx = reserveExSpan ast ex tCn 1
+                        if nEx >= 0 then
                             let mutable k = 0
                             while k < tCn do
                                 let sp = ex.[tSt + k]
                                 ex.[nEx + k] <- if sp >= 0 && (int ast.Kind.[sp]) = (int NodeKind.PatVar) then ast.F1.[sp].Idx else -1
                                 k <- k + 1
+                        let _ = publishExSpan ast ex nEx tCn 1
                         ast.F1.[o] <- nodeIndex nEx
                         ast.F2.[o] <- nodeIndex tCn
                         ast.F3.[o] <- nodeIndex callN
@@ -7741,19 +7554,12 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     aiR <- aiR - 1
                 if needBindScrut then
                     let letScrutN = allocAst ast st (int NodeKind.Let) synthTok 0 (-1) scrutN 0
-                    let blkEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                    if blkEx + 2 <= ex.Length then
-                        ex.[blkEx] <- letScrutN
-                        ex.[blkEx + 1] <- chainN
-                        st.[(stSlotIdx StateSlot.ExCnt)] <- blkEx + 2
+                    let blkEx = appendEx2 ast ex st letScrutN chainN
                     ast.Kind.[o] <- NodeKind.Block
                     ast.F1.[o] <- nodeIndex blkEx
                     ast.F2.[o] <- nodeIndex 2
                 else
-                    let blkEx = st.[(stSlotIdx StateSlot.ExCnt)]
-                    if blkEx < ex.Length then
-                        ex.[blkEx] <- chainN
-                        st.[(stSlotIdx StateSlot.ExCnt)] <- blkEx + 1
+                    let blkEx = appendEx1 ast ex st chainN
                     ast.Kind.[o] <- NodeKind.Block
                     ast.F1.[o] <- nodeIndex blkEx
                     ast.F2.[o] <- nodeIndex 1
@@ -7809,7 +7615,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 let patN = ast.F1.[armN].Idx
                 let guardN = ast.F2.[armN].Idx
                 let bodyN = ast.F3.[armN].Idx
-                let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+                let savedLoc = symLocCheckpoint sym.Core.Loc
                 if not ambigCons then
                     checkPattern patN scrutTy src tok ast ex sym strBuf st
                     checkPatternNoDupVars patN src tok ast ex sym st
@@ -7846,7 +7652,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 elif resTy <> (int PrimType.Unit) && armTy <> (int PrimType.Unit) then
                     let btok = tcAstTok ast bodyN 0
                     checkAccessCompat resTy armTy (if btok >= 0 then tokStart tok btok else 0) (if btok >= 0 then tokLen tok btok else 1) sym st
-                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+                symLocRestore sym.Core.Loc savedLoc st
                 ai <- ai + 1
             if scrutTy >= (int TypeRange.DuBase) && scrutTy < (int TypeRange.TupBase) && armCnt > 0 then
                 let mDuId = scrutTy - (int TypeRange.DuBase)
@@ -7971,11 +7777,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot iterate over opaque abstract type outside its defining sealed module" (if dtokFor >= 0 then tokStart tok dtokFor else 0) (if dtokFor >= 0 then tokLen tok dtokFor else 1) (int DiagKind.OpaqueType) sym st
                         (int PrimType.Int)
                     else (int PrimType.Int)
-                let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+                let savedLoc = symLocCheckpoint sym.Core.Loc
                 if varTok >= 0 then
                     pushLocalToken tok sym st varTok elemTy 0
                 let _ = checkExpr ast.F5.[o] (int PrimType.Unit) src tok ast ex sym strBuf st
-                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+                symLocRestore sym.Core.Loc savedLoc st
                 ty <- (int PrimType.Unit)
             elif forLoopMode forMode = ForLoopMode.RangeStepped then
                 let stepN = forLoopStepNode forMode
@@ -7998,11 +7804,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     checkAccessCompat expRangeTy hiTyF (if htokF >= 0 then tokStart tok htokF else 0) (if htokF >= 0 then tokLen tok htokF else 1) sym st
                 elif isIntOrMeasInt hiTyF && hiTyF <> expRangeTy then
                     reportOblDiagAt "CCS8040 [UnitMismatch]: stepped range upper bound measure must match lower bound measure" (if htokF >= 0 then tokStart tok htokF else 0) (if htokF >= 0 then tokLen tok htokF else 1) (int DiagKind.UnitMismatch) sym st
-                let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+                let savedLoc = symLocCheckpoint sym.Core.Loc
                 if varTok >= 0 then
                     pushLocalToken tok sym st varTok expRangeTy 0
                 let _ = checkExpr ast.F5.[o] (int PrimType.Unit) src tok ast ex sym strBuf st
-                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+                symLocRestore sym.Core.Loc savedLoc st
                 ty <- (int PrimType.Unit)
             else
                 let loTyF = checkExpr ast.F2.[o].Idx (int PrimType.Int) src tok ast ex sym strBuf st
@@ -8011,11 +7817,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 let hiTyF = checkExpr ast.F3.[o].Idx (int PrimType.Int) src tok ast ex sym strBuf st
                 let htokF = tcAstTok ast ast.F3.[o].Idx 0
                 checkAccessCompat (int PrimType.Int) hiTyF (if htokF >= 0 then tokStart tok htokF else 0) (if htokF >= 0 then tokLen tok htokF else 1) sym st
-                let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+                let savedLoc = symLocCheckpoint sym.Core.Loc
                 if varTok >= 0 then
                     pushLocalToken tok sym st varTok (int PrimType.Int) 0
                 let _ = checkExpr ast.F5.[o] (int PrimType.Unit) src tok ast ex sym strBuf st
-                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+                symLocRestore sym.Core.Loc savedLoc st
                 ty <- (int PrimType.Unit)
         | NodeKind.ArrLit ->
             let eStart = ast.F1.[o].Idx
@@ -8210,7 +8016,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                         let xTok = tcAstTok ast xsN 0
                         reportOblDiagAt "CCS0001 [TypeMismatch]: array comprehension 'for ... in' requires an array or view" (if xTok >= 0 then tokStart tok xTok else 0) (if xTok >= 0 then tokLen tok xTok else 1) (int DiagKind.TypeMismatch) sym st
                         (int PrimType.Int)
-                let savedLocC = st.[(stSlotIdx StateSlot.LocCnt)]
+                let savedLocC = symLocCheckpoint sym.Core.Loc
                 if varTokOrCnt >= 0 then
                     pushLocalToken tok sym st varTokOrCnt domElem 0
                 if condN >= 0 then
@@ -8220,7 +8026,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 let bt = checkExpr bodyN settledHint src tok ast ex sym strBuf st
                 if bt >= (int TypeRange.FnBase) && bt < (int TypeRange.TvarBase) then
                     tcMarkEscapeExpr bodyN ast ex sym st 0
-                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocC
+                symLocRestore sym.Core.Loc savedLocC st
                 if bt = (int PrimType.Str) then
                     st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                     ty <- (int PrimType.StrArr)
@@ -8240,7 +8046,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 checkAccessCompat (int PrimType.Int) hiTyC (if hTokC >= 0 then tokStart tok hTokC else 0) (if hTokC >= 0 then tokLen tok hTokC else 1) sym st
                 let condN = ex.[exStart + 2]
                 let bodyN = ex.[exStart + 3]
-                let savedLocC = st.[(stSlotIdx StateSlot.LocCnt)]
+                let savedLocC = symLocCheckpoint sym.Core.Loc
                 if varTokOrCnt >= 0 then
                     pushLocalToken tok sym st varTokOrCnt (int PrimType.Int) 0
                 if condN >= 0 then
@@ -8250,7 +8056,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 let bt = checkExpr bodyN settledHint src tok ast ex sym strBuf st
                 if bt >= (int TypeRange.FnBase) && bt < (int TypeRange.TvarBase) then
                     tcMarkEscapeExpr bodyN ast ex sym st 0
-                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocC
+                symLocRestore sym.Core.Loc savedLocC st
                 if bt = (int PrimType.Str) then
                     st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                     ty <- (int PrimType.StrArr)
@@ -8263,7 +8069,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 else sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
             else
                 // compKind = 5: general yield block (`ex.[exStart .. exStart + varTokOrCnt - 1]`)
-                let savedLocC = st.[(stSlotIdx StateSlot.LocCnt)]
+                let savedLocC = symLocCheckpoint sym.Core.Loc
                 let prevCompElem = sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy]
                 let prevInComp = sym.Raw.[tcFlagIdx TcFlagSlot.InAsync]
                 let prevYieldCtx = sym.Raw.[tcFlagIdx TcFlagSlot.InYieldCtx]
@@ -8278,7 +8084,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] <- prevCompElem
                 sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- prevInComp
                 sym.Raw.[tcFlagIdx TcFlagSlot.InYieldCtx] <- prevYieldCtx
-                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocC
+                symLocRestore sym.Core.Loc savedLocC st
                 if yElem = (int PrimType.Str) then
                     st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                     ty <- (int PrimType.StrArr)
@@ -8341,11 +8147,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 let yLen = if yTok >= 0 then tokLen tok yTok else 1
                 if eTy = (int PrimType.Unit) then
                     let tailN = if restSeq >= 0 then restSeq else tcMakeSeqEmptyCall src ast ex sym st
-                    let bs = st.[(stSlotIdx StateSlot.ExCnt)]
-                    if bs + 2 <= ex.Length then
-                        ex.[bs] <- yExpr
-                        ex.[bs + 1] <- tailN
-                        st.[(stSlotIdx StateSlot.ExCnt)] <- bs + 2
+                    let bs = appendEx2 ast ex st yExpr tailN
                     let blkN = allocAst ast st (int NodeKind.Block) bs 2 0 0 0
                     ceReplaceNodeInPlace nid blkN ast
                     ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
@@ -8515,7 +8317,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
             let prevInE = sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure]
             st.[(stSlotIdx StateSlot.InContract)] <- if prevInC = (int ContractTier.Check) then (int ContractTier.Check) else (int ContractTier.Proof)
             sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <- 1
-            let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+            let savedLoc = symLocCheckpoint sym.Core.Loc
             let rTok = ast.F3.[o].Idx
             if rTok >= 0 then
                 let curFi = st.[(stSlotIdx StateSlot.CurFn)]
@@ -8530,7 +8332,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
             let eTyE = checkExpr ast.F2.[o].Idx (int PrimType.Bool) src tok ast ex sym strBuf st
             let etokE = tcAstTok ast ast.F2.[o].Idx 0
             checkAccessCompat (int PrimType.Bool) eTyE (if etokE >= 0 then tokStart tok etokE else 0) (if etokE >= 0 then tokLen tok etokE else 1) sym st
-            st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+            symLocRestore sym.Core.Loc savedLoc st
             sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <- prevInE
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
             ty <- (int PrimType.Unit)
@@ -8592,7 +8394,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
             if prevInC <> 1 then
                 reportOblDiagAt "CCS8485 [ErasedContractAtRuntime]: universal quantifier is erased and cannot appear in runtime code" (if vTok >= 0 then tokStart tok vTok else 0) (if vTok >= 0 then tokLen tok vTok else 1) (int DiagKind.ContractRuntime) sym st
             st.[(stSlotIdx StateSlot.InContract)] <- 1
-            let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+            let savedLoc = symLocCheckpoint sym.Core.Loc
             let domN = ast.F2.[o].Idx
             let hiN = ast.F3.[o].Idx
             let predN = ast.F4.[o].Idx
@@ -8627,7 +8429,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
             let pTyF = checkExpr predN (int PrimType.Bool) src tok ast ex sym strBuf st
             let ptokF = tcAstTok ast predN 0
             checkAccessCompat (int PrimType.Bool) pTyF (if ptokF >= 0 then tokStart tok ptokF else 0) (if ptokF >= 0 then tokLen tok ptokF else 1) sym st
-            st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+            symLocRestore sym.Core.Loc savedLoc st
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
             ty <- (int PrimType.Bool)
         | NodeKind.ProveLet | NodeKind.RequireLet ->
@@ -8745,7 +8547,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 if lfi >= 0 && lfi < sym.Core.Fn.MutualGrp.Length then sym.Core.Fn.MutualGrp.[lfi] <- 0
                 let sBitD = if isReqD then (int LocSlotBit.RequireLet) else (int LocSlotBit.ProveLet)
                 let fnTyInit = if mutInitRet <> (int PrimType.Unknown) then getFnTypeTag lfi ast ex sym st else (int PrimType.Int)
-                let savedLocBeforeFn = st.[(stSlotIdx StateSlot.LocCnt)]
+                let savedLocBeforeFn = symLocCheckpoint sym.Core.Loc
                 if isRec && nt >= 0 then
                     pushLocalTokenEx tok sym st nt fnTyInit sBitD (int LocKind.LocalErased) lfi
                 let savedCurFnL = st.[(stSlotIdx StateSlot.CurFn)]
@@ -8766,7 +8568,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     sym.Core.Fn.RetTy.[lfo] <- if bTyL <> (int PrimType.Unknown) then bTyL else (int PrimType.Int)
                 else
                     checkAccessCompat mutInitRet bTyL nOff nLen sym st
-                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocBeforeFn
+                symLocRestore sym.Core.Loc savedLocBeforeFn st
                 st.[(stSlotIdx StateSlot.CurFn)] <- savedCurFnL
                 st.[(stSlotIdx StateSlot.InContract)] <- prevInC
                 let fnTyFinal = getFnTypeTag lfi ast ex sym st
@@ -8869,12 +8671,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                     rArgs.[0] <- hVar
                     stmts.[sc] <- ceMakeFnCall runFi rArgs 1 ast ex sym st
                     sc <- sc + 1
-                    let bs = st.[(stSlotIdx StateSlot.ExCnt)]
-                    let mutable bi = 0
-                    while bi < sc do
-                        ex.[bs + bi] <- stmts.[bi]
-                        bi <- bi + 1
-                    st.[(stSlotIdx StateSlot.ExCnt)] <- bs + sc
+                    let bs = appendExRange ast ex st stmts 0 sc 1
                     let blkN = allocAst ast st (int NodeKind.Block) bs sc 0 0 0
                     ceReplaceNodeInPlace nid blkN ast
                     ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
@@ -8899,18 +8696,14 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             partN <- holeN
                         elif hTy = (int PrimType.Int) then
                             st.[(stSlotIdx StateSlot.UseFmtInt)] <- 1
-                            let aStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                            ex.[aStart] <- holeN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- aStart + 1
+                            let aStart = appendEx1 ast ex st holeN
                             let cN = allocAst ast st (int NodeKind.Call) (-1) aStart 1 (int CallKind.FmtInt) 0
                             ast.Ty.[cN] <- nodeIndex ((int PrimType.Str))
                             partN <- cN
                         elif isFloatTy hTy then
                             st.[(stSlotIdx StateSlot.UseFmtInt)] <- 1
                             st.[(stSlotIdx StateSlot.UseFmtFloat)] <- 1
-                            let aStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                            ex.[aStart] <- holeN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- aStart + 1
+                            let aStart = appendEx1 ast ex st holeN
                             let cN = allocAst ast st (int NodeKind.Call) (-1) aStart 1 (int CallKind.FmtFloat) 0
                             ast.Ty.[cN] <- nodeIndex ((int PrimType.Str))
                             partN <- cN
@@ -8927,9 +8720,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             ast.Ty.[ifN] <- nodeIndex ((int PrimType.Str))
                             partN <- ifN
                         elif hTy = (int PrimType.Char) then
-                            let aStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                            ex.[aStart] <- holeN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- aStart + 1
+                            let aStart = appendEx1 ast ex st holeN
                             let cN = allocAst ast st (int NodeKind.Call) (-1) aStart 1 (int CallKind.FmtChar) 0
                             ast.Ty.[cN] <- nodeIndex ((int PrimType.Str))
                             partN <- cN
@@ -8946,10 +8737,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                             accN <- partN
                         else
                             st.[(stSlotIdx StateSlot.UseStrCat)] <- 1
-                            let aStart = st.[(stSlotIdx StateSlot.ExCnt)]
-                            ex.[aStart] <- accN
-                            ex.[aStart + 1] <- partN
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- aStart + 2
+                            let aStart = appendEx2 ast ex st accN partN
                             let catN = allocAst ast st (int NodeKind.Call) (-1) aStart 2 (int CallKind.StrCat2) 0
                             ast.Ty.[catN] <- nodeIndex ((int PrimType.Str))
                             accN <- catN
@@ -9057,7 +8845,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
             let hiTyS = checkExpr hiN (int PrimType.Int) src tok ast ex sym strBuf st
             let htokS = tcAstTok ast hiN 0
             checkAccessCompat (int PrimType.Int) hiTyS (if htokS >= 0 then tokStart tok htokS else 0) (if htokS >= 0 then tokLen tok htokS else 1) sym st
-            let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+            let savedLoc = symLocCheckpoint sym.Core.Loc
             if varTok >= 0 then
                 pushLocalToken tok sym st varTok (int PrimType.Int) 0
             if condN >= 0 then
@@ -9065,7 +8853,7 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 let ctokS = tcAstTok ast condN 0
                 checkAccessCompat (int PrimType.Bool) cTyS (if ctokS >= 0 then tokStart tok ctokS else 0) (if ctokS >= 0 then tokLen tok ctokS else 1) sym st
             let elemTy = checkExpr yieldN (int PrimType.Unknown) src tok ast ex sym strBuf st
-            st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+            symLocRestore sym.Core.Loc savedLoc st
             if seqIdx >= 0 && seqIdx < sym.Ext.CeSeq.C5.Length then
                 sym.Ext.CeSeq.C5.[seqIdx] <- elemTy
             ty <- (int PrimType.IntArr)
@@ -9188,25 +8976,11 @@ let rec tcCheckExprCore (nid: int) (expectedTy: int) (leftChecked: bool) (src: i
                 let noneArgs : int array = Array.zeroCreate 1
                 noneArgs.[0] <- allocAst ast st (int NodeKind.Var) loTok 0 0 0 0
                 let noneN = tcBuildPreludeCall "Seq" "__noneLike" noneArgs 1 src ast ex sym st
-                let tS = st.[(stSlotIdx StateSlot.ExCnt)]
-                if tS + 3 <= ex.Length then
-                    ex.[tS] <- letV
-                    ex.[tS + 1] <- setCur
-                    ex.[tS + 2] <- someN
-                    st.[(stSlotIdx StateSlot.ExCnt)] <- tS + 3
+                let tS = appendEx3 ast ex st letV setCur someN
                 let thenBlk = allocAst ast st (int NodeKind.Block) tS 3 0 0 0
                 let stepIf = allocAst ast st (int NodeKind.If) condR thenBlk noneN 0 0
                 let innerFn = tcBuildThunk stepIf ast ex st
-                let oS = st.[(stSlotIdx StateSlot.ExCnt)]
-                if oS + 7 <= ex.Length then
-                    ex.[oS] <- letLo
-                    ex.[oS + 1] <- letHi
-                    ex.[oS + 2] <- letSt
-                    ex.[oS + 3] <- letZ
-                    ex.[oS + 4] <- proveNz
-                    ex.[oS + 5] <- letCur
-                    ex.[oS + 6] <- innerFn
-                    st.[(stSlotIdx StateSlot.ExCnt)] <- oS + 7
+                let oS = appendEx7 ast ex st letLo letHi letSt letZ proveNz letCur innerFn
                 let outerBlk = allocAst ast st (int NodeKind.Block) oS 7 0 0 0
                 let mArgs : int array = Array.zeroCreate 1
                 mArgs.[0] <- tcBuildThunk outerBlk ast ex st
