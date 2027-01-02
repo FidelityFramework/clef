@@ -3121,6 +3121,7 @@ let ccArrayAllocation (key: int) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore)
 
 let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    feDropRefReads fEnv relEnv fMeta
     feRetireMutableClauses true fEnv
     let fIdx = fEnv.Idx
     let fQb = fEnv.QBnd

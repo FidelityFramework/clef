@@ -856,6 +856,28 @@ let ccBindCallInterval (call: int) (key: int) (src: int array) (tok: TokenSoA) (
             if left.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo env meta key left.[abSlot ArithBoundSlot.Lo]
             if left.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi env meta key left.[abSlot ArithBoundSlot.Hi]
 
+/// Check the original address, including references hidden by constant
+/// folding. A missing dependency list cannot establish a stable address.
+/// @spec-rule: rule.index.required@0062, rule.mutable-storage.reads-same-value@0040
+let ccStoreAddressSurvives (store: FeWrite) (receiver: int) (index: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    if (fEnv.Raw.[feSlot FeRegion.Ovf] &&& int FeOvfBit.Fld) <> 0 then false
+    elif fEnv.Raw.[feSlot FeRegion.HasRef] = 0 then true
+    else
+        let ft = fEnv.FldTrk
+        let count = fEnv.Raw.[feSlot FeRegion.FldCnt]
+        let mutable i = 0
+        let mutable stable = true
+        while stable && i >= 0 && i < count && i < ft.Keys.Length && i < ft.Names.Length do
+            decreases (count - i)
+            let key = ft.Keys.[i]
+            if key = ft.Names.[i] &&
+               (sdFreeBindings receiver key 0 false false src tok ast ex fEnv relEnv fMeta ||
+                (index >= 0 && sdFreeBindings index key 0 false false src tok ast ex fEnv relEnv fMeta)) then
+                stable <- feSurvivesWrite store 0 key fEnv fMeta
+            i <- i + 1
+        stable && i = count
+
 /// Check each arithmetic site in demand order. Only the root is in
 /// return position. Intermediate division, effects and guard obligations
 /// still go through the ordinary checker at their original sites.
@@ -1473,7 +1495,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         if lpt >= 0 then
                             let lph = pkTokenKey src tok lpt
                             feDropVar fEnv relEnv fMeta lph
-                            let _ = feFindOrAdd fEnv fMeta lph
+                            feBindParameter fEnv fMeta lph ast.Ty.[lpn].Idx
                             if isContiguousTy ast.Ty.[lpn].Idx then
                                 feAddLo fEnv fMeta (pkProjection ast.Values lph ".Length") 0
                         lpi <- lpi + 1
@@ -1566,10 +1588,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 feRetireClausesUsing vh src tok ast ex fEnv
                 feClearFreshArr fEnv vh
                 if isMut <> 0 then feAddMut fEnv fMeta vh (((ast.Aux.[o] &&& 1) <> 0) || ast.Escapes.[o])
-                // A writable reference local (`let r = &x`, or any `byref`/`outref` value) has no tracked target. The `(vh, vh)`
-                // row (`feIsAnyTargetRef`) makes every drop of `vh` drop every fact: a write through it, loop havoc, or a
-                // call that may assign it. The summary scan marks the enclosing function as an unknown writer (bit 2).
-                if rhsN >= 0 && rhsN < ast.Ty.Length && (isByRefTy ast.Ty.[rhsN].Idx || isOutRefTy ast.Ty.[rhsN].Idx) then feAddFld fEnv vh vh
+                if rhsN >= 0 && rhsN < ast.Ty.Length then feRegisterTargetRef fEnv vh ast.Ty.[rhsN].Idx
                 // A `let mutable` bound to a record literal keeps its definition. Every change of the binding drops it with
                 // `feDropVar`, which clears all definitions: assignment, loop havoc, a call that may assign it through `&`
                 // (`ccCalleeMayAssignRef`), and any call while it is captured (`fEnv.Captured`). Field projections such as
@@ -2613,7 +2632,6 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             let rhsN = ast.F2.[o].Idx
             ccCheckExpr rhsN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
             let vh = if vTok <= -2 then 1509949440 ^^^ vTok else pkTokenKey src tok vTok
-            let store = feCaptureWrite fEnv ast rhsN STORAGE_CELL vh 0
             if rhsN >= 0 && ast.Ty.[rhsN].Idx >= (int TypeRange.RecBase) && ast.Ty.[rhsN].Idx < (int TypeRange.FnBase) then
                 feDropAllFlds fEnv relEnv fMeta
                 // Assigning a record replaces every field projection of the target, including facts assumed from `require`
@@ -2629,6 +2647,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             let assignedTerm = sdIdentity ast ex rhsN
             if not isFltAsg && assignedTerm.Role = SdTermRole.Intrinsic then
                 ccRefineAtom rhsN src tok ast ex fEnv fMeta emptyP emptyA 0 rB
+            let store = feCaptureWrite fEnv ast rhsN STORAGE_CELL vh 0
             // Substitution of a head value requires the current cell to still equal it.
             // @spec-rule: rule.mutable-storage.reads-same-value@0040, rule.saturation.identity@0239
             let preH = if not isFltAsg && fMeta.[fmSlot FMetaSlot.VarCnt] > 0 then feLoopSnapshot ast.Values ast.LoopOwner.[o] vh else 0
@@ -2802,8 +2821,13 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         decreases (fmOutCnt - fo2)
                         feAddRelLe relEnv fMeta dstH fmOutW.[fo2] (dstToVhD + fmOutD.[fo2])
                         fo2 <- fo2 + 1
-            feDropRefReads fEnv relEnv fMeta
-            feDropVar fEnv relEnv fMeta vh
+            if store.Storage = STORAGE_ALL then
+                feHavocEntries true fEnv relEnv fMeta
+                fEnv.Raw.[feSlot FeRegion.FreshCnt] <- 0
+                fEnv.Raw.[feSlot FeRegion.IdxCnt] <- 0
+            else
+                feDropRefReads fEnv relEnv fMeta
+                feDropVar fEnv relEnv fMeta vh
             if isSelfShift && (ssInCnt > 0 || ssOutCnt > 0) then
                 let scSs2 = relEnv.AuditScratch
                 let ssInU2 = scSs2.FmInU
@@ -2921,7 +2945,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             let bh = ccKeyHash recN src tok ast emptyP emptyA 0 0
             let writes = ast.StorageEffects.[rhsN] >>> STORAGE_WRITE_SHIFT
             let stableReceiver = (ast.StorageEffects.[recN] &&& (writes ||| STORAGE_FIELD) &&& STORAGE_ALL) = 0
-            if bh <> 0 && fTok >= 0 && stableReceiver then
+            if bh <> 0 && fTok >= 0 && stableReceiver &&
+               (fEnv.Raw.[feSlot FeRegion.HasRef] = 0 ||
+                ccStoreAddressSurvives (feCaptureWrite fEnv ast rhsN STORAGE_FIELD bh 0) recN (-1) src tok ast ex fEnv relEnv fMeta) then
                 let fNs = tokStart tok fTok
                 let fNl = tokLen tok fTok
                 let fh = pkFieldKey ast.Values bh src fNs fNl
@@ -4469,8 +4495,9 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let reads = ast.StorageEffects.[arrN] ||| ast.StorageEffects.[idxN]
                 let writes = ast.StorageEffects.[valN] >>> STORAGE_WRITE_SHIFT
                 let store = feCaptureWrite fEnv ast valN STORAGE_INDEX arrH 0
-                feDropRefReads fEnv relEnv fMeta
-                if not indexSafe || (reads &&& (writes ||| STORAGE_INDEX) &&& STORAGE_ALL) <> 0 then
+                if not indexSafe || (reads &&& (writes ||| STORAGE_INDEX) &&& STORAGE_ALL) <> 0 ||
+                   (ast.StorageEffects.[idxN] &&& STORAGE_FIELD) <> 0 ||
+                   not (ccStoreAddressSurvives store arrN idxN src tok ast ex fEnv relEnv fMeta) then
                     feInvalidateArrayWrite 0 idxN src tok ast fEnv relEnv fMeta
                 else
                     feInvalidateArrayWrite arrH idxN src tok ast fEnv relEnv fMeta
@@ -6064,8 +6091,8 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         if pnt >= 0 then
                             let ph = pkTokenKey src tok pnt
                             feDropVar fEnv relEnv fMeta ph
-                            let _ = feFindOrAdd fEnv fMeta ph
                             let lpTy = ast.Ty.[lpn].Idx
+                            feBindParameter fEnv fMeta ph lpTy
                             if isContiguousTy lpTy then
                                 let pLenH = pkProjection ast.Values ph ".Length"
                                 feAddLo fEnv fMeta pLenH 0
@@ -6256,6 +6283,7 @@ let ccBeginSignatureProof (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int ar
     relEnv.Raw.[relSlot RelRegion.RelPotDirty] <- 1
     fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] <- 0
     fEnv.Raw.[(feSlot FeRegion.FldCnt)] <- 0
+    fEnv.Raw.[feSlot FeRegion.HasRef] <- 0
     fEnv.Raw.[(feSlot FeRegion.Ovf)] <- 0
     relEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- 0
     relEnv.Raw.[(relSlot RelRegion.DisjCnt)] <- 0

@@ -1364,6 +1364,7 @@ let ccVerifyAllTypeInvariants (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                     fMeta.[fmSlot FMetaSlot.MutCnt] <- 0
                     fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] <- 0
                     fEnv.Raw.[(feSlot FeRegion.FldCnt)] <- 0
+                    fEnv.Raw.[feSlot FeRegion.HasRef] <- 0
                     fEnv.Raw.[(feSlot FeRegion.Ovf)] <- 0
                     fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <- 1
                     relEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- 0
@@ -1794,6 +1795,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                 fMeta.[fmSlot FMetaSlot.MutCnt] <- 0
                 fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] <- 0
                 fEnv.Raw.[(feSlot FeRegion.FldCnt)] <- 0
+                fEnv.Raw.[feSlot FeRegion.HasRef] <- 0
                 fEnv.Raw.[(feSlot FeRegion.Ovf)] <- 0
                 fEnv.Raw.[(feSlot FeRegion.FreshCnt)] <- 0
                 fEnv.Raw.[(feSlot FeRegion.IdxCnt)] <- 0
@@ -1820,8 +1822,8 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                 let pnt = ast.F1.[pn].Idx
                 if pnt >= 0 then
                     let ph = pkTokenKey src tok pnt
-                    let _ = feFindOrAdd fEnv fMeta ph
                     let pTy = ast.Ty.[pn].Idx
+                    feBindParameter fEnv fMeta ph pTy
                     if isAnyArrTyPhg pTy || pTy = (int PrimType.Str) then
                         let pLenH = pkProjection ast.Values ph ".Length"
                         feAddLo fEnv fMeta pLenH 0

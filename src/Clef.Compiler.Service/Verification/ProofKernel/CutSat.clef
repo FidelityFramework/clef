@@ -501,19 +501,22 @@ let pkCutSatAddLe (cs: CutSatStore) (varIds: int array) (coeffs: int array) (tCn
                                 rowStep <- pkCutSatDagPush cs CS_DAG_CUT inStep 0 g 0 originMask
                             pkFloorDiv rhs g
                         else rhs
-                    // Deduplicate / tighten identical coefficient rows to avoid redundant cuts
+                    // The last nonzero column is a necessary condition only.
+                    // Compare every candidate in row order before tightening.
                     let mutable dupIdx = -1
-                    let mutable r = 0
-                    while r < nLe && dupIdx < 0 do
-                        let rOff = cs.RowOff.[r]
-                        if cs.Active.[r] <> 0 && cs.MaxVar.[r] = maxV then
-                            let mutable eq = true
-                            let mutable k = maxV
-                            while k >= 0 && eq do
-                                if cs.Coeffs.[rOff + k] <> cs.Coeffs.[ro + k] then eq <- false
-                                k <- k - 1
-                            if eq then dupIdx <- r
-                        r <- r + 1
+                    let mutable start = 0
+                    while start >= 0 && start < nLe && dupIdx < 0 do
+                        let offset = Simd.findEq4 cs.MaxVar start (nLe - start) maxV
+                        if offset < 0 || offset >= nLe - start then start <- nLe
+                        else
+                            let r = start + offset
+                            if r >= 0 && r < nLe && cs.Active.[r] <> 0 then
+                                let rOff = cs.RowOff.[r]
+                                let mutable k = maxV
+                                while k >= 0 && cs.Coeffs.[rOff + k] = cs.Coeffs.[ro + k] do
+                                    k <- k - 1
+                                if k < 0 then dupIdx <- r
+                            start <- r + 1
                     if dupIdx >= 0 then
                         if finalRhs < cs.Rhs.[dupIdx] then
                             cs.Rhs.[dupIdx] <- finalRhs
@@ -884,13 +887,13 @@ let pkCutSatTightenNeqBoundaries (cs: CutSatStore) (nVars: int) (outCoreMask: in
                         if cs.NeqActive.[ni] <> 0 && cs.NeqMaxVar.[ni] = rMaxV then
                             let mutable eqPos = cs.Rhs.[ri] = cs.NeqRhs.[ni]
                             let mutable eqNeg = cs.Rhs.[ri] = (0 - cs.NeqRhs.[ni])
-                            let mutable k = 0
-                            while k < nVars && (eqPos || eqNeg) do
+                            let mutable k = rMaxV
+                            while k >= 0 && (eqPos || eqNeg) do
                                 let rc = cs.Coeffs.[rOff + k]
                                 let nc = cs.NeqCoeffs.[nOff + k]
                                 if rc <> nc then eqPos <- false
                                 if rc <> (0 - nc) then eqNeg <- false
-                                k <- k + 1
+                                k <- k - 1
                             if eqPos && cs.Rhs.[ri] = cs.NeqRhs.[ni] then
                                 cs.Rhs.[ri] <- cs.Rhs.[ri] - 1
                                 let nMask = cs.SrcMask.[ri] ||| cs.NeqSrcMask.[ni]
@@ -1109,39 +1112,34 @@ let pkCutSatSubstUnitEqs (cs: CutSatStore) (nVars: int) (outCoreMask: int array)
                 // Find an exact opposite active row `o2` with `r1 + r2 = 0` (meaning equality `sum c_k x_k = r1`)
                 let mutable rj = links.[ri]
                 let mutable eqPair = -1
+                let mutable piv = -1
+                let mutable terms = 0
                 while rj >= 0 && rj < rows && eqPair < 0 do
-                    let o2 = cs.RowOff.[rj]
                     if cs.Active.[rj] <> 0 && cs.MaxVar.[rj] = rMaxV && r1 + cs.Rhs.[rj] = 0 then
-                        let mutable opp = true
-                        let mutable k = 0
-                        while k <= rMaxV && opp do
-                            if cs.Coeffs.[o1 + k] <> (0 - cs.Coeffs.[o2 + k]) then opp <- false
-                            k <- k + 1
-                        if opp then eqPair <- rj
+                        let o2 = cs.RowOff.[rj]
+                        let mutable k = rMaxV
+                        while k >= 0 && cs.Coeffs.[o1 + k] = (0 - cs.Coeffs.[o2 + k]) do
+                            k <- k - 1
+                        if k < 0 then eqPair <- rj
                     rj <- links.[rj]
                 if eqPair >= 0 then
-                    // Pick any variable `piv` with unit coefficient `|c_piv| = 1`
-                    let mutable piv = -1
-                    let mutable k = 0
-                    while k <= rMaxV && piv < 0 do
-                        let ck = cs.Coeffs.[o1 + k]
-                        if ck = 1 || ck = -1 then piv <- k
-                        k <- k + 1
+                    // Pick the first unit coefficient and gather the remaining
+                    // support in the same pass. Order is free after building links.
+                    let mutable col = 0
+                    while col <= rMaxV do
+                        let ck = cs.Coeffs.[o1 + col]
+                        if ck <> 0 then
+                            if piv < 0 && (ck = 1 || ck = -1) then piv <- col
+                            else
+                                cs.Order.[terms] <- col
+                                terms <- terms + 1
+                        col <- col + 1
                     if piv >= 0 && piv < nVars then
                         let sgn = cs.Coeffs.[o1 + piv] // `sgn * x_piv + sum_{k<>piv} c_k x_k = r1` => `x_piv = sgn*r1 - sum_{k<>piv} (sgn*c_k)*x_k`
                         let eqMask = cs.SrcMask.[ri] ||| cs.SrcMask.[eqPair]
                         let pivRhs = sgn * r1
                         // Pre-check overflow safety across all active rows mentioning `piv` before committing substitution
                         let mutable safeAll = pkMagnitudeWithin pivRhs PK_SAFE_SUM
-                        // Only nonzero coefficients in the equation affect
-                        // the overflow check. Order is free after building links.
-                        let mutable terms = 0
-                        let mutable col = 0
-                        while col <= rMaxV do
-                            if col <> piv && cs.Coeffs.[o1 + col] <> 0 then
-                                cs.Order.[terms] <- col
-                                terms <- terms + 1
-                            col <- col + 1
                         let mutable touched = 0
                         let mutable rk = 0
                         while rk < nLe && safeAll do
