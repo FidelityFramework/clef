@@ -114,8 +114,8 @@ let tfUnit (c: TfCtx) (ast: AstSoA) (st: int array) : int =
     tfNode c (int NodeKind.Unit) (-1) 0 0 0 0 (int PrimType.Unit) ast st
 
 /// Writes `cnt` node ids to the extra arena; the start index.
-let tfList (c: TfCtx) (items: int array) (cnt: int) (ex: int array) (st: int array) : int =
-    let at = dsmExList items cnt ex st
+let tfList (ast: AstSoA) (c: TfCtx) (items: int array) (cnt: int) (ex: int array) (st: int array) : int =
+    let at = dsmExList ast items cnt ex st
     if at < 0 then
         tfFail c
         0
@@ -127,7 +127,7 @@ let tfCall (c: TfCtx) (ck: int) (fi: int) (a0: int) (a1: int) (ty: int) (ast: As
     a.[0] <- a0
     a.[1] <- a1
     let n = if a1 >= 0 then 2 else 1
-    tfNode c (int NodeKind.Call) (-1) (tfList c a n ex st) n ck fi ty ast st
+    tfNode c (int NodeKind.Call) (-1) (tfList ast c a n ex st) n ck fi ty ast st
 
 /// Call of the prelude fuel function in slot `w`.
 let tfRt (c: TfCtx) (w: int) (a0: int) (a1: int) (ty: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
@@ -151,7 +151,7 @@ let tfBlock2 (c: TfCtx) (a: int) (b: int) (ty: int) (ast: AstSoA) (ex: int array
     let s : int array = Array.zeroCreate 2
     s.[0] <- a
     s.[1] <- b
-    tfNode c (int NodeKind.Block) (tfList c s 2 ex st) 2 0 0 0 ty ast st
+    tfNode c (int NodeKind.Block) (tfList ast c s 2 ex st) 2 0 0 0 ty ast st
 
 let tfAnd (c: TfCtx) (a: int) (b: int) (ast: AstSoA) (st: int array) : int =
     tfNode c (int NodeKind.Binop) (int TokenKind.And) a b 0 0 (int PrimType.Bool) ast st
@@ -211,7 +211,7 @@ let rec tfZero (c: TfCtx) (ty: int) (rem: int) (src: int array) (tok: TokenSoA) 
             items.[i] <- tfZero c (phgTupElemTy sym ti i) (rem - 1) src tok ast ex sym st
             i <- i + 1
         if ar = 0 then tfFail c
-        tfNode c (int NodeKind.Tuple) (tfList c items ar ex st) ar 0 0 0 ty ast st
+        tfNode c (int NodeKind.Tuple) (tfList ast c items ar ex st) ar 0 0 0 ty ast st
     elif rem > 0 && laIsRec ty && recInvBlk sym (ty - (int TypeRange.RecBase)) < 0 then
         let ro = ty - (int TypeRange.RecBase)
         let fStart = if ro < sym.Core.Rec.FldStart.Length then sym.Core.Rec.FldStart.[ro] else -1
@@ -231,7 +231,7 @@ let rec tfZero (c: TfCtx) (ty: int) (rem: int) (src: int array) (tok: TokenSoA) 
             else tfFail c
             i <- i + 1
         if fc = 0 then tfFail c
-        tfNode c (int NodeKind.Record) (-1) (tfList c pairs (fc * 2) ex st) fc ro 0 ty ast st
+        tfNode c (int NodeKind.Record) (-1) (tfList ast c pairs (fc * 2) ex st) fc ro 0 ty ast st
     else
         tfFail c
         0
@@ -492,7 +492,7 @@ let tfGate (c: TfCtx) (n: int) (ty: int) (src: int array) (tok: TokenSoA) (ast: 
                     keep.[i] <- acExAt ex (bs + i)
                     i <- i + 1
                 keep.[p] <- tfIf c tick rest zero ty ast st
-                tfNode c (int NodeKind.Block) (tfList c keep (p + 1) ex st) (p + 1) 0 0 ast.F5.[n] ty ast st
+                tfNode c (int NodeKind.Block) (tfList ast c keep (p + 1) ex st) (p + 1) 0 0 ast.F5.[n] ty ast st
 
 /// Rewrites runtime expression `n` to charge fuel and to stop at exhaustion; the node to use in its place.
 let rec tfRewrite (c: TfCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
@@ -532,7 +532,7 @@ let rec tfRewrite (c: TfCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA
                 let rest = if after = 1 then first else tfNode c (int NodeKind.Block) (bs + cut + 1) after 0 0 0 ty ast st
                 if after > 1 || not (dkIsTrivialArg first ast) then
                     out.[cut + 1] <- tfGuard c (tfRewrite c rest (rem - 1) src tok ast ex sym st) ty src tok ast ex sym st
-            ast.F1.[n] <- nodeIndex (tfList c out newCnt ex st)
+            ast.F1.[n] <- nodeIndex (tfList ast c out newCnt ex st)
             ast.F2.[n] <- nodeIndex (newCnt)
             n
         elif k = (int NodeKind.While) then
@@ -596,7 +596,7 @@ let rec tfRewrite (c: TfCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA
                             ws.[0] <- letElem
                             ws.[1] <- body2
                             ws.[2] <- incStmt
-                            tfNode c (int NodeKind.Block) (tfList c ws 3 ex st) 3 0 0 0 unitTy ast st
+                            tfNode c (int NodeKind.Block) (tfList ast c ws 3 ex st) 3 0 0 0 unitTy ast st
                         else
                             tfBlock2 c body2 incStmt unitTy ast ex st
                     let wLoop = tfNode c (int NodeKind.While) cond wBody 0 0 0 unitTy ast st
@@ -605,7 +605,7 @@ let rec tfRewrite (c: TfCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA
                         ls.[0] <- letLen
                         ls.[1] <- letIdx
                         ls.[2] <- wLoop
-                        let loopBlk = tfNode c (int NodeKind.Block) (tfList c ls 3 ex st) 3 0 0 0 unitTy ast st
+                        let loopBlk = tfNode c (int NodeKind.Block) (tfList ast c ls 3 ex st) 3 0 0 0 unitTy ast st
                         tfBlock2 c letArr (tfGuard c loopBlk unitTy src tok ast ex sym st) unitTy ast ex st
                     else
                         let bs : int array = Array.zeroCreate 4
@@ -613,7 +613,7 @@ let rec tfRewrite (c: TfCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA
                         bs.[1] <- letLen
                         bs.[2] <- letIdx
                         bs.[3] <- wLoop
-                        tfNode c (int NodeKind.Block) (tfList c bs 4 ex st) 4 0 0 0 unitTy ast st
+                        tfNode c (int NodeKind.Block) (tfList ast c bs 4 ex st) 4 0 0 0 unitTy ast st
             else
                 ast.F5.[n] <- tfGate c (tfRewrite c ast.F5.[n] (rem - 1) src tok ast ex sym st) (int PrimType.Unit) src tok ast ex sym st
                 if hiBurns || loBurns then tfFail c
@@ -826,7 +826,7 @@ let tfWrapTurn (c: TfCtx) (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         s.[2] <- if isUnit then apply else tfLet c TF_W_FR apply okTy ast st
         s.[3] <- tfIf c hit err ok resTy ast st
         ast.Kind.[o] <- NodeKind.Block
-        ast.F1.[o] <- nodeIndex (tfList c s 4 ex st)
+        ast.F1.[o] <- nodeIndex (tfList ast c s 4 ex st)
         ast.F2.[o] <- nodeIndex (4)
         ast.F3.[o] <- nodeIndex (0)
         ast.F4.[o] <- nodeIndex (0)

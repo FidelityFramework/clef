@@ -219,8 +219,8 @@ let rec gfFindModRec (modTok: int) (dStart: int) (dCnt: int) (src: int array) (t
 
 /// Resolves a (possibly `Mod.`-qualified, `qualTok = -1` otherwise) declaration of `kind` named `nameTok`.
 let gfLookupDecl (kind: int) (nameTok: int) (qualTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) : int =
-    let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
-    let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let dStart = (astDeclStart ast)
+    let dCnt = (astDeclCount ast)
     let bound = gfAstBound ast st
     if nameTok < 0 then -1
     elif qualTok >= 0 then
@@ -372,7 +372,7 @@ let gfEvalMvEffDimArg (ma: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 si <- si + 1
             if not hasEffSub then -1
             else
-                let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+                let g = mcBuildScaleGraph (astDeclStart ast) (astDeclCount ast) false src tok ast ex sym st
                 let powers = mcFactorPowers sStart sCnt src tok
                 let outD : int array = Array.zeroCreate MS_VEC_STRIDE
                 let tmpD : int array = Array.zeroCreate MS_VEC_STRIDE
@@ -438,7 +438,7 @@ let gfResolveGeoTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     let pTy = gfResolveMeasArg ex.[aStart + 1] src tok ast sym st
                     if isSortTagKind pTy SORT_TAG_EFFDIM then sortTagVal pTy
                     else
-                        let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+                        let g = mcBuildScaleGraph (astDeclStart ast) (astDeclCount ast) false src tok ast ex sym st
                         let eff = gfDimIdOfFloat g pTy sym st
                         if eff >= 0 then eff + 1 else 0
             gfMvTy (if a > 0 then a else 0) effTag nt src tok sym st
@@ -582,7 +582,7 @@ let gfLookupFreeBasis (g: GeometricFrameStore) (bt: int) (qt: int) (modId: int) 
     let bLen = tokLen tok bt
     if bOff < 0 || bLen < 0 || bOff > src.Length || bLen > src.Length || bOff + bLen > src.Length then -1
     elif qt >= 0 then
-        let qMod = gfFindModRec qt st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex bound 0
+        let qMod = gfFindModRec qt (astDeclStart ast) (astDeclCount ast) src tok ast ex bound 0
         if qMod >= 0 then gfFindBasis g src bOff bLen (qMod + 1) GF_NO_ALG else -1
     else
         let b = gfFindBasis g src bOff bLen modId GF_NO_ALG
@@ -657,8 +657,8 @@ let rec gfHasGeoDecls (dStart: int) (dCnt: int) (ast: AstSoA) (ex: int array) (b
 /// Replays every geometric declaration of the file into store `g` (diagnostics only when `report`).
 let gfReplay (g: GeometricFrameStore) (basisNode: int array) (frameNode: int array) (frameHide: int array) (algNode: int array) (mg: MeasureGraphStore) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (gfStoreShape g && mgStoreShape mg && basisNode.Length >= GF_BASIS_CAP && frameNode.Length >= GF_FRAME_CAP && frameHide.Length >= GF_FRAME_CAP && algNode.Length >= GF_ALG_CAP)
-    let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
-    let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let dStart = (astDeclStart ast)
+    let dCnt = (astDeclCount ast)
     let bound = gfAstBound ast st
     gfReplayBases g basisNode mg dStart dCnt 0 src tok ast ex sym st bound 0
     gfReplayAlgebras g basisNode algNode mg dStart dCnt 0 report src tok ast ex sym st bound 0
@@ -798,7 +798,7 @@ let gfCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) 
             reportOblDiagAt "CCS0001 [TypeMismatch]: Multivector.scalar expects one float coefficient" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
             (int PrimType.Unknown)
         else
-            let mg = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+            let mg = mcBuildScaleGraph (astDeclStart ast) (astDeclCount ast) false src tok ast ex sym st
             let eff = gfDimIdOfFloat mg c sym st
             gfMvTy (if expKind = GF_KIND_MV then gfTagA sym expectedTy else 0) (if eff >= 0 then eff + 1 else 0) memT src tok sym st
     elif code = GF_IN_MV_BLADE then
@@ -810,7 +810,7 @@ let gfCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) 
             let algTag = gfResolveAlgArg ex.[taStart] src tok ast ex sym st
             if algTag <= 0 then (int PrimType.Unknown)
             else
-                let mg = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+                let mg = mcBuildScaleGraph (astDeclStart ast) (astDeclCount ast) false src tok ast ex sym st
                 let g = gfCreate ()
                 let basisNode : int array = Array.create GF_BASIS_CAP (-1)
                 let frameNode : int array = Array.create GF_FRAME_CAP (-1)
@@ -916,7 +916,7 @@ let gfCheckGeoBinop (op: int) (lt: int) (rt: int) (lhsN: int) (src: int array) (
         let sT = if lk = GF_KIND_MV then rt else lt
         let dA : int array = Array.zeroCreate MS_VEC_STRIDE
         if gfLoadEffDim mvT sym dA then
-            let mg = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+            let mg = mcBuildScaleGraph (astDeclStart ast) (astDeclCount ast) false src tok ast ex sym st
             let sD : int array = Array.zeroCreate MS_VEC_STRIDE
             let u : int array = Array.zeroCreate MS_VEC_STRIDE
             mbLoadMeasVec (measuredTypeDimId sT) sym u
@@ -946,14 +946,6 @@ let gfIsPendingCall (o: int) (code: int) (src: int array) (tok: TokenSoA) (ast: 
 let gfIsPendingReorient (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
     gfIsPendingCall o GF_IN_REORIENT src tok ast sym st || gfIsPendingCall o GF_IN_REFLECT src tok ast sym st
 
-/// Reserves `n` contiguous `ex` slots; `-1` when the arena is exhausted.
-let gfReserveEx (n: int) (ex: int array) (st: int array) : int =
-    let at = st.[(stSlotIdx StateSlot.ExCnt)]
-    if at < 0 || at + n > ex.Length then -1
-    else
-        st.[(stSlotIdx StateSlot.ExCnt)] <- at + n
-        at
-
 /// Allocates the component read `recv.<slot>` of type `compTy`.
 let gfFieldRead (recv: int) (slot: int) (fieldTok: int) (compTy: int) (ast: AstSoA) (st: int array) : int =
     let f = allocAst ast st (int NodeKind.Field) recv fieldTok 0 (int FieldKind.RecordField) slot
@@ -973,11 +965,12 @@ let gfHasGeoRecs (sym: SymStore) (st: int array) : bool =
 
 /// Rewrites node `o` in place as the 1-field record literal `{ f0 = v0 }` of record type `ty`.
 let gfSetRecordLit1 (o: int) (ty: int) (v0: int) (name0: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
-    let at = gfReserveEx 2 ex st
+    let at = reserveExSpan ast ex 1 2
     if at < 0 then false
     else
         ex.[at] <- name0
         ex.[at + 1] <- v0
+        let _ = publishExSpan ast ex at 1 2
         ast.Kind.[o] <- toNodeKind ((int NodeKind.Record))
         ast.F1.[o] <- nodeIndex (-1)
         ast.F2.[o] <- nodeIndex (at)
@@ -989,7 +982,7 @@ let gfSetRecordLit1 (o: int) (ty: int) (v0: int) (name0: int) (ast: AstSoA) (ex:
 
 /// Rewrites node `o` in place as the record literal `{ f0 = v0; f1 = v1; f2 = v2 }` of record type `ty`.
 let gfSetRecordLit (o: int) (ty: int) (vals: int array) (names: int array) (ast: AstSoA) (ex: int array) (st: int array) : bool =
-    let at = gfReserveEx 6 ex st
+    let at = reserveExSpan ast ex 3 2
     if at < 0 then false
     else
         let mutable j = 0
@@ -997,6 +990,7 @@ let gfSetRecordLit (o: int) (ty: int) (vals: int array) (names: int array) (ast:
             ex.[at + 2 * j] <- names.[j]
             ex.[at + 2 * j + 1] <- vals.[j]
             j <- j + 1
+        let _ = publishExSpan ast ex at 3 2
         ast.Kind.[o] <- toNodeKind ((int NodeKind.Record))
         ast.F1.[o] <- nodeIndex (-1)
         ast.F2.[o] <- nodeIndex (at)
@@ -1037,7 +1031,7 @@ let gfElaborateReorient (o: int) (xN: int) (compTy: int) (perm: int array) (sign
 /// Allocates a fresh record literal `{ f0 = v0; f1 = v1; f2 = v2 }` of record type `ty`; `-1` when the arenas are exhausted.
 let gfNewRecordLit (ty: int) (vals: int array) (names: int array) (ast: AstSoA) (ex: int array) (st: int array) : int =
     require (vals.Length >= 3 && names.Length >= 3)
-    let at = gfReserveEx 6 ex st
+    let at = reserveExSpan ast ex 3 2
     if at < 0 then -1
     else
         let mutable j = 0
@@ -1045,6 +1039,7 @@ let gfNewRecordLit (ty: int) (vals: int array) (names: int array) (ast: AstSoA) 
             ex.[at + 2 * j] <- names.[j]
             ex.[at + 2 * j + 1] <- vals.[j]
             j <- j + 1
+        let _ = publishExSpan ast ex at 3 2
         let n = allocAst ast st (int NodeKind.Record) (-1) at 3 (ty - (int TypeRange.RecBase)) 0
         ast.Ty.[n] <- nodeIndex (ty)
         n

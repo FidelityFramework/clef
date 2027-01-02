@@ -241,7 +241,7 @@ let docEmitMsgSlotHtml (dst: int array) (pos: int array) (src: int array) (tok: 
 
 /// Lookup `SYM_DOC_ATTR_BASE` row index for `(itemKind, itemId)`, or `-1` if none.
 let docFindAttrRow (itemKind: int) (itemId: int) (sym: SymStore) : int =
-    let cnt = sym.Raw.[(symSlot SymRegion.DocAttrCnt)]
+    let cnt = sym.Ext.DocAttr.Used
     let lim = if cnt < sym.Ext.DocAttr.ItemKind.Length then cnt else sym.Ext.DocAttr.ItemKind.Length
     let mutable i = 0
     let mutable found = -1
@@ -704,7 +704,7 @@ let docResolveLink (symBuf: int array) (sOff: int) (sLen: int) (src: int array) 
             if bytesEq src sym.Core.Du.NameOff.[doo] sym.Core.Du.NameLen.[doo] symBuf memS memL then res <- 1
             dui <- dui + 1
     if res = 0 then
-        let eCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
+        let eCnt = sym.Ext.Enum.Used
         let mutable ei = 0
         while ei < eCnt && res = 0 do
             let eo = ei
@@ -1735,7 +1735,7 @@ let docEmitJsonEx (pkgName: string) (pkgVer: string) (src: int array) (srcLen: i
             fdEmitStr outBuf pos ",\"seq\":"
             fdEmitStr outBuf pos (if (mFl &&& (int ModFlag.CeSeq)) <> 0 then "true" else "false")
             fdEmitStr outBuf pos ",\"ops\":["
-            let opTot = sym.Raw.[(symSlot SymRegion.CeOpCnt)]
+            let opTot = sym.Ext.CeOp.Used
             let mutable opEm = 0
             let mutable oi = 0
             while oi < opTot do

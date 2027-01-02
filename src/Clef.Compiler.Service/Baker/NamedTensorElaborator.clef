@@ -213,7 +213,7 @@ let naSignalTy (axisTag: int) (stepTy: int) (valTy: int) (headTok: int) (src: in
         naInternRec (gfPackFlags NA_KIND_SIGNAL axisTag (naFloatKey valTy)) fTys NA_SIG_FLDS headTok src tok sym st
 
 /// Named tensor carrier for slots `(roles, axes).[0 .. rank)` with row tail `tail` (`0` = closed) and element `elemTy`.
-let naTensorTy (rank: int) (roles: int array) (axes: int array) (tail: int) (elemTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+let naTensorTy (rank: int) (roles: int array) (axes: int array) (tail: int) (elemTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let ek = naFloatKey elemTy
     if rank < 0 || rank > NA_MAX_RANK || rank > roles.Length || rank > axes.Length || ek <= 0 || (rank = 0 && tail = 0) then (int PrimType.Unknown)
     else
@@ -234,7 +234,7 @@ let naTensorTy (rank: int) (roles: int array) (axes: int array) (tail: int) (ele
             i <- i + 1
         if found >= 0 then found
         else
-            let at = gfReserveEx (2 + 2 * rank) ex st
+            let at = reserveExSpan ast ex (rank + 1) 2
             if at < 0 || at + 1 > GF_TAG_MASK then (int PrimType.Unknown)
             else
                 ex.[at] <- rank
@@ -244,6 +244,7 @@ let naTensorTy (rank: int) (roles: int array) (axes: int array) (tail: int) (ele
                     ex.[at + 2 + 2 * s] <- roles.[s]
                     ex.[at + 3 + 2 * s] <- axes.[s]
                     s <- s + 1
+                let _ = publishExSpan ast ex at (rank + 1) 2
                 let n = 1 + 2 * rank
                 let fTys : int array = Array.create n (int PrimType.Int)
                 fTys.[0] <- naFloatArrTy sym
@@ -365,7 +366,7 @@ let naResolveTensorTyNamed (tn: int) (elemTy: int) (src: int array) (tok: TokenS
     else
         let rank = naResolveAxisList ex.[aStart + 1] roles axes tail src tok ast ex sym st
         if rank < 0 then (int PrimType.Unknown)
-        else naTensorTy rank roles axes tail.[0] elemTy nt src tok ex sym st
+        else naTensorTy rank roles axes tail.[0] elemTy nt src tok ast ex sym st
 
 // ---- Intrinsics -----------------------------------------------------------
 
@@ -673,7 +674,7 @@ let rec naValNode (n: int) (ast: AstSoA) (sym: SymStore) (st: int array) (bound:
     if n < 0 || depth >= bound then n
     elif (int ast.Kind.[n]) = (int NodeKind.Var) && toVarKind ast.F4.[n].Idx = VarKind.Local then
         let li = ast.F5.[n]
-        if li >= 0 && li < st.[(stSlotIdx StateSlot.LocCnt)] && sym.Core.Loc.Kind.[li] = 0 then
+        if li >= 0 && li < sym.Core.Loc.Used && sym.Core.Loc.Kind.[li] = 0 then
             let r = sym.Core.Loc.AuxVal.[li]
             if r > 0 && r < bound && r <> n && ast.Ty.[r].Idx = sym.Core.Loc.Ty.[li] && naIsNamedTy sym ast.Ty.[r].Idx then naValNode r ast sym st bound (depth + 1)
             else n
@@ -862,8 +863,8 @@ let rec naCollectAxes (dStart: int) (dCnt: int) (modN: int) (outN: int array) (o
 /// Dual (Fourier) axis of the signal axis `axisTag`: the axis whose dimension is the reciprocal one, preferring
 /// the expected signal's axis, then a sibling declaration, then any. `0` after CCS8560 when none is in scope.
 let naDualAxis (axisTag: int) (expectedTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
-    let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let dStart = (astDeclStart ast)
+    let dCnt = (astDeclCount ast)
     let bound = gfAstBound ast st
     let g = mcBuildScaleGraph dStart dCnt false src tok ast ex sym st
     let d = naAxisDimId g (axisTag - 1) false src tok ast ex sym st
@@ -913,8 +914,8 @@ let naReportCode (rc: int) (t: int) (tok: TokenSoA) (sym: SymStore) (st: int arr
     elif rc = NA_ERR_BAREWIRE_MISMATCH then naDiagTok "CCS8567 [BareWireAxisStrideMismatch]: the BAREWire descriptor's physical axis order differs from the tensor's settled layout" t (int DiagKind.BareWireAxisStrideMismatch) tok sym st
 
 /// Tensor type of a plan's output slots (row tail and element type of `baseTy`).
-let naPlanTy (plan: int array) (oR: int array) (oA: int array) (baseTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    naTensorTy plan.[NA_PL_RANK] oR oA (naTail sym baseTy ex) (naElemTy sym baseTy) headTok src tok ex sym st
+let naPlanTy (plan: int array) (oR: int array) (oA: int array) (baseTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    naTensorTy plan.[NA_PL_RANK] oR oA (naTail sym baseTy ex) (naElemTy sym baseTy) headTok src tok ast ex sym st
 
 /// Checks the shared extents between the operands of a contraction / element-wise plan (CCS8563 at `t`).
 let naCheckPlanExtents (plan: int array) (aN: int) (bN: int) (aRank: int) (bRank: int) (t: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
@@ -1027,7 +1028,7 @@ let naCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) 
                 naReportCode rc memT tok sym st
                 unk
             elif code = NA_IN_T_CONTRACT then
-                if naCheckPlanExtents plan xN ex.[argStart + 1] (naRank sym xTy ex) (naRank sym yTy ex) memT src tok ast ex sym st then naPlanTy plan oR oA xTy memT src tok ex sym st
+                if naCheckPlanExtents plan xN ex.[argStart + 1] (naRank sym xTy ex) (naRank sym yTy ex) memT src tok ast ex sym st then naPlanTy plan oR oA xTy memT src tok ast ex sym st
                 else unk
             elif code = NA_IN_T_FLATTEN then
                 let ea : int array = Array.zeroCreate NA_MAX_RANK
@@ -1047,7 +1048,7 @@ let naCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) 
                 elif flatRc <> NA_OK then
                     naReportCode flatRc memT tok sym st
                     unk
-                else naPlanTy plan oR oA xTy memT src tok ex sym st
+                else naPlanTy plan oR oA xTy memT src tok ast ex sym st
             elif code = NA_IN_T_PIN then
                 let s = naFindKeySlot xTy (naTyArg callee 0 ast ex) src tok ast ex sym st
                 let hw = naHwOf (naTyArg callee 1 ast ex) src tok ast
@@ -1119,7 +1120,7 @@ let naCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) 
                         unk
                     else xTy
             elif code = NA_IN_T_MATERIALIZE then xTy
-            else naPlanTy plan oR oA xTy memT src tok ex sym st
+            else naPlanTy plan oR oA xTy memT src tok ast ex sym st
 
 /// Type of the unapplied intrinsic value `Signal.x` / `Tensor.x` (always CCS0001: intrinsics must be applied).
 let naCheckUnapplied (fTok: int) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
@@ -1158,7 +1159,7 @@ let naCheckBinop (o: int) (op: int) (lt: int) (rt: int) (lhsN: int) (rhsN: int) 
                 dC <- dC + 1
             if allPosC && o >= 0 && o < ast.Aux.Length then ast.Aux.[o] <- 1
             if op = (int TokenKind.Star) && naElemTy sym lt <> naElemTy sym rt then
-                naTensorTy rL oR oA (naTail sym lt ex) (combineNumericDim (naElemTy sym lt) (naElemTy sym rt) 1 sym st) headTok src tok ex sym st
+                naTensorTy rL oR oA (naTail sym lt ex) (combineNumericDim (naElemTy sym lt) (naElemTy sym rt) 1 sym st) headTok src tok ast ex sym st
             else lt
     elif (lT && not rT && naIsScalarTy rt && (op = (int TokenKind.Star) || op = (int TokenKind.Slash))) || (rT && not lT && naIsScalarTy lt && op = (int TokenKind.Star)) then
         let tTy = if lT then lt else rt
@@ -1180,7 +1181,7 @@ let naCheckBinop (o: int) (op: int) (lt: int) (rt: int) (lhsN: int) (rhsN: int) 
             let roles : int array = Array.zeroCreate NA_MAX_RANK
             let axes : int array = Array.zeroCreate NA_MAX_RANK
             let r = naLoadSlots sym tTy ex roles axes
-            naTensorTy r roles axes (naTail sym tTy ex) e2 headTok src tok ex sym st
+            naTensorTy r roles axes (naTail sym tTy ex) e2 headTok src tok ast ex sym st
     else
         gfDiagAtNode "CCS0001 [TypeMismatch]: invalid operands to a signal / named tensor operator" lhsN (int DiagKind.TypeMismatch) tok ast sym st
         (int PrimType.Unknown)
@@ -1293,7 +1294,7 @@ let naTbBind (pTy: int) (aTy: int) (tb: int array) (ex: int array) (sym: SymStor
 /// `ty` with its row tail replaced by the bound suffix in `tb` (`ty` itself when not a bound row-tail tensor);
 /// `Unknown` when the substituted shape exceeds `NA_MAX_RANK` or repeats a slot (CCS8561, reported by the caller).
 /// @spec-rule: rule.index.required@0062
-let naSubstTailTy (ty: int) (tb: int array) (headTok: int) (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+let naSubstTailTy (ty: int) (tb: int array) (headTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let tail = naTail sym ty ex
     let b = if tail <> 0 && naIsTensorTy sym ty then naTbFind tb tail else -1
     if b < 0 then ty
@@ -1311,7 +1312,7 @@ let naSubstTailTy (ty: int) (tb: int array) (headTok: int) (src: int array) (tok
                 axes.[pr + s] <- tb.[b + 3 + NA_MAX_RANK + s]
                 s <- s + 1
             if naCheckNoDupSlots (pr + sLen) roles axes <> NA_OK then (int PrimType.Unknown)
-            else naTensorTy (pr + sLen) roles axes tb.[b + 2] (naElemTy sym ty) headTok src tok ex sym st
+            else naTensorTy (pr + sLen) roles axes tb.[b + 2] (naElemTy sym ty) headTok src tok ast ex sym st
 
 /// Fills `tb` from the parameters `ex.[pStart ..]` and checked arguments `ex.[argStart ..]` of a call;
 /// `0` bound, `-1` prefix mismatch (already reported), `1` conflicting or overflowing tail bindings.
@@ -1360,7 +1361,7 @@ let naBindTailCall (o: int) (pStart: int) (pCnt: int) (argStart: int) (argCnt: i
             (int PrimType.Unknown)
         elif rc < 0 || tb.[0] = 0 then retTy
         else
-            let r = naSubstTailTy retTy tb t src tok ex sym st
+            let r = naSubstTailTy retTy tb t src tok ast ex sym st
             if r = (int PrimType.Unknown) then
                 naDiagTok "CCS8561 [DuplicateBareAxis]: binding the row tail would repeat an axis or exceed 8 axes in the result" t (int DiagKind.DuplicateBareAxis) tok sym st
             else
@@ -1492,10 +1493,11 @@ let naMkStore (arr: int) (i: int) (v: int) (ast: AstSoA) (st: int array) : int =
 let naMkCall1 (kind: int) (arg: int) (ty: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     if arg < 0 then -1
     else
-        let at = gfReserveEx 1 ex st
+        let at = reserveExSpan ast ex 1 1
         if at < 0 then -1
         else
             ex.[at] <- arg
+            let _ = publishExSpan ast ex at 1 1
             let c = allocAst ast st (int NodeKind.Call) (-1) at 1 kind 0
             ast.Ty.[c] <- nodeIndex (ty)
             c
@@ -1511,13 +1513,14 @@ let naMkBlock (items: int array) (n: int) (ty: int) (ast: AstSoA) (ex: int array
     while ok && i < n do
         if items.[i] < 0 then ok <- false
         i <- i + 1
-    let at = if ok then gfReserveEx n ex st else -1
+    let at = if ok then reserveExSpan ast ex n 1 else -1
     if at < 0 then -1
     else
         let mutable j = 0
         while j < n do
             ex.[at + j] <- items.[j]
             j <- j + 1
+        let _ = publishExSpan ast ex at n 1
         let b = allocAst ast st (int NodeKind.Block) at n 0 0 0
         ast.Ty.[b] <- nodeIndex (ty)
         b
@@ -1536,13 +1539,14 @@ let naMkTuple (vals: int array) (n: int) (ty: int) (ast: AstSoA) (ex: int array)
     while ok && i < n && i < vals.Length do
         if vals.[i] < 0 then ok <- false
         i <- i + 1
-    let at = if ok then gfReserveEx n ex st else -1
+    let at = if ok then reserveExSpan ast ex n 1 else -1
     if at < 0 then -1
     else
         let mutable j = 0
         while j < n && j < vals.Length do
             ex.[at + j] <- vals.[j]
             j <- j + 1
+        let _ = publishExSpan ast ex at n 1
         let t = allocAst ast st (int NodeKind.Tuple) at n 0 0 0
         ast.Ty.[t] <- nodeIndex (ty)
         t
@@ -2286,7 +2290,7 @@ let rec naCloneSpec (n: int) (tb: int array) (headTok: int) (ok: int array) (all
             -1
         else
             let k = (int ast.Kind.[n])
-            let sTy = naSubstTailTy ast.Ty.[n].Idx tb headTok src tok ex sym st
+            let sTy = naSubstTailTy ast.Ty.[n].Idx tb headTok src tok ast ex sym st
             if sTy = (int PrimType.Unknown) && ast.Ty.[n].Idx <> (int PrimType.Unknown) then ok.[0] <- 0
             ast.Ty.[c] <- nodeIndex (sTy)
             if allPos && (k = (int NodeKind.Binop) || k = (int NodeKind.Call)) && c >= 0 && c < ast.Aux.Length then
@@ -2306,19 +2310,22 @@ let rec naCloneSpec (n: int) (tb: int array) (headTok: int) (ok: int array) (all
             if f3 then ast.F3.[c] <- nodeIndex (naCloneSpec ast.F3.[n].Idx tb headTok ok allPos src tok ast ex sym st bound (depth + 1))
             if f4 then
                 ast.F4.[c] <- nodeIndex (naCloneSpec ast.F4.[n].Idx tb headTok ok allPos src tok ast ex sym st bound (depth + 1))
-                let bTy = naSubstTailTy ast.F5.[n] tb headTok src tok ex sym st
+                let bTy = naSubstTailTy ast.F5.[n] tb headTok src tok ast ex sym st
                 if bTy = (int PrimType.Unknown) && ast.F5.[n] <> (int PrimType.Unknown) then ok.[0] <- 0
                 ast.F5.[c] <- bTy
             if spanCnt > 0 && ok.[0] <> 0 then
-                let at = gfReserveEx spanCnt ex st
+                let at = beginExChildren ast ex spanCnt 1
                 if at < 0 then ok.[0] <- 0
                 else
                     let mutable i = 0
                     while ok.[0] <> 0 && i < spanCnt do
                         ex.[at + i] <- naCloneSpec ex.[spanAt + i] tb headTok ok allPos src tok ast ex sym st bound (depth + 1)
                         i <- i + 1
-                    if isSeq then ast.F1.[c] <- nodeIndex (at)
-                    else ast.F2.[c] <- nodeIndex (at)
+                    if ok.[0] = 0 then cancelExChildren ast at
+                    else
+                        finishExChildren ast at
+                        if isSeq then ast.F1.[c] <- nodeIndex (at)
+                        else ast.F2.[c] <- nodeIndex (at)
             c
 
 /// Function id of a direct user call `o` whose callee has a row-tail tensor parameter, else `-1`.
@@ -2365,7 +2372,7 @@ let naSpecializeTailCall (o: int) (fi: int) (tmp: int array) (src: int array) (t
             let pN = ex.[pStart + i]
             let pTok = ast.F1.[pN].Idx
             let aTy = ast.Ty.[ex.[argStart + i]].Idx
-            let pTy = naSubstTailTy ast.Ty.[pN].Idx tb headTok src tok ex sym st
+            let pTy = naSubstTailTy ast.Ty.[pN].Idx tb headTok src tok ast ex sym st
             if pTok >= 0 then naPush stmts cnt (naMkLet pTok 0 (naMkVar tmp.[i] aTy ast st) pTy ast st)
             i <- i + 1
         let callAllPos = o >= 0 && o < ast.Aux.Length && ast.Aux.[o] = 1

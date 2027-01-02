@@ -2828,8 +2828,8 @@ let phgIndexUses (graph: PhgOperandGraph) (startAst: int) (startFn: int) (astCnt
     // Module assertions and foreign contracts have no executable body
     // to seed this traversal. Index them before any judgment is issued.
     // @spec-rule: rule.prove.premise@0039, rule.require.obligation@0038, rule.saturation.dependencies@0239
-    let declarations = st.[stSlotIdx StateSlot.DeclStart]
-    let declCount = st.[stSlotIdx StateSlot.DeclCnt]
+    let declarations = (astDeclStart ast)
+    let declCount = (astDeclCount ast)
     let mutable d = 0
     while d < declCount do
         decreases (declCount - d)
@@ -3252,12 +3252,13 @@ let phgArgumentValues (site: int) (ast: AstSoA) (ex: int array) (st: int array) 
                 else
                     let mutable okArgs = true
                     if ast.ValueArgs.[site] = 0 then
-                        let basePos = astAllocWorkEx ast ex st count
+                        let basePos = reserveExSpan ast ex count 1
                         if basePos < 0 || basePos > ex.Length - count then
                             okArgs <- false
                             sym.Journal.State.[7] <- 1
                         else
                             Array.blit ex first ex basePos count
+                            let _ = publishExSpan ast ex basePos count 1
                             ast.ValueArgs.[site] <- basePos + 1
                     if okArgs then
                         let key = -2 - ast.Kind.Length - curAst
@@ -4278,7 +4279,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     let astCnt = (astStatedCount ast)
     let n = astCnt + 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] <- n
-    sym.Work.State.[SYM_WORK_PHG_NODE_CNT] <- n
+    sym.Work.GraphHeader <- phgHdr
     if not isSuffix then
         phgHdr.[(phgHdrSlot PhgHdrSlot.EdgeCnt)] <- 0
         phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] <- 0
@@ -4290,7 +4291,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     phgHdr.[phgHdrSlot PhgHdrSlot.T3KernelCnt] <- 0
     phgHdr.[phgHdrSlot PhgHdrSlot.T4ProvedCnt] <- 0
     phgResetObligationLinks phgObs phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
-    phgHdr.[(phgHdrSlot PhgHdrSlot.Fp)] <- phg4Fnv1a64 src 0 st.[(stSlotIdx StateSlot.SrcLen)]
+    phgHdr.[(phgHdrSlot PhgHdrSlot.Fp)] <- phg4Fnv1a64 src 0 (tokenSourceEnd tok)
     let previousOperands = phgCts.Operands
     phgHdr.[(phgHdrSlot PhgHdrSlot.RevId)] <- phgBeginJudgments phgCts n
     phgStartOperands phgCts previousOperands (if isSuffix then startAst else 0) ex
@@ -4300,7 +4301,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
     // Every revision has proof inputs, including programs with no check expression.
     ast.Checks.[0] <- { Header = phgHdr; Obligations = phgObs; Contracts = phgCts }
     phgHdr.[(phgHdrSlot PhgHdrSlot.StrBytes)] <- sym.Core.Str.ByteCount
-    phgHdr.[(phgHdrSlot PhgHdrSlot.EnumCnt)] <- sym.Raw.[(symSlot SymRegion.EnumCnt)]
+    phgHdr.[(phgHdrSlot PhgHdrSlot.EnumCnt)] <- sym.Ext.Enum.Used
     let mutable tagDuCnt = 0
     let duCnt = sym.Core.Du.Used
     let mutable tdi = 0
@@ -4309,7 +4310,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
             tagDuCnt <- tagDuCnt + 1
         tdi <- tdi + 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.TagDuCnt)] <- tagDuCnt
-    phgHdr.[(phgHdrSlot PhgHdrSlot.HasClosedSets)] <- if sym.Raw.[(symSlot SymRegion.CsConstrCnt)] > 0 || sym.Raw.[(symSlot SymRegion.AbbrevCnt)] > 0 then 1 else 0
+    phgHdr.[(phgHdrSlot PhgHdrSlot.HasClosedSets)] <- if sym.Cs.CsConstr.Used > 0 || sym.Cs.Abbrev.Used > 0 then 1 else 0
     let enumEnvB : int array = Array.zeroCreate 2
 
     // Dense 64-bit word-packed reachability bitset (padded to multiple of 4 words = 256 bits)
@@ -4411,7 +4412,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                 phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 1 false
             elif k = (int NodeKind.DeclEnum) then
                 let ei = ast.F4.[ao].Idx
-                if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < sym.Ext.Enum.MetaWord.Length then
+                if ei >= 0 && ei < sym.Ext.Enum.Used && ei < sym.Ext.Enum.MetaWord.Length then
                     let eo = ei
                     let meta = sym.Ext.Enum.MetaWord.[eo]
                     let cb = enumMetaCarrierBits meta
@@ -4441,7 +4442,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
                     phgNodes.Ana.Plc.[nid] <- PlacementKind.Stack
             elif isEnumTy ty then
                 let ei = ty - (int TypeRange.EnumBase)
-                if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < sym.Ext.Enum.MetaWord.Length then
+                if ei >= 0 && ei < sym.Ext.Enum.Used && ei < sym.Ext.Enum.MetaWord.Length then
                     let eo = ei
                     let meta = sym.Ext.Enum.MetaWord.[eo]
                     let cb = enumMetaCarrierBits meta
@@ -4686,7 +4687,7 @@ let buildPhgColumns (userAstCnt: int) (isSuffix: bool) (startAst: int) (startFn:
         aid <- aid + 1
     let entryFn = st.[(stSlotIdx StateSlot.EntryFn)]
     let fnCnt = sym.Core.Fn.Used.[0]
-    let headElems = max 1 (st.[stSlotIdx StateSlot.SrcLen] + 1)
+    let headElems = max 1 ((tokenSourceEnd tok) + 1)
     let headsVm : View<int> = clef_vm_reserve_i64 headElems
     let headsVmOk = headsVm.Length = headElems && clef_vm_commit_i64 headsVm 0 headElems = 1
     if not headsVmOk && headsVm.Length > 0 then

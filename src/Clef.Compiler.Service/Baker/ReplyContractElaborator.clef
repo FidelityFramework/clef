@@ -403,7 +403,7 @@ let rcInsertStmt (b: int) (i: int) (ghost: int) (ast: AstSoA) (ex: int array) (s
             let slot = if j < i then j else j + 1
             stmts.[slot] <- acExAt ex (start + j)
             j <- j + 1
-        let at = dsmExList stmts (n + 1) ex st
+        let at = dsmExList ast stmts (n + 1) ex st
         if at >= 0 then
             ast.F1.[b] <- nodeIndex at
             ast.F2.[b] <- nodeIndex (n + 1)
@@ -592,7 +592,7 @@ let rcGuardReply (n: int) (h: RcFn) (msgTok: int) (repTok: int) (reqPred: RcFn) 
         let goal = if concl < 0 || notHyp < 0 then concl else dsmBinop (int TokenKind.Or) notHyp concl ast st
         let args : int array = Array.create 2 (acExAt ex ast.F2.[n].Idx)
         args.[1] <- if isFixed then acExAt ex (ast.F2.[n].Idx + 1) else dsmVar repTok ast st
-        let at = if goal < 0 then -1 else dsmExList args 2 ex st
+        let at = if goal < 0 then -1 else dsmExList ast args 2 ex st
         if at < 0 then false
         else
             let call = allocAst ast st (int NodeKind.Call) ast.F1.[n].Idx at 2 0 0
@@ -603,7 +603,7 @@ let rcGuardReply (n: int) (h: RcFn) (msgTok: int) (repTok: int) (reqPred: RcFn) 
             stmts.[0] <- if isFixed then proof else allocAst ast st (int NodeKind.Let) repTok 0 (-1) v 0
             if not isFixed then stmts.[1] <- proof
             let sc = if isFixed then 2 else 3
-            let list = dsmExList stmts sc ex st
+            let list = dsmExList ast stmts sc ex st
             if list >= 0 then
                 ast.Kind.[n] <- NodeKind.Block
                 ast.F1.[n] <- nodeIndex list
@@ -782,8 +782,8 @@ let elaborateReplyContracts (fnSkip: int) (fnCnt: int) (src: int array) (tok: To
         let lim = if fnCnt < 0 then 0 elif fnCnt < sym.Core.Fn.DeclNode.Length then fnCnt else sym.Core.Fn.DeclNode.Length
         let seen : int array = Array.zeroCreate (lim * 2 + 1)
         let savedMod = st.[(stSlotIdx StateSlot.CurMod)]
-        let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
-        st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+        let savedLoc = symLocCheckpoint sym.Core.Loc
+        sym.Core.Loc.Floor <- savedLoc.Used
         let mutable fi = 0
         while fi < lim do
             invariant (0 <= fi && fi <= lim)
@@ -795,5 +795,5 @@ let elaborateReplyContracts (fnSkip: int) (fnCnt: int) (src: int array) (tok: To
                 rcElaborateDecl fi dn parTok fnSkip src tok ast ex sym st
             fi <- fi + 1
         st.[(stSlotIdx StateSlot.CurMod)] <- savedMod
-        st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+        symLocRestore sym.Core.Loc savedLoc st
         openModReset sym

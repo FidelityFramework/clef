@@ -684,7 +684,7 @@ let rocqRecommendedBufSize (phgHdr: int array) (st: int array) (sym: SymStore) (
     let ctRaw = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
     let fnRaw = sym.Core.Fn.Used.[0]
     let cRaw = sym.Core.Const.Used
-    let ecRaw = sym.Raw.[symSlot SymRegion.EnumCaseCnt]
+    let ecRaw = sym.Ext.EnumCase.Used
     let dcRaw = sym.Core.DuCase.Used
     let ctC = if ctRaw <= 0 then 0 else ctRaw
     let fnC = if fnRaw <= 0 then 0 else fnRaw
@@ -827,7 +827,7 @@ let rocqEmitTier2Bridge
                     omitCnt <- omitCnt + 1
             kci <- kci + 1
 
-        let rawEnumCaseCnt = sym.Raw.[symSlot SymRegion.EnumCaseCnt]
+        let rawEnumCaseCnt = sym.Ext.EnumCase.Used
         let ecLimA = if rawEnumCaseCnt <= 0 then 0 elif rawEnumCaseCnt <= sym.Ext.EnumCase.NameOff.Length then rawEnumCaseCnt else sym.Ext.EnumCase.NameOff.Length
         let mutable eci = 0
         while eci < ecLimA do

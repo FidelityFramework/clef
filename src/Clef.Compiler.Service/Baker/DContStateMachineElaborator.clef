@@ -347,9 +347,9 @@ let dsmResolveSymbols (c: DsmCtx) (dcontTok: int) (src: int array) (tok: TokenSo
 // ---- Node construction (emission pass only) -----------------------------------
 
 /// Appends `cnt` node ids from `items` to the extra-data arena; returns the start or `-1`.
-let dsmExList (items: int array) (cnt: int) (ex: int array) (st: int array) : int =
-    let at = st.[(stSlotIdx StateSlot.ExCnt)]
-    if cnt < 0 || cnt > items.Length || at < 0 || at + cnt > ex.Length then -1
+let dsmExList (ast: AstSoA) (items: int array) (cnt: int) (ex: int array) (st: int array) : int =
+    let at = reserveExSpan ast ex cnt 1
+    if cnt < 0 || cnt > items.Length || at < 0 then -1
     else
         let mutable i = 0
         while i < cnt do
@@ -357,7 +357,7 @@ let dsmExList (items: int array) (cnt: int) (ex: int array) (st: int array) : in
             decreases (cnt - i)
             ex.[at + i] <- items.[i]
             i <- i + 1
-        st.[(stSlotIdx StateSlot.ExCnt)] <- at + cnt
+        let _ = publishExSpan ast ex at cnt 1
         at
 
 let dsmVar (t: int) (ast: AstSoA) (st: int array) : int =
@@ -409,7 +409,7 @@ let dsmRtCall (c: DsmCtx) (fnIdx: int) (args: int array) (argCnt: int) (ast: Ast
         ai <- ai + 1
     let modV = dsmVar c.Tk.[DSM_TK_RTMOD] ast st
     let callee = if modV < 0 then -1 else allocAst ast st (int NodeKind.Field) modV c.Tk.[DSM_TK_CNT + fnIdx] 0 0 0
-    let at = if badArg || callee < 0 then -1 else dsmExList args argCnt ex st
+    let at = if badArg || callee < 0 then -1 else dsmExList ast args argCnt ex st
     if badArg || callee < 0 || at < 0 then
         dsmFail c
         -1
@@ -450,7 +450,7 @@ let dsmCtor (ctorTok: int) (v: int) (ast: AstSoA) (ex: int array) (st: int array
         let cv = dsmVar ctorTok ast st
         let a : int array = Array.zeroCreate 1
         a.[0] <- v
-        let at = if cv < 0 then -1 else dsmExList a 1 ex st
+        let at = if cv < 0 then -1 else dsmExList ast a 1 ex st
         if cv < 0 || at < 0 then -1
         else allocAst ast st (int NodeKind.Call) cv at 1 0 0
 
@@ -495,7 +495,7 @@ let dsmAssign (t: int) (v: int) (ast: AstSoA) (st: int array) : int =
 let dsmBlock (stmts: int array) (cnt: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     if cnt <= 0 then dsmUnit ast st
     else
-        let at = dsmExList stmts cnt ex st
+        let at = dsmExList ast stmts cnt ex st
         if at < 0 then -1 else allocAst ast st (int NodeKind.Block) at cnt 0 0 0
 
 /// Block checked against arena exhaustion (`dsmFail c` on `-1`).
@@ -664,7 +664,7 @@ let rec dsmLoadValAt (c: DsmCtx) (off: int array) (ty: int) (rem: int) (src: int
                         pairs.[i * 2] <- ft
                         pairs.[i * 2 + 1] <- fv
                         i <- i + 1
-                    let at = dsmExList pairs (fc * 2) ex st
+                    let at = dsmExList ast pairs (fc * 2) ex st
                     if at < 0 then
                         dsmFail c
                         -1
@@ -685,7 +685,7 @@ let rec dsmLoadValAt (c: DsmCtx) (off: int array) (ty: int) (rem: int) (src: int
             items.[i] <- dsmLoadValAt c off (phgTupElemTy sym ti i) (rem - 1) src tok ast ex sym st
             if items.[i] < 0 then dsmFail c
             i <- i + 1
-        let at = if ar = 0 then -1 else dsmExList items ar ex st
+        let at = if ar = 0 then -1 else dsmExList ast items ar ex st
         if ar = 0 || at < 0 then
             dsmFail c
             -1
@@ -772,7 +772,7 @@ let rec dsmStorePathAt (c: DsmCtx) (off: int array) (ty: int) (rootTok: int) (st
         let idx = sc.[0]
         if ar = 0 || dsmFailed c || idx < 0 || idx >= stmts.Length then dsmFail c
         else
-            let nStart = dsmExList names ar ex st
+            let nStart = dsmExList ast names ar ex st
             let p = dsmBuildPath c rootTok steps depth ast st
             let lt = if nStart < 0 || p < 0 then -1 else allocAst ast st (int NodeKind.LetTup) nStart ar p (-1) 0
             if lt < 0 then dsmFail c
@@ -1558,7 +1558,7 @@ let rec dsmRewriteTree (c: DsmCtx) (origN: int) (cloneN: int) (rem: int) (src: i
                                     outI <- outI + 1
                                 j <- j + 1
                         si <- si + 1
-                    let at = dsmExList items outI ex st
+                    let at = dsmExList ast items outI ex st
                     if at < 0 then dsmFail c
                     else
                         ast.F1.[cloneN] <- nodeIndex (at)
@@ -1754,7 +1754,7 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dBindIdx: int) (dTok:
                         if an < 0 then dsmFail c else arms.[ai] <- an
                         ai <- ai + 1
                     if not (dsmFailed c) then
-                        let at = dsmExList arms brCnt ex st
+                        let at = dsmExList ast arms brCnt ex st
                         if at < 0 then dsmFail c
                         else dsmPush c (allocAst ast st (int NodeKind.Match) sv at brCnt c.W.[DSM_ANCHOR] 0)
             if join >= 0 then dsmEnterState c join
@@ -1916,7 +1916,7 @@ let dsmParam (t: int) (ast: AstSoA) (st: int array) : int =
 let dsmLambda (ps: int array) (pc: int) (body: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     if body < 0 then -1
     else
-        let at = dsmExList ps pc ex st
+        let at = dsmExList ast ps pc ex st
         if at < 0 then -1 else allocAst ast st (int NodeKind.Lambda) at pc body (-1) 0
 
 /// `fun dcrtHandle -> DContRuntime.<fnIdx> dcrtHandle` (clone and abort helpers).
@@ -2009,7 +2009,7 @@ let dsmSaturate (site: int) (cuts: int) (pristineLam: int) (checkedLam: int) (an
                 let wildBody = dsmAssign tk.[DSM_TK_RUN] (dsmBool false ast st) ast st
                 let wildArm = if wild < 0 || wildBody < 0 then -1 else allocAst ast st (int NodeKind.MatchArm) wild (-1) wildBody 0 0
                 if wildArm < 0 then dsmFail c else arms.[armCnt - 1] <- wildArm
-                let armAt = if dsmFailed c then -1 else dsmExList arms armCnt ex st
+                let armAt = if dsmFailed c then -1 else dsmExList ast arms armCnt ex st
                 let discVar = dsmVar tk.[DSM_TK_DISC] ast st
                 let dispatch = if armAt < 0 || discVar < 0 then -1 else allocAst ast st (int NodeKind.Match) discVar armAt armCnt anchor 0
                 let loopBody : int array = Array.create 1 dispatch
@@ -2067,7 +2067,7 @@ let dsmSaturate (site: int) (cuts: int) (pristineLam: int) (checkedLam: int) (an
                 flds.[5] <- dsmInt c 0 ast st
                 let fAt =
                     if flds.[1] < 0 || flds.[3] < 0 || flds.[5] < 0 then -1
-                    else dsmExList flds 6 ex st
+                    else dsmExList ast flds 6 ex st
                 mk.[mc] <- if fAt < 0 then -1 else allocAst ast st (int NodeKind.Record) (-1) fAt 3 0 anchor
                 let creation = if mk.[mc] < 0 || dsmFailed c then -1 else dsmBlock mk (mc + 1) ast ex st
                 if creation < 0 || stepLam < 0 then dsmFail c

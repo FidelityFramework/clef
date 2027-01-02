@@ -154,8 +154,8 @@ let lspCoreIndexLoad () : LspCoreIndex =
                     fileUris.[fi] <- lspPathToUri p
                     let fSt : int array = Array.zeroCreate 64
                     let fb = readFileBytes p fSt
-                    if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && fSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
-                        totalBytes <- totalBytes + fSt.[(stSlotIdx StateSlot.SrcLen)] + 2
+                    if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && fb.Length > 0 then
+                        totalBytes <- totalBytes + fb.Length + 2
                     let _ = fb
                     fi <- fi + 1
                 let src : int array = Array.zeroCreate (if totalBytes > 0 && totalBytes <= 4611686018427387000 then totalBytes + 16 else 16)
@@ -164,7 +164,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                 while fi < fileCnt do
                     let fSt : int array = Array.zeroCreate 64
                     let fb = readFileBytes filePaths.[fi] fSt
-                    let flen = if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then fSt.[(stSlotIdx StateSlot.SrcLen)] else 0
+                    let flen = if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then fb.Length else 0
                     if flen > 0 then stripBomAndShebang fb flen
                     if fi > 0 && cLen >= 0 && cLen < src.Length then
                         src.[cLen] <- 10
@@ -180,15 +180,14 @@ let lspCoreIndexLoad () : LspCoreIndex =
                         cLen <- cLen + 1
                     fi <- fi + 1
                 let st : int array = Array.zeroCreate 64
-                st.[(stSlotIdx StateSlot.SrcLen)] <- cLen
                 st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
                 let tok = tokenSoaCreate (if cLen > 16384 then cLen else 16384)
                 let ast = astSoaCreate (if cLen > 16384 then cLen else 16384)
                 let ex : int array = Array.zeroCreate (max 0 (if cLen * 2 > 32768 then cLen * 2 else 32768))
-                let stk : int array = Array.zeroCreate 16384
+                let stk = scratchStackCreate 16384
                 let sym = symStoreCreate 0
                 let strBuf : int array = Array.zeroCreate (if cLen > 32768 then cLen else 32768)
-                lexAll src tok st
+                lexAll src cLen tok st
                 parseFileEx true src tok ast ex stk st
                 checkFile src tok ast ex sym strBuf st
                 let docEntries = docEntrySoaCreate ()
@@ -283,7 +282,7 @@ let lspCoreIndexLoad () : LspCoreIndex =
                 // 3. Index attribute layout/ABI enums and their cases
                 let _sEnum = sym.Ext.Enum
                 let _sEnumCase = sym.Ext.EnumCase
-                let enumCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
+                let enumCnt = sym.Ext.Enum.Used
                 let mutable iEnum = 0
                 while iEnum < enumCnt && iEnum < _sEnum.NameOff.Length do
                     let eno = _sEnum.NameOff.[iEnum]

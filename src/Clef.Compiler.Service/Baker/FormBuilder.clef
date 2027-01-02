@@ -659,25 +659,25 @@ let rec formLowerType (ctx: FormBuildCtx) (tyId: int) (depth: int) : int =
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA (100 + dr) sc 0
             elif tyId >= (int TypeRange.ArrBase) && tyId <= (int TypeRangeMax.ArrMax) then
                 let ai = tyId - (int TypeRange.ArrBase)
-                let elem = if ai >= 0 && ai < ctx.Sym.Aux.Arr.Length then ctx.Sym.Aux.Arr.[ai] else int PrimType.Int
+                let elem = if ai >= 0 && ai < ctx.Sym.Aux.Arr.Data.Length then ctx.Sym.Aux.Arr.Data.[ai] else int PrimType.Int
                 let e0 = formLowerType ctx elem (depth - 1)
                 sc.[0] <- e0
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 10 sc 1
             elif tyId >= (int TypeRange.ViewBase) && tyId <= (int TypeRangeMax.ViewMax) then
                 let vi = tyId - (int TypeRange.ViewBase)
-                let elem = if vi >= 0 && vi < ctx.Sym.Aux.View.Length then ctx.Sym.Aux.View.[vi] else int PrimType.Int
+                let elem = if vi >= 0 && vi < ctx.Sym.Aux.View.Data.Length then ctx.Sym.Aux.View.Data.[vi] else int PrimType.Int
                 let e0 = formLowerType ctx elem (depth - 1)
                 sc.[0] <- e0
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 12 sc 1
             elif tyId >= (int TypeRange.RoViewBase) && tyId <= (int TypeRangeMax.RoViewMax) then
                 let vi = tyId - (int TypeRange.RoViewBase)
-                let elem = if vi >= 0 && vi < ctx.Sym.Aux.RoView.Length then ctx.Sym.Aux.RoView.[vi] else int PrimType.Int
+                let elem = if vi >= 0 && vi < ctx.Sym.Aux.RoView.Data.Length then ctx.Sym.Aux.RoView.Data.[vi] else int PrimType.Int
                 let e0 = formLowerType ctx elem (depth - 1)
                 sc.[0] <- e0
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 77 sc 1
             elif tyId >= (int TypeRange.ListBase) && tyId <= (int TypeRangeMax.ListMax) then
                 let li = tyId - (int TypeRange.ListBase)
-                let elem = if li >= 0 && li < ctx.Sym.Aux.List.Length then ctx.Sym.Aux.List.[li] else int PrimType.Int
+                let elem = if li >= 0 && li < ctx.Sym.Aux.List.Data.Length then ctx.Sym.Aux.List.Data.[li] else int PrimType.Int
                 let e0 = formLowerType ctx elem (depth - 1)
                 sc.[0] <- e0
                 formInternTypeFast ctx.Form ctx.Intern FTY_DATA 0 sc 1
@@ -2791,20 +2791,20 @@ let rec formMarkCoreUsedType (sym: SymStore) (tyId: int) (coreUsedRec: bool arra
                     ci <- ci + 1
     elif tyId >= (int TypeRange.ArrBase) && tyId <= (int TypeRangeMax.ArrMax) then
         let idx = tyId - (int TypeRange.ArrBase)
-        if idx >= 0 && idx < sym.Aux.Arr.Length then
-            formMarkCoreUsedType sym sym.Aux.Arr.[idx] coreUsedRec coreUsedDu (depth - 1)
+        if idx >= 0 && idx < sym.Aux.Arr.Data.Length then
+            formMarkCoreUsedType sym sym.Aux.Arr.Data.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.ViewBase) && tyId <= (int TypeRangeMax.ViewMax) then
         let idx = tyId - (int TypeRange.ViewBase)
-        if idx >= 0 && idx < sym.Aux.View.Length then
-            formMarkCoreUsedType sym sym.Aux.View.[idx] coreUsedRec coreUsedDu (depth - 1)
+        if idx >= 0 && idx < sym.Aux.View.Data.Length then
+            formMarkCoreUsedType sym sym.Aux.View.Data.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.RoViewBase) && tyId <= (int TypeRangeMax.RoViewMax) then
         let idx = tyId - (int TypeRange.RoViewBase)
-        if idx >= 0 && idx < sym.Aux.RoView.Length then
-            formMarkCoreUsedType sym sym.Aux.RoView.[idx] coreUsedRec coreUsedDu (depth - 1)
+        if idx >= 0 && idx < sym.Aux.RoView.Data.Length then
+            formMarkCoreUsedType sym sym.Aux.RoView.Data.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.ListBase) && tyId <= (int TypeRangeMax.ListMax) then
         let idx = tyId - (int TypeRange.ListBase)
-        if idx >= 0 && idx < sym.Aux.List.Length then
-            formMarkCoreUsedType sym sym.Aux.List.[idx] coreUsedRec coreUsedDu (depth - 1)
+        if idx >= 0 && idx < sym.Aux.List.Data.Length then
+            formMarkCoreUsedType sym sym.Aux.List.Data.[idx] coreUsedRec coreUsedDu (depth - 1)
     elif tyId >= (int TypeRange.OptBase) && tyId < (int TypeRange.ResBase) then
         let idx = tyId - (int TypeRange.OptBase)
         if idx >= 0 && idx < sym.Aux.Opt.Data.Length then
@@ -2858,8 +2858,7 @@ let formEmitUnitDecls (ctx: FormBuildCtx) (unitId: int) (order: int array) (dCnt
     let recLim = if recCnt <= 0 then 0 elif recCnt <= ctx.Sym.Core.Rec.NameOff.Length && recCnt <= ctx.RecToDecl.Length then recCnt else 0
     let duCnt = ctx.Sym.Core.Du.Used
     let duLim = if duCnt <= 0 then 0 elif duCnt <= ctx.Sym.Core.Du.NameOff.Length && duCnt <= ctx.DuToDecl.Length then duCnt else 0
-    let enumCntSlot = symSlot SymRegion.EnumCnt
-    let rawEnumCnt = if enumCntSlot < ctx.Sym.Raw.Length then ctx.Sym.Raw.[enumCntSlot] else 0
+    let rawEnumCnt = ctx.Sym.Ext.Enum.Used
     let eLim = if rawEnumCnt <= 0 then 0 elif rawEnumCnt <= ctx.Sym.Ext.Enum.NameOff.Length && rawEnumCnt <= ctx.EnumToDecl.Length then rawEnumCnt else 0
     let monoFallbackUnit = if ctx.CorePreludeLimit > 0 && ctx.TotalUnits > 1 then 1 else 0
 
@@ -3674,8 +3673,7 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
     let coreParsedAstEnd = formFindCoreParsedAstEnd ast tok astCntAfterParse corePreludeLimit
     let recCap = if sym.Core.Rec.Used > 0 then sym.Core.Rec.Used + 1 else 1
     let duCap = if sym.Core.Du.Used > 0 then sym.Core.Du.Used + 1 else 1
-    let enumCntSlot = symSlot SymRegion.EnumCnt
-    let enumCnt = if enumCntSlot < sym.Raw.Length && sym.Raw.[enumCntSlot] > 0 then sym.Raw.[enumCntSlot] + 1 else 1
+    let enumCnt = if sym.Ext.Enum.Used > 0 then sym.Ext.Enum.Used + 1 else 1
     let fnCap = if sym.Core.Fn.Used.[0] > 0 then sym.Core.Fn.Used.[0] + 1 else 1
 
     let fLim = if fileCnt <= 0 then 0 elif fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then fileCnt else 0
@@ -3692,16 +3690,15 @@ let buildFormFromAstWithDeps (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
     if totalUnits <= 0 then totalUnits <- 1
     if totalUnits > 2047 then totalUnits <- 2047
 
-    let dStart = st.[stSlotIdx StateSlot.DeclStart]
-    let dCnt = st.[stSlotIdx StateSlot.DeclCnt]
+    let dStart = (astDeclStart ast)
+    let dCnt = (astDeclCount ast)
     let safeDCnt = formValidCount dStart dCnt ex.Length
 
     let recDeclAst : int array = Array.create (max 1 recCap) (-1)
     let order : int array = Array.zeroCreate (max 0 astCnt)
     let declCount = formIndexDecls ast ex dStart safeDCnt recDeclAst order
     let isMonoDu : bool array = Array.zeroCreate (max 1 duCap)
-    let monoCntSlot = symSlot SymRegion.MonoTypeCnt
-    let rawMonoCnt = if monoCntSlot < sym.Raw.Length then sym.Raw.[monoCntSlot] else 0
+    let rawMonoCnt = sym.Ext.MonoType.Used
     let monoLim = if rawMonoCnt <= 0 then 0 elif rawMonoCnt <= sym.Ext.MonoType.KindAndTid.Length && rawMonoCnt <= sym.Ext.MonoType.ConcreteId.Length then rawMonoCnt else 0
     let mutable mi = 0
     while mi < monoLim do

@@ -629,7 +629,7 @@ let rec linTypeDisallowsFracAlloc (ty: int) (src: int array) (sym: SymStore) (de
         else false
     elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
         let li = ty - (int TypeRange.ListBase)
-        if li >= 0 && li < sym.Aux.List.Length then linTypeDisallowsFracAlloc sym.Aux.List.[li] src sym (depth + 1) else false
+        if li >= 0 && li < sym.Aux.List.Data.Length then linTypeDisallowsFracAlloc sym.Aux.List.Data.[li] src sym (depth + 1) else false
     else false
 
 /// True iff `ty` is `Result<_, E>` whose error payload type `E` carries a live `Frac<'A>` debt (`Set 0214`).
@@ -3579,7 +3579,7 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
         fnParamArr.[pf] <- cursor
         cursor <- cursor + sym.Core.Fn.ParamCnt.[pf]
         pf <- pf + 1
-    let requested = (astStatedCount ast) + st.[stSlotIdx StateSlot.ExCnt] + 1
+    let requested = (astStatedCount ast) + (astStatedExCount ast) + 1
     let scopeSpace = if requested > OCT_SCOPE_MAX_ROWS then 0 else max 1 requested
     let fnRetArr : int array = Array.create fnLimit (-1)
     let recFldArr : int array = Array.create (if recFldLimit > 0 then recFldLimit else 1) (-1)
@@ -3882,13 +3882,13 @@ let rec typeTouchesForeign (ty: int) (sym: SymStore) (seen: SymIntMap) (stamp: i
             let ro = ty - (int TypeRange.ResBase)
             typeTouchesForeign sym.Core.Res.OkTy.[ro] sym seen stamp || typeTouchesForeign sym.Core.Res.ErrTy.[ro] sym seen stamp
         elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
-            typeTouchesForeign sym.Aux.Arr.[ty - (int TypeRange.ArrBase)] sym seen stamp
+            typeTouchesForeign sym.Aux.Arr.Data.[ty - (int TypeRange.ArrBase)] sym seen stamp
         elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then
-            typeTouchesForeign sym.Aux.View.[ty - (int TypeRange.ViewBase)] sym seen stamp
+            typeTouchesForeign sym.Aux.View.Data.[ty - (int TypeRange.ViewBase)] sym seen stamp
         elif ty >= (int TypeRange.RoViewBase) && ty <= (int TypeRangeMax.RoViewMax) then
-            typeTouchesForeign sym.Aux.RoView.[ty - (int TypeRange.RoViewBase)] sym seen stamp
+            typeTouchesForeign sym.Aux.RoView.Data.[ty - (int TypeRange.RoViewBase)] sym seen stamp
         elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
-            typeTouchesForeign sym.Aux.List.[ty - (int TypeRange.ListBase)] sym seen stamp
+            typeTouchesForeign sym.Aux.List.Data.[ty - (int TypeRange.ListBase)] sym seen stamp
         elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
             let toff = ty - (int TypeRange.TupBase)
             let arity = sym.Core.Tup.Arity.[toff]
@@ -3987,22 +3987,20 @@ let anClampU8 (v: int) : int =
 /// Contracted demand-grown allocator for a MatchDispatch side-table slot in `sym.Work`.
 let anAllocMatchPlan (sym: SymStore) : int =
     ensure fun r -> r >= -1 && r < SELW_PLAN_IDX_MAX
-    let cnt = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
+    let cnt = sym.Work.MatchPlan.Used
     if cnt >= 0 && cnt < SELW_PLAN_IDX_MAX then
         symEnsureWorkMatchPlanCap sym (cnt + 1)
-        sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT] <- cnt + 1
-        cnt
+        if cnt < sym.Work.MatchPlan.Kind.Length then cnt else -1
     else -1
 
 /// Contracted demand-grown bump allocator for the MatchDispatch LUT / SIMD4 constant pool in `sym.Work`.
 let anAllocMatchLut (sym: SymStore) (len: int) : int =
     require (len >= 0)
     ensure fun r -> r >= -1
-    let cur = sym.Work.State.[SYM_WORK_MATCH_LUT_CNT]
-    if cur >= 0 && cur <= 1073741824 - len then
+    let cur = sym.Work.MatchLut.Used
+    if cur >= 0 && cur <= 2305843009213693951 - len then
         symEnsureWorkMatchLutCap sym (cur + len)
-        sym.Work.State.[SYM_WORK_MATCH_LUT_CNT] <- cur + len
-        cur
+        if cur + len <= sym.Work.MatchLut.Data.Length then cur else -1
     else -1
 
 /// Stamp settled dispatch plan onto `phgNodes` while strictly preserving NTU width word (bits 0..8), inLoop (bit 10), and exactBits (bits 44..50).
@@ -4241,6 +4239,7 @@ let anClassifyPatOr (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
                 sym.Work.MatchPlan.MinTag.[po] <- minT
                 sym.Work.MatchPlan.Mask.[po] <- mask
                 sym.Work.MatchPlan.Aux.[po] <- (n <<< 2) ||| dom
+                sym.Work.MatchPlan.Used <- po + 1
                 anStampDispatchPlan phgNodes aid (int DispatchPlanKind.BitmaskO1) (int DispatchFallbackReason.None) meta (pSlot + 1)
                 phgHdr.[(phgHdrSlot PhgHdrSlot.DpBitmask)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpBitmask)] + 1
             else
@@ -4253,13 +4252,15 @@ let anClassifyPatOr (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
                 let mutable k = 0
                 while k < padded do
                     let v = if k >= 0 && k < vals.Length && k < n then vals.[k] else vals.[0]
-                    sym.Work.MatchLut.[lutOff + k] <- v
+                    sym.Work.MatchLut.Data.[lutOff + k] <- v
                     k <- k + 1
                 let po = pSlot
                 sym.Work.MatchPlan.Kind.[po] <- (int DispatchPlanKind.Simd4Eq)
                 sym.Work.MatchPlan.MinTag.[po] <- 0
                 sym.Work.MatchPlan.Mask.[po] <- lutOff
                 sym.Work.MatchPlan.Aux.[po] <- (n <<< 2) ||| dom
+                sym.Work.MatchLut.Used <- lutOff + padded
+                sym.Work.MatchPlan.Used <- po + 1
                 anStampDispatchPlan phgNodes aid (int DispatchPlanKind.Simd4Eq) (int DispatchFallbackReason.SpanGt64) meta (pSlot + 1)
                 phgHdr.[(phgHdrSlot PhgHdrSlot.DpSimd4)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpSimd4)] + 1
             else
@@ -4422,9 +4423,9 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                             let defVal = armVals.[armCnt - 1]
                             let mutable li = 0
                             while li < spanLen do
-                                sym.Work.MatchLut.[lutOff + li] <- defVal
+                                sym.Work.MatchLut.Data.[lutOff + li] <- defVal
                                 li <- li + 1
-                            sym.Work.MatchLut.[lutOff + spanLen] <- defVal
+                            sym.Work.MatchLut.Data.[lutOff + spanLen] <- defVal
                             // Fill in reverse arm order so first matching arm in source order wins!
                             let mutable ri = nonDefCnt - 1
                             while ri >= 0 do
@@ -4436,7 +4437,7 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                                     while lj >= 0 && lj < vals.Length && lj < vcnt.[0] do
                                         let idx = vals.[lj] - minTag
                                         if idx >= 0 && idx < spanLen then
-                                            sym.Work.MatchLut.[lutOff + idx] <- armVals.[ri]
+                                            sym.Work.MatchLut.Data.[lutOff + idx] <- armVals.[ri]
                                         lj <- lj + 1
                                 ri <- ri - 1
                             let po = pSlot
@@ -4444,6 +4445,8 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                             sym.Work.MatchPlan.MinTag.[po] <- minTag
                             sym.Work.MatchPlan.Mask.[po] <- lutOff
                             sym.Work.MatchPlan.Aux.[po] <- (spanLen <<< 2) ||| (if isScalarTag then 0 else 2)
+                            sym.Work.MatchLut.Used <- lutOff + (spanLen + 1)
+                            sym.Work.MatchPlan.Used <- po + 1
                             anStampDispatchPlan phgNodes aid (int DispatchPlanKind.LutO1) (int DispatchFallbackReason.None) meta (pSlot + 1)
                             phgHdr.[(phgHdrSlot PhgHdrSlot.DpLut)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpLut)] + 1
                             settled <- true
@@ -4463,7 +4466,7 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                             let defArm = armCnt - 1
                             let mutable li = 0
                             while li < spanLen do
-                                sym.Work.MatchLut.[lutOff + li] <- defArm
+                                sym.Work.MatchLut.Data.[lutOff + li] <- defArm
                                 li <- li + 1
                             let mutable ri = nonDefCnt - 1
                             while ri >= 0 do
@@ -4475,7 +4478,7 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                                     while lj >= 0 && lj < vals.Length && lj < vcnt.[0] do
                                         let idx = vals.[lj] - minTag
                                         if idx >= 0 && idx < spanLen then
-                                            sym.Work.MatchLut.[lutOff + idx] <- ri
+                                            sym.Work.MatchLut.Data.[lutOff + idx] <- ri
                                         lj <- lj + 1
                                 ri <- ri - 1
                             let po = pSlot
@@ -4483,6 +4486,8 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                             sym.Work.MatchPlan.MinTag.[po] <- minTag
                             sym.Work.MatchPlan.Mask.[po] <- lutOff
                             sym.Work.MatchPlan.Aux.[po] <- (spanLen <<< 2) ||| (if isScalarTag then 0 else 2) ||| (int MatchPlanFlag.ArmLut)
+                            sym.Work.MatchLut.Used <- lutOff + spanLen
+                            sym.Work.MatchPlan.Used <- po + 1
                             anStampDispatchPlan phgNodes aid (int DispatchPlanKind.IndexSwitch) (int DispatchFallbackReason.None) meta (pSlot + 1)
                             phgHdr.[(phgHdrSlot PhgHdrSlot.DpSwitch)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpSwitch)] + 1
                             settled <- true
@@ -4661,6 +4666,7 @@ let anTryClassifyByteScanLoop (aid: int) (src: int array) (tok: TokenSoA) (ast: 
                                     sym.Work.MatchPlan.MinTag.[po] <- bufOut.[0]
                                     sym.Work.MatchPlan.Mask.[po] <- ltN
                                     sym.Work.MatchPlan.Aux.[po] <- condN
+                                    sym.Work.MatchPlan.Used <- po + 1
                                     anStampDispatchPlan phgNodes aid (int DispatchPlanKind.LoopSimd4) (int DispatchFallbackReason.None) lc (pSlot + 1)
                                     phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopSimd4)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopSimd4)] + 1
                                     true
@@ -4774,8 +4780,8 @@ let rec anScanLoopBody (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNo
 let runDispatchPlanAnalysisFrom (startAst: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
     let isSuffix = startAst > 0
     if not isSuffix then
-        sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT] <- 0
-        sym.Work.State.[SYM_WORK_MATCH_LUT_CNT] <- 0
+        sym.Work.MatchPlan.Used <- 0
+        sym.Work.MatchLut.Used <- 0
         phgHdr.[(phgHdrSlot PhgHdrSlot.DpBitmask)] <- 0
         phgHdr.[(phgHdrSlot PhgHdrSlot.DpSimd4)] <- 0
         phgHdr.[(phgHdrSlot PhgHdrSlot.DpSwitch)] <- 0
@@ -4893,7 +4899,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
     // Each active local, formal or pattern binding has a distinct site.
     // Include the retained prefix when checking a suffix in the editor.
     let sites = (astStatedCount ast)
-    let globals = st.[stSlotIdx StateSlot.DeclCnt]
+    let globals = (astDeclCount ast)
     let accEnv = accEnvSoaCreate (sites + globals)
     let accCnt : int array = Array.zeroCreate 2
     let linTbl = linTblSoaCreate sites
@@ -4947,8 +4953,8 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
             accScanRecFldWrites bodyRF src tok ast ex sym effects aliasEnv aliasCnt recFldWritten 0
         fiRF <- fiRF + 1
 
-    let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
-    let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let dStart = (astDeclStart ast)
+    let dCnt = (astDeclCount ast)
     let baseAccCnt = Array.zeroCreate 2
     let baseAccEnv = accEnvSoaCreate globals
     let mutable di = 0

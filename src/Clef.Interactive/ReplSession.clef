@@ -188,7 +188,7 @@ let replRenderProbeError (label: string) (src: int array) (srcLen: int) (tok: To
     if dCnt > 0 then
         diagRenderCli src sym st fPaths fSpans 1 diags dCnt stats false useColor
 
-let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) : unit =
+let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) : unit =
     if defsLen = 0 then
         Console.writeln "(no definitions in session)"
     else
@@ -197,15 +197,14 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: 
         bufEmitStr probe ppos "module ClefRepl.Analysis\n"
         bufEmitSlice probe ppos defsBuf 0 defsLen
         let st : int array = Array.zeroCreate 64
-        st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
         st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
         replResetBuilders tok ast sym
-        lexAll probe tok st
+        lexAll probe ppos.[0] tok st
         parseFile probe tok ast ex stk st
         checkFile probe tok ast ex sym strBuf st
         let phgHdr : int array = Array.zeroCreate 32
         let userAstCnt = preparePhgAst probe tok ast ex sym st
-        phgFreezeStated false ast ex sym st
+        phgFreezePrefix ast st
         let phgN = (astStatedCount ast) + 1
         let phgNodes = phgNodesSoaCreate (phgN + 2)
         let phgObs = phgObsSoaCreate (if phgN > 256 then phgN else 256)
@@ -221,7 +220,7 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: 
         diagFormatAnalysisSummary stats abuf apos
         Console.writeln (bufToString abuf apos.[0])
 
-let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) : unit =
+let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) : unit =
     if defsLen = 0 then
         Console.writeln "(no definitions in session)"
     else
@@ -230,10 +229,9 @@ let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: Ast
         bufEmitStr probe ppos "module ClefRepl.Types\n"
         bufEmitSlice probe ppos defsBuf 0 defsLen
         let st : int array = Array.zeroCreate 64
-        st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
         st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
         replResetBuilders tok ast sym
-        lexAll probe tok st
+        lexAll probe ppos.[0] tok st
         parseFile probe tok ast ex stk st
         checkFile probe tok ast ex sym strBuf st
         let _sFn = sym.Core.Fn
@@ -282,7 +280,7 @@ let replExecTempExe (exePath: string) : int =
 /// @spec-rule: rule.interactive.one-native-pipeline@0209
 let replEvalProbeExpr
     (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (checkOnly: bool)
-    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array)
+    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array)
     (stProbe: int array) (metaOut: int array) (tyNameOut: string array) : int array =
     require (stProbe.Length >= 64 && metaOut.Length >= 2 && tyNameOut.Length >= 1)
     let probe : int array = Array.zeroCreate (max 0 (defsLen + valLen + exprStr.Length + 512))
@@ -294,15 +292,14 @@ let replEvalProbeExpr
     bufEmitStr probe ppos "    let __repl_it = ("
     bufEmitStr probe ppos exprStr
     bufEmitStr probe ppos ")\n    0\n"
-    stProbe.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
     stProbe.[(stSlotIdx StateSlot.SilentDiags)] <- 2
     replResetBuilders tok ast sym
-    lexAll probe tok stProbe
+    lexAll probe ppos.[0] tok stProbe
     parseFile probe tok ast ex stk stProbe
     checkFile probe tok ast ex sym strBuf stProbe
     let phgHdr1 : int array = Array.zeroCreate 32
     let probeAstCnt = preparePhgAst probe tok ast ex sym stProbe
-    phgFreezeStated false ast ex sym stProbe
+    phgFreezePrefix ast stProbe
     let phgN1 = (astStatedCount ast) + 1
     let phgNodes1 = phgNodesSoaCreate (phgN1 + 2)
     let phgObs1 = phgObsSoaCreate (if phgN1 > 256 then phgN1 else 256)
@@ -336,8 +333,8 @@ let replEvalProbeExpr
 let replEvalPrepareRun
     (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (itTy: int) (tyName: string)
     (target: CompileTarget) (emitIr: bool)
-    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array)
-    (st2: int array) (out: int array) (statusOut: int array) : int array =
+    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array)
+    (st2: int array) (out: OutputBuffer) (statusOut: int array) : int array =
     require (st2.Length >= 64 && statusOut.Length >= 1)
     let runSrc : int array = Array.zeroCreate (max 0 (defsLen + valLen + exprStr.Length + 1024))
     let rpos : int array = Array.zeroCreate 1
@@ -363,8 +360,7 @@ let replEvalPrepareRun
         bufEmitStr runSrc rpos "\"\n"
     bufEmitStr runSrc rpos "    0\n"
     replResetBuilders tok ast sym
-    st2.[(stSlotIdx StateSlot.SrcLen)] <- rpos.[0]
-    lexAll runSrc tok st2
+    lexAll runSrc rpos.[0] tok st2
     parseFile runSrc tok ast ex stk st2
     checkFile runSrc tok ast ex sym strBuf st2
     if st2.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
@@ -374,7 +370,7 @@ let replEvalPrepareRun
     else
         let phgHdr2 : int array = Array.zeroCreate 32
         let userAstCnt = preparePhgAst runSrc tok ast ex sym st2
-        phgFreezeStated false ast ex sym st2
+        phgFreezePrefix ast st2
         let phgN2 = (astStatedCount ast) + 1
         let phgNodes2 = phgNodesSoaCreate (phgN2 + 2)
         let phgObs2 = phgObsSoaCreate (if phgN2 > 256 then phgN2 else 256)
@@ -392,7 +388,7 @@ let replEvalPrepareRun
             runNtuAnalysis runSrc tok ast ex sym st2 phgHdr2 phgNodes2 phgCts2
             emitFile runSrc tok ast ex stk sym strBuf st2 phgNodes2 out
             if target = CompileTarget.Mcu || emitIr then
-                writeStdoutBytes out st2.[(stSlotIdx StateSlot.OutLen)]
+                writeStdoutBytes out.Data out.Used
                 statusOut.[0] <- 0
             else
                 statusOut.[0] <- 4
@@ -403,10 +399,10 @@ let replEvalPrepareRun
 /// @spec-rule: rule.interactive.one-native-pipeline@0209
 let replCheckScriptSrc
     (src: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (target: CompileTarget) (emitIr: bool) (checkOnly: bool)
-    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : int =
+    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) (st: int array) (out: OutputBuffer) : int =
     require (st.Length >= 64)
     replResetBuilders tok ast sym
-    let fileCnt = st.[(stSlotIdx StateSlot.FileCnt)]
+    let fileCnt = fileSpans.Used.[0]
     st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
     // Run lexical directives (`#if`/`#else`/`#endif`, `#line`, `#nowarn`) with `COMPILED` = false (script mode) and `FIDELITY` = (target <> jsir)
     let scrDefs : string array = if target <> CompileTarget.Jsir then [ "FIDELITY" ] else Array.create 1 ""
@@ -447,7 +443,7 @@ let replCheckScriptSrc
             recordTypeDiag scrErrs.Code.[ei] scrErrs.Off.[ei] scrErrs.Len.[ei] sym st
             st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             ei <- ei + 1
-    lexAll src tok st
+    lexAll src fileSpans.ByteCount.[0] tok st
     parseFile src tok ast ex stk st
     checkFile src tok ast ex sym strBuf st
     let phgHdr : int array = Array.zeroCreate 32
@@ -456,7 +452,7 @@ let replCheckScriptSrc
     let mutable phgCts = phgCtsSoaCreate 1
     if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
         let userAstCnt = preparePhgAst src tok ast ex sym st
-        phgFreezeStated false ast ex sym st
+        phgFreezePrefix ast st
         let phgN = (astStatedCount ast) + 1
         phgNodes <- phgNodesSoaCreate (phgN + 2)
         phgObs <- phgObsSoaCreate (if phgN > 1024 then phgN else 1024)
@@ -484,7 +480,7 @@ let replCheckScriptSrc
             st.[(stSlotIdx StateSlot.EntryFn)] <- -2
         emitFile src tok ast ex stk sym strBuf st phgNodes out
         if emitIr then
-            writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
+            writeStdoutBytes out.Data out.Used
             0
         else
             4
@@ -566,7 +562,7 @@ let replReadSessionLine (one: int array) (lineBuf: int array) (useColor: bool) (
 /// @spec-rule: rule.interactive.one-native-pipeline@0209
 let replStepInputLine
     (line: string) (defsBuf: int array) (defsPos: int array) (valBuf: int array) (valPos: int array)
-    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (flags: int array) : int =
+    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) (flags: int array) : int =
     require (defsPos.Length >= 1 && valPos.Length >= 1 && flags.Length >= 4)
     if line.Length = 0 then
         0
@@ -624,15 +620,14 @@ let replStepInputLine
             bufEmitStr probe ppos "module ClefRepl.Def\n"
             bufEmitSlice probe ppos defsBuf 0 defsPos.[0]
             let st : int array = Array.zeroCreate 64
-            st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
             st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
             replResetBuilders tok ast sym
-            lexAll probe tok st
+            lexAll probe ppos.[0] tok st
             parseFile probe tok ast ex stk st
             checkFile probe tok ast ex sym strBuf st
             let phgHdrD : int array = Array.zeroCreate 32
             let userAstCnt = preparePhgAst probe tok ast ex sym st
-            phgFreezeStated false ast ex sym st
+            phgFreezePrefix ast st
             let phgND = (astStatedCount ast) + 1
             let phgNodesD = phgNodesSoaCreate (phgND + 2)
             let phgObsD = phgObsSoaCreate (if phgND > 256 then phgND else 256)

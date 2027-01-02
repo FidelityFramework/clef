@@ -46,12 +46,12 @@ let mbConstInt (v: int) (ast: AstSoA) (st: int array) : int =
 
 /// Allocates `float v` (`CallKind.FloatConv` over an immediate), or `-1` when the `ex` arena is exhausted.
 let mbConstFloat (v: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
-    let exAt = st.[(stSlotIdx StateSlot.ExCnt)]
-    if exAt < 0 || exAt >= ex.Length then -1
+    let exAt = reserveExSpan ast ex 1 1
+    if exAt < 0 then -1
     else
         let k = mbConstInt v ast st
         ex.[exAt] <- k
-        st.[(stSlotIdx StateSlot.ExCnt)] <- exAt + 1
+        let _ = publishExSpan ast ex exAt 1 1
         let c = allocAst ast st (int NodeKind.Call) (-1) exAt 1 (int CallKind.FloatConv) 0
         ast.Ty.[c] <- nodeIndex ((int PrimType.Float))
         c

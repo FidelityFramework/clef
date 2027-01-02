@@ -237,7 +237,7 @@ let lspLoadWorkspaceSelection (rootDir: string) (outProjs: string array) (cntRef
         let buf = readFileBytes cfgPath pSt
         if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then false
         else
-            let len = pSt.[(stSlotIdx StateSlot.SrcLen)]
+            let len = buf.Length
             stripBomAndShebang buf len
             let mutable inProjects = false
             let mutable i = 0
@@ -459,8 +459,8 @@ let lspComposeCachedDag
             if diskSpans.Len.[k].Pos = 0 then
                 let fSt : int array = Array.zeroCreate 64
                 let fBuf = readFileBytes dagFiles.[k] fSt
-                if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && fSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
-                    let fl = fSt.[(stSlotIdx StateSlot.SrcLen)]
+                if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && fBuf.Length > 0 then
+                    let fl = fBuf.Length
                     stripBomAndShebang fBuf fl
                     let dPos = dagCacheMeta.[2]
                     if dPos + fl <= diskSlab.Length then
@@ -513,7 +513,7 @@ let lspLoadConcatWithOverride (files: string array) (fileCnt: int) (overrideKey:
         let active = overrideKey.Length > 0 && hostNormKey files.[k] = overrideKey
         let fSt : int array = Array.zeroCreate 64
         let buf = if active then overrideBuf else readFileBytes files.[k] fSt
-        let fl = if active then overrideLen elif fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then fSt.[(stSlotIdx StateSlot.SrcLen)] else 0
+        let fl = if active then overrideLen elif fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then buf.Length else 0
         let needed = combLen + fl + 1
         if fl < 0 || fl > buf.Length || combLen < 0 || needed <= combLen then ok <- false
         else
@@ -537,8 +537,8 @@ let lspLoadConcatWithOverride (files: string array) (fileCnt: int) (overrideKey:
             else ok <- false
         k <- k + 1
     if valid && not ok then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-    st.[(stSlotIdx StateSlot.SrcLen)] <- if ok then combLen else 0
-    st.[(stSlotIdx StateSlot.FileCnt)] <- if ok then count else 0
+    fileSpans.ByteCount.[0] <- if ok then combLen else 0
+    fileSpans.Used.[0] <- if ok then count else 0
     combined
 
 let lspCountFileStats (ast: AstSoA) (tok: TokenSoA) (phgHdr: int array) (phgObs: PhgObsSoA) (fStart: int) (fEnd: int) (outCounts: int array) : unit =
@@ -661,7 +661,7 @@ let lspCheckOneProject (reportMissing: string -> string -> unit) (fidprojPath: s
     let pSt : int array = Array.zeroCreate 64
     let emptyOv : int array = Array.zeroCreate 1
     let combined = lspLoadConcatWithOverride dagFiles dagCnt "" emptyOv 0 fileSpans activeSpan pSt
-    let srcLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
+    let srcLen = fileSpans.ByteCount.[0]
     let mutable nodeCnt = 0
     let mutable obCnt = 0
     let mutable violCnt = 0
@@ -678,18 +678,18 @@ let lspCheckOneProject (reportMissing: string -> string -> unit) (fidprojPath: s
         let tok = tokenSoaCreate tokCap
         let ast = astSoaCreate astCap
         let ex : int array = Array.zeroCreate exCap
-        let stk : int array = Array.zeroCreate stkCap
+        let stk = scratchStackCreate stkCap
         let sym = symStoreCreate symCap
         let strBuf : int array = Array.zeroCreate strCap
         pSt.[(stSlotIdx StateSlot.SilentDiags)] <- 1
-        lexAll combined tok pSt
+        lexAll combined srcLen tok pSt
         let rtTrust : int array = Array.zeroCreate (if dagCnt > 0 then dagCnt else 1)
         if dagCnt > 0 && dagCnt <= dagFiles.Length && dagCnt <= rtTrust.Length then
             hostFillRuntimeTrust dagFiles dagCnt rtTrust
         parseFileWithSpans (hostIsClefCorePath fidprojPath) fileSpans rtTrust dagCnt combined tok ast ex stk pSt
         checkFile combined tok ast ex sym strBuf pSt
         let userAstCnt = preparePhgAst combined tok ast ex sym pSt
-        phgFreezeStated false ast ex sym pSt
+        phgFreezePrefix ast pSt
         let phgN = (astStatedCount ast) + 1
         let obsCap = if phgN > 2048 then phgN else 2048
         let ctsCap = if phgN / 2 > 1024 then phgN / 2 else 1024

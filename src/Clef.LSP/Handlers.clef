@@ -273,8 +273,8 @@ let lspHandleDocSymbols (idRaw: string) (workBuf: int array) (activeStart: int) 
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":["
-    let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
-    let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let dStart = (astDeclStart ast)
+    let dCnt = (astDeclCount ast)
     if dCnt > 0 && dStart >= 0 && dStart + dCnt <= ex.Length then
         lspEmitDocSymbolsRec resp rpos workBuf activeStart activeEnd activeEnd tok ast ex dStart dCnt 0
     bufEmitStr resp rpos "]}"
@@ -947,7 +947,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                 elif (fnFlags &&& (int FnFlag.Extern)) <> 0 then
                     bufEmitStr resp rpos "\\n\\n**Boundary:** `[<FidelityExtern>]` (native C ABI)"
                 let gUse = if dn >= 0 then dn + 1 else hitPhgG
-                let srcLenH = st.[(stSlotIdx StateSlot.SrcLen)]
+                let srcLenH = (tokenSourceEnd tok)
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gUse
                 docEmitLspHover resp rpos 1 fi _sFn.NameOff.[fo] workBuf srcLenH tok sym
                 bufEmitStr resp rpos "\"}"
@@ -981,7 +981,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
                 bufEmitJsonEscSlice resp rpos sigBuf 0 spos.[0]
                 bufEmitStr resp rpos "\\n```"
-                let srcLenH = st.[(stSlotIdx StateSlot.SrcLen)]
+                let srcLenH = (tokenSourceEnd tok)
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
                 docEmitLspHover resp rpos 6 ci _sConst.NameOff.[co] workBuf srcLenH tok sym
                 bufEmitStr resp rpos "\"}"
@@ -1013,7 +1013,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
                 bufEmitJsonEscSlice resp rpos sigBuf 0 spos.[0]
                 bufEmitStr resp rpos "\\n```"
-                let srcLenH = st.[(stSlotIdx StateSlot.SrcLen)]
+                let srcLenH = (tokenSourceEnd tok)
                 lspEmitRecLayoutHover ri workBuf sym resp rpos
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
                 docEmitLspHover resp rpos 3 ri _sRec.NameOff.[ro] workBuf srcLenH tok sym
@@ -1045,7 +1045,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                     bufEmitStr resp rpos "\\n\\n**Representation:** unboxed scalar tag (0 heap alloc)"
                 elif di < _sDu.Flags.Length && (_sDu.Flags.[di] &&& (int DuFlag.Struct)) <> 0 then
                     bufEmitStr resp rpos "\\n\\n**Representation:** `struct` stack-only value DU"
-                let srcLenH = st.[(stSlotIdx StateSlot.SrcLen)]
+                let srcLenH = (tokenSourceEnd tok)
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
                 docEmitLspHover resp rpos 4 di _sDu.NameOff.[doo] workBuf srcLenH tok sym
                 bufEmitStr resp rpos "\"}"
@@ -1089,7 +1089,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                 bufEmitStr resp rpos ".."
                 bufEmitInt resp rpos maxV
                 bufEmitStr resp rpos "]`)"
-                let srcLenH = st.[(stSlotIdx StateSlot.SrcLen)]
+                let srcLenH = (tokenSourceEnd tok)
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
                 docEmitLspHover resp rpos 5 ei _sEnum.NameOff.[eo] workBuf srcLenH tok sym
                 bufEmitStr resp rpos "\"}"
@@ -1417,7 +1417,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
     let resp : int array = Array.zeroCreate 131072
     let rpos : int array = Array.zeroCreate 1
     let cntRef : int array = Array.zeroCreate 1
-    let srcLenC = st.[(stSlotIdx StateSlot.SrcLen)]
+    let srcLenC = (tokenSourceEnd tok)
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":["
@@ -1736,7 +1736,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                     bufEmitStr resp rpos "\",\"kind\":13}"
                 cnt <- cnt + 1
             di <- di + 1
-        let enumCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
+        let enumCnt = sym.Ext.Enum.Used
         let mutable ei = 0
         while ei < enumCnt && ei < _sEnum.NameOff.Length && rpos.[0] < 64000 do
             let eo = ei
@@ -1833,7 +1833,7 @@ let lspHandleSignatureHelp (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int 
     let targetLine = jsonGetInt reqBuf reqLen "line"
     let targetChar = jsonGetInt reqBuf reqLen "character"
     let targetOff = lspOffsetInFile workBuf activeStart activeEnd targetLine targetChar
-    let srcLenS = st.[(stSlotIdx StateSlot.SrcLen)]
+    let srcLenS = (tokenSourceEnd tok)
     let resp : int array = Array.zeroCreate 32768
     let rpos : int array = Array.zeroCreate 1
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
@@ -2311,7 +2311,7 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":["
     let mutable emitted = 0
-    let phgNc = sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt]
+    let phgNc = symPhgNodeCnt sym
     let astCnt =
         if phgNc > 0 && phgNc - 1 < (astStatedCount ast) then
             phgNc - 1
@@ -2323,7 +2323,7 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
         if k = (int NodeKind.DeclEnum) then
             let nt = ast.F1.[ao].Idx
             let ei = ast.F4.[ao].Idx
-            if nt >= 0 && ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < _sEnum.MetaWord.Length then
+            if nt >= 0 && ei >= 0 && ei < sym.Ext.Enum.Used && ei < _sEnum.MetaWord.Length then
                 let ts = tokStart tok nt
                 if ts >= activeStart && ts < activeEnd then
                     let meta = _sEnum.MetaWord.[ei]
@@ -3458,8 +3458,8 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitStr resp rpos ",\"regions\":"
     bufEmitInt resp rpos regionCount
     bufEmitStr resp rpos ",\"continuations\":0},\"nodes\":["
-    let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
-    let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let dStart = (astDeclStart ast)
+    let dCnt = (astDeclCount ast)
     // Reuse the visibility table as a declaration index until each node is emitted.
     // This avoids name-based lookups for shadowed and specialized functions.
     let fnCnt = sym.Core.Fn.Used.[0]

@@ -563,7 +563,7 @@ let sbSetPackedLit (o: int) (ty: int) (vals: int array) (n: int) (src: int array
     let fCnt = if ri >= 0 && ty < (int TypeRange.DuBase) then sym.Core.Rec.FldCnt.[ri] else 0
     if fCnt <= 0 || fCnt > SB_MAX_ENTRIES || fCnt <> n then false
     else
-        let at = gfReserveEx fCnt ex st
+        let at = beginExChildren ast ex fCnt 1
         if at < 0 then false
         else
             let mutable ok = true
@@ -574,7 +574,9 @@ let sbSetPackedLit (o: int) (ty: int) (vals: int array) (n: int) (src: int array
                 if v < 0 then ok <- false
                 ex.[at + f] <- v
                 f <- f + 1
-            if ok then
+            if not ok then cancelExChildren ast at
+            else
+                finishExChildren ast at
                 ast.Kind.[o] <- toNodeKind ((int NodeKind.Tuple))
                 ast.F1.[o] <- nodeIndex (at)
                 ast.F2.[o] <- nodeIndex (fCnt)
@@ -711,7 +713,7 @@ let sbFinish (o: int) (res: int) (ty: int) (lets: int array) (cnt: int) (ast: As
         sbBecome o res ast
         true
     else
-        let at = gfReserveEx (cnt + 1) ex st
+        let at = reserveExSpan ast ex (cnt + 1) 1
         if at < 0 || cnt > lets.Length then false
         else
             let mutable i = 0
@@ -719,6 +721,7 @@ let sbFinish (o: int) (res: int) (ty: int) (lets: int array) (cnt: int) (ast: As
                 ex.[at + i] <- lets.[i]
                 i <- i + 1
             ex.[at + cnt] <- res
+            let _ = publishExSpan ast ex at (cnt + 1) 1
             ast.Kind.[o] <- toNodeKind ((int NodeKind.Block))
             ast.F1.[o] <- nodeIndex (at)
             ast.F2.[o] <- nodeIndex (cnt + 1)

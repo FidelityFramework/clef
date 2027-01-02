@@ -231,7 +231,7 @@ let lspLexIncremental (input: LspPrefixInput) (trust: int array)
     let fileCnt = tokCacheMeta.[3]
     if fileCnt <= 1 || fileCnt > 512 || fileCnt > fileSpans.Start.Length || fileCnt > fileSpans.End.Length || fileCnt > tokCache.Hash.Length || workLen < 0 || workLen > workBuf.Length then
         tok.Count.[0] <- 0
-        lexAll workBuf tok st
+        lexAll workBuf workLen tok st
         tokCacheMeta.[0] <- -1
     else
         let canReuse = ownerIdx >= 0 && tokCacheMeta.[0] = ownerIdx && tokCacheMeta.[1] = fileCnt && input.Tokens.Count.[0] <= input.Tokens.Kind.Length
@@ -296,7 +296,7 @@ let lspLexIncremental (input: LspPrefixInput) (trust: int array)
 
 type LspPrefixSnap =
     { Input: LspPrefixInput
-      Meta: int array        // [0]=valid(0/1), [1]=ownerIdx, [2]=splitFi, [3]=prefixHash, [4]=splitByteOff, [5]=tokCnt, [6]=astCnt, [7]=exCnt, [8]=declCnt, [9]=fileCnt
+      Meta: int array        // [0]=valid(0/1), [1]=ownerIdx, [2]=splitFi, [3]=prefixHash, [4]=splitByteOff, [5]=tokCnt, [6]=astCnt, [7]=exCnt, [8]=declCnt, [9]=fileCnt, [10]=declStart
       Pfx: int array         // 10 ints: [dSkip, mSkip, fnSkip, rfnSkip, seSkip, gtSkip, recSkip, duSkip, abLawSkip, abSkip]
       St: int array          // 64 ints
       PhgHdr: int array      // 24 ints
@@ -307,7 +307,7 @@ type LspPrefixSnap =
 
 let lspPrefixSnapCreate () : LspPrefixSnap =
     { Input = { Bytes = Array.zeroCreate 0; Spans = Array.zeroCreate 0; Tokens = tokenSoaCreate 0 }
-      Meta = Array.zeroCreate 10
+      Meta = Array.zeroCreate 11
       Pfx = Array.zeroCreate 10
       St = Array.zeroCreate 64
       PhgHdr = Array.zeroCreate 24
@@ -317,20 +317,19 @@ let lspPrefixSnapCreate () : LspPrefixSnap =
       RtTrust = Array.zeroCreate 512 }
 
 let lspPrefixFits (snap: LspPrefixSnap) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) : bool =
-    require (snap.Meta.Length >= 10 && snap.Pfx.Length >= 10 && snap.St.Length >= 64 && st.Length >= 64)
+    require (snap.Meta.Length >= 11 && snap.Pfx.Length >= 10 && snap.St.Length >= 64 && st.Length >= 64)
     let tokens = snap.Meta.[5]
     let nodes = snap.Meta.[6]
     let operands = snap.Meta.[7]
     let decls = snap.Meta.[8]
-    let declStart = snap.St.[stSlotIdx StateSlot.DeclStart]
+    let declStart = snap.Meta.[10]
     let saved = snap.SymSnap
     tokens >= 0 && tokens < tok.Kind.Length && tokens = snap.Input.Tokens.Count.[0] &&
     tokens <= snap.Input.Tokens.Kind.Length &&
     nodes >= 0 && nodes <= astStatedCount ast && nodes <= ast.Kind.Length &&
-    operands >= 0 && operands <= ex.Length && operands <= st.[stSlotIdx StateSlot.ExCnt] &&
-    operands = snap.St.[stSlotIdx StateSlot.ExCnt] &&
+    operands >= 0 && operands <= ex.Length && operands <= astStatedExCount ast &&
     decls > 0 && decls <= snap.Decls.Length && declStart >= 0 && declStart <= operands - decls &&
-    decls = snap.St.[stSlotIdx StateSlot.DeclCnt] && decls = snap.Pfx.[0] &&
+    decls = snap.Pfx.[0] &&
     snap.Pfx.[1] = saved.Core.Mod.Used.[0] && snap.Pfx.[2] = saved.Core.Fn.Used.[0] &&
     snap.Pfx.[4] = saved.SigElems.Count.[0] && snap.Pfx.[6] = saved.Core.Rec.Used &&
     snap.Pfx.[7] = saved.Core.Du.Used
@@ -510,7 +509,7 @@ let lspPollSuperseded (pq: LspPendingQueue) : bool =
 let lspAnalyzeWorkBuf
     (isCoreDoc: bool) (pq: LspPendingQueue)
     (workBuf: int array) (workLen: int) (fileSpans: FileSpanSoA)
-    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
+    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack)
     (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA)
     (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
     (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
@@ -532,7 +531,7 @@ let lspAnalyzeWorkBuf
             si <- si + 1
     let mutable didCheckpointPath = false
     if splitFi > 0 && splitFi < fileCnt && sym.Raw.Length >= SYM_SCALAR_LEN &&
-       prefixSnap.Meta.Length >= 10 && prefixSnap.Pfx.Length >= 10 && prefixSnap.St.Length >= 64 && prefixSnap.PhgHdr.Length >= 24 then
+       prefixSnap.Meta.Length >= 11 && prefixSnap.Pfx.Length >= 10 && prefixSnap.St.Length >= 64 && prefixSnap.PhgHdr.Length >= 24 then
         let splitOff = fileSpans.Start.[splitFi].Pos
         if splitOff > 0 && splitOff <= workLen && workLen <= workBuf.Length then
             let mutable pHash = -3750763034362895579
@@ -573,19 +572,18 @@ let lspAnalyzeWorkBuf
                     while ziP < 64 do
                         st.[ziP] <- 0
                         ziP <- ziP + 1
-                    st.[(stSlotIdx StateSlot.SrcLen)] <- splitOff
                     st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
                     lexRange workBuf 0 splitOff tok st
                     let tokBeforeEof = tok.Count.[0]
                     pushTok tok st (int TokenKind.Eof) splitOff 0 0 1
                     parseFileWithSpans isCoreDoc fileSpans prefixSnap.RtTrust fileCnt workBuf tok ast ex stk st
-                    let pDeclStart = st.[(stSlotIdx StateSlot.DeclStart)]
-                    let pDeclCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+                    let pDeclStart = (astDeclStart ast)
+                    let pDeclCnt = (astDeclCount ast)
                     if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && pDeclCnt > 0 && pDeclCnt <= prefixSnap.Decls.Length && pDeclStart >= 0 && pDeclStart <= ex.Length - pDeclCnt then
                         checkFile workBuf tok ast ex sym strBuf st
                         if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                             let userAstCnt = preparePhgAst workBuf tok ast ex sym st
-                            phgFreezeStated false ast ex sym st
+                            phgFreezePrefix ast st
                             buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
                             let needFnR = sym.Core.Fn.Used.[0]
                             if needFnR > prefixSnap.FnRetAcc.Length then
@@ -603,13 +601,13 @@ let lspAnalyzeWorkBuf
                                 prefixSnap.Pfx.[0] <- pDeclCnt
                                 prefixSnap.Pfx.[1] <- sym.Core.Mod.Used.[0]
                                 prefixSnap.Pfx.[2] <- sym.Core.Fn.Used.[0]
-                                prefixSnap.Pfx.[3] <- sym.Raw.[(symSlot SymRegion.RfnCnt)]
+                                prefixSnap.Pfx.[3] <- sym.Ext.Rfn.Used
                                 prefixSnap.Pfx.[4] <- sym.SigElems.Count.[0]
-                                prefixSnap.Pfx.[5] <- sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+                                prefixSnap.Pfx.[5] <- sym.Ext.GType.Used
                                 prefixSnap.Pfx.[6] <- sym.Core.Rec.Used
                                 prefixSnap.Pfx.[7] <- sym.Core.Du.Used
-                                prefixSnap.Pfx.[8] <- sym.Raw.[(symSlot SymRegion.CsAblawCnt)]
-                                prefixSnap.Pfx.[9] <- sym.Raw.[(symSlot SymRegion.AbbrevCnt)]
+                                prefixSnap.Pfx.[8] <- sym.Cs.CsAblaw.Used
+                                prefixSnap.Pfx.[9] <- sym.Cs.Abbrev.Used
                                 lspRememberTokens prefixSnap.Input tok tokBeforeEof
                                 lspRememberInput prefixSnap.Input workBuf splitOff fileSpans splitFi prefixSnap.RtTrust
                                 prefixSnap.Meta.[1] <- ownerIdx
@@ -618,9 +616,10 @@ let lspAnalyzeWorkBuf
                                 prefixSnap.Meta.[4] <- splitOff
                                 prefixSnap.Meta.[5] <- tokBeforeEof
                                 prefixSnap.Meta.[6] <- (astStatedCount ast)
-                                prefixSnap.Meta.[7] <- st.[(stSlotIdx StateSlot.ExCnt)]
+                                prefixSnap.Meta.[7] <- astStatedExCount ast
                                 prefixSnap.Meta.[8] <- pDeclCnt
                                 prefixSnap.Meta.[9] <- fileCnt
+                                prefixSnap.Meta.[10] <- pDeclStart
                                 if prefixSnap.Input.Bytes.Length = splitOff && lspPrefixFits prefixSnap tok ast ex st then
                                     prefixSnap.Meta.[0] <- 1
                                     snapReady <- true
@@ -639,14 +638,11 @@ let lspAnalyzeWorkBuf
                         lspCopyTokens tok prefixSnap.Input.Tokens prefixSnap.Meta.[5]
                     else
                         tok.Count.[0] <- prefixSnap.Meta.[5]
-                    astUnfreezeForSuffix ast prefixSnap.Meta.[6]
-                    symWorkResetForSuffix sym prefixSnap.Pfx.[2] sym.Core.RecFld.Used sym.Raw.[(symSlot SymRegion.CapCnt)]
+                    astResumeSuffix ast prefixSnap.Meta.[6] prefixSnap.Meta.[7] prefixSnap.Meta.[10] prefixSnap.Meta.[8]
+                    symWorkResetForSuffix sym prefixSnap.Pfx.[2] sym.Core.RecFld.Used sym.Ext.Cap.Used
                     symSigElemResetTo sym prefixSnap.Pfx.[4]
-                    st.[(stSlotIdx StateSlot.SrcLen)] <- workLen
                     st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
                     st.[(stSlotIdx StateSlot.Pos)] <- prefixSnap.Meta.[5]
-                    st.[(stSlotIdx StateSlot.ExCnt)] <- prefixSnap.Meta.[7]
-                    st.[(stSlotIdx StateSlot.StkTop)] <- 0
                     st.[(stSlotIdx StateSlot.ErrCnt)] <- 0
                     lexRange workBuf splitOff workLen tok st
                     pushTok tok st (int TokenKind.Eof) workLen 0 0 1
@@ -657,7 +653,7 @@ let lspAnalyzeWorkBuf
                         if lspPollSuperseded pq then aborted <- true
                     if not aborted then
                         let userAstCnt = preparePhgAst workBuf tok ast ex sym st
-                        phgFreezeStated false ast ex sym st
+                        phgFreezePrefix ast st
                         buildPhgSuffix userAstCnt prefixSnap.Meta.[6] prefixSnap.Pfx.[2] workBuf tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
                         if lspPollSuperseded pq then aborted <- true
                     if not aborted then
@@ -683,7 +679,6 @@ let lspAnalyzeWorkBuf
         while zi < 64 do
             st.[zi] <- 0
             zi <- zi + 1
-        st.[(stSlotIdx StateSlot.SrcLen)] <- workLen
         st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
         prefixSnap.Meta.[0] <- 0
         lspLexIncremental prefixSnap.Input prefixSnap.RtTrust workBuf workLen fileSpans tok st tokCache tokCacheMeta
@@ -694,7 +689,7 @@ let lspAnalyzeWorkBuf
             if lspPollSuperseded pq then aborted <- true
         if not aborted then
             let userAstCnt = preparePhgAst workBuf tok ast ex sym st
-            phgFreezeStated false ast ex sym st
+            phgFreezePrefix ast st
             buildPhgFromAst userAstCnt workBuf tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
             if lspPollSuperseded pq then aborted <- true
         if not aborted then
@@ -885,8 +880,8 @@ let lspResolveUriSwitch
                 let fPath = lspUriToPath reqUri
                 let fSt : int array = Array.zeroCreate 64
                 let fBytes = readFileBytes fPath fSt
-                if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && fSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
-                    let fl = if fSt.[(stSlotIdx StateSlot.SrcLen)] < docBuf.Length then fSt.[(stSlotIdx StateSlot.SrcLen)] else docBuf.Length
+                if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && fBytes.Length > 0 then
+                    let fl = if fBytes.Length < docBuf.Length then fBytes.Length else docBuf.Length
                     Array.blit fBytes 0 docBuf 0 fl
                     activeMeta.[4] <- activeMeta.[4] + 1
                     activeMeta.[7] <- fl
@@ -930,10 +925,9 @@ let lspRecomputeDownstreamProject
                     pos <- pos + cLen
             else
                 fSt.[(stSlotIdx StateSlot.ErrCnt)] <- 0
-                fSt.[(stSlotIdx StateSlot.SrcLen)] <- 0
                 let bytes = readFileBytes pFiles.[fi] fSt
-                if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && fSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
-                    let fl = fSt.[(stSlotIdx StateSlot.SrcLen)]
+                if fSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && bytes.Length > 0 then
+                    let fl = bytes.Length
                     stripBomAndShebang bytes fl
                     let avail = pBuf.Length - pos - 2
                     let cLen = if fl < avail then fl else avail
@@ -955,20 +949,19 @@ let lspRecomputeDownstreamProject
             let pTok = tokenSoaCreate tokCap
             let pAst = astSoaCreate astCap
             let pEx : int array = Array.zeroCreate exCap
-            let pStk : int array = Array.zeroCreate stkCap
+            let pStk = scratchStackCreate stkCap
             let pSym = symStoreCreate symCap
             let pStr : int array = Array.zeroCreate strCap
             let pSt : int array = Array.zeroCreate 64
-            pSt.[(stSlotIdx StateSlot.SrcLen)] <- pos
             pSt.[(stSlotIdx StateSlot.SilentDiags)] <- 1
-            lexAll pBuf pTok pSt
+            lexAll pBuf pos pTok pSt
             let pRtTrust : int array = Array.zeroCreate (if dagCnt > 0 then dagCnt else 1)
             if dagCnt > 0 && dagCnt <= pFiles.Length && dagCnt <= pRtTrust.Length then
                 hostFillRuntimeTrust pFiles dagCnt pRtTrust
             parseFileWithSpans (hostIsClefCorePath wsProjPaths.[projIdx]) pSpans pRtTrust dagCnt pBuf pTok pAst pEx pStk pSt
             checkFile pBuf pTok pAst pEx pSym pStr pSt
             let userAstCnt = preparePhgAst pBuf pTok pAst pEx pSym pSt
-            phgFreezeStated false pAst pEx pSym pSt
+            phgFreezePrefix pAst pSt
             let phgN = (astStatedCount pAst) + 1
             let obsCap = if phgN > 2048 then phgN else 2048
             let ctsCap = if phgN / 2 > 1024 then phgN / 2 else 1024
@@ -1211,7 +1204,7 @@ let cmdLsp () : int =
     let mutable tok = tokenSoaCreate 262144
     let mutable ast = astSoaCreate 131072
     let mutable ex : int array = Array.zeroCreate 524288
-    let mutable stk : int array = Array.zeroCreate 65536
+    let mutable stk = scratchStackCreate 65536
     let sym = symStoreCreate 0
     let mutable strBuf : int array = Array.zeroCreate 524288
     let st : int array = Array.zeroCreate 64
@@ -1331,7 +1324,7 @@ let cmdLsp () : int =
         if ex.Length < needEx then
             ex <- Array.zeroCreate needEx
             prefixSnap.Meta.[0] <- 0
-        if stk.Length < needStk then stk <- Array.zeroCreate needStk
+        if stk.Data.Length < needStk then stk <- scratchStackCreate needStk
         if strBuf.Length < needStr then
             strBuf <- Array.zeroCreate needStr
             prefixSnap.Meta.[0] <- 0

@@ -440,7 +440,7 @@ let acCallCode (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: Sym
 /// nested argument checking may overwrite the scratch rows. Returns the type-variable count.
 let acIntrinsicTpCollect (fi: int) (cnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
     require (cnt.Length >= 1)
-    let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
+    let tpStart = sym.Ext.TParam.Used
     cnt.[0] <- 0
     if fi >= 0 && fi < sym.Core.Fn.DeclNode.Length && tpStart >= 0 then
         let dn = sym.Core.Fn.DeclNode.[fi]
@@ -466,7 +466,7 @@ let acInstType (tyNode: int) (fi: int) (inferred: int array) (defaultInt: bool) 
     require (scrCnt.Length >= 1 && scrOwn.Length >= 1)
     if tyNode < 0 || tyNode >= ast.Kind.Length then (if tyNode = -2 then (int PrimType.Unit) else (int PrimType.Unknown))
     else
-        let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
+        let tpStart = sym.Ext.TParam.Used
         let tpCnt = acIntrinsicTpCollect fi scrCnt src tok ast ex sym
         // The node's own variables go in the scratch rows just past the signature's.
         let own = scrOwn
@@ -492,7 +492,7 @@ let acInstType (tyNode: int) (fi: int) (inferred: int array) (defaultInt: bool) 
             oi <- oi + 1
         if ownCnt > 0 && not allKnown && not defaultInt then (int PrimType.Unknown)
         else
-            let savedSub = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+            let savedSub = sym.Ext.TSub.Used
             let savedSc = sym.Raw.[(symSlot SymRegion.CsCurScope)]
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if fi >= 0 && fi < sym.Core.Fn.Flags.Length then (sym.Core.Fn.Flags.[fi] >>> 16) &&& 4095 else savedSc
             let pushN = min tpCnt inferred.Length
@@ -501,15 +501,14 @@ let acInstType (tyNode: int) (fi: int) (inferred: int array) (defaultInt: bool) 
             while ti < tpCnt && ti < inferred.Length do
                 invariant (0 <= ti && ti <= inferred.Length)
                 decreases (inferred.Length - ti)
-                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                let so = sym.Ext.TSub.Used
                 if so >= 0 && so < sym.Ext.TSub.Off.Length then
-                    sym.Ext.TSub.Off.[so] <- sym.Ext.TParam.Off.[tpStart + ti]
-                    sym.Ext.TSub.Len.[so] <- sym.Ext.TParam.Len.[tpStart + ti]
-                    sym.Ext.TSub.ConcreteTy.[so] <- if inferred.[ti] <> (int PrimType.Unknown) then inferred.[ti] else (int PrimType.Int)
-                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so + 1
+                    // This signature belongs to the temporary slice collected above.
+                    let tp = sym.Ext.TParam
+                    pushTypeSub tp.Off.[tpStart + ti] tp.Len.[tpStart + ti] (if inferred.[ti] <> (int PrimType.Unknown) then inferred.[ti] else (int PrimType.Int)) sym st
                 ti <- ti + 1
             let r = resolveTypeNode tyNode src tok ast ex sym st
-            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+            sym.Ext.TSub.Used <- savedSub
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedSc
             r
 
@@ -517,7 +516,7 @@ let acInstType (tyNode: int) (fi: int) (inferred: int array) (defaultInt: bool) 
 let acUnifyType (tyNode: int) (actTy: int) (fi: int) (inferred: int array) (scrCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
     require (scrCnt.Length >= 1)
     if tyNode >= 0 && tyNode < ast.Kind.Length then
-        let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
+        let tpStart = sym.Ext.TParam.Used
         let tpCnt = acIntrinsicTpCollect fi scrCnt src tok ast ex sym
         let savedSc = sym.Raw.[(symSlot SymRegion.CsCurScope)]
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if fi >= 0 && fi < sym.Core.Fn.Flags.Length then (sym.Core.Fn.Flags.[fi] >>> 16) &&& 4095 else savedSc
@@ -10580,7 +10579,7 @@ let acCheckedFnBody (fi: int) (ast: AstSoA) (sym: SymStore) : int =
 /// Propagate per-function bitmasks from concrete monomorphized specializations onto their generic templates so
 /// indirect/higher-order lookups by template index also observe concrete wait/retire summaries.
 let acPropagateMonoMasks (masks: int array) (sym: SymStore) : bool =
-    let mCntRaw = sym.Raw.[(symSlot SymRegion.MonoFnCnt)]
+    let mCntRaw = sym.Ext.MonoFn.Used
     let mCnt = if mCntRaw > 0 && mCntRaw <= sym.Ext.MonoFn.TemplateFi.Length && mCntRaw <= sym.Ext.MonoFn.ConcreteFi.Length then mCntRaw else 0
     let mutable changed = false
     let mutable mi = 0
