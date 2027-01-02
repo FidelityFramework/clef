@@ -4787,8 +4787,8 @@ let feDropAllFlds (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : u
 /// Record type borrowed by a `byref`/`outref` argument type `aty`, or `-1` when `aty` is not a reference to a record.
 let ccRefTargetRecTy (aty: int) (sym: SymStore) : int =
     let inner =
-        if aty >= (int TypeRange.ByRefBase) && aty <= (int TypeRangeMax.ByRefMax) then sym.Aux.ByRef.[aty - (int TypeRange.ByRefBase)]
-        elif aty >= (int TypeRange.OutRefBase) && aty <= (int TypeRangeMax.OutRefMax) then sym.Aux.OutRef.[aty - (int TypeRange.OutRefBase)]
+        if aty >= (int TypeRange.ByRefBase) && aty <= (int TypeRangeMax.ByRefMax) then sym.Aux.ByRef.Data.[aty - (int TypeRange.ByRefBase)]
+        elif aty >= (int TypeRange.OutRefBase) && aty <= (int TypeRangeMax.OutRefMax) then sym.Aux.OutRef.Data.[aty - (int TypeRange.OutRefBase)]
         else -1
     if inner >= (int TypeRange.RecBase) && inner < (int TypeRange.DuBase) then inner else -1
 

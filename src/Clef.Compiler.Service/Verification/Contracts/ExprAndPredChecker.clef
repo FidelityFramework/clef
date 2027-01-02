@@ -1831,7 +1831,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                 let varTyL = ast.F5.[o]
                 if isEnumTy varTyL then
                     let lei = varTyL - (int TypeRange.EnumBase)
-                    if lei >= 0 && lei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && lei < sym.Ext.Enum.NameOff.Length then
+                    if lei >= 0 && lei < sym.Ext.Enum.Used && lei < sym.Ext.Enum.NameOff.Length then
                         let lEnvB : int array = Array.zeroCreate 2
                         enumCarrierEnvelope sym lei lEnvB
                         feAddLo fEnv fMeta vh lEnvB.[ivSlot IntervalSlot.Lo]
@@ -2254,7 +2254,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                         let isZeroNumArr =
                             arrTyZ = (int PrimType.IntArr)
                             || arrTyZ = (int PrimType.OctetArr)
-                            || (arrTyZ >= (int TypeRange.ArrBase) && arrTyZ <= (int TypeRangeMax.ArrMax) && (sym.Aux.Arr.[arrTyZ - (int TypeRange.ArrBase)] = (int PrimType.Int) || sym.Aux.Arr.[arrTyZ - (int TypeRange.ArrBase)] = (int PrimType.Float)))
+                            || (arrTyZ >= (int TypeRange.ArrBase) && arrTyZ <= (int TypeRangeMax.ArrMax) && (sym.Aux.Arr.Data.[arrTyZ - (int TypeRange.ArrBase)] = (int PrimType.Int) || sym.Aux.Arr.Data.[arrTyZ - (int TypeRange.ArrBase)] = (int PrimType.Float)))
                         if isZeroNumArr then
                             ccSeedZeroReads nid vh lB.[abSlot ArithBoundSlot.Lo] src tok ast fEnv fMeta
                 elif collection.Operation = int CallKind.ArrInit && collection.Count >= 2 then
@@ -5660,7 +5660,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                            tokEqLit src tok ast.F1.[rcObj].Idx "RealSelect" && tokEqLit src tok rcMem "commit" then
                             ccCheckRealSelectCommit ex.[aStart] src tok ast ex sym st fEnv relEnv fMeta ccPool
                     // Verify higher-order refined function-type arguments (`P_f => P_g` and `P_f && Q_g => Q_f`)!
-                    if sym.Raw.[(symSlot SymRegion.RfnCnt)] > 0 then
+                    if sym.Ext.Rfn.Used > 0 then
                         let mutable rpi = 0
                         while rpi < pCnt && rpi < aCnt do
                             let rfnId = ccParamRfnId ex.[pStart + rpi] ast
@@ -6044,7 +6044,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
             let argN = phgValueOperand ast ex o 0
             ccCheckExpr argN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
             let ei = ast.F4.[o].Idx
-            if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < sym.Ext.Enum.NameOff.Length then
+            if ei >= 0 && ei < sym.Ext.Enum.Used && ei < sym.Ext.Enum.NameOff.Length then
                 let envB : int array = Array.zeroCreate 2
                 enumCarrierEnvelope sym ei envB
                 let argB : int array = Array.zeroCreate 8
@@ -6104,7 +6104,7 @@ let rec ccCheckExprCore (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: in
                                 feAddLo fEnv fMeta pLenH 0
                             elif isEnumTy lpTy then
                                 let lpei = lpTy - (int TypeRange.EnumBase)
-                                if lpei >= 0 && lpei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && lpei < sym.Ext.Enum.NameOff.Length then
+                                if lpei >= 0 && lpei < sym.Ext.Enum.Used && lpei < sym.Ext.Enum.NameOff.Length then
                                     enumCarrierEnvelope sym lpei lpEnvB
                                     feAddLo fEnv fMeta ph lpEnvB.[ivSlot IntervalSlot.Lo]
                                     feAddHi fEnv fMeta ph lpEnvB.[ivSlot IntervalSlot.Hi]

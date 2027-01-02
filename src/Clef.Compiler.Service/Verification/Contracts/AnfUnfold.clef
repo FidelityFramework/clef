@@ -648,7 +648,7 @@ let ccAnfAllocEx (cnt: int) (ast: AstSoA) (ex: int array) (st: int array) (budge
         budget.[0] <- -1
         -1
     else
-        let curE = astAllocWorkEx ast ex st cnt
+        let curE = beginExChildren ast ex cnt 1
         if curE < 0 then
             budget.[0] <- -1
             -1
@@ -820,9 +820,9 @@ let rec ccAnfUnfoldExpr
                                 let arity = ast.F2.[declN].Idx
                                 if arity > 0 && tIdx >= 0 && tIdx < arity then
                                     let uRhs = ccAnfUnfoldExpr rhsN envH envSynth envCnt rlTbl rlHit src tok ast ex sym st synthCtr budget (depth + 1)
-                                    let sStart = ccAnfAllocEx arity ast ex st budget
-                                    let blkStart = ccAnfAllocEx 2 ast ex st budget
-                                    if sStart < 0 || blkStart < 0 || uRhs < 0 then -1
+                                    let sStart = if uRhs < 0 then -1 else ccAnfAllocEx (arity + 2) ast ex st budget
+                                    let blkStart = sStart + arity
+                                    if sStart < 0 then -1
                                     else
                                         let mutable si = 0
                                         while si < arity do
@@ -836,6 +836,7 @@ let rec ccAnfUnfoldExpr
                                         let vN = ccAnfAllocAst (int NodeKind.Var) ex.[sStart + tIdx] 0 0 2 (-1) ty 0 ast st budget
                                         ex.[blkStart] <- ltN
                                         ex.[blkStart + 1] <- vN
+                                        finishExChildren ast sStart
                                         ccAnfAllocAst (int NodeKind.Block) blkStart 2 0 0 0 ty 0 ast st budget
                                 else
                                     ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
@@ -932,6 +933,7 @@ let rec ccAnfUnfoldExpr
                                 ex.[blkS + bi] <- letNodes.[bi]
                                 bi <- bi + 1
                             ex.[blkS + aCnt] <- uBody
+                            finishExChildren ast blkS
                             ccAnfAllocAst (int NodeKind.Block) blkS (aCnt + 1) 0 0 0 ty 0 ast st budget
             else
                 let uCallee = if ck = (int CallKind.User) then ast.F1.[o].Idx else ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
@@ -944,6 +946,7 @@ let rec ccAnfUnfoldExpr
                         decreases (aCnt - ai)
                         ex.[newAS + ai] <- ccAnfUnfoldExpr ex.[aStart + ai] envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
                         ai <- ai + 1
+                    if aCnt > 0 then finishExChildren ast newAS
                     ccAnfAllocAst k uCallee newAS aCnt ck cfi ty ast.Aux.[o] ast st budget
         | NodeKind.Block ->
             let bStart = ast.F1.[o].Idx
@@ -1008,6 +1011,7 @@ let rec ccAnfUnfoldExpr
                                     bEnvCnt <- bEnvCnt + 1
                                 elif vt >= 0 then budget.[0] <- -1
                                 ti <- ti + 1
+                            finishExChildren ast sStart
                             let ltN = ccAnfAllocAst (int NodeKind.LetTup) sStart arity uRhs (-1) ast.F5.[sn] (int PrimType.Unit) 0 ast st budget
                             if ltN >= 0 && outCnt < outStmts.Length then
                                 outStmts.[outCnt] <- ltN
@@ -1031,6 +1035,7 @@ let rec ccAnfUnfoldExpr
                         decreases (outCnt - oi)
                         ex.[outS + oi] <- outStmts.[oi]
                         oi <- oi + 1
+                    finishExChildren ast outS
                     ccAnfAllocAst (int NodeKind.Block) outS outCnt 0 0 0 ty 0 ast st budget
         | NodeKind.Binop ->
             let uL = ccAnfUnfoldExpr ast.F2.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
@@ -1071,6 +1076,7 @@ let rec ccAnfUnfoldExpr
                     decreases (eC - i)
                     ex.[newS + i] <- ccAnfUnfoldExpr ex.[eS + i] envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
                     i <- i + 1
+                if eC > 0 then finishExChildren ast newS
                 ccAnfAllocAst k newS eC ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
         | NodeKind.Record ->
             let uBase = if ast.F1.[o].Idx >= 0 then ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1) else -1
@@ -1086,6 +1092,7 @@ let rec ccAnfUnfoldExpr
                     ex.[newFS + i * 2] <- ex.[fS + i * 2]
                     ex.[newFS + i * 2 + 1] <- ccAnfUnfoldExpr ex.[fS + i * 2 + 1] envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
                     i <- i + 1
+                if fC > 0 then finishExChildren ast newFS
                 ccAnfAllocAst k uBase newFS fC ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
         | NodeKind.Match ->
             let uScr = ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
@@ -1103,6 +1110,7 @@ let rec ccAnfUnfoldExpr
                     let uB = ccAnfUnfoldExpr ast.F3.[armN].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
                     ex.[newAS + i] <- ccAnfAllocAst (int NodeKind.MatchArm) ast.F1.[armN].Idx uG uB ast.F4.[armN].Idx ast.F5.[armN] ast.Ty.[armN].Idx ast.Aux.[armN] ast st budget
                     i <- i + 1
+                if aC > 0 then finishExChildren ast newAS
                 ccAnfAllocAst k uScr newAS aC ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
         | _ ->
             ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
@@ -1302,7 +1310,7 @@ let ccRunPostContractCheckValidationAndAnf
         invariant (checkOwner >= 0)
         decreases (fnCnt - checkOwner)
         checkOwner <- checkOwner + 1
-    let slots = if checkOwner < fnCnt then (astStatedCount ast) + st.[stSlotIdx StateSlot.ExCnt] else 0
+    let slots = if checkOwner < fnCnt then (astStatedCount ast) + (astStatedExCount ast) else 0
     if slots > RL_TRACK_MAX_ROWS then
         ccReportDiagAtAux "CCS8483 [ProofUnsettled]: erased binding storage exhausted" tok ast 0 (int DiagKind.ProofUnsettled) PROOF_CAPACITY_UNSETTLED sym st
     let capacity = if slots > RL_TRACK_MAX_ROWS then 0 elif slots > RL_TRACK_CAP then slots else RL_TRACK_CAP
@@ -1743,8 +1751,8 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
     modRelEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- 0
     modRelEnv.Raw.[(relSlot RelRegion.VProvSeq)] <- 0
     // Verify module-level bare `prove (P)` assertions in source order and retain proved facts onward!
-    let mdStart = st.[(stSlotIdx StateSlot.DeclStart)]
-    let mdCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let mdStart = (astDeclStart ast)
+    let mdCnt = (astDeclCount ast)
     let mutable mdi = 0
     while mdi < mdCnt do
         let mdn = ex.[mdStart + mdi]
@@ -1835,7 +1843,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
                         feAddLo fEnv fMeta pLenH 0
                     elif isEnumTy pTy then
                         let pei = pTy - (int TypeRange.EnumBase)
-                        if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && pei < sym.Ext.Enum.NameOff.Length then
+                        if pei >= 0 && pei < sym.Ext.Enum.Used && pei < sym.Ext.Enum.NameOff.Length then
                             enumCarrierEnvelope sym pei pEnvB
                             feAddLo fEnv fMeta ph pEnvB.[ivSlot IntervalSlot.Lo]
                             feAddHi fEnv fMeta ph pEnvB.[ivSlot IntervalSlot.Hi]
@@ -1935,7 +1943,7 @@ let checkContractsSlow (commit: bool) (src: int array) (tok: TokenSoA) (ast: Ast
 /// @spec-rule: rule.saturation.projection@0239, rule.contract.total@0032
 let checkContractsFor (commit: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
     if st.[stSlotIdx StateSlot.ErrCnt] <> 0 then ()
-    elif phgHdr.[(phgHdrSlot PhgHdrSlot.HasContracts)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] = 0 && st.[(stSlotIdx StateSlot.SigCnt)] = 0 && sym.Raw.[(symSlot SymRegion.RfnCnt)] = 0 && not (ccHasAnyTypeInvariant sym st) then
+    elif phgHdr.[(phgHdrSlot PhgHdrSlot.HasContracts)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] = 0 && st.[(stSlotIdx StateSlot.SigCnt)] = 0 && sym.Ext.Rfn.Used = 0 && not (ccHasAnyTypeInvariant sym st) then
         ()
     else
         checkContractsSlow commit src tok ast ex sym st phgHdr phgObs phgCts

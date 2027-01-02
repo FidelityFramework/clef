@@ -2604,7 +2604,7 @@ let checkContractsIncrementalSharded
             let cnh = if _sConst.NameLen.[co] > 0 then ccHashSlice src _sConst.NameOff.[co] _sConst.NameLen.[co] else ciMod + 1
             modDigest <- ((modDigest ^^^ cnh) * 1099511628211) ^^^ (_sConst.Val.[co] * 31 + _sConst.Ty.[co])
             ciMod <- ciMod + 1
-        let eCntMod = sym.Raw.[(symSlot SymRegion.EnumCnt)]
+        let eCntMod = sym.Ext.Enum.Used
         let eEnvMod : int array = Array.zeroCreate 2
         let mutable eiMod = 0
         while eiMod < eCntMod && eiMod < _sEnum.NameOff.Length do
@@ -2835,8 +2835,8 @@ let checkContractsIncrementalSharded
         // in topological declaration order (`mdn < dn`) during step 3 — downstream bare `prove (P)` NEVER poison upstream packages!
         let obTotPre = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
         let fnCntSafePre = if fnCnt > 0 then fnCnt else 0
-        let mdStart = st.[(stSlotIdx StateSlot.DeclStart)]
-        let mdCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+        let mdStart = (astDeclStart ast)
+        let mdCnt = (astDeclCount ast)
         let bareProves : int array = Array.zeroCreate (if mdCnt > 0 then mdCnt else 1)
         let mutable bpCnt = 0
         let mutable mdi = 0
@@ -2925,7 +2925,7 @@ let checkContractsIncrementalSharded
             if mFl <> 0 then
                 ceCsHash <- ((ceCsHash ^^^ (cmI + 17)) * 1099511628211 ^^^ mFl) * 1099511628211
             cmI <- cmI + 1
-        let ceOpLim = if sym.Raw.[(symSlot SymRegion.CeOpCnt)] < _sCeOp.OwnerModId.Length then sym.Raw.[(symSlot SymRegion.CeOpCnt)] else _sCeOp.OwnerModId.Length
+        let ceOpLim = if sym.Ext.CeOp.Used < _sCeOp.OwnerModId.Length then sym.Ext.CeOp.Used else _sCeOp.OwnerModId.Length
         let mutable coI = 0
         while coI < ceOpLim do
             let coo = coI
@@ -2939,14 +2939,14 @@ let checkContractsIncrementalSharded
                     ceCsHash <- (ceCsHash ^^^ src.[cs + cb]) * 1099511628211
                     cb <- cb + 1
             coI <- coI + 1
-        let ceExtLim = if sym.Raw.[(symSlot SymRegion.CeExtCnt)] < _sCeExt.ExtModId.Length then sym.Raw.[(symSlot SymRegion.CeExtCnt)] else _sCeExt.ExtModId.Length
+        let ceExtLim = if sym.Ext.CeExt.Used < _sCeExt.ExtModId.Length then sym.Ext.CeExt.Used else _sCeExt.ExtModId.Length
         let mutable ceI = 0
         while ceI < ceExtLim do
             let ceo = ceI
             ceCsHash <- ((ceCsHash ^^^ _sCeExt.ExtModId.[ceo]) * 1099511628211 ^^^ _sCeExt.TargetModId.[ceo]) * 1099511628211
             ceI <- ceI + 1
-        let csConLim = if sym.Raw.[(symSlot SymRegion.CsConstrCnt)] < _sCsConstr.C0.Length then sym.Raw.[(symSlot SymRegion.CsConstrCnt)] else _sCsConstr.C0.Length
-        let abLim = sym.Raw.[(symSlot SymRegion.AbbrevCnt)]
+        let csConLim = if sym.Cs.CsConstr.Used < _sCsConstr.C0.Length then sym.Cs.CsConstr.Used else _sCsConstr.C0.Length
+        let abLim = sym.Cs.Abbrev.Used
         ceCsHash <- (ceCsHash ^^^ (csConLim * 131 + abLim * 37)) * 1099511628211
         let mutable csiD = 0
         while csiD < csConLim do
@@ -3605,7 +3605,7 @@ let checkContractsIncrementalSharded
                                         feAddHi fEnv fMeta ph envLim
                             elif isEnumTy pTy then
                                 let pei = pTy - (int TypeRange.EnumBase)
-                                if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] then
+                                if pei >= 0 && pei < sym.Ext.Enum.Used then
                                     enumCarrierEnvelope sym pei pEnvB
                                     feAddLo fEnv fMeta ph pEnvB.[ivSlot IntervalSlot.Lo]
                                     feAddHi fEnv fMeta ph pEnvB.[ivSlot IntervalSlot.Hi]

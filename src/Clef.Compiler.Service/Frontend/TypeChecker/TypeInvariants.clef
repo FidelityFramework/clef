@@ -629,8 +629,8 @@ let tcCheckOneTypeInvClause (invN: int) (targetTy: int) (ownerMod: int) (errOff:
             tcDesugarBareRecInvExpr predN recRi kwTok src tok ast ex sym st 0
         st.[(stSlotIdx StateSlot.CurMod)] <- ownerMod
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if ownerMod >= 0 then ownerMod + 1 else 0
-        st.[(stSlotIdx StateSlot.LocCnt)] <- 0
-        st.[(stSlotIdx StateSlot.LocFloor)] <- 0
+        let clauseLoc = symLocCheckpoint sym.Core.Loc
+        sym.Core.Loc.Floor <- clauseLoc.Used
         st.[(stSlotIdx StateSlot.CurFn)] <- -2
         st.[(stSlotIdx StateSlot.InContract)] <- int ContractTier.Proof
         let patOk = tcCheckIrrefutableInvPat patN targetTy src tok ast ex sym st 0
@@ -642,6 +642,7 @@ let tcCheckOneTypeInvClause (invN: int) (targetTy: int) (ownerMod: int) (errOff:
             checkForeignCompat (int PrimType.Bool) pTy (if pTok >= 0 then tokStart tok pTok else kwOff) (if pTok >= 0 then tokLen tok pTok else kwLen) sym st
             if not (tcInvExprHeapIndependent predN ast ex sym st) then
                 reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: type invariant predicate must be heap-state independent" kwOff kwLen (int DiagKind.TypeInvInvalid) sym st
+        symLocRestore sym.Core.Loc clauseLoc st
 
 /// Type-check and validate all `NodeKind.Invariant` clauses inside `invBlk` for nominal type `targetTy`.
 /// @spec-rule: rule.invariant.type.nominal-only@0159, rule.invariant.type.required@0159
@@ -659,8 +660,6 @@ let tcCheckTypeInvBlock (invBlk: int) (targetTy: int) (ownerMod: int) (src: int 
         else
             let prevMod = st.[(stSlotIdx StateSlot.CurMod)]
             let prevSc = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-            let prevLoc = st.[(stSlotIdx StateSlot.LocCnt)]
-            let prevFloor = st.[(stSlotIdx StateSlot.LocFloor)]
             let prevFn = st.[(stSlotIdx StateSlot.CurFn)]
             let prevInC = st.[(stSlotIdx StateSlot.InContract)]
             if (int ast.Kind.[invBlk]) = (int NodeKind.Block) then
@@ -677,8 +676,6 @@ let tcCheckTypeInvBlock (invBlk: int) (targetTy: int) (ownerMod: int) (src: int 
                 tcCheckOneTypeInvClause invBlk targetTy ownerMod errOff errLen src tok ast ex sym strBuf st
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
             st.[(stSlotIdx StateSlot.CurFn)] <- prevFn
-            st.[(stSlotIdx StateSlot.LocFloor)] <- prevFloor
-            st.[(stSlotIdx StateSlot.LocCnt)] <- prevLoc
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- prevSc
             st.[(stSlotIdx StateSlot.CurMod)] <- prevMod
 

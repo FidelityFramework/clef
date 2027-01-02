@@ -1324,7 +1324,8 @@ and ccEvalPredLeaf (local: CcPredScratch) (nid: int) (src: int array) (tok: Toke
                                         ()
                                     outU <- finalEv
                                     astSetWorkAstCnt ast st savedWorkAst
-                                    astSetWorkExCnt ast st savedWorkEx
+                                    let _ = restoreExPrefix ast savedWorkEx
+                                    ()
                         if outU = int ProofOutcome.Unsettled then
                             let value = sdEvaluateSub subParamH subArgNode subCnt (-1) 0 false o src tok ast ex sym fEnv relEnv fMeta ast.Erased.[o]
                             if value <> 0 && relEnv.Summaries.Safety = SdSafety.Safe then
@@ -1354,7 +1355,8 @@ and ccEvalPredLeaf (local: CcPredScratch) (nid: int) (src: int array) (tok: Toke
                                 ()
                             outL <- finalEv
                             astSetWorkAstCnt ast st savedWorkAst
-                            astSetWorkExCnt ast st savedWorkEx
+                            let _ = restoreExPrefix ast savedWorkEx
+                            ()
                 outL
             elif call.Effect = SdPredicateEffect.Witness then
                 let mutable outE = int ProofOutcome.Unsettled
